@@ -34,6 +34,9 @@ dependencies = [
     # tenacity dependency. With the floor such a bump fails to resolve instead.
     "google-genai>=2.0.0,<3.0.0",
     "json_repair>=0.59.9,<1.0.0",
+    # CommonMark block parsing for the native markdown parser: which indented
+    # lines are code, so image examples in them stay literal text.
+    "markdown-it-py>=3.0.0,<5.0.0",
     "nano-vectordb",
     "networkx",
     "numpy>=1.24.0,<3.0.0",
@@ -78,6 +81,9 @@ api = [
     "aiohttp",
     "configparser",
     "json_repair>=0.59.9,<1.0.0",
+    # CommonMark block parsing for the native markdown parser: which indented
+    # lines are code, so image examples in them stay literal text.
+    "markdown-it-py>=3.0.0,<5.0.0",
     "nano-vectordb",
     "networkx",
     "numpy>=1.24.0,<3.0.0",
@@ -226,8 +232,10 @@ lightrag-rebuild-vdb = "lightrag.tools.rebuild_vdb:main"
 lightrag-clear-storage = "lightrag.tools.clear_storage:main"
 lightrag-migrate-config = "lightrag.tools.migrate_config:main"
 lightrag-migrate-mongo-doc-filter = "lightrag.tools.migrate_mongo_doc_filter:main"
+lightrag-rebuild-chunk-kg-refs = "lightrag.tools.rebuild_chunk_kg_refs:main"
 lightrag-export-graph = "lightrag.tools.export_graph:main"
 lightrag-import-graph = "lightrag.tools.import_graph:main"
+lightrag-diff-graph = "lightrag.tools.diff_graph:main"
 # The `lightrag` command is declared only by lightrag-cli.
 
 [project.urls]

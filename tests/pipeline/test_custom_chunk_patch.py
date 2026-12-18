@@ -497,6 +497,13 @@ async def test_patch_unions_chunks_and_anchors(tmp_path, monkeypatch, base_drift
             _chunk_id("doc-1", "alice is here"),
             _chunk_id("doc-1", "bob is there"),
         ], "patch must UNION into chunks_list, preserving committed chunks"
+        # The forward index is written in patch mode too (the anchors are
+        # not), and a chunk that extracted nothing gets an empty row.
+        refs = await rag.chunk_kg_refs.get_by_ids(row["chunks_list"])
+        assert [ref["entity_names"] for ref in refs] == [
+            [] if base_drift == "pre_graph_base" else ["ALICE"],
+            ["BOB"],
+        ]
 
         anchors = await rag.full_entities.get_by_id("doc-1")
         if base_drift == "pre_graph_base":

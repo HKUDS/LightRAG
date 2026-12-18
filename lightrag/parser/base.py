@@ -58,6 +58,10 @@ class ParseContext:
     # Native parsers pass it to their synchronous LLM bridge so a worker thread
     # does not remain blocked on a slow title-block judgment.
     pipeline_cancel_event: threading.Event | None = None
+    # Where :meth:`archive_source` put the source, as the move returned it
+    # (``None`` until it runs, or when the move was skipped). The pipeline
+    # records it as ``metadata.source_location``.
+    archived_source: str | None = None
 
     def source_path(self, parser_engine: str) -> Path:
         """Resolve the on-disk source file for this document."""
@@ -107,7 +111,10 @@ class ParseContext:
         """
         import lightrag.pipeline as _pipeline
 
-        return await _pipeline.archive_docx_source_after_full_docs_sync(source_path)
+        archived = await _pipeline.archive_docx_source_after_full_docs_sync(source_path)
+        if archived:
+            self.archived_source = archived
+        return archived
 
 
 @dataclass

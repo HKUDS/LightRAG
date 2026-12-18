@@ -288,8 +288,12 @@ def create_openai_async_client(
     """Create an AsyncOpenAI or AsyncAzureOpenAI client with the given configuration.
 
     Args:
-        api_key: OpenAI API key. If None, uses the OPENAI_API_KEY environment variable.
-        base_url: Base URL for the OpenAI API. If None, uses the default OpenAI API URL.
+        api_key: OpenAI API key. If None, uses ``client_configs["api_key"]``, then
+            the OPENAI_API_KEY environment variable.
+        base_url: Base URL for the OpenAI API. If None or blank, uses
+            ``client_configs["base_url"]``, then OPENAI_API_BASE, then the default
+            OpenAI API URL. A blank string, here or in OPENAI_API_BASE, is the
+            env template's "leave empty" spelling for the SDK default.
         use_azure: Whether to create an Azure OpenAI client. Default is False.
         azure_deployment: Azure OpenAI deployment name (only used when use_azure=True).
         api_version: Azure OpenAI API version (only used when use_azure=True).
@@ -322,13 +326,16 @@ def create_openai_async_client(
     if use_azure:
         from openai import AsyncAzureOpenAI
 
-        if not api_key:
-            api_key = os.environ.get("AZURE_OPENAI_API_KEY") or os.environ.get(
-                "LLM_BINDING_API_KEY"
-            )
-
         if client_configs is None:
             client_configs = {}
+
+        # Precedence: explicit param > client_configs > environment.
+        if not api_key:
+            api_key = (
+                client_configs.get("api_key")
+                or os.environ.get("AZURE_OPENAI_API_KEY")
+                or os.environ.get("LLM_BINDING_API_KEY")
+            )
 
         # Create a merged config dict with precedence: explicit params > client_configs
         merged_configs = {
@@ -338,8 +345,10 @@ def create_openai_async_client(
             "api_key": api_key,
         }
 
-        # Add explicit parameters (override client_configs)
-        if base_url is not None:
+        # Add explicit parameters (override client_configs). A blank value
+        # is the env template's "leave empty" spelling, so let the client,
+        # client_configs or SDK environment choose the endpoint.
+        if base_url and base_url.strip():
             merged_configs["azure_endpoint"] = base_url
         if azure_deployment is not None:
             merged_configs["azure_deployment"] = azure_deployment
@@ -350,8 +359,12 @@ def create_openai_async_client(
 
         return AsyncAzureOpenAI(**merged_configs)
     else:
+        if client_configs is None:
+            client_configs = {}
+
+        # Precedence: explicit param > client_configs > environment.
         if not api_key:
-            api_key = os.environ["OPENAI_API_KEY"]
+            api_key = client_configs.get("api_key") or os.environ["OPENAI_API_KEY"]
 
         default_headers = {
             "User-Agent": f"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_8) LightRAG/{__api_version__}",
@@ -360,9 +373,6 @@ def create_openai_async_client(
         dashscope_workspace_id = os.getenv("DASHSCOPE_WORKSPACE_ID", "").strip()
         if dashscope_workspace_id:
             default_headers["X-DashScope-Workspace"] = dashscope_workspace_id
-
-        if client_configs is None:
-            client_configs = {}
 
         # Header names are case-insensitive: a caller key that differs from a
         # default only in case must replace it, not be sent alongside it.
@@ -379,11 +389,17 @@ def create_openai_async_client(
             "api_key": api_key,
         }
 
-        if base_url is not None:
+        # A blank string is the env template's "leave empty" spelling:
+        # fall through to client_configs / OPENAI_API_BASE / the SDK default.
+        # A blank OPENAI_API_BASE is unset in the same way.
+        if base_url and base_url.strip():
             merged_configs["base_url"] = base_url
-        else:
-            merged_configs["base_url"] = os.environ.get(
-                "OPENAI_API_BASE", "https://api.openai.com/v1"
+        elif not client_configs.get("base_url"):
+            env_base_url = os.environ.get("OPENAI_API_BASE")
+            merged_configs["base_url"] = (
+                env_base_url
+                if env_base_url and env_base_url.strip()
+                else "https://api.openai.com/v1"
             )
 
         if timeout is not None:
@@ -802,6 +818,9 @@ async def openai_complete_if_cache(
             # yielding anything more, so a trailing usage-only chunk is still
             # recorded before the verdict is raised.
             policy_finish_reason = None
+            # A token-limit stop is reported after the partial content it
+            # leaves, like the other streaming bindings.
+            stream_truncated = False
 
             # COT (Chain of Thought) state tracking
             cot_active = False
@@ -841,6 +860,8 @@ async def openai_complete_if_cache(
                     )
                     if stream_finish_reason in CONTENT_POLICY_FINISH_REASONS:
                         policy_finish_reason = stream_finish_reason
+                    if stream_finish_reason == "length":
+                        stream_truncated = True
                     if policy_finish_reason is not None:
                         continue
 
@@ -925,6 +946,12 @@ async def openai_complete_if_cache(
                     logger.debug(f"Streaming token usage (from API): {token_counts}")
                 elif token_tracker:
                     logger.debug("No usage information available in streaming response")
+                if stream_truncated:
+                    logger.warning(
+                        "OpenAI stream truncated by token limit "
+                        "(finish_reason=length), returning partial content"
+                    )
+                    yield TruncatedResponse("")
             except GeneratorExit:
                 # Consumer disconnect mid-COT: tell the finally block below to
                 # skip its yield, which would otherwise abort cleanup with
@@ -1538,8 +1565,13 @@ async def azure_openai_complete_if_cache(
     base_url = (
         base_url or os.getenv("AZURE_OPENAI_ENDPOINT") or os.getenv("LLM_BINDING_HOST")
     )
+    # A key in openai_client_configs outranks the environment, as in
+    # create_openai_async_client.
     api_key = (
-        api_key or os.getenv("AZURE_OPENAI_API_KEY") or os.getenv("LLM_BINDING_API_KEY")
+        api_key
+        or (kwargs.get("openai_client_configs") or {}).get("api_key")
+        or os.getenv("AZURE_OPENAI_API_KEY")
+        or os.getenv("LLM_BINDING_API_KEY")
     )
     api_version = (
         api_version
@@ -1671,8 +1703,11 @@ async def azure_openai_embed(
         or os.getenv("AZURE_EMBEDDING_ENDPOINT")
         or os.getenv("EMBEDDING_BINDING_HOST")
     )
+    # A key in client_configs outranks the environment, as in
+    # create_openai_async_client.
     api_key = (
         api_key
+        or (client_configs or {}).get("api_key")
         or os.getenv("AZURE_EMBEDDING_API_KEY")
         or os.getenv("EMBEDDING_BINDING_API_KEY")
     )

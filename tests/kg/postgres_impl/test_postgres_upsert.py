@@ -470,6 +470,54 @@ async def test_upsert_relation_chunks_tuple_order():
     assert row[3] == 1
 
 
+@pytest.mark.asyncio
+async def test_chunk_kg_refs_round_trip():
+    storage = make_storage(NameSpace.KV_STORE_CHUNK_KG_REFS)
+    pairs = [["Alpha", "Beta"]]
+    await storage.upsert(
+        {"chunk-1": {"entity_names": ["Beta"], "relation_pairs": pairs}}
+    )
+
+    _, rows = storage._captured[0]
+    # SQL: (workspace, id, entity_names, relation_pairs, create_time, update_time)
+    assert rows[0][:2] == ("test_ws", "chunk-1")
+    assert json.loads(rows[0][2]) == ["Beta"]
+    assert json.loads(rows[0][3]) == pairs
+
+    # asyncpg hands JSONB back as text; a value that is not a JSON list
+    # reads as an empty list, like the anchor namespaces' reads.
+    storage.db.query = AsyncMock(
+        return_value=[
+            {"id": "chunk-2", "entity_names": "{", "relation_pairs": "{}"},
+            {
+                "id": "chunk-1",
+                "entity_names": '["Beta"]',
+                "relation_pairs": json.dumps(pairs),
+            },
+        ]
+    )
+    got = await storage.get_by_ids(["chunk-1", "chunk-2", "chunk-3"])
+    assert [(r["entity_names"], r["relation_pairs"]) if r else None for r in got] == [
+        (["Beta"], pairs),
+        ([], []),
+        None,
+    ]
+    # The point read, which get_by_id_strict goes through, decodes too.
+    storage.db.query = AsyncMock(
+        return_value={
+            "id": "chunk-1",
+            "entity_names": '["Beta"]',
+            "relation_pairs": "{",
+        }
+    )
+    row = await storage.get_by_id("chunk-1")
+    assert (row["entity_names"], row["relation_pairs"]) == (["Beta"], [])
+
+    # Purge deletes the rows with their chunks: the namespace has its table.
+    await storage.delete(["chunk-1"])
+    assert "DELETE FROM LIGHTRAG_CHUNK_KG_REFS" in storage._captured_execute[0][0]
+
+
 # ---------------------------------------------------------------------------
 # 8. Sub-batching: data > _max_batch_size splits into multiple _run_with_retry calls
 # ---------------------------------------------------------------------------

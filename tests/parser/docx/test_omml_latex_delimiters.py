@@ -127,13 +127,16 @@ def test_delimiter_side_follows_position_not_character(beg, end, expected):
     assert convert_omml_to_latex(_delimited(beg, end)) == expected
 
 
-def _matrix(beg: str, end: str) -> ET.Element:
-    """Build an ``m:oMath`` holding a one-cell matrix inside a delimiter."""
+_MATRIX = "<m:m><m:mr><m:e><m:r><m:t>a</m:t></m:r></m:e></m:mr></m:m>"
+_MATRIX_ARG = f"<m:e>{_MATRIX}</m:e>"
+
+
+def _matrix(beg: str, end: str, elements: str = _MATRIX_ARG) -> ET.Element:
+    """Wrap the given matrix expression in a delimiter."""
     return ET.fromstring(
         f"<m:oMath {MATH_NS}><m:d>"
         f'<m:dPr><m:begChr m:val="{beg}"/><m:endChr m:val="{end}"/></m:dPr>'
-        "<m:e><m:m><m:mr><m:e><m:r><m:t>a</m:t></m:r></m:e></m:mr></m:m></m:e>"
-        "</m:d></m:oMath>"
+        f"{elements}</m:d></m:oMath>"
     )
 
 
@@ -217,22 +220,60 @@ def test_double_angle_brackets_are_fixed_size(beg, end, expected):
 
 
 @pytest.mark.parametrize(
-    ("beg", "end", "expected"),
+    ("math", "expected"),
     [
-        ("（", "）", r"\begin{pmatrix} a \end{pmatrix}"),
-        ("｜", "｜", r"\begin{vmatrix} a \end{vmatrix}"),
-        ("‖", "‖", r"\begin{Vmatrix} a \end{Vmatrix}"),
+        (_matrix("（", "）"), r"\begin{pmatrix} a \end{pmatrix}"),
+        (_matrix("｜", "｜"), r"\begin{vmatrix} a \end{vmatrix}"),
+        (_matrix("‖", "‖"), r"\begin{Vmatrix} a \end{Vmatrix}"),
         # bmatrix is reached through the square bracket these map to.
-        ("[", "]", r"\begin{bmatrix} a \end{bmatrix}"),
-        ("【", "】", r"\begin{bmatrix} a \end{bmatrix}"),
+        (_matrix("[", "]"), r"\begin{bmatrix} a \end{bmatrix}"),
+        (_matrix("【", "】"), r"\begin{bmatrix} a \end{bmatrix}"),
+        (
+            _matrix(
+                "(",
+                ")",
+                f"<m:e><m:r><m:t>I+</m:t></m:r>{_MATRIX}<m:r><m:t>-B</m:t></m:r></m:e>",
+            ),
+            r"\left( I+\begin{matrix} a \end{matrix}-B \right)",
+        ),
+        (
+            _matrix("[", "]", _MATRIX_ARG + "<m:e><m:r><m:t>y</m:t></m:r></m:e>"),
+            r"\left[ \begin{matrix} a \end{matrix}|y \right]",
+        ),
+        (
+            _matrix("(", ")", f"<m:e><m:m><m:mr>{_MATRIX_ARG}</m:mr></m:m></m:e>"),
+            r"\begin{pmatrix} \begin{matrix} a \end{matrix} \end{pmatrix}",
+        ),
+        (
+            _matrix(
+                "(",
+                ")",
+                f"<m:e>{_MATRIX}<m:r><m:t>-B</m:t></m:r></m:e>",
+            ),
+            r"\left( \begin{matrix} a \end{matrix}-B \right)",
+        ),
+        # m:ctrlPr renders nothing, so it must not count as a second part.
+        (
+            _matrix("(", ")", f"<m:e>{_MATRIX}<m:ctrlPr/></m:e>"),
+            r"\begin{pmatrix} a \end{pmatrix}",
+        ),
+    ],
+    ids=[
+        "fullwidth-parentheses",
+        "fullwidth-bars",
+        "double-bars",
+        "square-brackets",
+        "cjk-brackets",
+        "terms-on-both-sides",
+        "separate-arguments",
+        "only-outer-matrix-gets-parentheses",
+        "term-after-matrix",
+        "control-properties-are-ignored",
     ],
 )
 @pytest.mark.offline
-def test_matrix_flavour_follows_the_normalized_delimiter(beg, end, expected):
-    # The matrix branch compares the character itself rather than looking it up,
-    # so normalizing at the lookup alone would leave a fullwidth-delimited
-    # matrix falling through to bmatrix.
-    assert convert_omml_to_latex(_matrix(beg, end)) == expected
+def test_matrix_flavour_follows_the_normalized_delimiter(math, expected):
+    assert convert_omml_to_latex(math) == expected
 
 
 @pytest.mark.parametrize(

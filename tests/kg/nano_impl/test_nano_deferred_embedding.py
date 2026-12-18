@@ -146,6 +146,39 @@ async def test_get_vectors_caches_and_flush_reuses(tmp_path):
 
 @pytest.mark.offline
 @pytest.mark.asyncio
+async def test_get_vectors_reads_matrix_for_rows_without_compressed_copy(tmp_path):
+    """A snapshot written before rows carried the compressed ``vector`` field
+    keeps those vectors only in the NanoVectorDB matrix; they must still be
+    returned (L2-normalized), next to a row that has the compressed copy."""
+    embed = _CountingEmbed()
+    storage = _make_storage(tmp_path, embed)
+    legacy_vector = np.arange(1, DIM + 1, dtype=np.float32)
+    legacy = nano_vectordb.NanoVectorDB(DIM, storage_file=storage._client_file_name)
+    legacy.upsert(
+        [
+            {
+                "__id__": "legacy",
+                "__created_at__": 1,
+                "content": "old",
+                "__vector__": legacy_vector.copy(),
+            }
+        ]
+    )
+    legacy.save()
+    await storage.initialize()
+    await storage.upsert({"fresh": {"content": "new"}})
+    await storage.index_done_callback()
+
+    vectors = await storage.get_vectors_by_ids(["legacy", "fresh"])
+
+    assert sorted(vectors) == ["fresh", "legacy"]
+    np.testing.assert_allclose(
+        vectors["legacy"], legacy_vector / np.linalg.norm(legacy_vector), rtol=1e-6
+    )
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
 async def test_reupsert_after_get_vectors_clears_cached_vector(tmp_path):
     embed = _CountingEmbed()
     storage = _make_storage(tmp_path, embed)

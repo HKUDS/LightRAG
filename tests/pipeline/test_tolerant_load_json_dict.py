@@ -197,6 +197,16 @@ def test_malformed_object_with_trailing_citation_recovers() -> None:
             "{a:1}",
             id="object-on-opening-line-is-not-an-info-string",
         ),
+        pytest.param(
+            '``` json\n{"a": 1}\n```',
+            '{"a": 1}',
+            id="space-before-json-info-string",
+        ),
+        pytest.param(
+            '~~~  jsonc\n{"a": 1}\n~~~',
+            '{"a": 1}',
+            id="spaces-before-other-info-string-tilde",
+        ),
     ],
 )
 def test_strip_markdown_code_fence_commonmark_variants(raw: str, expected: str) -> None:

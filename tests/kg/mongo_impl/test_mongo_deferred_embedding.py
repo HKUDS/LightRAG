@@ -204,9 +204,18 @@ async def test_get_vectors_by_ids_lazy_embed_then_reuse_in_flush():
     assert embed.call_count == 1
     assert s._pending_vector_docs["v1"].vector is not None
 
+    # Neither the first read nor a cache hit should let a caller edit the upsert.
+    expected = vectors["v1"].copy()
+    vectors["v1"][0] = -1.0
+    cached = await s.get_vectors_by_ids(["v1"])
+    assert cached["v1"] == expected
+    cached["v1"][1] = -2.0
+
     await s.index_done_callback()
     assert embed.call_count == 1
     s._data.bulk_write.assert_called_once()
+    (op,) = s._data.bulk_write.call_args.args[0]
+    assert op._doc["$set"]["vector"] == expected
 
 
 @pytest.mark.asyncio

@@ -175,6 +175,8 @@ async def test_index_storages_filters_none_and_relative_order(tmp_path):
         assert idx[id(rag.doc_status)] < idx[id(rag.entities_vdb)]
         assert idx[id(rag.llm_response_cache)] < idx[id(rag.entities_vdb)]
         assert idx[id(rag.llm_response_cache)] < idx[id(rag.chunks_vdb)]
+        # The merge writes the forward index without a flush of its own.
+        assert id(rag.chunk_kg_refs) in idx
 
         # Filtering: drop one storage and confirm it disappears from the list.
         rag.text_chunks = None

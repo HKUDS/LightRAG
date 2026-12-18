@@ -65,6 +65,7 @@ vectors live in exactly the same embedding space.
 
 import argparse
 import asyncio
+import functools
 import os
 import sys
 import pickle
@@ -125,11 +126,14 @@ from lightrag.kg.working_dir_lock import (
 from lightrag.namespace import NameSpace
 from lightrag.utils import (
     EmbeddingFunc,
+    WorkerTimeoutError,
+    bind_embedding_timeout,
     compute_mdhash_id,
     get_env_value,
     logger,
     make_relation_vdb_ids,
     normalize_server_workspace,
+    provider_timeout,
     safe_vdb_operation_with_exception,
     setup_logger,
     validate_workspace,
@@ -186,6 +190,39 @@ def _ensure_vector_rebuild_supported(vdb) -> None:
             "rebuild target. Configure a persistent vector storage before "
             "calling the rebuild library API."
         )
+
+
+def _limit_embedding_calls(func, max_async: int, timeout: Any):
+    """``func`` with the server's embedding limits: at most ``max_async``
+    calls in flight, each seeing ``timeout`` as its ``embedding_timeout()``
+    and cancelled with ``WorkerTimeoutError`` after ``2 * timeout`` seconds.
+
+    ``LightRAG.__post_init__`` applies all three (``EMBEDDING_FUNC_MAX_ASYNC``,
+    ``EMBEDDING_TIMEOUT`` and the worker execution cap that
+    ``priority_limit_async_func_call`` derives from it); this tool builds no
+    LightRAG, so without this a deferred-embedding flush sends every batch at
+    once, the binding's request timeout and 429 window fall back to their
+    defaults, and a call that ignores its timeout holds a slot forever. A
+    timeout <= 0 leaves the provider SDK's default in charge and sets no cap,
+    as on the server.
+    """
+    if max_async < 1:
+        raise ValueError(f"EMBEDDING_FUNC_MAX_ASYNC must be >= 1; got {max_async}")
+    gate = asyncio.Semaphore(max_async)
+    bound = bind_embedding_timeout(func, timeout)
+    cap = None if provider_timeout(timeout) is None else timeout * 2
+
+    @functools.wraps(bound)
+    async def limited(*args, **kwargs):
+        async with gate:
+            if cap is None:
+                return await bound(*args, **kwargs)
+            try:
+                return await asyncio.wait_for(bound(*args, **kwargs), cap)
+            except asyncio.TimeoutError:
+                raise WorkerTimeoutError(cap, "execution") from None
+
+    return limited
 
 
 async def _drop_vdb(vdb, label: str) -> None:
@@ -1025,7 +1062,13 @@ class RebuildTool:
         # an unresolved spec is rebuilt on every count, and an hf: spec
         # reloads its tokenizer file for each payload truncated.
         embedding_func = replace(
-            embedding_func, tokenizer=embedding_func.resolve_tokenizer()
+            embedding_func,
+            func=_limit_embedding_calls(
+                embedding_func.func,
+                global_args.embedding_func_max_async,
+                global_args.embedding_timeout,
+            ),
+            tokenizer=embedding_func.resolve_tokenizer(),
         )
         print(
             f"- Embedding: binding={global_args.embedding_binding} "

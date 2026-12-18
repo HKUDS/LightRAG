@@ -22,6 +22,7 @@ from pptx.opc.constants import RELATIONSHIP_TYPE as RT
 from pptx.util import Inches
 
 from lightrag.parser.legacy.extractors import LegacyExtractionError, extract_text
+from tests.parser.docx._alternate_content import add_alternate_blocks, wrap_alternate
 
 
 _NS_URI = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -158,6 +159,48 @@ def test_extract_text_xlsx_falls_back_to_formula_text_when_cache_missing(
     text = extract_text(file_bytes, "xlsx")
 
     assert text.splitlines()[1] == f"1\t{expected}"
+
+
+def _make_blank_xlsx_bytes(*, fill: object = None) -> bytes:
+    """An openpyxl-saved workbook whose sheets hold no cell content unless
+    ``fill`` is given: titles and separators are all the extractor emits."""
+    bio = BytesIO()
+    wb = Workbook()
+    wb.active.title = "Cover"
+    data = wb.create_sheet("Data")
+    if fill is not None:
+        data["A1"] = fill
+    wb.save(bio)
+    return bio.getvalue()
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    "fill",
+    [None, "   ", "\t\n"],
+    ids=["no-cells", "spaces", "tab-newline"],
+)
+def test_extract_text_xlsx_without_any_cell_content_extracts_nothing(fill):
+    # Sheet titles, separators and whitespace-only cells are formatting, not
+    # body text: the extractor must return "" so LegacyParser's "no usable
+    # text" guard fails the doc instead of persisting it. The tab/newline case
+    # must be judged before escaping, which turns it into visible text.
+    assert extract_text(_make_blank_xlsx_bytes(fill=fill), "xlsx") == ""
+
+
+@pytest.mark.offline
+def test_extract_text_xlsx_keeps_formatting_when_a_sheet_has_content():
+    # The blank-workbook guard must not drop the visible sheet separators of a
+    # workbook that does have content, including the empty sheet's title.
+    text = extract_text(_make_blank_xlsx_bytes(fill=0), "xlsx")
+
+    assert text == (
+        "==================== Sheet: Cover ====================\n"
+        "\n"
+        "==================== Sheet: Data ====================\n"
+        "0\n"
+        "===================="
+    )
 
 
 @pytest.mark.offline
@@ -590,15 +633,21 @@ def test_extract_text_docx_keeps_horizontally_merged_cell_text_once():
 
 
 @pytest.mark.offline
-def test_extract_text_docx_repeats_vertically_merged_cell_text_per_row():
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_extract_text_docx_repeats_vertically_merged_cell_text_per_row(wrapped):
     document = Document()
-    table = document.add_table(rows=2, cols=2)
-    table.cell(0, 0).merge(table.cell(1, 0)).text = "Region"
+    table = document.add_table(rows=3, cols=2)
+    table.cell(0, 0).merge(table.cell(2, 0)).text = "Region"
     table.cell(0, 1).text = "North"
     table.cell(1, 1).text = "South"
+    table.cell(2, 1).text = "East"
+    if wrapped:
+        row = table.rows[1]._tr
+        wrap_alternate(row.tc_lst[0])
+        wrap_alternate(row)
 
     assert extract_text(_docx_bytes(document), "docx") == (
-        "Region\tNorth\nRegion\tSouth"
+        "Region\tNorth\nRegion\tSouth\nRegion\tEast"
     )
 
 
@@ -776,12 +825,36 @@ def test_extract_text_docx_leaves_out_runs_that_are_not_the_paragraph_text():
         f'<mc:AlternateContent xmlns:mc="{mc}"><mc:Choice Requires="w14">'
         f"{_run('CHOICE')}</mc:Choice><mc:Fallback>{_run('FALLBACK')}</mc:Fallback>"
         "</mc:AlternateContent>"
+        # A nested complex field inside the IF's code: its cached PAGE result
+        # (1) is code, not paragraph text; Word shows only the outer result.
+        # The nested field sits under a generic inline container and an
+        # AlternateContent choice, so the hidden set must be threaded through
+        # both recursive walks; the trailing run stays after the outer result.
+        '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+        "<w:r><w:instrText> IF </w:instrText></w:r>"
+        '<w:ins w:id="5" w:author="a">'
+        f'<mc:AlternateContent xmlns:mc="{mc}"><mc:Choice Requires="w14">'
+        '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+        "<w:r><w:instrText> PAGE </w:instrText></w:r>"
+        '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+        f"{_run('1')}"
+        '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+        f"</mc:Choice><mc:Fallback>{_run('fallback')}</mc:Fallback>"
+        "</mc:AlternateContent>"
+        "</w:ins>"
+        '<w:r><w:instrText> = 1 "one" "many" </w:instrText></w:r>'
+        '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+        f"{_run('one')}"
+        '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+        f"{_run(' tail')}"
     )
 
     def build(document):
         _append_xml(document, f"<w:p {_W_DECL}>{content}</w:p>")
 
-    assert extract_text(_built_docx_bytes(build), "docx") == "NEW PLACE漢CHOICE"
+    assert extract_text(_built_docx_bytes(build), "docx") == (
+        "NEW PLACE漢CHOICEone tail"
+    )
 
 
 @pytest.mark.offline
@@ -810,8 +883,10 @@ def test_extract_text_docx_keeps_document_order_and_reads_one_alternate_branch()
         for content in paragraphs:
             _append_xml(document, f"<w:p {_W_DECL}>{content}</w:p>")
 
+        add_alternate_blocks(document)
+
     assert extract_text(_built_docx_bytes(build), "docx") == (
-        "before漢after\n5\nonly fallback"
+        "before漢after\n5\nonly fallback\nService every 500 hours\n\n35 kg\n\nFallback only"
     )
 
 
@@ -935,6 +1010,8 @@ def test_extract_text_docx_hidden_cells_keep_their_grid_columns():
 
     def build(document):
         _append_xml(document, table)
+        placeholder_cell = document.tables[0]._tbl.find(".//" + qn("w:sdtContent"))[0]
+        wrap_alternate(fallback=placeholder_cell)
 
     # Both hidden cells span Qty and Price. The notes keep their column.
     assert extract_text(_built_docx_bytes(build), "docx") == (
@@ -990,7 +1067,9 @@ def test_extract_text_docx_leaves_out_controls_showing_their_placeholder():
     assert extract_text(_built_docx_bytes(build), "docx") == "Name: \nDate: 2024-05-01"
 
 
-def _make_encrypted_pdf_bytes(text: str, *, password: str, algorithm: str) -> bytes:
+def _make_encrypted_pdf_bytes(
+    text: str, *, password: str, algorithm: str, owner_password: str | None = None
+) -> bytes:
     """Build a one-page PDF showing ``text`` and encrypt it with pypdf."""
     from pypdf import PdfReader, PdfWriter
 
@@ -1021,24 +1100,44 @@ def _make_encrypted_pdf_bytes(text: str, *, password: str, algorithm: str) -> by
     )
 
     writer = PdfWriter(clone_from=PdfReader(BytesIO(out.getvalue())))
-    writer.encrypt(user_password=password, algorithm=algorithm)
+    writer.encrypt(
+        user_password=password, owner_password=owner_password, algorithm=algorithm
+    )
     encrypted = BytesIO()
     writer.write(encrypted)
     return encrypted.getvalue()
 
 
 @pytest.mark.offline
-@pytest.mark.parametrize("algorithm", ["AES-128", "AES-256"])
-def test_extract_text_pdf_decrypts_aes_encrypted_pdf(algorithm):
+@pytest.mark.parametrize(
+    ("algorithm", "user_password", "owner_password", "supplied", "in_subprocess"),
+    [
+        pytest.param("AES-128", "secret", None, "secret", True, id="AES-128"),
+        pytest.param("AES-256", "secret", None, "secret", True, id="AES-256"),
+        # Permission-only PDF: the empty user password opens it, and a
+        # configured password that matches neither must not displace it. The
+        # password logic lives in pdf_worker.extract, so no child is needed.
+        pytest.param(
+            "AES-128", "", "owner", "unrelated", False, id="empty-user-password"
+        ),
+    ],
+)
+def test_extract_text_pdf_decrypts_aes_encrypted_pdf(
+    algorithm, user_password, owner_password, supplied, in_subprocess, monkeypatch
+):
     # pypdf decrypts AES only through an installed crypto backend
     # (``cryptography``, else ``pycryptodome``); its pure-Python fallback raises
     # DependencyError. LightRAG ships ``cryptography`` for this, so this pins
     # that dropping it breaks encrypted-PDF uploads loudly here, not in prod.
+    monkeypatch.setenv("PDF_EXTRACT_IN_SUBPROCESS", str(in_subprocess).lower())
     file_bytes = _make_encrypted_pdf_bytes(
-        "Encrypted hello", password="secret", algorithm=algorithm
+        "Encrypted hello",
+        password=user_password,
+        owner_password=owner_password,
+        algorithm=algorithm,
     )
 
-    assert "Encrypted hello" in extract_text(file_bytes, "pdf", pdf_password="secret")
+    assert "Encrypted hello" in extract_text(file_bytes, "pdf", pdf_password=supplied)
 
 
 @pytest.mark.offline
@@ -1094,6 +1193,28 @@ _RTF_CASES = {
         rb"{\rtf1\ansi\ansicpg1252\deff0{\fonttbl{\f0\froman\fcharset0 Times;}"
         rb"{\f1\fnil\fcharset134 SimSun;}}\f1\'d5\'c5\'ce\'b0\f0  ok\par}",
         "张伟 ok",
+    ),
+    # Cocoa writes fcharset0 bytes as CP1252 even when it declares
+    # \ansicpg936; its own reader returns the accented letters, so the parser
+    # must too instead of pairing them with the next byte as GBK.
+    "cocoa_ansicpg936_latin1": (
+        rb"{\rtf1\ansi\ansicpg936\cocoartf2761"
+        rb"{\fonttbl\f0\fswiss\fcharset0 Helvetica;}"
+        rb"\f0 caf\'e9 na\'efve fa\'e7ade \'80\'a5\'a9\'ae}",
+        "café naïve façade €¥©®",
+    ),
+    # Without the Cocoa marker the document code page still governs, so the
+    # same fcharset0 font keeps decoding a valid GBK pair as one character.
+    "non_cocoa_fcharset0_uses_ansicpg": (
+        rb"{\rtf1\ansi\ansicpg936{\fonttbl{\f0\fcharset0 Helvetica;}}"
+        rb"\f0 \'d5\'c5}",
+        "张",
+    ),
+    # An explicit \cpg on the font outranks even the Cocoa fcharset0 default.
+    "cocoa_cpg_overrides_fcharset0": (
+        rb"{\rtf1\ansi\ansicpg1252\cocoartf2761"
+        rb"{\fonttbl{\f0\cpg936\fcharset0 Helvetica;}}\f0 \'d5\'c5}",
+        "张",
     ),
     # \cpg outranks the font's \fcharset (134 = GBK would garble these bytes).
     "cpg_font_codepage": (

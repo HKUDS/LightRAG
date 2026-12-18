@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from lightrag.llm.anthropic import InvalidResponseError, anthropic_complete_if_cache
-from lightrag.utils import TokenTracker
+from lightrag.utils import TokenTracker, is_truncated_response
 
 pytestmark = [pytest.mark.offline, pytest.mark.asyncio]
 
@@ -235,7 +235,17 @@ async def test_usage_recorded_even_when_content_extraction_fails():
     }
 
 
-async def test_streaming_usage_is_tracked_after_full_consumption():
+@pytest.mark.parametrize(
+    ("stop_reason", "truncated"),
+    [
+        pytest.param("end_turn", False, id="end-turn"),
+        pytest.param("max_tokens", True, id="max-tokens"),
+        pytest.param("model_context_window_exceeded", True, id="context-window"),
+    ],
+)
+async def test_streaming_usage_is_tracked_after_full_consumption(
+    stop_reason, truncated
+):
     tracker = TokenTracker()
     stream = _Stream(
         [
@@ -251,7 +261,7 @@ async def test_streaming_usage_is_tracked_after_full_consumption():
             ),
             SimpleNamespace(delta=SimpleNamespace(text="answer")),
             SimpleNamespace(
-                delta=SimpleNamespace(),
+                delta=SimpleNamespace(stop_reason=stop_reason),
                 usage=_usage(input_tokens=None, output_tokens=5),
             ),
         ]
@@ -272,7 +282,8 @@ async def test_streaming_usage_is_tracked_after_full_consumption():
         )
         chunks = [chunk async for chunk in result]
 
-    assert chunks == ["answer"]
+    assert chunks == (["answer", ""] if truncated else ["answer"])
+    assert is_truncated_response(chunks[-1]) is truncated
     assert tracker.get_usage() == {
         "prompt_tokens": 13,
         "completion_tokens": 5,

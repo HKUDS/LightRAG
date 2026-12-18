@@ -83,6 +83,11 @@ COMMON_TABLES = {
         "chunk_ids": "jsonb",
         "count": "int4",
     },
+    "LIGHTRAG_CHUNK_KG_REFS": {
+        **_ROW,
+        "entity_names": "jsonb",
+        "relation_pairs": "jsonb",
+    },
 }
 VECTOR_TABLES = {
     "LIGHTRAG_VDB_CHUNKS": {

@@ -2863,7 +2863,13 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
             )
 
     async def get_status_counts(self) -> dict[str, int]:
-        """Get document counts grouped by status."""
+        """Get document counts grouped by status.
+
+        A missing index is a legitimately empty result (``{}``). Any other
+        search failure raises: ``{}`` would read as "no documents" to every
+        caller (the status-count routes, ``/metrics``), as it does on the
+        other backends, which raise too.
+        """
         if not self._index_ready:
             return {}
         try:
@@ -2881,7 +2887,7 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
                 self._mark_index_missing()
                 return {}
             logger.error(f"[{self.workspace}] Error getting status counts: {e}")
-            return {}
+            raise
 
     async def _search_all_docs(
         self, query: dict, strict: bool = False
@@ -2992,9 +2998,12 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
         )
         page = max(1, page)
         page_size = max(10, min(200, page_size))
+        # Sorting on ``_id`` fails once ``indices.id_field_data.enabled`` is off
+        # (and the result here would be an empty page); every row carries the
+        # id in the ``__mirrored_id`` keyword, which is unique and sortable.
         if sort_field == "id":
-            sort_field = "_id"
-        if sort_field not in ("created_at", "updated_at", "_id", "file_path"):
+            sort_field = "__mirrored_id"
+        if sort_field not in ("created_at", "updated_at", "__mirrored_id", "file_path"):
             sort_field = "updated_at"
         sort_order = "asc" if sort_direction.lower() == "asc" else "desc"
 
@@ -3015,9 +3024,9 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
             if total_count == 0 or skip_count >= total_count:
                 return [], total_count
 
-            sort_clause = [{sort_field: {"order": sort_order}}] + _pit_sort_with_field(
-                "__mirrored_id"
-            )
+            sort_clause = [{sort_field: {"order": sort_order}}]
+            if sort_field != "__mirrored_id":
+                sort_clause += _pit_sort_with_field("__mirrored_id")
 
             pit = await self.client.create_pit(
                 index=self._index_name, params={"keep_alive": "1m"}
@@ -3078,28 +3087,16 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
             return [], 0
 
     async def get_all_status_counts(self) -> dict[str, int]:
-        """Get document counts for all statuses including an 'all' total."""
-        if not self._index_ready:
+        """Get document counts for all statuses including an 'all' total.
+
+        Same failure contract as :meth:`get_status_counts`: ``{}`` only for a
+        missing index, any other search failure raises.
+        """
+        counts = await self.get_status_counts()
+        if not counts and not self._index_ready:
             return {}
-        try:
-            body = {
-                "size": 0,
-                "aggs": {"status_counts": {"terms": {"field": "status", "size": 100}}},
-            }
-            response = await self.client.search(index=self._index_name, body=body)
-            counts = {}
-            total = 0
-            for bucket in response["aggregations"]["status_counts"]["buckets"]:
-                counts[bucket["key"]] = bucket["doc_count"]
-                total += bucket["doc_count"]
-            counts["all"] = total
-            return counts
-        except OpenSearchException as e:
-            if _is_missing_index_error(e):
-                self._mark_index_missing()
-                return {}
-            logger.error(f"[{self.workspace}] Error getting all status counts: {e}")
-            return {}
+        counts["all"] = sum(counts.values())
+        return counts
 
     async def get_doc_by_file_path(self, file_path: str) -> Union[dict[str, Any], None]:
         """Find a document status record by its file_path field."""
@@ -7363,6 +7360,8 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
         not build runs ``_assert_index_is_usable`` -- including the loser of the
         ``indices.create`` race, which previously validated ownership alone and
         could mark itself ready against vectors of another dimension entirely.
+        Both attach paths also add the ``full_doc_id`` keyword mapping
+        (:meth:`_ensure_doc_filter_mapping`).
         """
         lost_create_race = False
         try:
@@ -7474,6 +7473,11 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
             # itself ready.
             mapping = await self.client.indices.get_mapping(index=self._index_name)
             self._assert_index_is_usable(mapping)
+            # As in the pre-existing-index branch: the winner may be an older
+            # version whose create body did not map full_doc_id. Without this
+            # call the field stays unmapped (doc_ids refused) until the first
+            # chunk write maps it dynamically as text, never as keyword.
+            await self._ensure_doc_filter_mapping(mapping)
 
     async def _ensure_doc_filter_mapping(self, mapping: dict) -> None:
         """Map ``full_doc_id`` as ``keyword`` on an existing chunk index that
@@ -8294,7 +8298,7 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
                     if pending.vector is None:
                         docs_to_embed.append((doc_id, pending))
                     else:
-                        result[doc_id] = pending.vector
+                        result[doc_id] = pending.vector.copy()
                     continue
                 remaining.append(doc_id)
             index_ready = self._index_ready
@@ -8329,7 +8333,7 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
                     zip(docs_to_embed, embeddings), start=1
                 ):
                     pending_doc.vector = embedding.tolist()
-                    result[doc_id] = pending_doc.vector
+                    result[doc_id] = pending_doc.vector.copy()
                     await _cooperative_yield(i)
 
         if not remaining:

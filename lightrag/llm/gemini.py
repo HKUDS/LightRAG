@@ -429,12 +429,14 @@ def _extract_response_text(
     if not candidates:
         return ("", "")
 
-    regular_parts: list[str] = []
-    thought_parts: list[str] = []
+    regular_texts: list[str] = []
+    thought_texts: list[str] = []
 
     for candidate in candidates:
         if not getattr(candidate, "content", None):
             continue
+        regular_parts: list[str] = []
+        thought_parts: list[str] = []
         # Use 'or []' to handle None values from parts attribute
         for part in getattr(candidate.content, "parts", None) or []:
             text = getattr(part, "text", None)
@@ -449,7 +451,16 @@ def _extract_response_text(
             elif not is_thought:
                 regular_parts.append(text)
 
-    return ("\n".join(regular_parts), "\n".join(thought_parts))
+        # The parts of one candidate are consecutive pieces of one answer and
+        # are joined as-is, as the SDK's own ``response.text`` does; a newline
+        # here would land inside a word or a JSON string split across parts.
+        # Separate candidates stay on separate lines.
+        if regular_parts:
+            regular_texts.append("".join(regular_parts))
+        if thought_parts:
+            thought_texts.append("".join(thought_parts))
+
+    return ("\n".join(regular_texts), "\n".join(thought_texts))
 
 
 # Safety-family finish reasons are provider moderation / policy verdicts, not
@@ -513,6 +524,14 @@ def _content_policy_reason(payload: Any) -> str | None:
             name = getattr(finish_reason, "name", finish_reason)
             return f"finish_reason={name}"
     return None
+
+
+def _is_length_limited(payload: Any) -> bool:
+    """Whether any candidate stopped because generation hit MAX_TOKENS."""
+    return any(
+        getattr(candidate, "finish_reason", None) == types.FinishReason.MAX_TOKENS
+        for candidate in getattr(payload, "candidates", None) or ()
+    )
 
 
 # ContentPolicyViolationError (provider moderation verdicts: a safety-family
@@ -722,6 +741,7 @@ async def gemini_complete_if_cache(
             cot_active = False
             cot_started = False
             initial_content_seen = False
+            length_limited = False
             usage_metadata = None
             regular_decoder = StreamingUnicodeDecoder()
             thought_decoder = StreamingUnicodeDecoder()
@@ -745,6 +765,11 @@ async def gemini_complete_if_cache(
                         )
                         logger.error(message)
                         raise ContentPolicyViolationError(message)
+
+                    # Latch MAX_TOKENS across chunks: a trailing usage-only
+                    # chunk with no candidates must not clear the flag.
+                    if _is_length_limited(chunk):
+                        length_limited = True
 
                     # Extract both regular and thought content
                     regular_text, thought_text = _extract_response_text(
@@ -794,6 +819,12 @@ async def gemini_complete_if_cache(
                         yield tail
                     yield "</think>"
                     cot_active = False
+                if length_limited:
+                    logger.warning(
+                        "Gemini stream truncated by token limit "
+                        "(finish_reason=MAX_TOKENS), returning partial content"
+                    )
+                    yield TruncatedResponse("")
 
             except Exception:
                 # Try to close COT tag before re-raising
@@ -844,10 +875,12 @@ async def gemini_complete_if_cache(
         final_text = regular_text or ""
 
     candidates = getattr(response, "candidates", None)
+    length_limited = _is_length_limited(response)
     finish_reason = (
-        getattr(candidates[0], "finish_reason", None) if candidates else None
+        types.FinishReason.MAX_TOKENS
+        if length_limited
+        else (getattr(candidates[0], "finish_reason", None) if candidates else None)
     )
-    length_limited = finish_reason == types.FinishReason.MAX_TOKENS
 
     # Count usage BEFORE the empty-response validation below: the request
     # consumed its budget whether or not the response is usable — a thinking

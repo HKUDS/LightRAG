@@ -61,6 +61,8 @@ def _reference_match(line: str, start: int) -> tuple[int, str] | None:
         return None
     if line[source_start] == "<":
         angle_end = line.find(">", source_start + 1)
+        while angle_end >= 0 and _reference_escaped(line, angle_end):
+            angle_end = line.find(">", angle_end + 1)
         if angle_end >= 0:
             end = _reference_tail_end(line, angle_end + 1)
             if end is not None:
@@ -68,12 +70,13 @@ def _reference_match(line: str, start: int) -> tuple[int, str] | None:
     depth = 0
     source_end = source_start
     while source_end < len(line) and not line[source_end].isspace():
-        if line[source_end] == "(":
-            depth += 1
-        elif line[source_end] == ")":
-            if depth == 0:
-                break
-            depth -= 1
+        if not _reference_escaped(line, source_end):
+            if line[source_end] == "(":
+                depth += 1
+            elif line[source_end] == ")":
+                if depth == 0:
+                    break
+                depth -= 1
         source_end += 1
     if source_end == source_start or depth != 0:
         return None
@@ -475,14 +478,61 @@ def test_indented_fence_example_preserves_later_heading_and_table(indent):
     assert table["rows"] == [["Engine", "native"]]
 
 
-def test_pipe_table_with_header():
-    md = "| Name | Age |\n|------|-----|\n| Bob | 30 |\n| Sue | 25 |\n"
-    ex = _extract(md)
+@pytest.mark.parametrize(
+    ("md", "rows", "header", "literals"),
+    [
+        # CRLF line ends, and an indented image right after the last row: the
+        # block parser reads tables as this extractor does, so the line is
+        # indented code, not a paragraph continuation, and stays literal.
+        # Counting CRLF as two line ends would misplace it. The indented lines
+        # between them are code as well, so none may become a body row of the
+        # real table: the first holds only an escaped pipe, which must still
+        # stop the row scan, and the indented table example after it must not
+        # become a table.
+        pytest.param(
+            "| Name | Age |\r\n|------|-----|\r\n| Bob | 30 |\r\n| Sue | 25 |\r\n"
+            "    echo a \\| b\r\n"
+            "    | foo | bar |\r\n"
+            "    | --- | --- |\r\n"
+            "    | 3 | 4 |\r\n"
+            "    ![t](t.png)\r\n",
+            [["Bob", "30"], ["Sue", "25"]],
+            [["Name", "Age"]],
+            (
+                "    echo a \\| b",
+                "    | foo | bar |",
+                "    | --- | --- |",
+                "    | 3 | 4 |",
+                "    ![t](t.png)",
+            ),
+            id="indented-code-after-table",
+        ),
+        # Real docs put a table under a numbered item; the block parser reads
+        # it as a table inside the list, not as indented code, so the guard
+        # keeps it.
+        pytest.param(
+            "6. **Server-side request limits**:\n\n"
+            "     | Route | Ceiling |\n"
+            "     |---|---|\n"
+            "     | a | b |\n",
+            [["a", "b"]],
+            [["Route", "Ceiling"]],
+            (),
+            id="indented-table-in-list",
+        ),
+    ],
+)
+def test_pipe_table_with_header(md, rows, header, literals):
+    resolver = _StubResolver()
+    ex = extract_markdown(md, image_resolver=resolver)
     assert len(ex.tables) == 1
     (table,) = ex.tables.values()
     assert table["kind"] == "pipe"
-    assert table["rows"] == [["Bob", "30"], ["Sue", "25"]]
-    assert table["header"] == [["Name", "Age"]]
+    assert table["rows"] == rows
+    assert table["header"] == header
+    assert resolver.calls == []
+    for literal in literals:
+        assert literal in ex.blocks[0]["content"]
 
 
 @pytest.mark.parametrize(
@@ -1082,6 +1132,52 @@ def test_image_path_with_spaces_becomes_a_drawing():
     (drawing,) = ex.drawings.values()
     assert drawing["src"] == "./my doc.assets/shot (1).png"
     assert "my doc.assets" not in ex.blocks[0]["content"]
+
+
+@pytest.mark.parametrize(
+    ("md", "expected_srcs"),
+    [
+        pytest.param(
+            r"![x](assets/plot\(1.png)",
+            [r"assets/plot(1.png"],
+            id="escaped-open-unbalanced",
+        ),
+        pytest.param(
+            r"![x](assets/plot\)1.png)",
+            [r"assets/plot)1.png"],
+            id="escaped-close-unbalanced",
+        ),
+        pytest.param(
+            r"![x](assets/a\(b(c).png)",
+            [r"assets/a(b(c).png"],
+            id="escaped-open-with-raw-pair",
+        ),
+        pytest.param(
+            r"![x](assets/a\(b).png)",
+            [r"assets/a(b"],
+            id="escaped-open-then-raw-close",
+        ),
+        pytest.param(
+            r"![x](assets/plot(1\)1.png)",
+            [],
+            id="raw-open-then-escaped-close",
+        ),
+        # An escaped ``>`` does not close an angle destination, so the space
+        # after it stays inside the destination.
+        pytest.param(
+            r"![x](<assets/a\> b.png>)",
+            [r"assets/a> b.png"],
+            id="angle-escaped-closer",
+        ),
+    ],
+)
+def test_backslash_escapes_keep_markdownit_boundaries(md, expected_srcs):
+    # The scanner must skip a backslash-escaped paren or angle closer while
+    # finding the destination boundary, matching MarkdownIt.  Decoding after a
+    # backslash-unaware slice would wrongly accept assets/a(b).png or
+    # assets/plot(1)1.png, or miss plot(1.png and plot)1.png.
+    ex = _extract(md)
+    assert [d["src"] for d in ex.drawings.values()] == expected_srcs
 
 
 def test_parenthesised_source_is_limited_in_length():

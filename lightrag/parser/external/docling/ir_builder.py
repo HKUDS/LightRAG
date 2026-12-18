@@ -15,7 +15,11 @@ Conversion rules:
   the link, the sidecar doesn't make it either.
 - ``content_layer != "body"`` is filtered everywhere (top-level traversal,
   group expansion, picture children). Furniture / background never leaks
-  into blocks, positions, or consumed_refs.
+  into blocks, positions, or consumed_refs. The body children of a
+  non-body text or group are still read, as docling-core's own traversal
+  reads them: Docling nests the paragraphs that follow a hidden DOCX
+  heading or title under it. A non-body table or picture still drops its
+  children.
 - ``texts[*].label="title"`` → heading level 1; ``"section_header"`` →
   Docling ``level + 1`` (default 2 when level missing).
 - ``texts[*].label="caption"|"footnote"`` are dropped from the reading
@@ -161,6 +165,7 @@ class DoclingIRBuilder:
         cb_parents: list[str] = []
 
         visited: set[str] = set()
+        visited_cell_groups: set[str] = set()
         kv_count = len(doc.get("key_value_items") or [])
         form_count = len(doc.get("form_items") or [])
 
@@ -270,9 +275,18 @@ class DoclingIRBuilder:
             item = ref_index.get(ref)
             if item is None:
                 return
-            if _content_layer(item) != "body":
-                return
             kind = _ref_kind(ref)
+            if _content_layer(item) != "body":
+                # Left out, but not its children, as docling-core's own
+                # traversal does for a text or group: Word's backend nests
+                # the paragraphs that follow a hidden heading or title under
+                # it, and they are body text. A child outside the body is
+                # filtered by its own layer here. A non-body table or
+                # picture keeps dropping its children: the Word backend
+                # nests no body text under one.
+                if kind in {"texts", "groups"}:
+                    _visit_children(item)
+                return
 
             if kind == "groups":
                 _visit_group(item)
@@ -321,9 +335,12 @@ class DoclingIRBuilder:
                 _visit_ref(ref)
 
         def _handle_inline_group(group: dict) -> None:
-            """``inline`` groups concatenate text and inline formulas on one line."""
+            """``inline`` groups concatenate text and inline formulas on one line.
+
+            Every child that contributes a piece records its own positions: a
+            child without ``prov`` must not drop the boxes of the others.
+            """
             buf: list[str] = []
-            pages_recorded = False
             for child_ref in group.get("children") or []:
                 ref = _ref_str(child_ref)
                 if ref in consumed_refs:
@@ -344,9 +361,7 @@ class DoclingIRBuilder:
                 )
                 if piece:
                     buf.append(piece)
-                    if not pages_recorded:
-                        _record_positions(child)
-                        pages_recorded = True
+                    _record_positions(child)
             line = " ".join(buf).strip()
             if line:
                 _append_text(line)
@@ -440,6 +455,29 @@ class DoclingIRBuilder:
             )
             return f"{{{{{token}:{placeholder}}}}}"
 
+        def _visit_cell_content(ref: str) -> None:
+            # RichTableCell.text already carries the group's ordinary text, so
+            # only the tables and pictures a rich cell holds are followed.
+            # Expanded groups are tracked apart from ``visited``: marking one
+            # visited here would drop its text if body traversal reached it.
+            kind = _ref_kind(ref)
+            if kind in {"tables", "pictures"}:
+                _visit_ref(ref)
+            elif kind == "groups" and ref not in visited_cell_groups:
+                visited_cell_groups.add(ref)
+                group = ref_index.get(ref)
+                if group is None:
+                    return
+                for child in _iter_refs(group.get("children")):
+                    _visit_cell_content(child)
+
+        def _visit_cell_refs(cells: Any) -> None:
+            if not isinstance(cells, list):
+                return
+            for cell in cells:
+                if isinstance(cell, dict) and cell.get("ref"):
+                    _visit_cell_content(_ref_str(cell["ref"]))
+
         def _handle_table(item: dict) -> None:
             table = _build_ir_table(item, ref_index)
             if table is None:
@@ -453,6 +491,14 @@ class DoclingIRBuilder:
             cb_tables.append(table)
             cb_lines.append(f"{{{{TBL:{placeholder}}}}}")
             _record_positions(item)
+
+            # Docling's computed grid can omit refs retained in table_cells.
+            data = item["data"]
+            _visit_cell_refs(data.get("table_cells"))
+            grid = data.get("grid")
+            if isinstance(grid, list):
+                for row in grid:
+                    _visit_cell_refs(row)
 
         def _handle_picture(item: dict) -> None:
             built = _build_ir_drawing(

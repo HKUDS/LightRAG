@@ -67,19 +67,41 @@ async def test_unparseable_json_payload_reports_the_failure_exactly_once(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(
+            '("entity"<|#|>Alice<|#|>person<|#|>an engineer)', id="plain-records"
+        ),
+        # A description quoting an extraction object: the recovered object
+        # must not take the records' place.
+        pytest.param(
+            '("entity"<|#|>Alice<|#|>person<|#|>reads {"entities": []} files)',
+            id="records-quoting-an-extraction-object",
+        ),
+        # Opens with an object that parses but carries no extraction field:
+        # initial extraction in text mode reads the records that follow it,
+        # and the JSON parser reported nothing, so the warning must survive.
+        pytest.param(
+            '{note: records follow}\n("entity"<|#|>Alice<|#|>person<|#|>an engineer)',
+            id="wrong-schema-object-first",
+        ),
+    ],
+)
 async def test_delimiter_payload_missing_its_terminator_still_warns(
-    caplog, lightrag_caplog
+    raw: str, caplog, lightrag_caplog
 ) -> None:
     """The payload never looked like JSON, so no one else reported anything and
     the delimiter parser's warning is the only signal there is."""
     with caplog.at_level(logging.WARNING, logger="lightrag"):
-        await _rebuild_from_extraction_result(
+        nodes, _edges = await _rebuild_from_extraction_result(
             DummyKV(),
-            '("entity"<|#|>Alice<|#|>person<|#|>an engineer)',
+            raw,
             chunk_id="chunk-2",
             timestamp=1,
         )
 
+    assert "Alice" in nodes
     warnings = _warnings(caplog)
     assert any(_DELIMITER_WARNING in message for message in warnings), warnings
 

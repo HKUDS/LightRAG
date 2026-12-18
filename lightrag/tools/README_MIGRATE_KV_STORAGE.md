@@ -8,7 +8,7 @@ re-indexing the documents. Supported pairs:
 | --- | --- |
 | `JsonKVStorage` (+ `JsonDocStatusStorage`) | `PGKVStorage` (+ `PGDocStatusStorage`) |
 
-It moves the seven parts that describe a workspace's documents, together:
+It moves the eight parts that describe a workspace's documents, together:
 
 | Part | Holds |
 | --- | --- |
@@ -16,6 +16,7 @@ It moves the seven parts that describe a workspace's documents, together:
 | `text_chunks` | the chunks, with their `llm_cache_list` |
 | `full_entities`, `full_relations` | each document's write-ahead anchors |
 | `entity_chunks`, `relation_chunks` | chunk tracking per entity and relation |
+| `chunk_kg_refs` | the entities and relations extracted from each chunk |
 | `doc_status` | status, chunk list, dates, and `metadata` |
 
 They move as one unit or not at all. Together they carry the deletion recovery
@@ -53,14 +54,17 @@ NFS and SMB mounts) the claim cannot be taken either, and a warning is logged.
 In both cases only you can make sure nothing is running.
 
 **The target must be empty for the workspace**, part by part. A non-empty part
-is refused before anything is written. `--force-empty-target` drops the seven
-target parts of that workspace instead (only those seven: the graph, the
+is refused before anything is written. `--force-empty-target` drops the eight
+target parts of that workspace instead (only those eight: the graph, the
 vectors, the LLM cache and the configuration are left alone).
 
 **One workspace per run, with the same name on both sides.** `--workspace`
 (default: the `WORKSPACE` variable) selects the JSON directory
 `WORKING_DIR/<workspace>` and the PostgreSQL workspace; it must be a single
-directory name (no `/`, `.` or `..`). An empty workspace
+directory name (no `/`, `.` or `..`). The `WORKSPACE` default is sanitized as
+the server does (`my-project` becomes `my_project`), so the tool opens the
+workspace the server serves; an explicit `--workspace` is used exactly as
+written. An empty workspace
 means the JSON files directly under `WORKING_DIR` and the PostgreSQL workspace
 `default`. `POSTGRES_WORKSPACE`, or `workspace` under `[postgres]` in
 `config.ini`, outranks the name PostgreSQL is given, so the tool refuses a run
@@ -90,13 +94,15 @@ python -m lightrag.tools.migrate_kv_storage --workspace my_ws --verify
 | --- | --- |
 | `--apply` | Perform the migration |
 | `--verify` | Compare an already migrated target with the source |
-| `--workspace` | The workspace to migrate (default: `WORKSPACE`) |
-| `--force-empty-target` | Drop the seven target parts instead of refusing a non-empty target |
+| `--workspace` | The workspace to migrate (default: `WORKSPACE`, sanitized as the server does) |
+| `--force-empty-target` | Drop the eight target parts instead of refusing a non-empty target |
 | `--batch-size` | Rows per read page and per write batch (default 200) |
 | `--source-backend`, `--target-backend` | The pair; only the one above is accepted |
 
 The tool prints one JSON report and exits 0 on success and 1 on any refusal
-or failure (2 for a command-line usage error). The report lists the row count
+or failure (2 for a command-line usage error). On a stdout that is not UTF-8
+(a Windows code-page pipe), non-ASCII text in the report is written as
+`\uXXXX` escapes, which parse to the same JSON. The report lists the row count
 per part, whether the result was verified, `dropped_fields`: the source
 fields PostgreSQL has no column for, with how many rows held each (see below),
 and `filled_fields`: the legacy rows given a `file_path` (see the next section).

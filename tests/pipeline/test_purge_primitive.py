@@ -174,6 +174,7 @@ def _make_rag(
     full_relations: _KV | None = None,
     entity_chunks: _KV | None = None,
     relation_chunks: _KV | None = None,
+    chunk_kg_refs: _KV | None = None,
     text_chunks: _KV | None = None,
     llm_cache: _KV | None = None,
     doc_status: _DocStatus | None = None,
@@ -189,6 +190,7 @@ def _make_rag(
     rag.full_relations = full_relations if full_relations is not None else _KV()
     rag.entity_chunks = entity_chunks if entity_chunks is not None else _KV()
     rag.relation_chunks = relation_chunks if relation_chunks is not None else _KV()
+    rag.chunk_kg_refs = chunk_kg_refs if chunk_kg_refs is not None else _KV()
     rag.chunks_vdb = _Vdb()
     rag.entities_vdb = _Vdb()
     rag.relationships_vdb = _Vdb()
@@ -380,7 +382,7 @@ async def test_purge_deletes_chunks_only_after_graph_repair(monkeypatch):
     """Safe destructive ordering (Phase 2): graph/vector/tracking cleanup is
     flushed BEFORE the source chunks are deleted, and the recovery rows go
     last — so a crash at any point leaves either the chunks or the anchors
-    (or both) for a retry."""
+    (or both) for a retry. The chunks' forward-index rows go with the chunks."""
     graph = _Graph(
         nodes={"ALICE": _node("ALICE", ["c1"])},
     )
@@ -389,6 +391,9 @@ async def test_purge_deletes_chunks_only_after_graph_repair(monkeypatch):
         full_entities=_KV({"d1": {"entity_names": ["ALICE"], "count": 1}}),
         full_relations=_KV({"d1": {"relation_pairs": [], "count": 0}}),
         entity_chunks=_KV({"ALICE": {"chunk_ids": ["c1"]}}),
+        chunk_kg_refs=_KV(
+            {"c1": {"entity_names": ["ALICE"], "relation_pairs": []}, "c9": {}}
+        ),
     )
     order: list[str] = []
 
@@ -421,6 +426,19 @@ async def test_purge_deletes_chunks_only_after_graph_repair(monkeypatch):
 
     monkeypatch.setattr(rag.full_entities, "delete", spy_fe_delete)
 
+    orig_refs_delete = rag.chunk_kg_refs.delete
+
+    async def spy_refs_delete(ids):
+        order.append("refs.delete")
+        await orig_refs_delete(ids)
+
+    monkeypatch.setattr(rag.chunk_kg_refs, "delete", spy_refs_delete)
+
+    async def spy_refs_flush():
+        order.append("refs.flush")
+
+    monkeypatch.setattr(rag.chunk_kg_refs, "index_done_callback", spy_refs_flush)
+
     status, lock = _status()
     await rag._purge_doc_chunks_and_kg(
         "d1", ["c1"], pipeline_status=status, pipeline_status_lock=lock
@@ -429,6 +447,10 @@ async def test_purge_deletes_chunks_only_after_graph_repair(monkeypatch):
     assert order.index("graph.remove_nodes") < order.index("flush")
     assert order.index("flush") < order.index("chunks.delete")
     assert order.index("chunks.delete") < order.index("anchors.delete")
+    assert order.index("flush") < order.index("refs.delete")
+    assert order.index("refs.delete") < order.index("refs.flush")
+    assert order.index("refs.flush") < order.index("anchors.delete")
+    assert list(rag.chunk_kg_refs.data) == ["c9"], "only the purged chunk's row"
 
 
 @pytest.mark.offline

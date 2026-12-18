@@ -2,7 +2,10 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from lightrag.exceptions import EmptyTruncatedResponseError
+from lightrag.exceptions import (
+    ContentPolicyViolationError,
+    EmptyTruncatedResponseError,
+)
 from lightrag.utils import (
     TruncatedResponse,
     is_truncated_response,
@@ -186,18 +189,26 @@ async def test_use_llm_func_with_cache_rejects_json_schema_response_format():
 @pytest.mark.offline
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cache_enabled", [False, True])
-async def test_truncated_response_emptied_by_think_removal_is_rejected(cache_enabled):
+@pytest.mark.parametrize(
+    "raw_response",
+    [
+        pytest.param("<think>let me carefully consider</think>", id="closed-think"),
+        pytest.param("  <think>let me carefully consider", id="unclosed-think"),
+    ],
+)
+async def test_truncated_response_emptied_by_think_removal_is_rejected(
+    cache_enabled, raw_response
+):
     """The one empty+length shape no binding can see.
 
     A thinking model that exhausts its budget inside the reasoning trace
-    returns ``<think>...</think>`` with no answer after it. That payload is
-    NON-empty, so every binding's own empty-content check passes it through;
-    it only becomes visibly empty after think-tag removal. Returning it let
-    extraction index an empty graph and still report PROCESSED.
+    returns ``<think>...</think>`` with no answer after it, or an unclosed
+    ``<think>...`` cut off mid-trace. Either payload is NON-empty, so every
+    binding's own empty-content check passes it through; it only becomes
+    visibly empty (or reasoning-only) after think-tag removal. Returning it
+    let extraction index an empty graph and still report PROCESSED.
     """
-    llm_func = AsyncMock(
-        return_value=TruncatedResponse("<think>let me carefully consider</think>")
-    )
+    llm_func = AsyncMock(return_value=TruncatedResponse(raw_response))
 
     with pytest.raises(EmptyTruncatedResponseError) as excinfo:
         await use_llm_func_with_cache(
@@ -211,7 +222,7 @@ async def test_truncated_response_emptied_by_think_removal_is_rejected(cache_ena
     assert "Received empty extract content after think-tag removal" in message
     assert "chunk_id=chunk-001" in message
     # Everything the model produced was reasoning, by construction.
-    assert "reasoning_content_len=40" in message
+    assert f"reasoning_content_len={len(raw_response)}" in message
     assert "budget consumed by reasoning" in message
     assert "output token limit" in message
 
@@ -481,3 +492,49 @@ async def test_callers_without_a_chunk_storage_keep_the_legacy_order():
 
     assert result == "judged"
     assert list(cache._store) == collector
+
+
+class _KwOnlyError(Exception):
+    """Mimics ``openai.APIStatusError``: keyword-only structured fields."""
+
+    def __init__(self, msg, *, code):
+        super().__init__(msg)
+        self.code = code
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("original", "expected_type", "expected_message"),
+    [
+        pytest.param(
+            _KwOnlyError("boom", code=500),
+            RuntimeError,
+            "[LLM func]: _KwOnlyError: boom",
+            id="keyword-only-constructor-falls-back",
+        ),
+        pytest.param(
+            ContentPolicyViolationError("blocked by moderation"),
+            ContentPolicyViolationError,
+            "[LLM func]: blocked by moderation",
+            id="content-policy-violation-keeps-type",
+        ),
+    ],
+)
+async def test_uncached_llm_error_is_prefixed_without_masking_the_original(
+    original, expected_type, expected_message
+):
+    """The uncached branch prefixes binding errors through
+    ``create_prefixed_exception``: a type that cannot be rebuilt from its args
+    becomes a ``RuntimeError`` instead of a ``TypeError`` raised while
+    re-raising, and the original stays reachable as ``__cause__``."""
+
+    async def fake_llm(*args, **kwargs):
+        raise original
+
+    with pytest.raises(expected_type) as exc_info:
+        await use_llm_func_with_cache("prompt", fake_llm, llm_response_cache=None)
+
+    assert type(exc_info.value) is expected_type
+    assert str(exc_info.value) == expected_message
+    assert exc_info.value.__cause__ is original

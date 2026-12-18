@@ -62,6 +62,7 @@ class _ClearRag:
         self.full_relations = storage
         self.entity_chunks = storage
         self.relation_chunks = storage
+        self.chunk_kg_refs = storage
         self.entities_vdb = storage
         self.relationships_vdb = storage
         self.chunks_vdb = storage

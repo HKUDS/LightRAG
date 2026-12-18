@@ -5,6 +5,7 @@ import json
 import pytest
 
 from lightrag.chunker.paragraph_semantic import (
+    _block_to_paragraphs,
     _split_long_block,
     chunking_by_paragraph_semantic,
 )
@@ -207,6 +208,24 @@ def test_split_long_block_character_fallback_keeps_configured_overlap(monkeypatc
         ),
         pytest.param(
             [
+                {"text": "x" * 1500},
+                # Two inline equations are prose, not ONE standalone tag; the
+                # standalone refusal is pinned by the public chunking test.
+                {
+                    "text": '<equation format="latex">a</equation> and '
+                    '<equation format="latex">b</equation>'
+                },
+                {"text": "y" * 1500},
+            ],
+            _make_tokenizer(),
+            1000,
+            750,
+            '<equation format="latex">a</equation> and '
+            '<equation format="latex">b</equation>',
+            id="prose-with-two-inline-equations",
+        ),
+        pytest.param(
+            [
                 {"text": "a " * 50},
                 {"text": "   "},  # eligible (len>0), 0 alnum tokens -> tied at 50
                 {"text": "..."},  # same cumulative position; earlier anchor must win
@@ -382,3 +401,116 @@ def test_public_chunking_adds_part_suffixes_for_long_text_fallback(
     # grandchild is absorbed only after that merge, so the merged block must
     # keep the original path too.
     assert chunks[-1]["content"].endswith("### Child\nDetails\n\n#### Grandchild\nMore")
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("section_heading", "tag"),
+    [
+        pytest.param(
+            "Derivation",
+            '<equation id="eq-0001" format="latex">$$\n\\begin{aligned}\na &= b + c \\\\\n\nd &= e + f\n\\end{aligned}\n$$</equation>',
+            id="multiline-equation-with-blank-line",
+        ),
+        pytest.param(
+            "Physics",
+            '<equation id="eq-0002" format="latex">E = mc^2</equation>',
+            id="short-single-line-equation",
+        ),
+        pytest.param(
+            "Topology",
+            '<drawing id="im-0001" format="png" caption="Coolant loop diagram" path="assets/loop.png" src="" />',
+            id="short-single-line-drawing",
+        ),
+        pytest.param(
+            "Architecture",
+            '<drawing id="im-0002" format="png" caption="System\n\narchitecture" path="assets/arch.png" src="" />',
+            id="multiline-drawing-caption",
+        ),
+    ],
+)
+def test_public_chunking_keeps_multimodal_tags_atomic_and_out_of_headings(
+    tmp_path, section_heading: str, tag: str
+):
+    tokenizer = _make_tokenizer()
+    lead_prose = (
+        "Measured mass flow along the primary coolant loop remains steady "
+        "across all nominal power bands and calibrated thermal sensors."
+    )
+    trailing_prose = (
+        "Transient pressure drops across the secondary heat exchanger decay "
+        "exponentially once the bypass valve reaches its equilibrium angle."
+    )
+    assert len(lead_prose) > 100 and len(trailing_prose) > 100
+
+    body = "\n".join([lead_prose, tag, trailing_prose])
+    blocks_path = _write_blocks_jsonl(
+        tmp_path,
+        [
+            {
+                "type": "content",
+                "blockid": "blk-0001",
+                "heading": section_heading,
+                "parent_headings": [],
+                "level": 2,
+                "content": body,
+            }
+        ],
+    )
+
+    target_max = 280
+    chunks = chunking_by_paragraph_semantic(
+        tokenizer,
+        body,
+        chunk_token_size=target_max,
+        blocks_path=blocks_path,
+        chunk_overlap_token_size=0,
+    )
+
+    assert len(chunks) >= 2
+    assert all(chunk["tokens"] <= target_max for chunk in chunks)
+    assert [chunk["heading"]["heading"] for chunk in chunks] == [
+        f"{section_heading} [part {idx}]" for idx in range(1, len(chunks) + 1)
+    ]
+    assert sum(1 for chunk in chunks if tag in chunk["content"]) == 1
+
+
+_REAL_EQUATION = '<equation id="eq-0004" format="latex">$$\nx = 1\n$$</equation>'
+_REAL_DRAWING = (
+    '<drawing id="im-0003" format="png" caption="Loop" path="a.png" src="" />'
+)
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("stray_line", "real_tag"),
+    [
+        pytest.param(
+            "Write math inside an <equation> tag.",
+            _REAL_EQUATION,
+            id="unclosed-equation-body",
+        ),
+        pytest.param(
+            "The <equation element is never opened.",
+            _REAL_EQUATION,
+            id="unclosed-equation-attributes",
+        ),
+        pytest.param(
+            "The <drawing element has no end here.",
+            _REAL_DRAWING,
+            id="unclosed-drawing",
+        ),
+    ],
+)
+def test_block_to_paragraphs_stray_opener_keeps_line_boundaries(
+    stray_line: str, real_tag: str
+):
+    """A literal opener in prose must not extend to a later real tag's end."""
+    lines = [
+        stray_line,
+        "First paragraph between the stray opener and the real tag.",
+        "Second paragraph between the stray opener and the real tag.",
+        real_tag,
+    ]
+    paragraphs = _block_to_paragraphs("\n".join(lines))
+    assert [p["text"] for p in paragraphs] == lines

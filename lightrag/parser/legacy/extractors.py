@@ -86,11 +86,12 @@ def _is_skipped_docx_control(sdt) -> bool:
 def _iter_docx_children(container, tags=_DOCX_BLOCK_TAGS):
     """Yield the children of ``container`` whose tag is in ``tags``, in order.
 
-    Unlike a loop over the container's own children, this includes the ones
-    inside content controls and custom XML markup, except the controls
-    :func:`_is_skipped_docx_control` names.
+    Read through custom XML, visible content controls and the selected
+    branch of each ``mc:AlternateContent``.
     """
-    for child in container:
+    from lightrag.parser.docx.ooxml import iter_selected_children
+
+    for child in iter_selected_children(container):
         if child.tag in tags:
             yield child
         elif child.tag in _DOCX_BLOCK_WRAPPERS and not (
@@ -106,9 +107,9 @@ def _iter_docx_row_cells(container, hidden: bool = False):
     cell or one inside a control that :func:`_is_skipped_docx_control` names
     keeps its grid columns with ``hidden`` set so only its text is left out.
     """
-    from lightrag.parser.docx.ooxml import is_deleted_table_cell
+    from lightrag.parser.docx.ooxml import is_deleted_table_cell, iter_selected_children
 
-    for child in container:
+    for child in iter_selected_children(container):
         if child.tag == _W + "tc":
             yield child, hidden or is_deleted_table_cell(child)
         elif child.tag in _DOCX_BLOCK_WRAPPERS:
@@ -129,14 +130,22 @@ def _docx_paragraph_text(paragraph) -> str:
     Text comes out in document order, also when a run holds ruby text between
     its own pieces. Of an ``mc:AlternateContent``, only the branch a reader
     shows is read: the first ``mc:Choice``, or the ``mc:Fallback`` without one.
+    A field nested inside another field's code has its cached result hidden:
+    Word shows the outer result alone.
     """
+    from lightrag.parser.docx.fields import nested_field_results
+
     parts: list[str] = []
-    _collect_docx_inline_text(paragraph, parts)
+    _collect_docx_inline_text(paragraph, parts, nested_field_results(paragraph))
     return "".join(parts)
 
 
-def _collect_docx_inline_text(element, parts: list[str]) -> None:
+def _collect_docx_inline_text(
+    element, parts: list[str], hidden: frozenset = frozenset()
+) -> None:
     for child in element:
+        if child in hidden:
+            continue
         tag = child.tag
         if tag in _DOCX_RUN_TEXT_TAGS:
             # A w:tab outside a run is a tab stop of the paragraph properties.
@@ -150,17 +159,17 @@ def _collect_docx_inline_text(element, parts: list[str]) -> None:
 
                 parts.append(sym_text(child))
         elif tag == _MC + "AlternateContent":
-            branch = child.find(_MC + "Choice")
-            if branch is None:
-                branch = child.find(_MC + "Fallback")
+            from lightrag.parser.docx.ooxml import select_alternate_content_branch
+
+            branch = select_alternate_content_branch(child)
             if branch is not None:
-                _collect_docx_inline_text(branch, parts)
+                _collect_docx_inline_text(branch, parts, hidden)
         elif tag in _DOCX_SKIPPED_INLINE or (
             tag == _W + "sdt" and _is_skipped_docx_control(child)
         ):
             continue
         else:
-            _collect_docx_inline_text(child, parts)
+            _collect_docx_inline_text(child, parts, hidden)
 
 
 def _docx_cell_text(tc, budget) -> str:
@@ -255,8 +264,9 @@ def _docx_table_grid_rows(tbl, budget) -> Iterator[list[str]]:
       column and leaves the other spanned columns empty.
     - A vertically merged cell repeats the text of the row above at the same
       grid column; with no cell there, the slot is empty.
-    - Rows and cells inside a content control or custom XML markup (a
-      repeating section) count like direct ones. A cell inside a table of
+    - Rows and cells inside a content control, custom XML markup (a
+      repeating section) or the selected branch of an ``mc:AlternateContent``
+      count like direct ones. A cell inside a table of
       contents or placeholder control keeps its grid columns but no text.
 
     The two merge rules are the native table extractor's.
@@ -440,6 +450,11 @@ def _extract_xlsx(file_bytes: bytes) -> str:
     fixes ``data_only`` at load time, so the workbook is deliberately loaded
     twice -- ``data_only=True`` for values, ``data_only=False`` for formulas.
 
+    A workbook with no cell content, or with only whitespace cells, returns an
+    empty string: sheet titles, separators and whitespace are formatting, and
+    the parser's no-usable-text guard fails such a document instead of
+    persisting them as body text.
+
     Both workbooks are opened ``read_only``, so rows stream from the sheet XML
     instead of becoming one object per cell, and both are closed on every exit.
     Three rules keep that mode equal to the normal one:
@@ -494,6 +509,10 @@ def _extract_xlsx(file_bytes: bytes) -> str:
 
     content_parts: list[str] = []
     sheet_separator = "=" * 20
+    # Sheet titles, separators and whitespace-only cells are formatting, not
+    # body text: a workbook with nothing else must reach LegacyParser's "no
+    # usable text" guard rather than persist them.
+    has_content = False
     with ExitStack() as stack:
         wb_values = load_workbook(BytesIO(file_bytes), data_only=True, read_only=True)
         stack.callback(wb_values.close)
@@ -549,6 +568,11 @@ def _extract_xlsx(file_bytes: bytes) -> str:
                                 empty_cached = _xlsx_empty_cached_formula_cells(sheet)
                             if (row_number, column) not in empty_cached:
                                 cell_value = fallback
+                    # Judge usefulness before escaping: escaping turns a tab
+                    # or newline into a visible backslash sequence, and a
+                    # whitespace-only value is not body text either.
+                    if cell_value is not None and str(cell_value).strip():
+                        has_content = True
                     cell_text = escape_cell(cell_value)
                     row_parts.append(cell_text)
                     if cell_text:
@@ -561,6 +585,8 @@ def _extract_xlsx(file_bytes: bytes) -> str:
                 if line:
                     line += "\t" * (sheet_width - width)
                 content_parts.append(line)
+    if not has_content:
+        return ""
     content_parts.append(sheet_separator)
     return "\n".join(content_parts)
 
@@ -600,7 +626,8 @@ _RTF_SYMBOLS = {
     "\n": "\n",
     "\r": "\n",
 }
-# \fcharsetN of a font -> code page of its \'hh bytes (other values: document's).
+# \fcharsetN of a font -> code page of its \'hh bytes (other values: the
+# document's, except Cocoa's 0, which is CP1252).
 _RTF_FONT_CODEPAGES = {
     77: "mac_roman", 128: "cp932", 129: "cp949", 130: "cp1361", 134: "cp936",
     136: "cp950",
@@ -665,6 +692,7 @@ class _RtfReader:
         self.stack: list[_RtfGroup] = []
         self.skip = 0  # \u fallback bytes still to drop
         self.doc_cp = "cp1252"
+        self.cocoa = False  # written by Cocoa: its fcharset0 is CP1252
         self.deff = 0
         self.font_cp: dict[int, str] = {}  # font -> code page of its bytes
         self.defining = 0  # font the font table is describing
@@ -792,8 +820,13 @@ class _RtfReader:
             elif word == "cpg":  # an explicit code page outranks the charset
                 if n and (codec := _rtf_codec(n)):
                     self.font_cp[self.defining] = codec
-            elif word == "fcharset" and (n or 0) in _RTF_FONT_CODEPAGES:
-                self.font_cp.setdefault(self.defining, _RTF_FONT_CODEPAGES[n or 0])
+            elif word == "fcharset":
+                codec = _RTF_FONT_CODEPAGES.get(n or 0)
+                if codec is None and self.cocoa and not n:
+                    # Cocoa's ANSI font is CP1252, whatever \ansicpg says.
+                    codec = "cp1252"
+                if codec:
+                    self.font_cp.setdefault(self.defining, codec)
         # Binary data may hold braces: skip it, even in a skipped group. A
         # negative count must not move the scan backwards (endless loop).
         if word == "bin":
@@ -851,6 +884,11 @@ class _RtfReader:
             self.deff = n or 0
         elif word == "ansicpg" and n and (codec := _rtf_codec(n)):
             self.doc_cp = codec
+        elif word == "cocoartf":
+            # Cocoa writes \'hh bytes under \fcharset0 as CP1252 even when it
+            # declares another \ansicpg, and reads them back that way; see
+            # _RTF_FONT_CODEPAGES.
+            self.cocoa = True
         elif word in _RTF_DOCUMENT_CODEPAGES:
             self.doc_cp = _RTF_DOCUMENT_CODEPAGES[word]
         elif group.deleted:
@@ -874,8 +912,10 @@ def _extract_rtf(file_bytes: bytes) -> str:
     tab and table controls to whitespace, and decodes ``\\'hh`` bytes (and raw
     high bytes) as runs with the code page of the current font (``\\cpg``, else
     ``\\fcharset``; in a ``\\dbch`` run its ``\\af`` font), else the document's
-    (``\\ansicpg``, default 1252), so GBK pairs stay whole. Raw double-byte text
-    keeps a trail byte that reads as ``\\``, ``{`` or ``}``.
+    (``\\ansicpg``, default 1252), so GBK pairs stay whole. A Cocoa document
+    (``\\cocoartf``) decodes ``\\fcharset0`` bytes as CP1252 whatever its
+    ``\\ansicpg`` says, as Cocoa's own reader does. Raw double-byte text keeps a
+    trail byte that reads as ``\\``, ``{`` or ``}``.
     ``\\uN`` is a signed 16-bit code unit; the ``\\ucN`` fallback characters
     after it (default 1, scoped to the group) are dropped, control words
     included. Tracked deletions (``\\deleted``) are omitted and insertions stay.
