@@ -1346,6 +1346,44 @@ RERANK_BY_DEFAULT=False
 
 `doc_ids` 用于缩小相关范围，不是访问控制。省略它即检索全部文档。各存储的支持情况和细节见 [Restricting a query to documents](ProgramingWithCore.md#restricting-a-query-to-documents-doc_ids)。
 
+### 查看文档对图谱的贡献
+
+`GET /graph/document?doc_id=<id>` 按名称列出某个文档贡献的实体和关系，并说明删除该文档时其中哪些会被删除。该接口只读。
+
+```bash
+curl -H "X-API-Key: <key>" "http://localhost:9621/graph/document?doc_id=doc-1f2e..."
+```
+
+```json
+{
+  "doc_id": "doc-1f2e...",
+  "file_path": "a.md",
+  "status": "processed",
+  "anchors_found": true,
+  "exclusive_entities": ["Bar"],
+  "shared_entities": ["Foo"],
+  "exclusive_relations": [["Bar", "Foo"]],
+  "shared_relations": [],
+  "removed_with_endpoint_relations": [["Bar", "Qux"]],
+  "missing_entities": [],
+  "missing_relations": []
+}
+```
+
+**说明**：
+- 文档 `full_entities` / `full_relations` 行中的每个实体和关系（包括关系的端点）恰好属于以下三组之一：
+  - `exclusive_*`：删除该文档时会被删除。
+  - `shared_*`：删除该文档时会被保留。
+  - `missing_*`：文档抽取时记录了该名称，但它已不在图谱中，例如合并或重命名之后。
+- 对象的来源按文档删除使用的规则判定：`entity_chunks` / `relation_chunks` 行中列有 chunk 时以该行为准，否则取对象的 `source_id`。
+- `removed_with_endpoint_relations` 列出文档记录中没有、但删除该文档时同样会被删除的关系（例如手工创建的关系），因为它们连接着 `exclusive_entities` 中的实体。每个关系对按名称排序。
+- 文档没有 chunk 列表时，`exclusive_*`、`shared_*` 和 `removed_with_endpoint_relations` 为 `null`。文档没有 `full_entities` / `full_relations` 行时（尚未处理，或插入时未构建知识图谱），`anchors_found` 为 `false`。
+- 响应不会截断。当这些行列出的实体和关系合计超过 100,000 个时，请求在读取图谱之前即以 **413** 拒绝；`detail` 中给出 `entity_count`、`relation_count` 和 `limit`。`removed_with_endpoint_relations` 中的关系也计入同一上限（计入 `relation_count`），在读出后检查。
+- 结果是某一时刻的快照：读取不会与正在运行的管道加锁互斥，正在处理或删除的文档随后可能发生变化。
+- 如果关联的关系仍引用该文档之外实际存在的 chunk，删除时会保留该实体，并将其列入 `shared_entities`。占位来源不能保住端点。文档记录的关系只要失去任一端点，就会列入 `exclusive_relations`。
+- 与删除的已知差异：预览不考虑进行中的自定义 chunk 补丁暂存的 chunk，而删除会一并删除它们。
+- 未知的 `doc_id` 返回 **404**。在 Python 中使用 `await rag.aget_document_graph(doc_id)`：未知文档返回 `None`，超出上限时抛出 `DocumentGraphTooLargeError`。
+
 ### .env 文件示例
 
 下面示例适合作为已有部署的调优参考。首次运行建议优先阅读[渐进式配置示例](#渐进式配置示例)，而不是直接手动复制完整 `env.example`。

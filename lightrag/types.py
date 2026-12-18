@@ -64,3 +64,34 @@ class KnowledgeGraph(BaseModel):
     nodes: list[KnowledgeGraphNode] = []
     edges: list[KnowledgeGraphEdge] = []
     is_truncated: bool = False
+
+
+class DocumentGraph(BaseModel):
+    """The entities and relations one document contributed, by name.
+
+    ``exclusive_*``, ``shared_*`` and ``missing_*`` are disjoint and together
+    cover every object the document's anchor rows name. A listed relation
+    is exclusive if deletion removes either endpoint.
+    ``removed_with_endpoint_relations`` lists the other edges deletion
+    removes: those the rows do not name (hand-made relations) but that touch
+    an exclusive entity.
+    """
+
+    doc_id: str
+    file_path: Optional[str] = None
+    status: Optional[str] = None
+    # False when the document has no full_entities / full_relations rows: it
+    # is not processed yet, it was inserted with skip_kg, or it predates them.
+    anchors_found: bool = True
+    # Objects deleting the document removes / keeps. None when the document
+    # has no chunk list to compare against.
+    exclusive_entities: Optional[list[str]] = None
+    shared_entities: Optional[list[str]] = None
+    exclusive_relations: Optional[list[list[str]]] = None
+    shared_relations: Optional[list[list[str]]] = None
+    # Edges outside the rows that go with an exclusive endpoint, as sorted
+    # pairs. None when the document has no chunk list.
+    removed_with_endpoint_relations: Optional[list[list[str]]] = None
+    # Names in the document's rows that are no longer in the graph.
+    missing_entities: list[str] = []
+    missing_relations: list[list[str]] = []
