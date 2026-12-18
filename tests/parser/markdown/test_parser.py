@@ -12,6 +12,7 @@ import base64
 import codecs
 import http.client
 import io
+import sys
 import zipfile
 from pathlib import Path
 from unittest.mock import Mock
@@ -490,6 +491,29 @@ def _write_textpack(path: Path, *, text: str, assets: dict[str, bytes]) -> None:
             _SECOND_PNG_BYTES,
             id="semicolonless-literal",
         ),
+        # One pass, as CommonMark: ``\&`` is an escaped ``&``, so ``amp;``
+        # after it is no reference. Two passes would read the R&D.png decoy.
+        pytest.param(
+            r"assets/R\&amp;D.png",
+            "assets/R&amp;D.png",
+            "R&amp;D.png",
+            _SECOND_PNG_BYTES,
+            id="backslash-before-entity",
+        ),
+        pytest.param(
+            r"assets/plot\(1\).png",
+            "assets/plot(1).png",
+            "plot(1).png",
+            _PNG_BYTES,
+            id="backslash-escaped-parentheses",
+        ),
+        pytest.param(
+            r"<assets/plot\(1\).png>",
+            "assets/plot(1).png",
+            "plot(1).png",
+            _PNG_BYTES,
+            id="angle-bracket-escaped-parentheses",
+        ),
     ],
 )
 def test_textpack_file_reference_resolved(
@@ -508,6 +532,7 @@ def test_textpack_file_reference_resolved(
             "R&D.png": _PNG_BYTES,
             "R&amp;D.png": _SECOND_PNG_BYTES,
             "R&ampD.png": _SECOND_PNG_BYTES,
+            "plot(1).png": _PNG_BYTES,
         },
     )
     p = _make_parser()
@@ -596,21 +621,41 @@ def test_textpack_oversized_image_is_skipped(tmp_path: Path, monkeypatch):
         pytest.param(
             "assets/&#46;&#46;/secret.png", id="entity-encoded-parent-traversal"
         ),
+        pytest.param(
+            r"assets\/..\/secret.png", id="backslash-escaped-parent-traversal"
+        ),
+        # A backslash that is no Markdown escape stays literal and must hit
+        # the unsafe-path guard; dropping it or reading it as ``/`` would
+        # read assets/file.png, assets/(1).png or C:/Users/plot.png.
+        pytest.param(r"assets/\file.png", id="backslash-before-letter"),
+        pytest.param(r"C:\Users\plot.png", id="windows-absolute-path"),
+        pytest.param(r"assets/\\(1).png", id="escaped-backslash-before-paren"),
+        # A bare-source fallback that ends in ``>`` is no angle destination:
+        # it must not be stripped and decoded into assets/a>b>c.png.
+        pytest.param(r"<assets/a\>b>c.png>", id="malformed-angle-fallback"),
     ],
 )
-def test_textpack_traversal_reference_is_skipped(tmp_path: Path, reference: str):
+def test_textpack_unsafe_reference_is_skipped(tmp_path: Path, reference: str):
     pack = tmp_path / "evil.textpack"
-    # secret.png sits inside the bundle but outside assets/: an entity-encoded
-    # ``assets/../secret.png`` must be rejected by the path check, not read.
+    # Every file below is a target some wrong decoding of a reference reads,
+    # e.g. secret.png for an entity-encoded ``assets/../secret.png``: each
+    # reference must be rejected by the path checks, not read.
     with zipfile.ZipFile(pack, "w") as zf:
         zf.writestr("text.markdown", f"# Evil\n\n![x]({reference})\n")
         zf.writestr("secret.png", _PNG_BYTES)
         zf.writestr("assets/pic.png", _PNG_BYTES)
+        zf.writestr("assets/file.png", _PNG_BYTES)
+        zf.writestr("assets/(1).png", _PNG_BYTES)
+        zf.writestr("assets/a>b>c.png", _PNG_BYTES)
+        if sys.platform != "win32":
+            # Windows' zip guard refuses a drive-qualified member outright.
+            zf.writestr("C:/Users/plot.png", _PNG_BYTES)
     p = _make_parser()
     _, warnings, meta = p.extract(
         pack, parsed_dir=tmp_path, asset_dir=tmp_path, base_name="evil"
     )
     assert meta["md_drawings"] == {}
+    assert meta["md_assets"] == {}
     assert warnings.get("images_skipped") == 1
 
 
