@@ -61,6 +61,8 @@ def _reference_match(line: str, start: int) -> tuple[int, str] | None:
         return None
     if line[source_start] == "<":
         angle_end = line.find(">", source_start + 1)
+        while angle_end >= 0 and _reference_escaped(line, angle_end):
+            angle_end = line.find(">", angle_end + 1)
         if angle_end >= 0:
             end = _reference_tail_end(line, angle_end + 1)
             if end is not None:
@@ -68,12 +70,13 @@ def _reference_match(line: str, start: int) -> tuple[int, str] | None:
     depth = 0
     source_end = source_start
     while source_end < len(line) and not line[source_end].isspace():
-        if line[source_end] == "(":
-            depth += 1
-        elif line[source_end] == ")":
-            if depth == 0:
-                break
-            depth -= 1
+        if not _reference_escaped(line, source_end):
+            if line[source_end] == "(":
+                depth += 1
+            elif line[source_end] == ")":
+                if depth == 0:
+                    break
+                depth -= 1
         source_end += 1
     if source_end == source_start or depth != 0:
         return None
@@ -1129,6 +1132,56 @@ def test_image_path_with_spaces_becomes_a_drawing():
     (drawing,) = ex.drawings.values()
     assert drawing["src"] == "./my doc.assets/shot (1).png"
     assert "my doc.assets" not in ex.blocks[0]["content"]
+
+
+def test_destination_backslash_before_entity_stays_literal():
+    # CommonMark's single pass consumes ``\&`` as an escaped ampersand, so the
+    # following ``amp;`` is not an entity.  Decoding entities and backslashes in
+    # separate passes would wrongly produce ``assets/R&D.png`` here.
+    resolver = _StubResolver()
+    ex = extract_markdown(r"![x](assets/R\&amp;D.png)", image_resolver=resolver)
+    assert resolver.calls == [r"assets/R&amp;D.png"]
+    (drawing,) = ex.drawings.values()
+    assert drawing["src"] == r"assets/R&amp;D.png"
+
+
+@pytest.mark.parametrize(
+    ("md", "expected_srcs"),
+    [
+        pytest.param(
+            r"![x](assets/plot\(1.png)",
+            [r"assets/plot(1.png"],
+            id="escaped-open-unbalanced",
+        ),
+        pytest.param(
+            r"![x](assets/plot\)1.png)",
+            [r"assets/plot)1.png"],
+            id="escaped-close-unbalanced",
+        ),
+        pytest.param(
+            r"![x](assets/a\(b(c).png)",
+            [r"assets/a(b(c).png"],
+            id="escaped-open-with-raw-pair",
+        ),
+        pytest.param(
+            r"![x](assets/a\(b).png)",
+            [r"assets/a(b"],
+            id="escaped-open-then-raw-close",
+        ),
+        pytest.param(
+            r"![x](assets/plot(1\)1.png)",
+            [],
+            id="raw-open-then-escaped-close",
+        ),
+    ],
+)
+def test_backslash_escaped_parentheses_keep_markdownit_boundaries(md, expected_srcs):
+    # The scanner must skip a backslash-escaped paren while finding the
+    # destination boundary, matching MarkdownIt.  Decoding after a
+    # backslash-unaware slice would wrongly accept assets/a(b).png or
+    # assets/plot(1)1.png, or miss plot(1.png and plot)1.png.
+    ex = _extract(md)
+    assert [d["src"] for d in ex.drawings.values()] == expected_srcs
 
 
 def test_parenthesised_source_is_limited_in_length():

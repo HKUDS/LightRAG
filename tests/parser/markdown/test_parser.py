@@ -490,6 +490,34 @@ def _write_textpack(path: Path, *, text: str, assets: dict[str, bytes]) -> None:
             _SECOND_PNG_BYTES,
             id="semicolonless-literal",
         ),
+        pytest.param(
+            r"assets/plot\(1\).png",
+            "assets/plot(1).png",
+            "plot(1).png",
+            _PNG_BYTES,
+            id="backslash-escaped-parentheses",
+        ),
+        pytest.param(
+            r"<assets/plot\(1\).png>",
+            "assets/plot(1).png",
+            "plot(1).png",
+            _PNG_BYTES,
+            id="angle-bracket-escaped-parentheses",
+        ),
+        pytest.param(
+            "assets/plot(1).png",
+            "assets/plot(1).png",
+            "plot(1).png",
+            _PNG_BYTES,
+            id="plain-parentheses",
+        ),
+        pytest.param(
+            "assets/plot%281%29.png",
+            "assets/plot%281%29.png",
+            "plot(1).png",
+            _PNG_BYTES,
+            id="percent-encoded-parentheses",
+        ),
     ],
 )
 def test_textpack_file_reference_resolved(
@@ -508,6 +536,7 @@ def test_textpack_file_reference_resolved(
             "R&D.png": _PNG_BYTES,
             "R&amp;D.png": _SECOND_PNG_BYTES,
             "R&ampD.png": _SECOND_PNG_BYTES,
+            "plot(1).png": _PNG_BYTES,
         },
     )
     p = _make_parser()
@@ -520,6 +549,55 @@ def test_textpack_file_reference_resolved(
     assert asset["data"] == expected_data
     assert asset["suggested_name"] == expected_name
     assert not warnings
+
+
+@pytest.mark.parametrize(
+    "destination",
+    [
+        pytest.param(r"assets/\file.png", id="backslash-before-letter"),
+        pytest.param(r"C:\Users\plot.png", id="windows-absolute-path"),
+        pytest.param(r"assets/\\(1).png", id="escaped-backslash-before-paren"),
+    ],
+)
+def test_textpack_backslash_paths_that_are_not_escapes_stay_unsafe(
+    tmp_path: Path, destination: str
+):
+    # Each wrong decoder reads one of these real targets: replacing ``\\``
+    # with ``/`` or deleting it gives assets/file.png, assets/(1).png or
+    # C:/Users/plot.png.  Only valid Markdown escapes are decoded; the
+    # remaining backslash must hit the unsafe-path guard.
+    pack = tmp_path / "note.textpack"
+    with zipfile.ZipFile(pack, "w") as zf:
+        zf.writestr("text.markdown", f"# Note\n\n![plot]({destination})\n")
+        zf.writestr("assets/file.png", _PNG_BYTES)
+        zf.writestr("assets/(1).png", _PNG_BYTES)
+        zf.writestr("C:/Users/plot.png", _PNG_BYTES)
+    p = _make_parser()
+    _, warnings, meta = p.extract(
+        pack, parsed_dir=tmp_path, asset_dir=tmp_path, base_name="note"
+    )
+    assert meta["md_drawings"] == {}
+    assert meta["md_assets"] == {}
+    assert warnings.get("images_skipped") == 1
+
+
+def test_textpack_escaped_angle_fallback_does_not_read_a_bare_path(tmp_path: Path):
+    # The raw scanner can fall back to a bare source that starts with ``<``.
+    # That fallback must not be angle-stripped and decoded into assets/a>b>c.png
+    # when the first unescaped ``>`` is not the closing character.
+    pack = tmp_path / "note.textpack"
+    _write_textpack(
+        pack,
+        text="# Note\n\n![plot](<assets/a\\>b>c.png>)\n",
+        assets={"a>b>c.png": _PNG_BYTES},
+    )
+    p = _make_parser()
+    _, warnings, meta = p.extract(
+        pack, parsed_dir=tmp_path, asset_dir=tmp_path, base_name="note"
+    )
+    assert meta["md_drawings"] == {}
+    assert meta["md_assets"] == {}
+    assert warnings.get("images_skipped") == 1
 
 
 def test_textpack_file_reference_with_spaces_resolved(tmp_path: Path):
@@ -595,6 +673,9 @@ def test_textpack_oversized_image_is_skipped(tmp_path: Path, monkeypatch):
         pytest.param("../../../etc/passwd", id="parent-traversal"),
         pytest.param(
             "assets/&#46;&#46;/secret.png", id="entity-encoded-parent-traversal"
+        ),
+        pytest.param(
+            r"assets\/..\/secret.png", id="backslash-escaped-parent-traversal"
         ),
     ],
 )

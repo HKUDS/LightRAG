@@ -24,7 +24,9 @@ the content string entirely.
 
 Supported subset (NOT full CommonMark/GFM, by design — see the parser plan):
 ATX headings, simple pipe tables (with a header row), block-level ``$$`` math,
-inline ``![alt](src)`` images, and HTML ``<table>`` blocks. Escaped pipes
+inline ``![alt](src)`` images, and HTML ``<table>`` blocks. Image destinations
+decode CommonMark backslash escapes and HTML character references before
+resolution. Escaped pipes
 (``\\|``) inside a table cell are unescaped into cell text. An escaped
 ``\\![`` and an image inside a single-line inline code span stay literal
 text, and so do a block equation, a pipe/HTML table and an image on a line
@@ -291,40 +293,61 @@ _BACKTICK_RUN_RE = re.compile(r"`+")
 # without parentheses (every base64 ``data:`` URL) are not limited.
 _PAREN_SOURCE_MAX_CHARS = 4096
 
-# CommonMark decodes HTML character references in a link destination before
-# resolving it.  Match the tokenizer's syntax (a semicolon is required) and
-# let markdown-it validate and decode each reference, so unknown names and
-# invalid numeric codepoints stay literal.  Backslash escapes are a separate
-# destination rule and are intentionally not decoded here.
-_CHARACTER_REFERENCE_RE = re.compile(r"&[a-z#][a-z0-9]{1,31};", re.IGNORECASE)
+
+def _is_escaped_at(value: str, index: int) -> bool:
+    """Whether an odd run of backslashes directly precedes ``index``."""
+    run_start = index
+    while run_start > 0 and value[run_start - 1] == "\\":
+        run_start -= 1
+    return (index - run_start) % 2 == 1
 
 
-def _decode_character_references(value: str) -> str:
-    """Decode HTML character references in one image destination."""
-    if "&" not in value:
-        return value
-    return _CHARACTER_REFERENCE_RE.sub(lambda match: unescapeAll(match.group(0)), value)
+def _unescape_destination(value: str) -> str:
+    """Decode Markdown backslash escapes and character references in a destination.
+
+    CommonMark resolves both in one left-to-right pass before path handling:
+    ``assets/plot\\(1\\).png`` names ``assets/plot(1).png``, while a
+    backslash before an ordinary path letter (``assets\\file.png``, a Windows
+    path) is not an escape and stays a literal backslash for the resolver's
+    unsafe-path check.  markdown-it's ``unescapeAll`` implements that exact
+    pass, including the order between ``\\&amp;`` and a real ``&amp;``.
+    """
+    return unescapeAll(value)
 
 
 class _ForwardCharFinder:
     """:class:`_ForwardFinder` for one literal character, at C speed."""
 
-    def __init__(self, line: str, char: str) -> None:
+    def __init__(self, line: str, char: str, *, skip_escaped: bool = False) -> None:
         self._line = line
         self._char = char
+        self._skip_escaped = skip_escaped
         self._match = -1
         self._exhausted = False
+
+    def _is_escaped(self, index: int) -> bool:
+        """Whether an odd run of backslashes directly precedes ``index``."""
+        run_start = index
+        while run_start > 0 and self._line[run_start - 1] == "\\":
+            run_start -= 1
+        return (index - run_start) % 2 == 1
 
     def find(self, start: int) -> int | None:
         if self._match >= start:
             return self._match
         if self._exhausted:
             return None
-        self._match = self._line.find(self._char, start)
-        if self._match < 0:
-            self._exhausted = True
-            return None
-        return self._match
+        position = start
+        while True:
+            position = self._line.find(self._char, position)
+            if position < 0:
+                self._exhausted = True
+                self._match = -1
+                return None
+            if not (self._skip_escaped and self._is_escaped(position)):
+                self._match = position
+                return position
+            position += 1
 
 
 class _ForwardFinder:
@@ -395,7 +418,9 @@ def _replace_inline_images(line: str, replace: Callable[[str], str]) -> str:
         return line
 
     close_bracket = _ForwardFinder(line, lambda char: char == "]")
-    close_angle = _ForwardFinder(line, lambda char: char == ">")
+    # MarkdownIt skips ``\`` + the next character while finding an angle
+    # destination's closing ``>`` and while counting bare-destination parens.
+    close_angle = _ForwardCharFinder(line, ">", skip_escaped=True)
     whitespace = _ForwardFinder(line, str.isspace)
     source_non_whitespace = _ForwardFinder(line, lambda char: not char.isspace())
 
@@ -413,8 +438,8 @@ def _replace_inline_images(line: str, replace: Callable[[str], str]) -> str:
     )
     bare_quote = _ForwardFinder(line, lambda char: char == '"')
 
-    open_paren = _ForwardCharFinder(line, "(")
-    close_paren = _ForwardCharFinder(line, ")")
+    open_paren = _ForwardCharFinder(line, "(", skip_escaped=True)
+    close_paren = _ForwardCharFinder(line, ")", skip_escaped=True)
 
     # Parenthesis index over a sliding window of the line: the position of
     # every parenthesis in it, the nesting depth in front of each (relative to
@@ -442,6 +467,8 @@ def _replace_inline_images(line: str, replace: Callable[[str], str]) -> str:
         depth = 0
         for found in _PAREN_RE.finditer(line, window_start, window_end):
             position = found.start()
+            if _escaped(position):
+                continue
             window_positions.append(position)
             window_depths.append(depth)
             if line[position] == "(":
@@ -601,6 +628,8 @@ def _replace_inline_images(line: str, replace: Callable[[str], str]) -> str:
             if line.find('"', checked, source_end) >= 0:
                 return None
             for paren in _PAREN_RE.finditer(line, checked, source_end):
+                if _escaped(paren.start()):
+                    continue
                 if line[paren.start()] == "(":
                     depth += 1
                 elif depth == 0:
@@ -781,8 +810,17 @@ def extract_markdown(
     def _resolve_image(src: str) -> str:
         src = src.strip()
         if src.startswith("<") and src.endswith(">"):
-            src = src[1:-1].strip()
-        src = _decode_character_references(src)
+            # Strip only a well-formed angle destination: the first unescaped
+            # ``>`` must be the final character.  A bare-source fallback that
+            # happens to end in ``>`` (e.g. ``<a\\>b>c.png>``) is not an angle
+            # destination; leave it intact so its backslash reaches the unsafe
+            # path check instead of decoding to a path MarkdownIt never emits.
+            angle_end = src.find(">")
+            while angle_end >= 0 and _is_escaped_at(src, angle_end):
+                angle_end = src.find(">", angle_end + 1)
+            if angle_end == len(src) - 1:
+                src = src[1:-1].strip()
+        src = _unescape_destination(src)
         resolved = image_resolver.resolve(src)
         if resolved.kind == "skip":
             # Resolver already warned/counted; drop the image, keep nothing.
