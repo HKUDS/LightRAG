@@ -882,40 +882,6 @@ def extract_markdown(
         line = lines[i]
         stripped = line.strip()
 
-        # --- raw-text HTML block (CommonMark types 1–5) ----------------------
-        # pre/script/style/textarea, comments, processing instructions,
-        # declarations and CDATA.  Check before the fence scanner: a ``` line
-        # inside one of these blocks is HTML text, not a Markdown fence.
-        # MarkdownIt's own ``html_block`` line maps carry container-relative
-        # ranges: blockquote/list-nested blocks, closing-tag grammar and
-        # unclosed EOF match CommonMark.  Types 6–7 (<div>, <center>, <img>,
-        # ...) keep existing extraction, so tables wrapped in a <div> still
-        # reach the table branch.  Nothing inside these raw-text blocks becomes
-        # an image, heading, table or equation payload.
-        #
-        # A block counts only once this loop reaches its first line: when a
-        # ``$$`` equation or a table the block parser does not know consumed
-        # that line as payload, the rest of the block's range is read as usual.
-        if i in html_block_starts:
-            in_html_block = True
-        elif i not in html_block_lines:
-            in_html_block = False
-        if in_html_block:
-            # CommonMark never opens an HTML block inside a fence, so a fence
-            # still open here is one the extractor opened where CommonMark
-            # did not (in a <div> block, or an over-indented marker): close it,
-            # or the rest of the document would stay code.
-            fence = None
-            # The block's text is literal, so its lines say nothing about
-            # lists (a ``- x`` line inside a <pre> is no list item).  Whether
-            # the block itself sits in a list item is taken from the parser,
-            # which knows the item's content column; line rules here cannot.
-            if i in html_block_starts:
-                in_list = html_block_starts[i]
-            cur_lines.append(line)
-            i += 1
-            continue
-
         # --- fenced code blocks: verbatim, suppress all detection ----------
         fence_match = _FENCE_RE.match(line.rstrip())
         if fence is not None:
@@ -951,13 +917,32 @@ def extract_markdown(
             i += 1
             continue
 
+        # --- raw-text HTML block (CommonMark types 1–5) ---------------------
+        # pre/script/style/textarea, comments, processing instructions,
+        # declarations and CDATA: nothing on their lines becomes a heading,
+        # an equation, a table or an image.  Like ``code_lines`` this only
+        # switches payloads off; the lines still pass through the fence and
+        # list rules exactly as before, so those states cannot drift from
+        # what the rest of this loop expects.  Accepted: a fence marker
+        # inside such a block still opens a fence, as it always did.
+        #
+        # A block counts only once this point is reached on its first line.
+        # When a fence, a ``$$`` equation or an HTML table that the block
+        # parser does not know has consumed that line, the parser's range
+        # for the block is wrong, and its lines are read as usual.
+        if i in html_block_starts:
+            in_html_block = True
+        elif i not in html_block_lines:
+            in_html_block = False
+        literal = in_html_block or i in code_lines
+
         # --- ATX heading ---------------------------------------------------
         heading_match = _HEADING_RE.match(line)
         if _LIST_ITEM_RE.match(line):
             in_list = True
         elif line[:1].strip() and (heading_match or i == 0 or not lines[i - 1].strip()):
             in_list = False
-        if heading_match and not (in_list and line[:1] == " "):
+        if heading_match and not in_html_block and not (in_list and line[:1] == " "):
             level = len(heading_match.group(1))
             raw = heading_match.group(2)
             clean = _clean_heading(raw)
@@ -971,7 +956,7 @@ def extract_markdown(
             continue
 
         # --- block equation ($$ … $$) --------------------------------------
-        if i not in code_lines and stripped.startswith("$$"):
+        if not literal and stripped.startswith("$$"):
             consumed, latex = _consume_block_equation(lines, i)
             if consumed > 0:
                 ref = _next_ref("e")
@@ -982,7 +967,7 @@ def extract_markdown(
                 continue
 
         # --- HTML <table> block --------------------------------------------
-        if i not in code_lines and starts_with_html_tag(stripped.lower(), "table"):
+        if not literal and starts_with_html_tag(stripped.lower(), "table"):
             consumed, html, trailing = _consume_html_table(lines, i)
             if consumed > 0:
                 ref = _next_ref("t")
@@ -1024,7 +1009,7 @@ def extract_markdown(
 
         # --- pipe table ----------------------------------------------------
         if (
-            i not in code_lines
+            not literal
             and _has_unescaped_pipe(line)
             and i + 1 < n
             and _is_pipe_table_delimiter(line, lines[i + 1])
@@ -1039,8 +1024,9 @@ def extract_markdown(
                 continue
 
         # --- plain text line (inline images resolved here) -----------------
-        if i in code_lines:
-            # An image or block payload example in indented code stays literal.
+        if literal:
+            # An image or block payload example in indented code or in a
+            # raw-text HTML block stays literal.
             cur_lines.append(line)
         else:
             _emit_inline(line)
@@ -1136,39 +1122,30 @@ class _BlockParse:
         self._start = start
         self._parsed: tuple[list[Token], list[int]] | None = None
 
-    def _parse(self) -> tuple[list[Token], list[int]]:
+    def lines_in(
+        self, keep: Callable[[Token], bool], candidates: Iterable[int]
+    ) -> tuple[frozenset[int], frozenset[int]]:
+        """The ``candidates`` (indexes into ``lines``) inside a kept token.
+
+        Also returns the candidates that are the first line of their token.
+        """
         if self._parsed is None:
             source, cm_lines = _commonmark_line_map(
                 self._text, self._lines, self._start
             )
             self._parsed = (_BLOCK_PARSER.parse(source), cm_lines)
-        return self._parsed
-
-    def tokens(self) -> list[Token]:
-        return self._parse()[0]
-
-    def lines_in(
-        self, keep: Callable[[Token], bool], candidates: Iterable[int]
-    ) -> tuple[frozenset[int], dict[int, Token]]:
-        """The ``candidates`` (indexes into ``lines``) inside a kept token.
-
-        Also maps the first such candidate of each kept token to the token.
-        """
-        tokens, cm_lines = self._parse()
-        kept = [token for token in tokens if token.map and keep(token)]
-        range_starts = [token.map[0] for token in kept]
+        tokens, cm_lines = self._parsed
+        ranges = [token.map for token in tokens if token.map and keep(token)]
+        range_starts = [first for first, _ in ranges]
         found: set[int] = set()
-        firsts: dict[int, Token] = {}
-        seen: set[int] = set()
+        firsts: dict[int, int] = {}
         for index in candidates:
             line_number = cm_lines[index - self._start]
             k = bisect_right(range_starts, line_number) - 1
-            if k >= 0 and line_number < kept[k].map[1]:
+            if k >= 0 and line_number < ranges[k][1]:
                 found.add(index)
-                if k not in seen:
-                    seen.add(k)
-                    firsts[index] = kept[k]
-        return frozenset(found), firsts
+                firsts.setdefault(k, index)
+        return frozenset(found), frozenset(firsts.values())
 
 
 def _is_literal_html_block(token: Token) -> bool:
@@ -1191,11 +1168,10 @@ def _is_literal_html_block(token: Token) -> bool:
 
 def _html_block_lines(
     text: str, lines: list[str], start: int, block_parse: _BlockParse | None = None
-) -> tuple[frozenset[int], dict[int, bool]]:
+) -> tuple[frozenset[int], frozenset[int]]:
     """Indexes of lines MarkdownIt reads as raw-text ``html_block`` tokens.
 
-    Returns those lines, and maps the first line of each block to whether the
-    block sits inside a list item.
+    Returns those lines and, among them, the first line of each block.
 
     Only CommonMark HTML block types 1–5 are returned.  Types 6–7 are left to
     the ordinary extractor (a table wrapped in a ``<div>`` still reaches the
@@ -1206,25 +1182,10 @@ def _html_block_lines(
     could open such a block; a document with an HTML comment pays for it.
     """
     if not any(_HTML_BLOCK_CANDIDATE_RE.search(line) for line in lines[start:]):
-        return frozenset(), {}
+        return frozenset(), frozenset()
     if block_parse is None:
         block_parse = _BlockParse(text, lines, start)
-    found, firsts = block_parse.lines_in(
-        _is_literal_html_block, range(start, len(lines))
-    )
-    # The extractor's list state is about top-level lists only (a quoted
-    # line is never a heading), so a block counts as in a list only when its
-    # outermost container is a list item, not a blockquote.
-    in_item: set[int] = set()
-    containers: list[str] = []
-    for token in block_parse.tokens():
-        if token.type in ("list_item_open", "blockquote_open"):
-            containers.append(token.type)
-        elif token.type in ("list_item_close", "blockquote_close"):
-            containers.pop()
-        elif token.type == "html_block" and containers[:1] == ["list_item_open"]:
-            in_item.add(id(token))
-    return found, {index: id(token) in in_item for index, token in firsts.items()}
+    return block_parse.lines_in(_is_literal_html_block, range(start, len(lines)))
 
 
 def _indented_code_lines(

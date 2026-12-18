@@ -261,25 +261,6 @@ def test_headings_split_blocks_and_track_parents(indent):
             [("Main", [])],
             id="list-nested-fence",
         ),
-        pytest.param(
-            # A block outside the item's content column closes the list,
-            # with no blank line before it; ``- inner`` inside it opens none.
-            "- item\n <pre>\n- inner</pre>\n  ## Next\nbody\n",
-            [("Main", []), ("Next", ["Main"])],
-            id="closed-by-html-block",
-        ),
-        # A block inside the item keeps the list open after it.
-        pytest.param(
-            "- item\n\n  <pre>\n  x\n  </pre>\n  # Nested\n\nTail\n",
-            [("Main", [])],
-            id="html-block-in-item",
-        ),
-        # A list inside a quote ends with the quote: it is no top-level list.
-        pytest.param(
-            "> - <pre>\n>   x\n>   </pre>\n  ## Next\nbody\n",
-            [("Main", []), ("Next", ["Main"])],
-            id="quoted-list-html-block",
-        ),
         # A column-0 heading closes the list without a blank line.
         pytest.param(
             "- item\n## Sub\n  ### Deep\nbody\n",
@@ -442,12 +423,6 @@ def test_fenced_code_suppresses_all_detection(lead, opener, inner, closer):
             id="tab-indented-blockquote-pre",
         ),
         pytest.param(
-            "<pre>\n```python\n</pre>\n# Real\n![real](after-fence-heading.png)",
-            ["after-fence-heading.png"],
-            ["Preface/Uncategorized", "Real"],
-            id="fence-inside-pre-does-not-eat-heading",
-        ),
-        pytest.param(
             "x\u2028y\n\n<pre>\n</pre>![pic](a.png)\n",
             [],
             ["Preface/Uncategorized"],
@@ -460,12 +435,13 @@ def test_fenced_code_suppresses_all_detection(lead, opener, inner, closer):
             id="front-matter-block-scalar-not-html-block",
         ),
         pytest.param(
-            # The <div> block holds the first marker, so CommonMark opens no
-            # fence; the one the extractor opened must close at the <pre>.
-            "<div>\n```\n\n<pre>\n```\n</pre>\n\n# Real\n![real](real.png)\n",
+            # The <div> block holds the first marker, so the block parser sees
+            # no fence and reads the <pre> as open to the end.  To the
+            # extractor that <pre> is fenced code, so it opens no block.
+            "<div>\n```\n\n<pre>\n```\n\n# Real\n![real](real.png)\n",
             ["real.png"],
             ["Preface/Uncategorized", "Real"],
-            id="fence-opened-in-div-ends-at-raw-html",
+            id="opener-inside-extractor-fence",
         ),
         pytest.param(
             # The equation consumes the <pre> opener the block parser saw.
