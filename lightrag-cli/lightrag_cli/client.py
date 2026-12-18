@@ -103,6 +103,15 @@ def _validate_base_url(url: str) -> str:
     return cleaned.rstrip("/")
 
 
+def _is_valid_timeout(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value > 0
+    )
+
+
 @dataclass(frozen=True)
 class LightRAGClientConfig:
     """Validated connection settings for a single ``lightrag-server`` instance."""
@@ -119,12 +128,7 @@ class LightRAGClientConfig:
                 raise LightRAGConfigError("api_key must be a string")
             object.__setattr__(self, "api_key", self.api_key.strip() or None)
 
-        if (
-            isinstance(self.timeout_seconds, bool)
-            or not isinstance(self.timeout_seconds, (int, float))
-            or not math.isfinite(self.timeout_seconds)
-            or self.timeout_seconds <= 0
-        ):
+        if not _is_valid_timeout(self.timeout_seconds):
             raise LightRAGConfigError(
                 "timeout_seconds must be a finite positive number"
             )
@@ -417,9 +421,14 @@ class LightRAGClient:
         Pass booleans for the parsed-file and cache deletion flags.
         Invalid flags raise ``LightRAGValidationError`` before the request.
         Synchronous on the server and possibly long, so it has no time limit
-        unless ``timeout_seconds`` sets one. The server answers HTTP 200 with
-        ``status`` ``success``, ``partial_success``, ``busy`` or ``fail``.
+        unless ``timeout_seconds`` sets a finite positive limit. The server
+        answers HTTP 200 with ``status`` ``success``, ``partial_success``, ``busy``
+        or ``fail``.
         """
+        if timeout_seconds is not None and not _is_valid_timeout(timeout_seconds):
+            raise LightRAGValidationError(
+                "'timeout_seconds' must be a finite positive number when provided"
+            )
         params = {
             key: "true"
             for key, enabled in (
