@@ -14,7 +14,7 @@ import pytest
 from lightrag.tools import diff_graph as dg
 from lightrag.tools import export_graph as eg
 
-from .test_export_graph import _networkx
+from .test_export_graph import _networkx, _open_on_full_disk
 
 pytestmark = pytest.mark.offline
 
@@ -302,7 +302,9 @@ def test_cli_exit_codes_and_output_overwrite(tmp_path, capsys, monkeypatch):
     same = _write(
         tmp_path / "same.jsonl", [_node("a")], {**_HEADER, "workspace": "café 图谱"}
     )
-    new = _write(tmp_path / "new.jsonl", [_node("a"), _node("北京")])
+    # A change large enough to flush the buffered header before close.
+    added = _node("北京", description="x" * io.DEFAULT_BUFFER_SIZE)
+    new = _write(tmp_path / "new.jsonl", [_node("a"), added])
     out = tmp_path / "changes.jsonl"
     out.write_text("keep me\n", encoding="utf-8")
 
@@ -320,6 +322,16 @@ def test_cli_exit_codes_and_output_overwrite(tmp_path, capsys, monkeypatch):
     assert refused.value.code == 2
     assert "pass --overwrite" in capsys.readouterr().err
     assert out.read_text(encoding="utf-8") == "keep me\n"
+
+    # Both the write and the flush retried by close fail.
+    with monkeypatch.context() as patch:
+        patch.setattr(dg, "open", _open_on_full_disk, raising=False)
+        with pytest.raises(SystemExit) as full:
+            dg.main([old, new, "--output", str(out), "--overwrite"])
+        assert full.value.code == 2
+        assert "disk full" in capsys.readouterr().err
+        assert out.read_text(encoding="utf-8") == "keep me\n"
+        assert not list(tmp_path.glob("*.partial"))
 
     with pytest.raises(SystemExit) as differs:
         dg.main([old, new, "--output", str(out), "--overwrite"])

@@ -654,9 +654,12 @@ def diff_graph(
                 report.output = output
         except BaseException:
             if stream is not None:
-                stream.close()
-                if os.path.exists(partial):
-                    os.remove(partial)
+                try:
+                    stream.close()
+                finally:
+                    # Closing can retry a failed flush on a full disk.
+                    if os.path.exists(partial):
+                        os.remove(partial)
             raise
     finally:
         spool.close()

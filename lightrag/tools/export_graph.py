@@ -52,8 +52,10 @@ import secrets
 import sqlite3
 import sys
 import tempfile
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, AsyncIterator, Iterable, TextIO
 from xml.sax.saxutils import escape, quoteattr
 
@@ -638,15 +640,22 @@ async def _export_claimed(
     token = f"{os.getpid()}.{secrets.token_hex(4)}"
     partials = [f"{p}.{token}.partial" for p in finals]
     streams: list[TextIO] = []
-    spool = LabelSpool()
-    try:
+    # A full disk can make multiple closes fail. Still close every stream,
+    # remove this run's staging files and release the spool.
+    with ExitStack() as cleanup, ExitStack() as files:
+        spool = LabelSpool()
+        cleanup.callback(spool.close)
         # Phase 1: drain labels, closing the backend cursor before node reads.
         async for labels in _drain(storage.iter_labels(batch_size)):
             report.duplicate_labels += spool.add(labels)
 
         newline = "" if fmt == "csv" else None
         for p in partials:
-            streams.append(open(p, "x", encoding="utf-8", newline=newline))
+            stream = files.enter_context(
+                open(p, "x", encoding="utf-8", newline=newline)
+            )
+            cleanup.callback(Path(p).unlink, missing_ok=True)
+            streams.append(stream)
         writer = WRITERS[fmt](streams, header)
 
         # Phase 2: node details, one get_nodes_batch per spooled batch.
@@ -681,8 +690,7 @@ async def _export_claimed(
         writer.close()
         report.replaced_xml_chars = writer.replaced
         report.non_finite_floats = writer.non_finite
-        for stream in streams:
-            stream.close()
+        files.close()
         # Each file is replaced on its own; there is no atomic rename of a
         # pair. If a later rename of a csv export fails, nodes.csv is new and
         # edges.csv still the previous run's -- an accepted residue, healed by
@@ -692,13 +700,6 @@ async def _export_claimed(
             os.replace(partial, final)
         report.files = finals
         return report
-    finally:
-        for stream in streams:
-            stream.close()
-        for partial in partials:
-            if os.path.exists(partial):
-                os.remove(partial)
-        spool.close()
 
 
 # --------------------------------------------------------------------------

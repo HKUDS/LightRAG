@@ -6,6 +6,7 @@ behaviors a healthy NetworkX graph cannot produce on demand.
 """
 
 import csv
+import errno
 import io
 import json
 
@@ -308,19 +309,47 @@ async def test_backend_without_iteration_is_refused(tmp_path):
     assert _outputs(out) == []
 
 
-async def test_failed_export_keeps_the_previous_output(tmp_path):
+class _FullDisk(io.FileIO):
+    def write(self, data):
+        raise OSError(errno.ENOSPC, "disk full")
+
+
+def _open_on_full_disk(path, mode, **kwargs):
+    if mode != "x":
+        return open(path, mode, **kwargs)
+    buffer = io.BufferedWriter(
+        _FullDisk(path, mode), buffer_size=io.DEFAULT_BUFFER_SIZE
+    )
+    return io.TextIOWrapper(buffer, write_through=True, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "fmt,previous,error,message",
+    [
+        ("jsonl", "graph.jsonl", RuntimeError, "edge read failed"),
+        ("csv", "nodes.csv", OSError, "disk full"),
+    ],
+)
+async def test_failed_export_keeps_the_previous_output(
+    tmp_path, monkeypatch, fmt, previous, error, message
+):
     out = tmp_path / "out"
     out.mkdir()
-    (out / "graph.jsonl").write_text("previous\n", encoding="utf-8")
-    fake = FakeGraph(["a"], {"a": {"entity_id": "a"}}, [], fail_edges=True)
+    (out / previous).write_text("previous\n", encoding="utf-8")
+    fake = FakeGraph(["a"], {"a": {"entity_id": "a"}}, [], fail_edges=fmt == "jsonl")
 
     with pytest.raises(eg.ExportError, match="already exists"):
-        await eg.export_graph(fake, str(out))
-    with pytest.raises(RuntimeError, match="edge read failed"):
-        await eg.export_graph(fake, str(out), overwrite=True)
+        await eg.export_graph(fake, str(out), fmt=fmt)
+    monkeypatch.setattr(eg.tempfile, "tempdir", str(tmp_path))
+    if fmt == "csv":
+        # Both CSV streams fail to flush on close.
+        monkeypatch.setattr(eg, "open", _open_on_full_disk, raising=False)
+    with pytest.raises(error, match=message):
+        await eg.export_graph(fake, str(out), fmt=fmt, overwrite=True)
 
-    assert _outputs(out) == ["graph.jsonl"]
-    assert (out / "graph.jsonl").read_text(encoding="utf-8") == "previous\n"
+    assert (out / previous).read_text(encoding="utf-8") == "previous\n"
+    assert _outputs(out) == [previous]
+    assert not list(tmp_path.glob("lightrag-export-*"))
 
 
 async def test_cli_exports_the_configured_networkx_graph(tmp_path, monkeypatch, capsys):
