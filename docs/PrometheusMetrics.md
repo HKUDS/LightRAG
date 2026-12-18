@@ -60,7 +60,8 @@ whitelisted.
 
 Each scrape runs one per-status count query against the doc-status storage
 (`get_all_status_counts`). This is the only metric that reads storage; the
-others come from memory. Use a scrape interval of 15 seconds or more.
+others come from memory. Use a scrape interval of 15 seconds or more. The
+read is bounded to 5 seconds (see [Failures](#failures)).
 
 ## Metrics
 
@@ -131,6 +132,12 @@ database is down), the scrape still returns the other metrics, sets
 `lightrag_scrape_error{source="documents"}` to 1 and logs a warning. The
 endpoint does not return an error status for a source failure, so the metrics
 that still work stay visible.
+
+The document count read is given at most 5 seconds. A doc-status backend that
+retries through an outage can take minutes to give up; past 5 seconds the
+scrape stops waiting for it and reports it as a `documents` failure, so a
+scraper with the default 10-second `scrape_timeout` still gets the rest. Keep
+`scrape_timeout` above 5 seconds.
 
 ## Example alerts
 

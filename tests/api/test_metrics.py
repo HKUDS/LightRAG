@@ -5,6 +5,7 @@ route test drives ``create_app`` to pin the ENABLE_METRICS switch and that the
 route uses the same auth as every other API route.
 """
 
+import asyncio
 import os
 import sys
 from unittest.mock import AsyncMock
@@ -55,6 +56,9 @@ class _StubDocStatus:
         self.fail = fail
 
     async def get_all_status_counts(self):
+        if self.fail == "hang":
+            # A backend retrying through an outage: never answers in time.
+            await asyncio.Event().wait()
         if self.fail:
             raise RuntimeError("doc status down")
         # Like the PG and Mongo backends: only non-zero statuses (GROUP BY).
@@ -141,11 +145,17 @@ def _snapshot(pid, submitted, completed, failed, cancelled, rejected):
 
 
 @pytest.mark.parametrize(
-    ("extract_extra", "reporting", "counter_lines"),
+    ("extract_extra", "reporting", "counter_lines", "flags"),
     [
         # One process, or the local fallback: the counters are this process's.
+        # ``flags`` is (busy, scanning, destructive_busy); each flag is 1 in
+        # one case and the three differ pairwise across the two cases.
         pytest.param(
-            {}, 1, _counters(_LOCAL_PID, 120, 110, 2, 1, 0), id="local-snapshot"
+            {},
+            1,
+            _counters(_LOCAL_PID, 120, 110, 2, 1, 0),
+            (1, 0, 1),
+            id="local-snapshot",
         ),
         # Gunicorn: each worker's counters are their own monotonic series, so
         # a worker that exits does not make a summed counter go down.
@@ -159,14 +169,23 @@ def _snapshot(pid, submitted, completed, failed, cancelled, rejected):
             },
             2,
             _counters("4101", 70, 66, 1, 0, 5) | _counters("4102", 50, 44, 1, 1, 3),
+            (0, 1, 1),
             id="per-worker",
         ),
     ],
 )
-async def test_collect_exports_every_source(extract_extra, reporting, counter_lines):
+async def test_collect_exports_every_source(
+    extract_extra, reporting, counter_lines, flags
+):
+    busy, scanning, destructive_busy = flags
     lines = await _collect(
         _StubRag(extract_extra=extract_extra),
-        pipeline_status={"busy": True, "scanning": False, "pending_enqueues": 6},
+        pipeline_status={
+            "busy": bool(busy),
+            "scanning": bool(scanning),
+            "destructive_busy": bool(destructive_busy),
+            "pending_enqueues": 6,
+        },
     )
 
     expected = counter_lines | {
@@ -175,9 +194,9 @@ async def test_collect_exports_every_source(extract_extra, reporting, counter_li
         'lightrag_documents{workspace="ws1",status="pending"} 0',
         'lightrag_documents{workspace="ws1",status="parsing"} 0',
         'lightrag_documents{workspace="ws1",status="processed"} 7',
-        'lightrag_pipeline_busy{workspace="ws1"} 1',
-        'lightrag_pipeline_scanning{workspace="ws1"} 0',
-        'lightrag_pipeline_destructive_busy{workspace="ws1"} 0',
+        f'lightrag_pipeline_busy{{workspace="ws1"}} {busy}',
+        f'lightrag_pipeline_scanning{{workspace="ws1"}} {scanning}',
+        f'lightrag_pipeline_destructive_busy{{workspace="ws1"}} {destructive_busy}',
         'lightrag_pipeline_pending_enqueues{workspace="ws1"} 6',
         'lightrag_queue_queued{queue="llm_extract"} 5',
         'lightrag_queue_running{queue="llm_extract"} 3',
@@ -216,6 +235,13 @@ async def test_collect_exports_every_source(extract_extra, reporting, counter_li
     ("source", "kwargs", "missing_prefix", "kept_prefix"),
     [
         ("documents", {"fail_docs": True}, "lightrag_documents", "lightrag_queue_"),
+        pytest.param(
+            "documents",
+            {"fail_docs": "hang"},
+            "lightrag_documents",
+            "lightrag_queue_",
+            id="documents-timeout",
+        ),
         (
             "pipeline",
             {"fail_pipeline": True},
@@ -226,8 +252,9 @@ async def test_collect_exports_every_source(extract_extra, reporting, counter_li
     ],
 )
 async def test_collect_isolates_a_failing_source(
-    source, kwargs, missing_prefix, kept_prefix
+    source, kwargs, missing_prefix, kept_prefix, monkeypatch
 ):
+    monkeypatch.setattr(metrics, "_DOCUMENT_COUNT_TIMEOUT", 0.05)
     fail_pipeline = kwargs.pop("fail_pipeline", False)
     lines = await _collect(
         _StubRag(**kwargs), pipeline_status={"busy": False}, fail_pipeline=fail_pipeline

@@ -24,6 +24,7 @@ Design notes and the metric catalogue: docs/PrometheusMetrics.md.
 
 from __future__ import annotations
 
+import asyncio
 import math
 import os
 from dataclasses import dataclass, field
@@ -33,6 +34,14 @@ from lightrag.base import DocStatus
 from lightrag.utils import logger
 
 CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
+
+# The document counts are the only storage read in a scrape. A backend that
+# retries through an outage can block for minutes, longer than any scraper
+# waits, and the whole scrape would then be lost instead of returning the
+# other sources. Past this budget the read is abandoned and reported as a
+# ``documents`` source failure; the backend's retry policy is not changed.
+# Kept below Prometheus' default 10 s scrape_timeout.
+_DOCUMENT_COUNT_TIMEOUT = 5.0
 
 MetricType = Literal["gauge", "counter"]
 
@@ -260,9 +269,17 @@ async def collect_server_metrics(
     )
 
     try:
-        counts = await rag.doc_status.get_all_status_counts()
+        counts = await asyncio.wait_for(
+            rag.doc_status.get_all_status_counts(), _DOCUMENT_COUNT_TIMEOUT
+        )
         families.append(_document_families(workspace, counts or {}))
         scrape_error.add(0, source="documents")
+    except TimeoutError:
+        logger.warning(
+            "/metrics: document status counts unavailable: no answer within "
+            f"{_DOCUMENT_COUNT_TIMEOUT:g}s"
+        )
+        scrape_error.add(1, source="documents")
     except Exception as exc:
         logger.warning(f"/metrics: document status counts unavailable: {exc}")
         scrape_error.add(1, source="documents")
