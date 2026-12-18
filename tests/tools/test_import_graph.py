@@ -220,7 +220,8 @@ async def test_dangling_edges_are_skipped_and_counted_on_request(tmp_path):
             target_node_id="b",
         ),
         # A numeric-string weight is stored as a number: ingestion sums them.
-        _edge("b", "a", weight="3.0"),
+        # 0.5 is below its two distinct sources, so it is raised to 2.0.
+        _edge("b", "a", weight="0.5", source_id="c1<SEP>c2<SEP>c1"),
     )
     storage = RecordingGraph()
 
@@ -240,7 +241,7 @@ async def test_dangling_edges_are_skipped_and_counted_on_request(tmp_path):
             ],
         ),
         ("edges", [("a", "b", {"weight": 1.0, "description": "first"})]),
-        ("edges", [("b", "a", {"weight": 3.0})]),
+        ("edges", [("b", "a", {"weight": 2.0, "source_id": "c1<SEP>c2<SEP>c1"})]),
         ("commit", None),
     ]
     out = report.as_dict()
@@ -249,6 +250,10 @@ async def test_dangling_edges_are_skipped_and_counted_on_request(tmp_path):
         [["a", "ghost"]],
     )
     assert out["duplicate_edge_pairs"] == 1
+    assert (out["weight_floor_repaired"], out["weight_floor_repaired_examples"]) == (
+        1,
+        [["b", "a", 0.5]],
+    )
     assert out["workspace"] == ""
     # The rebuild tool takes its graph backend from the environment only.
     assert (

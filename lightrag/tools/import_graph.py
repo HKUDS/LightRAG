@@ -16,6 +16,8 @@ Rules a caller must know:
 - A node's ``entity_id`` property is set to its id. A stored ``entity_id``
   that differs is rewritten and counted: Neo4j and Memgraph identify a node
   by that property, so keeping it would rename the node and drop its edges.
+- An edge weight below the relation's distinct-source count is raised to it
+  and counted (the relation weight contract).
 - An edge whose endpoint is not a node in the file is refused, because most
   backends would create a bare endpoint node without properties.
   ``skip_dangling_edges`` drops such edges instead and counts them.
@@ -81,6 +83,8 @@ class ImportReport:
     dangling_edges: list[tuple[str, str]] = field(default_factory=list)
     entity_id_rewritten_count: int = 0
     entity_id_rewritten: list[tuple[str, str]] = field(default_factory=list)
+    weight_floor_repaired_count: int = 0
+    weight_floor_repaired: list[tuple[str, str, float]] = field(default_factory=list)
     target_was_empty: bool = True
 
     def as_dict(self) -> dict[str, Any]:
@@ -107,6 +111,11 @@ class ImportReport:
             out["entity_id_rewritten"] = self.entity_id_rewritten_count
             out["entity_id_rewritten_examples"] = [
                 list(e) for e in self.entity_id_rewritten
+            ]
+        if self.weight_floor_repaired_count:
+            out["weight_floor_repaired"] = self.weight_floor_repaired_count
+            out["weight_floor_repaired_examples"] = [
+                list(e) for e in self.weight_floor_repaired
             ]
         if self.dangling_edge_count:
             out["dangling_edges_skipped"] = self.dangling_edge_count
@@ -321,19 +330,36 @@ def _node(number: int, record: dict[str, Any]) -> tuple[str, dict, Any]:
     )
 
 
-def _edge(number: int, record: dict[str, Any]) -> tuple[str, str, dict]:
+def _edge(number: int, record: dict[str, Any]) -> tuple[str, str, dict, Any]:
+    """``(source, target, properties, weight before a floor repair or None)``.
+
+    A stored weight below the relation's evidence count (its distinct real
+    source ids) is raised to it, the repair every other writer of a stored
+    relation applies (``apply_relation_weight_floor``): retrieval ranks by the
+    stored weight, and an export of legacy rows must stay importable.
+    """
+    from lightrag.utils_graph import apply_relation_weight_floor
+
     source = _string_field(number, record, "source")
     target = _string_field(number, record, "target")
     if source == target:
         raise ImportRefused(
             f"line {number}: self-loop edge on {source!r}; a graph must not contain one"
         )
-    props = _properties(number, record)
-    return (
-        source,
-        target,
-        _validated(number, props, f"edge {source!r} -> {target!r}", relation=True),
+    props = _validated(
+        number,
+        _properties(number, record),
+        f"edge {source!r} -> {target!r}",
+        relation=True,
     )
+    repaired_from = None
+    if "weight" in props:
+        floored = apply_relation_weight_floor(
+            props["weight"], props.get("source_id", "")
+        )
+        if floored != props["weight"]:
+            repaired_from, props["weight"] = props["weight"], floored
+    return source, target, props, repaired_from
 
 
 def _scan(
@@ -364,7 +390,7 @@ def _scan(
                     report.entity_id_rewritten.append((node_id, str(stored)))
         elif kind == "edge":
             seen_edge = True
-            source, target, _ = _edge(number, record)
+            source, target, _, repaired_from = _edge(number, record)
             report.edges_in_file += 1
             missing = [n for n in (source, target) if not spool.has_node(n)]
             if missing:
@@ -378,6 +404,10 @@ def _scan(
                 if len(report.dangling_edges) < MAX_REPORTED_EXAMPLES:
                     report.dangling_edges.append((source, target))
                 continue
+            if repaired_from is not None:
+                report.weight_floor_repaired_count += 1
+                if len(report.weight_floor_repaired) < MAX_REPORTED_EXAMPLES:
+                    report.weight_floor_repaired.append((source, target, repaired_from))
             if not spool.add_pair(source, target):
                 report.duplicate_edge_pairs += 1
         elif kind == "header":
@@ -399,7 +429,7 @@ def _batched(
             node_id, props, _ = _node(number, record)
             batch.append((node_id, props))
         else:
-            source, target, props = _edge(number, record)
+            source, target, props, _ = _edge(number, record)
             if not (spool.has_node(source) and spool.has_node(target)):
                 continue  # dangling, counted by _scan
             # Some backends keep only the last update per pair in a batch.
@@ -582,6 +612,13 @@ async def _async_main(args: argparse.Namespace) -> int:
             f"warning: {report.entity_id_rewritten_count} node(s) had an "
             "entity_id that differs from the node id and was rewritten to it "
             "(see entity_id_rewritten_examples)",
+            file=sys.stderr,
+        )
+    if report.weight_floor_repaired_count:
+        print(
+            f"warning: {report.weight_floor_repaired_count} edge(s) had a weight "
+            "below their distinct-source count and were raised to it "
+            "(see weight_floor_repaired_examples)",
             file=sys.stderr,
         )
     if report.dangling_edge_count:

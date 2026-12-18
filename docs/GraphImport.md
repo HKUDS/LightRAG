@@ -95,6 +95,17 @@ cleared provenance) is kept as it is. The validation then checks the
 properties exactly as they will be written, the filled-in `entity_id`
 included.
 
+An edge `weight` below the relation's evidence count (the number of distinct
+real ids in its `source_id`) is raised to that count, the same repair an edit,
+a merge or a rebuild applies to a stored relation
+([relation weight contract](ProgramingWithCore.md#relation-weight-contract)):
+retrieval ranks by the stored weight, and an export that holds undersized
+legacy rows stays importable. A negative weight on a source-less edge becomes
+`0`. The summary counts the repaired edges under `weight_floor_repaired` and
+lists up to 20 `[source, target, old weight]` entries under
+`weight_floor_repaired_examples`. An edge without a `weight` is left without
+one.
+
 Values the exporter wrote as the strings `"NaN"`, `"Infinity"` and
 `"-Infinity"` are imported as those strings (see *Non-finite numbers* in the
 export README), except in `weight`, which must be a finite number: such an
@@ -130,12 +141,16 @@ anchors (`full_entities` / `full_relations`), and the chunks their `source_id`
 names are not in the target's `text_chunks`. They therefore behave like data
 inserted with `insert_custom_kg`:
 
-- When a later document extracts an imported entity or relation, its chunk
-  tracking is seeded from the imported `source_id`. Deleting that document
-  later keeps the object, because the imported chunk ids still name it, but
-  the rebuild has no record behind those ids to regenerate the description
-  from, so the description keeps the deleted document's text. A deletion
-  never removes data here; it can leave text behind.
+- When a later document extracts an imported entity or relation that carries
+  a `source_id`, its chunk tracking is seeded from the imported ids. Deleting
+  that document later keeps the object, because the imported chunk ids still
+  name it, but the rebuild has no record behind those ids to regenerate the
+  description from, so the description keeps the deleted document's text.
+- An imported object with **no** `source_id` (missing or empty) is different:
+  the later document's chunks become its only tracked sources, so deleting
+  that document **deletes the imported object** as well, exactly as for an
+  entity created by hand without a source. Give objects that must survive a
+  `source_id` before importing, or re-import them after the deletion.
 - With `--merge` into a workspace that holds documents, an existing object
   that already has tracking rows keeps them. With `overwrite`, its `source_id`
   and description now come from the file while its tracking still names the
