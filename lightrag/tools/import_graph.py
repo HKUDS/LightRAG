@@ -411,6 +411,7 @@ async def import_graph(
     dry_run: bool = False,
     skip_dangling_edges: bool = False,
     graph_storage_name: str | None = None,
+    workspace_name: str | None = None,
 ) -> ImportReport:
     """Import the ``graph.jsonl`` at ``path`` into ``storage``.
 
@@ -418,6 +419,10 @@ async def import_graph(
     validate or the target is not empty and ``merge`` is ``None``. With
     ``dry_run`` the same checks run and nothing is written. A storage error
     during the write propagates; re-run with ``merge="overwrite"`` to finish.
+
+    Pass the logical workspace the caller selected as ``workspace_name``: the
+    report and its rebuild hint name it, and ``storage.workspace`` is not it on
+    every backend (Neo4j and Memgraph store the default workspace as ``base``).
     """
     from lightrag.utils_graph import _commit_graph_or_raise
 
@@ -430,7 +435,11 @@ async def import_graph(
 
     report = ImportReport(
         graph_storage=graph_storage_name or type(storage).__name__,
-        workspace=getattr(storage, "workspace", "") or "",
+        workspace=(
+            workspace_name
+            if workspace_name is not None
+            else getattr(storage, "workspace", "") or ""
+        ),
         input=path,
         merge=merge,
         dry_run=dry_run,
@@ -521,6 +530,7 @@ async def _async_main(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
             skip_dangling_edges=args.skip_dangling_edges,
             graph_storage_name=backend,
+            workspace_name=workspace,
         )
     except ImportRefused as exc:
         print_json({"error": str(exc)})

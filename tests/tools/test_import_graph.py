@@ -212,7 +212,11 @@ async def test_dangling_edges_are_skipped_and_counted_on_request(tmp_path):
     )
     storage = RecordingGraph()
 
-    report = await ig.import_graph(storage, path, skip_dangling_edges=True)
+    # The fake's storage.workspace ("fake") stands for Neo4j's "base": the hint
+    # must name the logical default workspace the caller selected.
+    report = await ig.import_graph(
+        storage, path, skip_dangling_edges=True, workspace_name=""
+    )
 
     assert storage.writes == [
         # entity_id is filled in when the file has none.
@@ -233,6 +237,8 @@ async def test_dangling_edges_are_skipped_and_counted_on_request(tmp_path):
         [["a", "ghost"]],
     )
     assert out["duplicate_edge_pairs"] == 1
+    assert out["workspace"] == ""
+    assert "lightrag-rebuild-vdb --workspace '' " in out["next_step"]
     assert (out["entity_id_rewritten"], out["entity_id_rewritten_examples"]) == (
         1,
         [["b", "stale"]],
