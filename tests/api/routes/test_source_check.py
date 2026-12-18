@@ -8,6 +8,7 @@ agree with the upload route's same-name 409, so both go through
 pinned here with a parser-hinted file on disk.
 """
 
+import asyncio
 import hashlib
 import importlib
 import sys
@@ -19,6 +20,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from lightrag.base import SourceAbsent, SourceConflict, SourceUnique
+from lightrag.kg.json_doc_status_impl import JsonDocStatusStorage
 
 _original_argv = sys.argv[:]
 sys.argv = [sys.argv[0]]
@@ -77,12 +79,14 @@ def _row(status: str, file_path: str = "report.pdf", **metadata) -> dict:
     }
 
 
-def _check(tmp_path, rows, files):
+def _check(tmp_path, rows, files, *, storage=None):
     doc_manager = _document_routes.DocumentManager(str(tmp_path))
     app = FastAPI()
     app.include_router(
         _document_routes.create_document_routes(
-            SimpleNamespace(doc_status=_DocStatus(rows)),
+            SimpleNamespace(
+                doc_status=storage if storage is not None else _DocStatus(rows)
+            ),
             doc_manager,
             api_key="test-key",
         )
@@ -256,6 +260,14 @@ def test_source_check_lists_archives_once_per_request(tmp_path, monkeypatch):
         calls.append(parsed_dir)
         return original(parsed_dir)
 
+    hashes = []
+    original_hash = _document_routes._hash_archive_copy
+
+    def counting_hash(path):
+        hashes.append(path.name)
+        return original_hash(path)
+
+    monkeypatch.setattr(_document_routes, "_hash_archive_copy", counting_hash)
     monkeypatch.setattr(_document_routes, "_archive_index", counting_index)
     rows = {
         "doc-1": _row("processed", source_file="report.pdf"),
@@ -264,10 +276,21 @@ def test_source_check_lists_archives_once_per_request(tmp_path, monkeypatch):
     _parsed(tmp_path, "report.pdf")
     _parsed(tmp_path, "notes.pdf")
     files = [{"name": n, "sha256": _LOCAL_SHA} for n in ("report.pdf", "notes.pdf")]
+    files.append({"name": "report.[native].pdf", "sha256": _OTHER_SHA})
     resp = _check(tmp_path, rows, files)
     assert resp.status_code == 200, resp.text
-    assert [r["basis"] for r in resp.json()["files"]] == ["stored_file"] * 2
+    assert [r["basis"] for r in resp.json()["files"]] == ["stored_file"] * 3
+    assert [r["state"] for r in resp.json()["files"]] == [
+        "unchanged",
+        "unchanged",
+        "changed",
+    ]
     assert len(calls) == 1
+    assert hashes == ["report.pdf", "notes.pdf"]
+
+    # Another request must read the archive again.
+    _parsed(tmp_path, "report.pdf", b"other bytes")
+    assert _check(tmp_path, rows, files[-1:]).json()["files"][0]["state"] == "unchanged"
 
 
 def test_source_check_storage_error_is_not_read_as_absent(tmp_path, monkeypatch):
@@ -293,6 +316,116 @@ def test_source_check_row_read_error_is_not_read_as_changed(tmp_path, monkeypatc
     rows = {"doc-1": _row("processed", source_sha256=_LOCAL_SHA)}
     resp = _check(tmp_path, rows, [{"name": "report.pdf", "sha256": _LOCAL_SHA}])
     assert resp.status_code == 500
+
+
+class _Rows(dict):
+    """A JSON status map that counts full scans."""
+
+    scans = 0
+
+    def items(self):
+        self.scans += 1
+        return super().items()
+
+
+def _json_status(tmp_path, rows: dict) -> JsonDocStatusStorage:
+    status = JsonDocStatusStorage(
+        namespace="doc_status",
+        workspace="",
+        global_config={"working_dir": str(tmp_path)},
+        embedding_func=None,
+    )
+    status._storage_lock = asyncio.Lock()
+    status._data = rows
+    return status
+
+
+def test_source_check_batches_json_status_scans(tmp_path):
+    """Unlike test_source_check_hint_unicode_and_duplicates_resolve_to_one_record,
+    exercise the JSON resolver and count its full scans.
+    """
+    rows = _Rows(
+        {
+            "marker": _row("failed", is_duplicate=True),
+            "primary": _row("processed", source_sha256=_LOCAL_SHA),
+            "a": _row("processed", "two.pdf"),
+            "b": _row("failed", "two.pdf"),
+            "c": _row("processed", "two.pdf"),
+            "accent": _row("processed", "café.pdf", source_sha256=_LOCAL_SHA),
+        }
+    )
+    status = _json_status(tmp_path, rows)
+    names = ["report.pdf", "two.pdf", "new.pdf", "report.[native].pdf", "café.pdf"]
+    files = [{"name": name, "sha256": _LOCAL_SHA} for name in names]
+    response = _check(tmp_path, rows, files, storage=status)
+    assert response.status_code == 200, response.text
+    result = response.json()["files"]
+    assert [r["name"] for r in result] == names
+    assert [r["state"] for r in result] == [
+        "unchanged",
+        "source_conflict",
+        "new",
+        "unchanged",
+        "unchanged",
+    ]
+    assert result[0]["doc_id"] == "primary"
+    assert result[1]["conflict_doc_ids"] == ["a", "b"]
+    assert rows.scans == 1
+
+    # Spelling fallbacks are batched only for exact misses. An exact NFD
+    # match takes precedence over NFC, even if both spellings are indexed.
+    del rows["primary"]
+    nfd = unicodedata.normalize("NFD", "café.pdf")
+    rows["native"] = _row("failed", nfd)
+    rows["other"] = _row(
+        "processed", unicodedata.normalize("NFD", "naïve.pdf"), source_sha256=_LOCAL_SHA
+    )
+    more = ["report.pdf", nfd, "café.pdf", "naïve.pdf", "olé.pdf"]
+    rows.scans = 0
+    response = _check(
+        tmp_path,
+        rows,
+        [{"name": n, "sha256": _LOCAL_SHA} for n in more],
+        storage=status,
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()["files"]
+    assert [r["state"] for r in result] == [
+        "new",
+        "failed",
+        "unchanged",
+        "unchanged",
+        "new",
+    ]
+    assert rows.scans == 2
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param(None, id="deleted"),
+        pytest.param({"metadata": {"is_duplicate": True}}, id="demoted-to-duplicate"),
+        pytest.param({"file_path": "renamed.pdf"}, id="renamed"),
+    ],
+)
+def test_source_check_rechecks_a_row_changed_after_the_batch_scan(tmp_path, change):
+    """A row the batch scan selected but that a delete or a conflict repair
+    changed before its point read is resolved again, never offered as the
+    name's document."""
+
+    class ChangedOnRead(_Rows):
+        def get(self, key, default=None):
+            if change is None:
+                self.pop(key, None)
+            else:
+                self[key] = {**self[key], **change}
+            return super().get(key, default)
+
+    rows = ChangedOnRead({"gone": _row("processed", source_sha256=_LOCAL_SHA)})
+    files = [{"name": n, "sha256": _LOCAL_SHA} for n in ("report.pdf", "new.pdf")]
+    response = _check(tmp_path, {}, files, storage=_json_status(tmp_path, rows))
+    assert response.status_code == 200, response.text
+    assert [r["state"] for r in response.json()["files"]] == ["new", "new"]
 
 
 def test_source_check_hint_unicode_and_duplicates_resolve_to_one_record(tmp_path):

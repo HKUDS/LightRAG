@@ -1310,7 +1310,10 @@ def configured_input_dir() -> Path:
 
 
 async def resolve_source_key_spellings(
-    doc_status: DocStatusStorage, source_key: str
+    doc_status: DocStatusStorage,
+    source_key: str,
+    *,
+    prefetched: dict[str, SourceResolution] | None = None,
 ) -> SourceResolution:
     """Strictly resolve a canonical key, falling back to its other spellings.
 
@@ -1321,13 +1324,20 @@ async def resolve_source_key_spellings(
     distinct candidates, so one is :class:`SourceUnique` and several are a
     :class:`SourceConflict`.
     """
-    resolution = await doc_status.resolve_doc_source_strict(source_key)
+
+    # A missing batch entry is a backend error, never confirmed absence.
+    async def resolve(key: str) -> SourceResolution:
+        if prefetched is not None:
+            return prefetched[key]
+        return await doc_status.resolve_doc_source_strict(key)
+
+    resolution = await resolve(source_key)
     if not isinstance(resolution, SourceAbsent):
         return resolution
     uniques: list[SourceUnique] = []
     conflicts: list[SourceConflict] = []
     for spelling in document_source_spellings(source_key)[1:]:
-        other = await doc_status.resolve_doc_source_strict(spelling)
+        other = await resolve(spelling)
         if isinstance(other, SourceUnique):
             uniques.append(other)
         elif isinstance(other, SourceConflict):

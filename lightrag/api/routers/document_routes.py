@@ -76,6 +76,7 @@ from lightrag.base import (
     DocStatus,
     SourceAbsent,
     SourceConflict,
+    SourceResolution,
     SourceUnique,
 )
 from lightrag.config_store import (
@@ -2436,12 +2437,44 @@ class ExistingUploadName:
         )
 
 
+async def _prefetch_source_resolutions(
+    doc_status: Any, names: list[str]
+) -> dict[str, SourceResolution] | None:
+    """Batch exact lookups where supported, then only the necessary fallbacks.
+
+    ``resolve_doc_sources_strict`` is an optional capability outside the
+    ``DocStatusStorage`` contract (only ``JsonDocStatusStorage`` offers it):
+    a backend that adds it must return an entry for every requested key with
+    the same rules as ``resolve_doc_source_strict``. An exact spelling wins. Looking up every possible spelling up front
+    could fail on an unrelated, malformed row that a single lookup skips.
+    """
+    batch = getattr(doc_status, "resolve_doc_sources_strict", None)
+    if batch is None or len(names) < 2:
+        return None
+    keys = {normalize_file_path(name) for name in names}
+    keys.discard(UNKNOWN_FILE_SOURCE)
+    if not keys:
+        return {}
+    resolved = await batch(sorted(keys))
+    missing = {
+        spelling
+        for key in keys
+        if isinstance(resolved[key], SourceAbsent)
+        for spelling in document_source_spellings(key)[1:]
+        if spelling not in keys
+    }
+    if missing:
+        resolved.update(await batch(sorted(missing)))
+    return resolved
+
+
 async def find_existing_upload_name(
     doc_status: Any,
     filename: str,
     find_input_file: Callable[[str, str], Awaitable[Path | None]],
     *,
     strict: bool = False,
+    prefetched: dict[str, SourceResolution] | None = None,
 ) -> ExistingUploadName:
     """Find what makes an upload of ``filename`` a same-name 409, if anything.
 
@@ -2459,7 +2492,9 @@ async def find_existing_upload_name(
     """
     canonical_name = normalize_file_path(filename)
     if canonical_name != UNKNOWN_FILE_SOURCE and strict:
-        resolution = await resolve_source_key_spellings(doc_status, canonical_name)
+        resolution = await resolve_source_key_spellings(
+            doc_status, canonical_name, prefetched=prefetched
+        )
         if isinstance(resolution, SourceConflict):
             return ExistingUploadName(canonical_name, conflict=resolution)
         if isinstance(resolution, SourceUnique):
@@ -2469,6 +2504,19 @@ async def find_existing_upload_name(
                 row = await doc_status.get_by_id_strict(resolution.doc_id)
             else:
                 row = await doc_status.get_by_id(resolution.doc_id)
+            if prefetched is not None and (
+                not row
+                or row.get("file_path") != resolution.doc.file_path
+                or (
+                    isinstance(row.get("metadata"), dict)
+                    and row["metadata"].get("is_duplicate")
+                )
+            ):
+                # A delete or conflict repair can run while we check earlier
+                # files. Never recommend replacing a row that changed owners.
+                return await find_existing_upload_name(
+                    doc_status, filename, find_input_file, strict=True
+                )
             doc = row or resolution.doc
             return ExistingUploadName(canonical_name, doc_id=resolution.doc_id, doc=doc)
     elif canonical_name != UNKNOWN_FILE_SOURCE:
@@ -7726,6 +7774,7 @@ def create_document_routes(
         try:
             input_index: dict[str, Path] | None = None
             archive_index: dict[str, list[str]] | None = None
+            archive_digests: dict[str, tuple[dict[str, Any] | None, str | None]] = {}
 
             async def indexed_input_file(filename: str, canonical: str):
                 nonlocal input_index
@@ -7772,14 +7821,23 @@ def create_document_routes(
                         f"archives of '{source_file}' ({', '.join(sorted(copies)[:5])}), "
                         "so the processed one cannot be told; treated as changed"
                     )
-                return await asyncio.to_thread(
-                    _hash_archive_copy, parsed_dir / source_file
-                )
+                # Parser hints and repeated names can target the same archive.
+                # Share the digest, never the comparison with a client's bytes.
+                if source_file not in archive_digests:
+                    archive_digests[source_file] = await asyncio.to_thread(
+                        _hash_archive_copy, parsed_dir / source_file
+                    )
+                return archive_digests[source_file]
 
+            prefetched = await _prefetch_source_resolutions(rag.doc_status, names)
             results: list[SourceCheckResult] = []
             for entry, name in zip(request.files, names):
                 existing = await find_existing_upload_name(
-                    rag.doc_status, name, indexed_input_file, strict=True
+                    rag.doc_status,
+                    name,
+                    indexed_input_file,
+                    strict=True,
+                    prefetched=prefetched,
                 )
                 result = {
                     "name": name,
