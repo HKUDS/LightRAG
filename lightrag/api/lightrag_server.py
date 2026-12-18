@@ -3013,6 +3013,17 @@ def create_app(args):
             "ai_content_notice_enabled": ai_content_notice_enabled,
         }
 
+    async def _pipeline_status_snapshot(workspace: str) -> dict:
+        """Return a plain copy of ``pipeline_status`` for read-only callers.
+
+        One DictProxy RPC in multi-worker mode instead of one cross-process
+        ``get`` per field. Shared by /health and /metrics.
+        """
+        pipeline_status = await get_namespace_data(
+            "pipeline_status", workspace=workspace
+        )
+        return pipeline_status.copy()
+
     @app.get(
         "/health",
         dependencies=[Depends(combined_auth)],
@@ -3087,12 +3098,7 @@ def create_app(args):
             default_workspace = get_default_workspace()
             if workspace is None:
                 workspace = default_workspace
-            pipeline_status = await get_namespace_data(
-                "pipeline_status", workspace=workspace
-            )
-            # One DictProxy RPC in multi-worker mode; keep /health read-only and
-            # avoid one cross-process ``get`` per field.
-            pipeline_snapshot = pipeline_status.copy()
+            pipeline_snapshot = await _pipeline_status_snapshot(workspace)
             pipeline_busy = bool(pipeline_snapshot.get("busy", False))
             pipeline_scanning = bool(pipeline_snapshot.get("scanning", False))
             pipeline_destructive_busy = bool(
@@ -3277,17 +3283,10 @@ def create_app(args):
         async def get_metrics() -> Response:
             workspace = get_default_workspace() or ""
 
-            async def read_pipeline_status():
-                status = await get_namespace_data(
-                    "pipeline_status", workspace=workspace
-                )
-                # One DictProxy RPC in multi-worker mode, as in /health.
-                return status.copy()
-
             families = await prometheus_metrics.collect_server_metrics(
                 rag=rag,
                 workspace=workspace,
-                read_pipeline_status=read_pipeline_status,
+                read_pipeline_status=lambda: _pipeline_status_snapshot(workspace),
                 core_version=str(core_version),
                 api_version=str(__api_version__),
             )
