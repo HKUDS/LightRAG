@@ -262,9 +262,9 @@ def test_headings_split_blocks_and_track_parents(indent):
             id="list-nested-fence",
         ),
         pytest.param(
-            # The block's first line closes the list; the ``- inner``
-            # example inside it opens none.
-            "- item\n\n<pre>\n```\n- inner\n```\n</pre>\n  ## Next\nbody\n",
+            # The block's first line closes the list, with no blank line
+            # before it; the ``- inner`` line inside it opens none.
+            "- item\n<pre>\n- inner</pre>\n  ## Next\nbody\n",
             [("Main", []), ("Next", ["Main"])],
             id="closed-by-html-block",
         ),

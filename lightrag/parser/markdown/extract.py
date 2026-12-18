@@ -899,11 +899,13 @@ def extract_markdown(
             fence = None
             # The block's text is literal, so only its first line, the one
             # at the container boundary, may open or close a list; a ``- x``
-            # line inside a <pre> is no list item.
+            # line inside a <pre> is no list item.  A confirmed block start at
+            # column 0 is no lazy continuation: it ends the list even without
+            # a blank line before it.
             if i in html_block_starts:
                 if _LIST_ITEM_RE.match(line):
                     in_list = True
-                elif line[:1].strip() and (i == 0 or not lines[i - 1].strip()):
+                elif line[:1].strip():
                     in_list = False
             cur_lines.append(line)
             i += 1
