@@ -413,7 +413,6 @@
       "copyEmpty": "No content to copy",
       "copySuccess": "Content copied to clipboard",
       "copySuccessLegacy": "Content copied (legacy method)",
-      "copySuccessManual": "Content copied (manual method)",
       "copyFailed": "Failed to copy content",
       "copyManualInstruction": "Please select and copy the text manually",
       "thinking": "Thinking...",
