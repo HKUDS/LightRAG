@@ -139,61 +139,37 @@ async def test_the_two_stage_flow_is_a_single_executor_submission(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_content_headings_are_preserved_in_the_final_render():
-    chunks = [
-        {
-            "content": "hello",
-            "content_headings": "Intro > Section 1",
-            "file_path": "a.txt",
-            "chunk_id": "c1",
-        },
-    ]
-    result = await _run(chunks, chunk_token_limit=1000, tokenizer=_tok())
-    _, rendered = generate_reference_list_from_chunks(result)
-    text = render_chunks_context_text(rendered)
-    parsed = [json.loads(line) for line in text.splitlines()]
-    assert parsed[0]["content_headings"] == "Intro > Section 1"
-
-
-@pytest.mark.asyncio
-async def test_document_date_is_preserved_and_counted_in_the_final_render():
-    undated_chunks = [
-        {
-            "content": "historical facts",
-            "file_path": "organization.txt",
-            "chunk_id": "c1",
-        },
-    ]
-    dated_chunks = [
-        {
-            "content": "historical facts",
-            "document_date": "2018-10-01",
-            "file_path": "organization.txt",
-            "chunk_id": "c1",
-        },
-    ]
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("content_headings", "Intro > Section 1"),
+        ("document_date", "2018-10-01"),
+    ],
+)
+async def test_optional_field_is_preserved_and_counted_in_the_final_render(
+    field, value
+):
+    """An optional chunk field reaches the final render and is charged to the
+    budget: a chunk that fits exactly without the field no longer fits with it."""
+    bare = {"content": "hello", "file_path": "a.txt", "chunk_id": "c1"}
+    with_field = {**bare, field: value}
     tokenizer = _tok()
 
-    _, undated_rendered = generate_reference_list_from_chunks(undated_chunks)
-    undated_text = render_chunks_context_text(undated_rendered)
-    undated_budget = len(tokenizer.encode(undated_text))
+    _, bare_rendered = generate_reference_list_from_chunks([dict(bare)])
+    bare_budget = len(tokenizer.encode(render_chunks_context_text(bare_rendered)))
 
-    undated_result = await _run(
-        undated_chunks, chunk_token_limit=undated_budget, tokenizer=tokenizer
+    fits = await _run([dict(bare)], chunk_token_limit=bare_budget, tokenizer=tokenizer)
+    too_big = await _run(
+        [dict(with_field)], chunk_token_limit=bare_budget, tokenizer=tokenizer
     )
-    dated_result = await _run(
-        dated_chunks, chunk_token_limit=undated_budget, tokenizer=tokenizer
-    )
+    assert len(fits) == 1
+    assert too_big == []
 
-    assert len(undated_result) == 1
-    assert dated_result == []
-
-    result = await _run(dated_chunks, chunk_token_limit=1000, tokenizer=tokenizer)
+    result = await _run([dict(with_field)], chunk_token_limit=1000, tokenizer=tokenizer)
     _, rendered = generate_reference_list_from_chunks(result)
     text = render_chunks_context_text(rendered)
     parsed = [json.loads(line) for line in text.splitlines()]
-
-    assert parsed[0]["document_date"] == "2018-10-01"
+    assert parsed[0][field] == value
 
 
 def _budget_warnings(records):

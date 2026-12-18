@@ -15,8 +15,8 @@ import pytest
 
 from lightrag import LightRAG
 from lightrag.base import DocStatus
-from lightrag.constants import FULL_DOCS_FORMAT_PENDING_PARSE
 from lightrag.kg.shared_storage import finalize_share_data, initialize_share_data
+from lightrag.parser.debug import DebugDocStatus, build_debug_rag
 from lightrag.utils import EmbeddingFunc, Tokenizer, compute_mdhash_id
 from lightrag.utils_pipeline import (
     compute_text_content_hash,
@@ -234,31 +234,34 @@ async def test_batch_dates_are_aligned_and_validated_before_any_write(rag):
     ) == [None, None, None, None]
 
 
+class _UnreadableDocStatus(DebugDocStatus):
+    """A backend that is down: the best-effort ``get_by_id`` inherited from the
+    shim reports a miss, and only the strict read tells the caller."""
+
+    supports_strict_point_reads = True
+
+    def __init__(self) -> None:
+        self.field_updates: list[tuple[str, dict]] = []
+
+    async def get_by_id_strict(self, doc_id: str):
+        raise ConnectionError("doc_status is unreachable")
+
+    async def update_doc_status_fields(self, doc_id, fields, *, missing_ok=False):
+        self.field_updates.append((doc_id, fields))
+
+
 @pytest.mark.asyncio
-async def test_parse_time_hash_fails_when_the_status_row_cannot_be_read(
-    rag, monkeypatch
-):
+async def test_parse_time_hash_fails_when_the_status_row_cannot_be_read():
     """The parse-time fingerprint needs the date from the status row. A read
     error taken for "undated" would store the undated fingerprint, so a dated
     document could be dropped as a duplicate of an undated one: the parse must
     fail instead, before anything is written."""
-    doc_id = _doc_id("organization.txt")
-    await rag.apipeline_enqueue_documents(
-        input="",
-        file_paths="organization.txt",
-        docs_format=FULL_DOCS_FORMAT_PENDING_PARSE,
-        parse_engine="legacy",
-        document_dates=["2018-10-01"],
-    )
-
-    async def _unreadable(_doc_id):
-        raise ConnectionError("doc_status is unreachable")
-
-    monkeypatch.setattr(rag.doc_status, "get_by_id_strict", _unreadable)
+    rag = build_debug_rag()
+    rag.doc_status = _UnreadableDocStatus()
 
     with pytest.raises(ConnectionError, match="unreachable"):
         await rag._persist_parsed_full_docs(
-            doc_id,
+            "doc-organization",
             {
                 "content": _TEXT,
                 "file_path": "organization.txt",
@@ -267,8 +270,5 @@ async def test_parse_time_hash_fails_when_the_status_row_cannot_be_read(
             },
         )
 
-    full_doc = await rag.full_docs.get_by_id(doc_id)
-    status = await rag.doc_status.get_by_id(doc_id)
-    assert not full_doc.get("content_hash")
-    assert not full_doc.get("content")
-    assert not status.get("content_hash")
+    assert rag.full_docs.data == {}
+    assert rag.doc_status.field_updates == []
