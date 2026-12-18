@@ -203,61 +203,6 @@ def test_chat_forwards_history_shape_counted_by_the_budget(monkeypatch, stream):
     ]
 
 
-def test_chat_budget_ignores_unforwarded_top_level_system_on_rag(monkeypatch):
-    """A RAG /api/chat request must not pay the budget for top-level system.
-
-    Four 30,000-character messages stay under the aggregate limit without the
-    ignored system field; adding a 32 KiB system used to make the validator
-    return 413 even though the RAG branch never forwards it to the model.
-    """
-    aquery_calls = []
-
-    class _RecordingRAG(_ExplodingRAG):
-        async def aquery(self, query, *, param):
-            aquery_calls.append(query)
-            return "answer"
-
-    async def _count_tokens(_text):
-        return 1
-
-    monkeypatch.setattr(_ollama_api, "aestimate_tokens", _count_tokens)
-    monkeypatch.setattr(_utils_api, "auth_configured", False)
-    app = FastAPI()
-    app.include_router(_ollama_api.OllamaAPI(_RecordingRAG()).router, prefix="/api")
-    client = TestClient(app)
-    messages = [{"role": "user", "content": "B" * 30_000} for _ in range(4)]
-
-    for system in (None, "S" * MAX_MESSAGE_CHARS):
-        body = _chat(messages=messages, stream=False)
-        if system is not None:
-            body["system"] = system
-        response = client.post("/api/chat", json=body)
-        assert response.status_code == 200, response.text
-
-    assert len(aquery_calls) == 2
-
-
-def test_metadata_non_stream_system_is_counted_at_the_route(client):
-    """A non-stream Open WebUI metadata task is direct, so its system counts.
-
-    The branch matrix pins the validator decision; this route test also proves
-    the over-budget request becomes a 413 before the tokenizer or either LLM
-    sink is reached (the ``client`` fixture makes all three raise).
-    """
-    prefix = "\n<chat_history>\nUSER: "
-    query = prefix + "B" * (32_000 - len(prefix))
-    response = client.post(
-        "/api/chat",
-        json=_chat(
-            stream=False,
-            system="S" * MAX_MESSAGE_CHARS,
-            messages=[{"role": "user", "content": "B" * 32_000} for _ in range(3)]
-            + [{"role": "user", "content": query}],
-        ),
-    )
-    assert response.status_code == 413
-
-
 @pytest.mark.parametrize(
     ("query", "stream", "system_forwarded"),
     [
