@@ -1092,14 +1092,6 @@ Each storage type offers multiple implementations. By default, LightRAG Server u
 | GRAPH_STORAGE | `NetworkXStorage`, `Neo4JStorage`, `PGTableGraphStorage`, `PGGraphStorage`, `MongoGraphStorage`, `MemgraphStorage`, `OpenSearchGraphStorage` |
 | DOC_STATUS_STORAGE | `JsonDocStatusStorage`, `RedisDocStatusStorage`, `PGDocStatusStorage`, `MongoDocStatusStorage`, `OpenSearchDocStatusStorage` |
 
-The four rows are separate storage roles used together; the implementations
-listed within each row are alternatives for that one role. `text_chunks` in KV
-storage supports chunk lookup by ID, while `chunks_vdb` in vector storage
-performs similarity search. For the vector role, `NanoVectorDBStorage` is the
-default local implementation and `PGVectorStorage` is its PostgreSQL
-alternative. Likewise, `JsonKVStorage` and `PGKVStorage` are alternatives for
-the KV role.
-
 > **Deprecated:** `RedisKVStorage`, `RedisDocStatusStorage` and `PGGraphStorage` are deprecated and will be removed in a future release. They still work, but startup logs a warning and the server splash screen marks them. Migrate to `PGKVStorage` / `PGDocStatusStorage` / `PGTableGraphStorage` (PostgreSQL). For the graph, see *Graph Migration Between Graph Storage Backends* below.
 
 > **Deprecated — OpenSearch storages will be removed in LightRAG 2.0:** `OpenSearchKVStorage`, `OpenSearchVectorDBStorage`, `OpenSearchGraphStorage` and `OpenSearchDocStatusStorage` are deprecated and are planned to be removed in LightRAG 2.0. Do not choose them for a new deployment. OpenSearch is not a strongly consistent database: writes become visible to searches only after an index refresh, so LightRAG needs backend-specific machinery to keep its pipeline and admin flows correct on it (refresh bookkeeping, per-process write buffers for chunk tracking, and a workspace-wide gate around every admin graph write), and that machinery is costly to maintain. Existing OpenSearch deployments keep working on 1.x releases, but must move to PostgreSQL before upgrading to 2.0; see *Migrating Off OpenSearch Storage* below.
@@ -1602,16 +1594,15 @@ The `/health` endpoint reports operational state and selected configuration, inc
 
 Document ingestion can include an optional caller-supplied fact date. This is
 the date when the document's facts apply (its as-of date), not the time when
-LightRAG uploads or indexes the document. Accepted formats are `YYYY`,
-`YYYY-MM`, and `YYYY-MM-DD`. Omit the field when the document has no meaningful
-fact date; existing requests that omit it keep their previous behavior.
+LightRAG uploads or indexes the document. Accepted formats are `YYYY-MM-DD`,
+or the shorter `YYYY-MM` and `YYYY` for a source that is only that precise:
+supply the precision the source really has, never a padded month or day. Omit
+the field when the document has no meaningful fact date; requests that omit it
+behave exactly as before, including the prompts sent to the LLM.
 
-An explicit empty string is also accepted, including in multipart forms and
-individual batch entries. For a newly accepted document, omission, JSON
-`null`, and `""` all produce an undated record. These endpoints deduplicate
-existing documents and do not edit their dates, so `""` is not a REST
-date-clear operation. Low-level storage upsert behavior is backend-specific;
-see the [Core SDK guide](ProgramingWithCore.md#insert).
+Omission, JSON `null` and an empty string `""` (in a JSON body, a multipart
+form field or one batch entry) all mean an undated document. A malformed date
+is refused with HTTP 422 before anything is written.
 
 | Endpoint | Optional field | Request encoding |
 | --- | --- | --- |
@@ -1643,6 +1634,37 @@ curl -X POST "http://localhost:9621/documents/upload" \
   -F "document_date=2018-10-01"
 ```
 
+#### How the date is stored and used
+
+- **Stored once, on the document.** The date is written at enqueue to
+  `doc_status.metadata.document_date` and shown with the document's metadata in
+  `/documents/paginated` and `/documents/track_status`. It is not copied into
+  chunks, entities or relations.
+- **Fixed for the document's life.** No endpoint edits it. To change or remove
+  a date, delete the document and ingest it again with the new value. The
+  date is part of the extraction prompt, so a new date is extracted by the LLM
+  again instead of being answered from the LLM cache.
+- **Part of the content hash.** `content_hash` covers the date together with
+  the text, so the same text under another date is a different document and
+  not a duplicate of the first. An undated document's hash is
+  unchanged. The document ID does not include the date: a text inserted
+  without `file_source` gets an ID derived from its text alone, so inserting
+  the same text again with another date is refused as an existing document
+  (delete the first one, or give each a distinct `file_source`).
+- **Extraction.** Each chunk of a dated document is extracted with a short
+  `Document Context` block naming the date and its format. Chunks of undated
+  documents get the same prompt as before.
+- **Query.** Retrieved chunks of dated documents carry `document_date` in the
+  context given to the LLM, followed by one paragraph explaining the field.
+  A context with no dated chunk is rendered exactly as before. The date is
+  not used for embedding, retrieval, filtering, reranking or ordering.
+- **Scanned files are undated.** `/documents/scan` has no place to supply a
+  date. **Accepted residue:** an upload whose server stops between saving the
+  file and enqueuing it leaves the file in the input directory, and the next
+  scan ingests it without the date. `source_check` with `document_date`
+  reports such a document as `changed`, so a sync that sends the date repairs
+  it; otherwise delete the document and upload it again.
+
 #### Query response
 
 `POST /query/data` returns retrieved text chunks in `data.chunks`:
@@ -1656,14 +1678,9 @@ curl -X POST "http://localhost:9621/documents/upload" \
 | `document_date` | Optional | Source document's fact date, preserving the supplied `YYYY`, `YYYY-MM`, or `YYYY-MM-DD` precision |
 
 For documents without a fact date, `document_date` is omitted rather than
-returned as `null`.
-
-The date is persisted on the `full_docs` record instead of being duplicated in
-persisted chunks. During retrieval, LightRAG uses each chunk's internal
-`full_doc_id` to batch-load the corresponding full-document records and
-attaches their dates only to the in-memory result chunks. Any storage adapter
-returning chunks must therefore preserve this ownership key. `full_doc_id` is
-internal and is not included in the public `/query/data` chunk object.
+returned as `null`. During retrieval the dates of the retrieved chunks'
+documents are read from `doc_status` in one batched lookup and attached to
+the in-memory result chunks only.
 
 ## Asynchronous Document Indexing with Progress Tracking
 
@@ -1711,6 +1728,14 @@ The answer has one entry per request entry, in order, with `name`, `canonical_na
 | `source_conflict` | Several primary documents share the name (`conflict_doc_ids` lists a sample); no single document can be named for replacement | skip; repair through `/documents/source_conflicts` first |
 
 `new` is answered exactly when `/documents/upload` would not refuse the name with a same-name 409 at that moment. Names are matched like uploads: `report.[mineru].pdf` and `report.pdf` are one document, and so are the NFC and NFD spellings of a name. Several request entries with one `canonical_name` are each answered; only one of those local files can ever be uploaded, so a client should report them as a conflict.
+
+**Comparing the document date.** A date change is a content change: every entity and relation of the document was extracted under the old date. An entry may therefore carry `document_date`, the date the client would upload the file with:
+
+```json
+{"files": [{"name": "handbook.pdf", "sha256": "9f2c…", "document_date": "2018-10"}]}
+```
+
+Omit the field and only the bytes are compared. Send a date and a processed document whose bytes match but whose recorded date differs reads `changed`; send `""` to assert that the file is undated, which reads `changed` against a document that has a date. The digest is still the digest of the bytes alone. An `unchanged` or `changed` answer carries the document's recorded `document_date` when it has one.
 
 For `unchanged` and `changed`, `basis` says what the local digest was compared with: `recorded` (the recorded digest), `stored_file` (a document processed before digests were recorded: its archived source in `__parsed__` is hashed for this answer, and nothing is written back), or `none` (no source could be identified, reported as `changed`). A needless replace costs a reparse and new embeddings; the LLM cache answers every unchanged chunk.
 

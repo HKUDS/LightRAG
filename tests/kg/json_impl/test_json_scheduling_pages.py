@@ -156,13 +156,19 @@ async def test_page_projection_is_lightweight_and_mixed_status(tmp_path):
             "doc-1": _doc(
                 "pending", chunks_list=["c"] * 500, created_at="2026-01-01T00:00:00"
             ),
-            "doc-2": _doc("processing", created_at="2026-01-02T00:00:00"),
+            "doc-2": _doc(
+                "processing",
+                created_at="2026-01-02T00:00:00",
+                metadata={"document_date": "2018-10"},
+            ),
             "doc-3": _doc("processed", created_at="2026-01-03T00:00:00"),
         },
     )
     page = await storage.get_docs_by_statuses_page(
         [DocStatus.PENDING, DocStatus.PROCESSING], limit=10, strict=True
     )
+    assert page.docs["doc-2"].document_date == "2018-10"
+    assert page.docs["doc-1"].document_date is None
     assert set(page.docs) == {"doc-1", "doc-2"}
     assert page.next_position is CURSOR_END
     record = page.docs["doc-1"]

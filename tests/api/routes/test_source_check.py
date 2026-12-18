@@ -251,6 +251,40 @@ def test_source_check_states(tmp_path, row, setup, expected):
         assert result["basis"] is None
 
 
+@pytest.mark.parametrize(
+    ("recorded", "sent", "state"),
+    [
+        pytest.param("2018-10", None, "unchanged", id="omitted-compares-bytes-only"),
+        pytest.param("2018-10", "2018-10", "unchanged", id="same-date"),
+        pytest.param("2018-10", "2018", "changed", id="other-precision"),
+        pytest.param("2018-10", "", "changed", id="client-has-no-date"),
+        pytest.param(None, "", "unchanged", id="both-undated"),
+        pytest.param(None, "2018-10", "changed", id="document-has-no-date"),
+    ],
+)
+def test_source_check_compares_the_document_date_when_one_is_sent(
+    tmp_path, recorded, sent, state
+):
+    """The bytes match in every case, so only the date decides: it is part of
+    what was extracted, and a sync must replace a document whose date changed."""
+    metadata = {"source_sha256": _LOCAL_SHA, "source_size": len(_LOCAL)}
+    if recorded is not None:
+        metadata["document_date"] = recorded
+    entry = {"name": "report.pdf", "sha256": _LOCAL_SHA}
+    if sent is not None:
+        entry["document_date"] = sent
+
+    resp = _check(tmp_path, {"doc-1": _row("processed", **metadata)}, [entry])
+
+    assert resp.status_code == 200, resp.text
+    (result,) = resp.json()["files"]
+    assert (result["state"], result["basis"], result["document_date"]) == (
+        state,
+        "recorded",
+        recorded,
+    )
+
+
 def test_source_check_lists_archives_once_per_request(tmp_path, monkeypatch):
     """Several legacy records in one request share one ``__parsed__`` listing."""
     calls: list = []
@@ -455,6 +489,11 @@ def test_source_check_hint_unicode_and_duplicates_resolve_to_one_record(tmp_path
     [
         pytest.param([{"name": "../x.pdf", "sha256": _LOCAL_SHA}], 400, id="path"),
         pytest.param([{"name": "x.pdf", "sha256": "zz"}], 422, id="bad-sha"),
+        pytest.param(
+            [{"name": "x.pdf", "sha256": _LOCAL_SHA, "document_date": "2018-13"}],
+            422,
+            id="bad-date",
+        ),
         pytest.param([], 422, id="empty"),
         pytest.param(
             [{"name": f"{i}.pdf", "sha256": _LOCAL_SHA} for i in range(1001)],

@@ -22,6 +22,7 @@ from ..base import (
     CursorPosition,
     DocProcessingStatus,
     DocSchedulingRecord,
+    document_date_from_metadata,
     DocStatus,
     DocStatusPage,
     DocStatusStorage,
@@ -1494,6 +1495,7 @@ class MongoDocStatusStorage(DocStatusStorage):
                 track_id=doc.get("track_id"),
                 has_custom_chunk_journal=isinstance(metadata, dict)
                 and isinstance(metadata.get(CUSTOM_CHUNK_PATCH_METADATA_KEY), dict),
+                document_date=document_date_from_metadata(metadata),
             )
         except (KeyError, TypeError, ValueError) as e:
             logger.error(f"[{self.workspace}] Unusable scheduling row {doc_id}: {e}")

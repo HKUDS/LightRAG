@@ -121,7 +121,9 @@ async def _make_rag(tmp_path, llm: _StubLLM, **kwargs) -> LightRAG:
     return rag
 
 
-async def _insert(rag: LightRAG, *doc_ids: str) -> None:
+async def _insert(
+    rag: LightRAG, *doc_ids: str, document_date: str | None = None
+) -> None:
     for doc_id in doc_ids:
         await rag.ainsert(
             DOCS[doc_id],
@@ -129,6 +131,7 @@ async def _insert(rag: LightRAG, *doc_ids: str) -> None:
             split_by_character_only=True,
             ids=[doc_id],
             file_paths=[f"{doc_id}.txt"],
+            document_date=document_date,
         )
 
 
@@ -205,10 +208,14 @@ async def test_rfc_reproduction_reextracts_shared_row_removed_by_cache_deletion(
 
 @pytest.mark.asyncio
 async def test_unparseable_initial_row_is_deleted_and_reextracted(tmp_path):
+    """The survivor is a dated document: the rebuild must re-extract its chunk
+    under that date, which is what makes the new answer land on the SAME cache
+    key (the date is part of the prompt) instead of beside the corrupt row."""
     llm = _StubLLM()
     rag = await _make_rag(tmp_path, llm)
     try:
-        await _insert(rag, "doc-v2", "doc-v3")
+        await _insert(rag, "doc-v2", document_date="2018-10")
+        await _insert(rag, "doc-v3")
         shared_id, shared_row = await _chunk_with(rag, "doc-v2", "SHARED")
         (shared_key,) = shared_row["llm_cache_list"]
         corrupt = await rag.llm_response_cache.get_by_id(shared_key)

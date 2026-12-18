@@ -1100,9 +1100,8 @@ never read or replace it. Three limits are worth knowing:
   template that will actually be rendered has somewhere to put it.
 
 The prefix participates in the answer cache key, so editing it invalidates
-answers generated under the old one. With no prefix configured, the
-user-prompt component remains unchanged; independent answer-prompt policy
-changes can still advance the cache version and retire older entries.
+answers generated under the old one. With no prefix configured the key is
+unchanged, so existing cache entries keep hitting.
 
 
 ## Storage Backends
@@ -1582,7 +1581,8 @@ await rag.ainsert(["April report", "May report"], ids=["report-04", "report-05"]
 * Async Insert with Document Date
 
 For a single document, `ainsert` accepts an optional caller-supplied
-`document_date` in `YYYY`, `YYYY-MM`, or `YYYY-MM-DD` format:
+`document_date` in `YYYY-MM-DD` format, or the shorter `YYYY-MM` / `YYYY` when
+the source is only that precise:
 
 ```python
 await rag.ainsert(
@@ -1593,12 +1593,14 @@ await rag.ainsert(
 ```
 
 `document_date` describes when the facts in the document apply (the document's
-as-of date), not when LightRAG ingests the document. It provides document-level
-temporal context during extraction and answer generation. Omit it when the
-document has no meaningful fact date; calls that omit it keep the existing
-behavior. The scalar argument applies when `ainsert` receives exactly one
-document. For batches, use the lower-level pipeline API with one date or
-`None` per input document, then run the processor:
+as-of date), not when LightRAG ingests the document. Supply the precision the
+source really has; a padded month or day would be read by the LLM as a fact.
+Omit it when the document has no meaningful fact date: `None` and `""` both
+mean undated, and an undated document is processed exactly as before, with
+unchanged prompts. A malformed value raises `ValueError`. The scalar argument
+applies when `ainsert` receives exactly one document. For batches, use the
+lower-level pipeline API with one date or `None` per input document, then run
+the processor:
 
 ```python
 await rag.apipeline_enqueue_documents(
@@ -1608,12 +1610,26 @@ await rag.apipeline_enqueue_documents(
 await rag.apipeline_process_enqueue_documents()
 ```
 
-The date is stored once on the document's `full_docs` record, not duplicated
-in persisted chunks. At query time, retrieved chunks are associated with their
-document through the internal `full_doc_id`, and the date is attached to the
-in-memory chunk context used for answer generation. `aquery_data` exposes it as
-an optional `document_date` field on dated result chunks; undated chunks omit
-the field:
+What the date does:
+
+- It is stored once, in the document's `doc_status` metadata
+  (`metadata["document_date"]`), and never copied into chunks, entities or
+  relations.
+- It is fixed for the document's life. A re-insert of an existing document is
+  deduplicated and keeps the stored date; to change or remove a date, delete
+  the document (`adelete_by_doc_id`) and insert it again.
+- It is part of the document's `content_hash`, so the same text under another
+  date is a different document rather than a duplicate. An undated document's
+  hash is unchanged. The document ID does not include the date: without `ids`
+  or `file_paths` the ID is derived from the text alone, so the same text
+  cannot be inserted twice under two dates unless each gets its own ID or
+  file path.
+- During extraction, every chunk of a dated document carries a short
+  `Document Context` block with the date.
+- At query time, retrieved chunks of dated documents carry `document_date` in
+  the LLM context, followed by one paragraph explaining the field; a context
+  with no dated chunk is rendered exactly as before. `aquery_data` exposes the
+  field on dated result chunks and omits it on undated ones:
 
 ```python
 result = await rag.aquery_data(
@@ -1625,23 +1641,8 @@ print(result["data"]["chunks"][0].get("document_date"))
 
 `document_date` provides temporal context only. It does not change chunk
 content or identifiers and is not used for embedding, retrieval, filtering,
-reranking, or retrieval ordering.
-
-For the public ingestion APIs (`insert`, `ainsert`, and
-`apipeline_enqueue_documents`), `document_date` is creation metadata, not an
-update command. For a newly accepted document, an omitted value, `None`, or
-`""` produces an undated record; a valid non-empty value is stored with the
-precision supplied. Existing documents are deduplicated rather than patched,
-so these APIs do not expose an operation that clears or replaces an existing
-document date.
-
-Low-level `full_docs.upsert` behavior is storage-backend specific and is not a
-portable field-level PATCH contract. PostgreSQL distinguishes three update
-intents: a missing key or `None` preserves the stored date, `""` clears it to
-SQL `NULL`, and a valid non-empty date sets or replaces it. `JsonKVStorage`
-replaces the record as a whole and does not provide the same field-level
-semantics. Code that calls a KV backend directly must follow that backend's
-upsert contract rather than relying on PostgreSQL behavior.
+reranking, or retrieval ordering. Documents created through
+`ainsert_custom_chunks` or `ainsert_custom_kg` are undated.
 
 * Insert using Pipeline
 

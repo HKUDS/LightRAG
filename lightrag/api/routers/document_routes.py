@@ -145,6 +145,7 @@ from lightrag.utils_pipeline import (
     count_active_documents,
     document_source_spellings,
     document_text_bytes_over_limit,
+    document_date_from_metadata,
     hash_source_file,
     normalize_document_date,
     read_source_file_basename,
@@ -887,9 +888,10 @@ class InsertTextRequest(BaseModel):
     document_date: Optional[str] = Field(
         default=None,
         description=(
-            "Fact date represented by the document, in YYYY, YYYY-MM, or "
-            "YYYY-MM-DD format. Omit, use null, or use an empty string for an "
-            "undated insert; this endpoint does not update existing dates."
+            "Date the facts in the document apply to: YYYY, YYYY-MM or "
+            "YYYY-MM-DD, kept at the precision given. Omit, use null, or use "
+            "an empty string for an undated insert. Set once: to change it, "
+            "delete the document and insert it again."
         ),
     )
     chunking: Optional[TextChunkingConfig] = Field(
@@ -960,10 +962,10 @@ class InsertTextsRequest(BaseModel):
     document_dates: Optional[list[Optional[str]]] = Field(
         default=None,
         description=(
-            "Fact dates represented by the texts, aligned one-to-one with texts "
-            "and formatted as YYYY, YYYY-MM, or YYYY-MM-DD. Each entry may be "
-            "null or an empty string for an undated insert; this endpoint does "
-            "not update existing dates."
+            "Dates the facts in the texts apply to, aligned one-to-one with "
+            "texts: YYYY, YYYY-MM or YYYY-MM-DD, kept at the precision given. "
+            "An entry may be null or an empty string for an undated insert. "
+            "Set once: to change one, delete the document and insert it again."
         ),
     )
     chunking: Optional[TextChunkingConfig] = Field(
@@ -1491,6 +1493,25 @@ class SourceCheckFile(BaseModel):
         ge=0,
         description="Byte size of the local file; optional, only short-circuits",
     )
+    document_date: Optional[str] = Field(
+        default=None,
+        description=(
+            "Document date the client would upload the file with: YYYY, "
+            "YYYY-MM or YYYY-MM-DD, or an empty string for none. When sent, a "
+            "processed document whose bytes match but whose recorded date "
+            "differs is reported as changed. Omit (or null) to compare the "
+            "bytes only."
+        ),
+    )
+
+    @field_validator("document_date", mode="after")
+    @classmethod
+    def validate_document_date(cls, document_date: Optional[str]) -> Optional[str]:
+        # Unlike on upload, "" is kept: here it asserts "no date", while an
+        # omitted field asks for no date comparison at all.
+        if document_date:
+            normalize_document_date(document_date)
+        return document_date
 
 
 class SourceCheckRequest(BaseModel):
@@ -1548,6 +1569,14 @@ class SourceCheckResult(BaseModel):
             "now from the lone archived copy of a record that predates "
             "recording; "
             "none: nothing to compare, reported as changed."
+        ),
+    )
+    document_date: Optional[str] = Field(
+        default=None,
+        description=(
+            "Set for unchanged / changed when the document has a recorded "
+            "document date. A changed answer whose bytes match is explained "
+            "by this value differing from the date sent."
         ),
     )
 
@@ -2862,8 +2891,8 @@ async def pipeline_enqueue_file(
         admission_token: the caller's pending-enqueue reservation, forwarded to
             the admission guard so it re-weights that token rather than
             registering a second one (LR2 §9.2)
-        document_date: optional fact date for the uploaded document, in YYYY,
-            YYYY-MM, or YYYY-MM-DD format
+        document_date: optional date the document's facts apply to, already
+            normalized (YYYY, YYYY-MM or YYYY-MM-DD)
         from_scan: True only when invoked by the scan-owned background task,
             which already holds ``pipeline_status["scanning"]``.  Forwarded to
             ``apipeline_enqueue_documents`` so the scan can enqueue the files
@@ -3080,15 +3109,19 @@ async def pipeline_index_file(
             between enqueue and processing — see
             :func:`_release_admission_after_enqueue`.
         source_digest: forwarded to :func:`pipeline_enqueue_file`.
-        document_date: optional fact date for the uploaded document, in YYYY,
-            YYYY-MM, or YYYY-MM-DD format
+        document_date: forwarded to :func:`pipeline_enqueue_file`.
     """
     try:
-        enqueue_kwargs = {"admission_token": admission_token}
+        enqueue_kwargs: dict[str, Any] = {}
         if document_date is not None:
             enqueue_kwargs["document_date"] = document_date
         success, _ = await pipeline_enqueue_file(
-            rag, file_path, track_id, source_digest=source_digest, **enqueue_kwargs
+            rag,
+            file_path,
+            track_id,
+            admission_token=admission_token,
+            source_digest=source_digest,
+            **enqueue_kwargs,
         )
         # The enqueue is over (its writes and, on failure, its error-document
         # writes are all behind us), so the reservation has nothing left to
@@ -3338,7 +3371,8 @@ async def pipeline_index_texts(
             the admission guard re-weights that token to the deduped count
             (LR2 §9.2). Released here, between enqueue and processing — see
             :func:`_release_admission_after_enqueue`.
-        document_dates: optional fact dates aligned one-to-one with ``texts``
+        document_dates: optional document dates aligned one-to-one with
+            ``texts``, already normalized.
     """
     if not texts:
         return
@@ -5929,10 +5963,10 @@ def create_document_routes(
                 (see get_managed_background_tasks) — the reservation-holding work
                 runs as a tracked asyncio task, not a Starlette callback
             file (UploadFile): The file to be uploaded. It must have an allowed extension.
-            document_date: optional fact date represented by the document, in
-                YYYY, YYYY-MM, or YYYY-MM-DD format. Omit or use an empty
-                string for an undated upload; this endpoint does not update
-                existing dates.
+            document_date: optional form field, the date the document's facts
+                apply to: YYYY, YYYY-MM or YYYY-MM-DD, kept at that precision.
+                Omit it or send an empty string for none. Set once: to change
+                it, delete the document and upload the file again.
 
         Returns:
             InsertResponse: A response object containing the upload status and a message.
@@ -5950,13 +5984,8 @@ def create_document_routes(
         enqueue_token, admission_adopted = _adopt_or_new_enqueue_token(http_request)
         handed_off = False
         try:
-            raw_document_date: Any = document_date
-            if raw_document_date is None and isinstance(http_request, Request):
-                form = await http_request.form()
-                if "document_date" in form:
-                    raw_document_date = form["document_date"]
             try:
-                document_date = normalize_document_date(raw_document_date)
+                document_date = normalize_document_date(document_date)
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -6219,13 +6248,19 @@ def create_document_routes(
                 # cancellation therefore cannot strand the enqueue slot.
                 started.set()
                 try:
-                    index_kwargs = {
-                        "admission_token": enqueue_token,
-                        "source_digest": source_digest,
-                    }
+                    index_kwargs: dict[str, Any] = {}
                     if document_date is not None:
+                        # Only sent for a dated upload, like the token below
+                        # in pipeline_enqueue_file.
                         index_kwargs["document_date"] = document_date
-                    await pipeline_index_file(rag, file_path, track_id, **index_kwargs)
+                    await pipeline_index_file(
+                        rag,
+                        file_path,
+                        track_id,
+                        admission_token=enqueue_token,
+                        source_digest=source_digest,
+                        **index_kwargs,
+                    )
                 finally:
                     await _release_enqueue_slot(rag, enqueue_token)
 
@@ -6358,19 +6393,19 @@ def create_document_routes(
                 # cancellation therefore cannot strand the enqueue slot.
                 started.set()
                 try:
-                    index_kwargs = {
-                        "file_sources": [normalized_file_source],
-                        "track_id": track_id,
-                        "chunking": request.chunking,
-                        "resolved_chunking": resolved_chunking,
-                        "admission_token": enqueue_token,
-                    }
-                    if request.document_date is not None:
-                        index_kwargs["document_dates"] = [request.document_date]
                     await pipeline_index_texts(
                         rag,
                         [request.text],
-                        **index_kwargs,
+                        file_sources=[normalized_file_source],
+                        track_id=track_id,
+                        chunking=request.chunking,
+                        resolved_chunking=resolved_chunking,
+                        admission_token=enqueue_token,
+                        **(
+                            {"document_dates": [request.document_date]}
+                            if request.document_date is not None
+                            else {}
+                        ),
                     )
                 finally:
                     await _release_enqueue_slot(rag, enqueue_token)
@@ -6529,19 +6564,19 @@ def create_document_routes(
                 # cancellation therefore cannot strand the enqueue slot.
                 started.set()
                 try:
-                    index_kwargs = {
-                        "file_sources": normalized_file_sources,
-                        "track_id": track_id,
-                        "chunking": request.chunking,
-                        "resolved_chunking": resolved_chunking,
-                        "admission_token": enqueue_token,
-                    }
-                    if request.document_dates is not None:
-                        index_kwargs["document_dates"] = request.document_dates
                     await pipeline_index_texts(
                         rag,
                         request.texts,
-                        **index_kwargs,
+                        file_sources=normalized_file_sources,
+                        track_id=track_id,
+                        chunking=request.chunking,
+                        resolved_chunking=resolved_chunking,
+                        admission_token=enqueue_token,
+                        **(
+                            {"document_dates": request.document_dates}
+                            if request.document_dates is not None
+                            else {}
+                        ),
                     )
                 finally:
                     await _release_enqueue_slot(rag, enqueue_token)
@@ -7981,12 +8016,20 @@ def create_document_routes(
                     and stored["sha256"] == entry.sha256.lower()
                     and (entry.size is None or stored.get("size") in (None, entry.size))
                 )
+                recorded_date = document_date_from_metadata(metadata)
+                if entry.document_date is not None and entry.document_date != (
+                    recorded_date or ""
+                ):
+                    # The date is part of what was extracted: the same bytes
+                    # under another date are a different document.
+                    unchanged = False
                 results.append(
                     SourceCheckResult(
                         **result,
                         state="unchanged" if unchanged else "changed",
                         basis=basis,
                         warning=warning,
+                        document_date=recorded_date,
                     )
                 )
             return SourceCheckResponse(files=results)

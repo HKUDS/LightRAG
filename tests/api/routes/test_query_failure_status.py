@@ -115,18 +115,17 @@ def failing_rag(monkeypatch):
         relationships_vdb=None,
         chunk_kg_refs=SimpleNamespace(),  # handed over, never read: search is stubbed
         text_chunks=SimpleNamespace(global_config=config),
-        full_docs=None,
         # The stubbed search ignores doc_ids and returns chunk-1 of doc-1.
         chunks_vdb=SimpleNamespace(
             cosine_better_than_threshold=0.0,
             query=AsyncMock(return_value=[chunk]),
             doc_filter_unavailable=lambda: None,
         ),
-        # Read only by a doc_ids request.
+        # Read by a doc_ids request, and for the retrieved chunk's document date.
         doc_status=SimpleNamespace(
             get_docs_by_ids=AsyncMock(
                 side_effect=lambda ids, strict: {
-                    i: SimpleNamespace(status=_DOC_STATUS[i])
+                    i: SimpleNamespace(status=_DOC_STATUS[i], document_date=None)
                     for i in ids
                     if i in _DOC_STATUS
                 }

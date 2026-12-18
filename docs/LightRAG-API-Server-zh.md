@@ -1074,12 +1074,6 @@ LightRAG 使用 4 种类型的存储用于不同目的：
 | GRAPH_STORAGE | `NetworkXStorage`、`Neo4JStorage`、`PGTableGraphStorage`、`PGGraphStorage`、`MongoGraphStorage`、`MemgraphStorage`、`OpenSearchGraphStorage` |
 | DOC_STATUS_STORAGE | `JsonDocStatusStorage`、`RedisDocStatusStorage`、`PGDocStatusStorage`、`MongoDocStatusStorage`、`OpenSearchDocStatusStorage` |
 
-上面四行是在同一套 LightRAG 中配合使用的独立存储职责；每一行内部列出的实现
-才是该职责下彼此替代的后端。KV 存储中的 `text_chunks` 支持按 chunk ID 读取，
-向量存储中的 `chunks_vdb` 负责相似度检索。在向量职责下，
-`NanoVectorDBStorage` 是默认本地实现，`PGVectorStorage` 是对应的 PostgreSQL
-实现；在 KV 职责下，`JsonKVStorage` 与 `PGKVStorage` 同样是可替换实现。
-
 > **已废弃：** `RedisKVStorage`、`RedisDocStatusStorage` 与 `PGGraphStorage` 已被标记为废弃，将在未来版本中移除。目前仍可正常使用，但启动时会输出警告，Server 启动画面也会标注。请迁移到 `PGKVStorage` / `PGDocStatusStorage` / `PGTableGraphStorage`（PostgreSQL）。图的迁移方法见下文“在图存储后端之间迁移图数据”。
 
 > **已废弃 —— OpenSearch 存储将在 LightRAG 2.0 中移除：** `OpenSearchKVStorage`、`OpenSearchVectorDBStorage`、`OpenSearchGraphStorage` 与 `OpenSearchDocStatusStorage` 已被标记为废弃，计划在 LightRAG 2.0 中正式移除，新部署请不要选择它们。OpenSearch 不是强一致性的数据库：写入要等索引刷新（refresh）之后才对搜索可见，因此 LightRAG 必须为它增加专门的机制，才能保证流水线和图编辑流程的正确性（刷新状态跟踪、chunk tracking 的进程内写缓冲，以及包住每一次图编辑写入的工作空间级闸门），这些机制的维护成本很高。现有的 OpenSearch 部署在 1.x 版本中仍可继续使用，但必须在升级到 2.0 之前迁移到 PostgreSQL，方法见下文“从 OpenSearch 存储迁出”。
@@ -1536,14 +1530,15 @@ notes.[-R].md
 ### 可选的文档日期上下文
 
 文档摄取可以携带由调用方提供的可选事实日期。该日期表示文档中的事实适用的
-时间（即文档的 as-of date），而不是 LightRAG 上传或索引文档的时间。支持
-`YYYY`、`YYYY-MM` 和 `YYYY-MM-DD` 三种格式。如果文档没有有意义的事实日期，
-可以省略该字段；未提供该字段的现有请求保持原有行为。
+时间（即文档的 as-of date），而不是 LightRAG 上传或索引文档的时间。格式为
+`YYYY-MM-DD`；来源只精确到月或年时使用更短的 `YYYY-MM` 或 `YYYY`：按来源的
+真实精度提供，不要补齐并不存在的月份或日期。如果文档没有有意义的事实日期，
+可以省略该字段；未提供该字段的请求行为与以前完全一致，发送给 LLM 的提示词
+也不变。
 
-也接受显式空字符串，包括 multipart 表单字段和批量数组中的单个条目。对新接收
-的文档，省略字段、JSON `null` 和 `""` 都会生成无日期记录。这些端点会对已有
-文档去重，并不会修改其日期，因此 `""` 不是 REST 层的日期清空操作。底层存储
-的 upsert 行为因后端而异，参见 [Core SDK 文档](ProgramingWithCore.md#insert)。
+省略字段、JSON `null` 和空字符串 `""`（JSON 请求体、multipart 表单字段或批量
+数组中的单个条目）都表示无日期文档。格式错误的日期在写入任何内容之前即以
+HTTP 422 拒绝。
 
 | 端点 | 可选字段 | 请求编码 |
 | --- | --- | --- |
@@ -1574,6 +1569,34 @@ curl -X POST "http://localhost:9621/documents/upload" \
   -F "document_date=2018-10-01"
 ```
 
+#### 日期的存储与使用
+
+- **只在文档上保存一份。** 日期在入队时写入 `doc_status.metadata.document_date`，
+  并随文档元数据出现在 `/documents/paginated` 和 `/documents/track_status` 中，
+  不会复制到 chunk、实体或关系。
+- **在文档生命周期内固定不变。** 没有修改日期的端点。要更改或移除日期，
+  需删除文档后用新值重新摄取。日期是抽取提示词的一部分，因此新日期下的
+  抽取会重新调用 LLM，而不是由 LLM 缓存应答。
+- **参与内容哈希。** `content_hash` 同时覆盖日期和文本，因此同一文本配上
+  另一个日期是另一份文档，不会被判为前者的重复内容。无日期文档
+  的哈希保持不变。文档 ID 不包含日期：未提供 `file_source` 的文本，其 ID
+  仅由文本得出，因此以另一个日期再次插入同一文本会因文档已存在而被拒绝
+  （先删除原文档，或为两者提供不同的 `file_source`）。
+- **抽取。** 有日期文档的每个 chunk 在抽取时会附带一小段 `Document Context`，
+  说明日期及其格式。无日期文档的 chunk 使用与以前相同的提示词。
+- **查询。** 召回的有日期文档的 chunk 会在提供给 LLM 的上下文中带上
+  `document_date`，其后附一段对该字段的说明。上下文中没有带日期的 chunk
+  时，渲染结果与以前完全相同。日期不参与向量化、召回、过滤、重排或排序。
+- **扫描入库的文件没有日期。** `/documents/scan` 无处提供日期。**已接受的
+  残留：** 上传时如果服务在保存文件之后、入队之前停止，文件会留在输入目录，
+  下一次扫描会不带日期地摄取它。带 `document_date` 的 `source_check` 会把
+  这样的文档报告为 `changed`，因此发送日期的同步流程可以修复它；否则请删除
+  文档后重新上传。
+- **变更检测。** `POST /documents/source_check` 的条目可以携带
+  `document_date`：省略时只比较文件字节；提供日期时，字节相同但已记录日期
+  不同的文档返回 `changed`；`""` 表示客户端认定该文件无日期。`unchanged`
+  和 `changed` 的应答会带上文档已记录的 `document_date`。
+
 #### 查询响应
 
 `POST /query/data` 在 `data.chunks` 中返回召回的文本块：
@@ -1587,12 +1610,8 @@ curl -X POST "http://localhost:9621/documents/upload" \
 | `document_date` | 可选 | 来源文档的事实日期，并保持摄取时提供的 `YYYY`、`YYYY-MM` 或 `YYYY-MM-DD` 精度 |
 
 来源文档没有事实日期时，响应会省略 `document_date`，而不是返回 `null`。
-
-日期只持久化在 `full_docs` 文档记录中，不重复写入持久化 chunk。查询时，
-LightRAG 使用每个 chunk 的内部归属键 `full_doc_id`，批量读取对应的完整文档
-记录，再把日期附加到内存中的查询结果 chunk。因此，任何返回 chunk 的存储
-适配器都必须保留这个归属键。`full_doc_id` 仅供内部关联使用，不属于
-`/query/data` 对外返回的 chunk 对象。
+查询时，LightRAG 通过一次批量查询从 `doc_status` 读取召回 chunk 所属文档的
+日期，仅附加到内存中的查询结果 chunk。
 
 ## 异步文档索引与进度跟踪
 

@@ -361,7 +361,15 @@ async def test_page_sql_with_cursor():
 
 
 async def test_page_full_returns_cursor_after_last_returned_row():
-    rows = [_page_row("doc-1"), _page_row("doc-2", created_at=_TS.replace(hour=9))]
+    rows = [
+        _page_row("doc-1"),
+        _page_row(
+            "doc-2",
+            created_at=_TS.replace(hour=9),
+            # JSONB comes back as text on this path.
+            metadata='{"document_date": "2018-10"}',
+        ),
+    ]
     db = _FakeDB(results=[rows])
     storage = _storage(db)
     page = await storage.get_docs_by_statuses_page(
@@ -377,6 +385,8 @@ async def test_page_full_returns_cursor_after_last_returned_row():
     assert record.created_at == "2026-01-02T03:04:05.123456+00:00"
     assert record.file_path == "doc-1.pdf"
     assert record.has_custom_chunk_journal is False
+    assert record.document_date is None
+    assert page.docs["doc-2"].document_date == "2018-10"
 
 
 async def test_page_short_read_terminates_with_cursor_end():

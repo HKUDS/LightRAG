@@ -32,10 +32,12 @@ from lightrag.base import (
     SourceConflict,
     SourceResolution,
     SourceUnique,
+    document_date_from_metadata,
 )
 from lightrag.constants import (
     CUSTOM_CHUNK_PATCH_METADATA_KEY,
     CUSTOM_CHUNK_SEPARATOR,
+    DOCUMENT_DATE_METADATA_KEY,
     DEFAULT_INPUT_DIR,
     DOC_STATUS_CONTENT_SUMMARY_MAX_LENGTH,
     DUPLICATE_DEMOTION_METADATA_KEYS,
@@ -86,28 +88,31 @@ _DOCUMENT_DATE_PATTERN = re.compile(
     r"(?P<year>[0-9]{4})(?:-(?P<month>[0-9]{2})(?:-(?P<day>[0-9]{2}))?)?"
 )
 
+_DOCUMENT_DATE_ERROR = (
+    "document_date must be a valid ISO 8601 calendar date in YYYY, YYYY-MM, "
+    "or YYYY-MM-DD format"
+)
+
 
 def normalize_document_date(document_date: str | None) -> str | None:
-    """Validate a reduced-precision date without losing the caller's write intent.
+    """Validate a reduced-precision document date.
 
-    ``document_date`` describes the time of the facts in a document. It is
-    deliberately separate from storage timestamps such as ``created_at``.
-    Accepted precisions are ``YYYY``, ``YYYY-MM``, and ``YYYY-MM-DD``.
-    ``None`` leaves the date unspecified; ``""`` is preserved as an explicit
-    empty input for caller-specific handling.
+    ``document_date`` is the date the facts in a document apply to, separate
+    from storage timestamps such as ``created_at``. Accepted precisions are
+    ``YYYY``, ``YYYY-MM`` and ``YYYY-MM-DD``; the precision given is kept, never
+    padded. ``None`` and ``""`` both mean "no date" and return ``None``, so a
+    blank form field or JSON value is the same as an omitted one. Anything else
+    raises ``ValueError``.
     """
     if document_date is None or document_date == "":
-        return document_date
+        return None
     match = (
         _DOCUMENT_DATE_PATTERN.fullmatch(document_date)
         if isinstance(document_date, str)
         else None
     )
     if match is None:
-        raise ValueError(
-            "document_date must be a valid ISO 8601 calendar date in YYYY, YYYY-MM, or YYYY-MM-DD format, "
-            "or be an empty string"
-        )
+        raise ValueError(_DOCUMENT_DATE_ERROR)
     try:
         date(
             int(match.group("year")),
@@ -115,10 +120,7 @@ def normalize_document_date(document_date: str | None) -> str | None:
             int(match.group("day") or 1),
         )
     except ValueError as exc:
-        raise ValueError(
-            "document_date must be a valid ISO 8601 calendar date in YYYY, YYYY-MM, or YYYY-MM-DD format, "
-            "or be an empty string"
-        ) from exc
+        raise ValueError(_DOCUMENT_DATE_ERROR) from exc
     return document_date
 
 
@@ -364,6 +366,17 @@ def doc_status_field(doc: Any, field: str, default: Any = "") -> Any:
     return getattr(doc, field, default)
 
 
+def doc_status_document_date(status_doc: Any) -> str | None:
+    """The document date recorded on a doc_status row, or ``None`` if undated.
+
+    Accepts a ``DocProcessingStatus`` or a raw row and reads
+    ``metadata["document_date"]`` only.
+    """
+    if status_doc is None:
+        return None
+    return document_date_from_metadata(doc_status_field(status_doc, "metadata", None))
+
+
 def read_source_file_basename(data: Any) -> str | None:
     """Read the source-file basename with backward compatibility.
 
@@ -579,6 +592,9 @@ _DOC_STATUS_METADATA_CARRY_OVER_KEYS: tuple[str, ...] = (
     # Where that source is now. Only the parse stage's archive move changes
     # it; a transition that dropped it would lose the one exact locator.
     SOURCE_LOCATION_METADATA_KEY,
+    # The caller's document date: extraction (including a later rebuild) and
+    # query context read it from here, and it has no other copy.
+    DOCUMENT_DATE_METADATA_KEY,
     # Duplicate demotion. ``metadata.is_duplicate`` is not a display field: it is
     # the ONLY thing that makes a row ineligible as a primary candidate for its
     # canonical source (``_basename_of`` returns None for it), so an operator's
@@ -917,6 +933,9 @@ _DOC_STATUS_METADATA_DIRECTIVE_KEYS: tuple[str, ...] = (
     *SOURCE_DIGEST_METADATA_KEYS,
     # ... and it is still where the last archive move left it.
     SOURCE_LOCATION_METADATA_KEY,
+    # ... and it keeps the date it was enqueued with: the retry must extract
+    # under the same date, which ``content_hash`` already has folded in.
+    DOCUMENT_DATE_METADATA_KEY,
     # A demotion is an operator decision, not a per-attempt result: the manual
     # FAILED→PENDING retry must not undo it. A demoted row keeps its content and
     # its FAILED status, so it is reset like any other failed document — and
@@ -1308,6 +1327,31 @@ def compute_parsed_content_hash(content: str, drawing_paths: list[str]) -> str:
             with open(path, "rb") as image:
                 asset_digests[path] = hashlib.file_digest(image, "sha256").digest()
         digest.update(asset_digests[path])
+    return digest.hexdigest()
+
+
+def fold_document_date_into_content_hash(
+    content_hash: str | None, document_date: str | None
+) -> str | None:
+    """Make ``content_hash`` depend on the document date when there is one.
+
+    The date changes what extraction produces, so the same text under another
+    date is different content and must not be dropped as a duplicate. Without a
+    date the hash is returned unchanged, so undated documents keep the
+    fingerprint they always had. An ``incomplete:`` marker is already unique
+    per document and is returned unchanged too. Apply it exactly once per
+    computed hash, never to a hash read back from storage.
+    """
+    if (
+        not content_hash
+        or not document_date
+        or content_hash.startswith(INCOMPLETE_CONTENT_HASH_PREFIX)
+    ):
+        return content_hash
+    digest = hashlib.sha256(b"lightrag-document-date-v1\0")
+    digest.update(document_date.encode("utf-8"))
+    digest.update(b"\0")
+    digest.update(content_hash.encode("utf-8"))
     return digest.hexdigest()
 
 

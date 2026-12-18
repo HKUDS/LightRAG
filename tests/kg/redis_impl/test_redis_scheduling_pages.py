@@ -506,10 +506,17 @@ async def test_resolve_source_stops_after_two_valid_candidates(storage):
 @pytest.mark.asyncio
 async def test_get_docs_by_ids_present_and_missing(storage):
     await _bootstrap(storage)
-    await storage.upsert({"doc-1": _doc("pending"), "doc-2": _doc("failed")})
+    await storage.upsert(
+        {
+            "doc-1": _doc("pending"),
+            "doc-2": _doc("failed", metadata={"document_date": "2018-10"}),
+        }
+    )
     result = await storage.get_docs_by_ids(["doc-1", "doc-2", "ghost"], strict=True)
     assert set(result) == {"doc-1", "doc-2"}  # missing omitted, confirmed absent
     assert result["doc-2"].status is DocStatus.FAILED
+    assert result["doc-2"].document_date == "2018-10"
+    assert result["doc-1"].document_date is None
     assert not hasattr(result["doc-1"], "chunks_list")
 
 

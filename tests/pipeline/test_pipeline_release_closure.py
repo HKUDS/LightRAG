@@ -491,6 +491,9 @@ def test_carry_over_keys_grouped_by_stage():
         "source_size",
         # Where that source is now: the one exact locator of the file.
         "source_location",
+        # The caller's document date: its only copy, read by extraction,
+        # rebuild and query context for the record's life.
+        "document_date",
         # Duplicate demotion — NOT stage fields, so they sit after the stage
         # groups and do not disturb the dialog's timeline. ``is_duplicate`` is
         # the predicate every backend uses to exclude a row from its canonical

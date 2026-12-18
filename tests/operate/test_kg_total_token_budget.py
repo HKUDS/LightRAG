@@ -1,6 +1,5 @@
 """The total KG budget constrains graph records and the rendered references."""
 
-import json
 import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -71,17 +70,6 @@ def _prompt_tokens(context, param, config, template=TEMPLATE, response_type=None
     )
     tokenizer = config["tokenizer"]
     return len(tokenizer.encode(prompt)) + len(tokenizer.encode(QUERY))
-
-
-def _kg_context_without_chunks(entities=()):
-    return PROMPTS["kg_query_context"].format(
-        entities_str="\n".join(
-            json.dumps(entity, ensure_ascii=False) for entity in entities
-        ),
-        relations_str="",
-        text_chunks_str="",
-        reference_list_str="",
-    )
 
 
 async def _build(monkeypatch, search, param, config, template=TEMPLATE):
@@ -379,12 +367,7 @@ async def test_real_tokenizer_default_prompt_and_user_instructions(monkeypatch):
 )
 async def test_repeated_context_placeholder_counts_rendered_chunks(template):
     config = _config()
-    param = QueryParam(mode="mix", enable_rerank=False)
-    template = "{context_data}{context_data}"
-    # Leave room for two copies of one chunk and its metadata.
-    param.max_total_tokens = (
-        _prompt_tokens(_kg_context_without_chunks(), param, config, template) + 1200
-    )
+    param = QueryParam(mode="mix", max_total_tokens=2300, enable_rerank=False)
     chunks = [
         {"chunk_id": str(i), "content": str(i) * 500, "file_path": f"{i}.txt"}
         for i in range(2)
@@ -394,7 +377,7 @@ async def test_repeated_context_placeholder_counts_rendered_chunks(template):
     )
     assert raw["status"] == "success"
     assert len(raw["data"]["chunks"]) == 1
-    assert _prompt_tokens(context, param, config, template) <= param.max_total_tokens
+    assert _prompt_tokens(context, param, config, template) <= 2300
 
 
 async def test_mix_vector_only_budget_exhaustion_does_not_call_answer(monkeypatch):
@@ -403,11 +386,11 @@ async def test_mix_vector_only_budget_exhaustion_does_not_call_answer(monkeypatc
     config["role_llm_funcs"] = {"query": model}
     param = QueryParam(
         mode="mix",
+        max_total_tokens=650,
         hl_keywords=["knows"],
         enable_rerank=False,
         include_retrieval_diagnostics=True,
     )
-    param.max_total_tokens = _prompt_tokens(_kg_context_without_chunks(), param, config)
     chunks = [{"chunk_id": "chunk", "content": "e" * 1000, "file_path": "e.txt"}]
     search = _search([], [], chunks)
     search["chunk_tracking"]["chunk"] = {"source": "C", "order": 1, "frequency": 1}
@@ -514,11 +497,8 @@ async def test_graph_filling_the_budget_warns_and_answers_from_graph(
     lightrag_log_records,
 ):
     config = _config()
-    param = QueryParam(mode="mix", enable_rerank=False)
+    param = QueryParam(mode="mix", max_total_tokens=1000, enable_rerank=False)
     entities = [{"entity": "Alice", "type": "person", "description": "e" * 300}]
-    param.max_total_tokens = _prompt_tokens(
-        _kg_context_without_chunks(entities), param, config
-    )
     chunks = [{"chunk_id": "c", "content": "c" * 500, "file_path": "c.md"}]
     context, raw = await operate._build_context_str(
         entities, [], chunks, QUERY, param, config, system_prompt=TEMPLATE
@@ -551,8 +531,7 @@ async def test_reference_list_dropping_every_chunk_warns(lightrag_log_records):
 
 async def test_vector_only_budget_exhaustion_warns(lightrag_log_records):
     config = _config()
-    param = QueryParam(mode="mix", enable_rerank=False)
-    param.max_total_tokens = _prompt_tokens(_kg_context_without_chunks(), param, config)
+    param = QueryParam(mode="mix", max_total_tokens=650, enable_rerank=False)
     chunks = [{"chunk_id": "chunk", "content": "e" * 1000, "file_path": "e.txt"}]
     context, raw = await operate._build_context_str(
         [], [], chunks, QUERY, param, config, system_prompt=TEMPLATE
@@ -574,3 +553,49 @@ async def test_chunks_that_fit_log_no_budget_warning(lightrag_log_records):
     )
     assert len(raw["data"]["chunks"]) == 1
     assert _no_chunk_room_warnings(lightrag_log_records) == []
+
+
+async def test_document_date_guidance_is_rendered_and_charged_for_dated_chunks():
+    """A dated chunk brings the paragraph explaining ``document_date`` with it,
+    and that paragraph is part of what has to fit."""
+    config = _config()
+    guidance = PROMPTS["query_document_date_guidance"]
+    # The reference line outgrows the fixed reserve, so the preliminary chunk
+    # limit lets the chunk through and the rendered-prompt fit decides.
+    undated = {"chunk_id": "c", "content": "evidence", "file_path": "p" * 300}
+    dated = {**undated, "document_date": "2018-10"}
+
+    async def build(chunk, limit):
+        param = QueryParam(mode="mix", max_total_tokens=limit, enable_rerank=False)
+        diagnostics: dict = {}
+        context, raw = await operate._build_context_str(
+            [],
+            [],
+            [dict(chunk)],
+            QUERY,
+            param,
+            config,
+            system_prompt=TEMPLATE,
+            diagnostics=diagnostics,
+        )
+        return context, raw, diagnostics["stages"], param
+
+    context, raw, _, param = await build(dated, 100_000)
+    assert context.count(guidance) == 1
+    assert context.endswith(guidance)
+    assert raw["data"]["chunks"][0]["document_date"] == "2018-10"
+    needed = _prompt_tokens(context, param, config)
+
+    _, raw, stages, _ = await build(dated, needed)
+    assert stages["final_context"] == ["c"]
+
+    # One token short of the dated prompt: the chunk reaches the fit and is
+    # dropped there, while the same chunk without a date fits with room to
+    # spare and renders no paragraph.
+    _, raw, stages, _ = await build(dated, needed - 1)
+    assert stages["after_token_truncation"] == ["c"]
+    assert stages["final_context"] == []
+
+    context, raw, stages, _ = await build(undated, needed - 1)
+    assert stages["final_context"] == ["c"]
+    assert "document_date" not in context

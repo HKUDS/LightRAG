@@ -9,7 +9,16 @@ import json
 import logging
 import re
 import json_repair
-from typing import Any, AsyncIterator, overload, Literal, Callable, Awaitable
+from typing import (
+    Any,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Literal,
+    Mapping,
+    overload,
+)
 from collections import Counter, defaultdict
 
 from lightrag import query_doc_scope
@@ -1360,8 +1369,9 @@ async def rebuild_knowledge_from_chunks(
         rebuild_policy: see above.
         doc_status_storage: tells ``ainsert_custom_kg`` chunks from pipeline
             chunks on backends that do not keep the chunk row's ``source_id``
-            (see ``_find_custom_kg_chunks``). Pass it whenever the
-            ``best_effort`` policy may re-extract.
+            (see ``_find_custom_kg_chunks``), and supplies each re-extracted
+            chunk's document date. Pass it whenever the ``best_effort`` policy
+            may re-extract.
     """
     if rebuild_policy not in ("best_effort", "rollback"):
         raise ValueError(f"Unsupported KG rebuild policy: {rebuild_policy}")
@@ -1512,6 +1522,7 @@ async def rebuild_knowledge_from_chunks(
             pipeline_status=pipeline_status,
             pipeline_status_lock=pipeline_status_lock,
             publish=_publish,
+            doc_status_storage=doc_status_storage,
         )
         for chunk_id, (nodes, edges) in reextracted.items():
             chunk_entities[chunk_id] = nodes
@@ -1855,9 +1866,13 @@ async def _reextract_chunks(
     pipeline_status: dict | None,
     pipeline_status_lock,
     publish: Callable[..., Awaitable[None]],
+    doc_status_storage: DocStatusStorage | None = None,
 ) -> dict[str, tuple[dict, dict]]:
     """Run surviving chunks whose initial extraction is missing through
     ``extract_entities`` and return their records.
+
+    The chunks may belong to several documents; each is re-extracted under its
+    own document's date, read from ``doc_status_storage``.
 
     Before the call, an unparseable initial row is deleted (re-extracting would
     otherwise hit it again) and the chunk's extract keys are dropped from its
@@ -1904,6 +1919,7 @@ async def _reextract_chunks(
         pipeline_status_lock=pipeline_status_lock,
         llm_response_cache=llm_response_cache,
         text_chunks_storage=text_chunks_storage,
+        document_dates=await _load_document_dates(doc_ids, doc_status_storage),
     )
     return dict(zip(chunk_ids, results))
 
@@ -4660,7 +4676,7 @@ async def extract_entities(
     llm_response_cache: BaseKVStorage | None = None,
     text_chunks_storage: BaseKVStorage | None = None,
     truncation_tally: TokenLimitTruncationTally | None = None,
-    full_docs_storage: BaseKVStorage | None = None,
+    document_dates: Mapping[str, str] | None = None,
 ) -> list:
     """Extract entities and relations from ``chunks``.
 
@@ -4670,8 +4686,11 @@ async def extract_entities(
     hands the counts to the pipeline, which stamps them into
     ``doc_status.metadata`` so the condition outlives the bounded status ring.
 
-    ``full_docs_storage`` supplies optional document-level fact dates for the
-    extraction prompt without copying them into chunk records.
+    ``document_dates`` maps a chunk's ``full_doc_id`` to its document date
+    (``doc_status.metadata["document_date"]``). The caller reads it from
+    doc_status; this function reads no storage for it. A chunk whose document
+    is not in the mapping gets exactly the undated prompt, so its extraction
+    cache key is unchanged.
     """
     # Check for cancellation at the start of entity extraction
     if pipeline_status is not None and pipeline_status_lock is not None:
@@ -4720,9 +4739,7 @@ async def extract_entities(
     if not ordered_chunks:
         return []
 
-    document_dates_by_id = await _load_document_dates(
-        [chunk for _, chunk in ordered_chunks], full_docs_storage
-    )
+    document_dates_by_id = document_dates or {}
     # add language and example number params to prompt
     addon_params = global_config.get("addon_params") or {}
     language = global_config.get("_resolved_summary_language")
@@ -5481,10 +5498,10 @@ async def kg_query(
     system_prompt: str | None = None,
     chunks_vdb: BaseVectorStorage = None,
     progress_callback: ProgressCallback | None = None,
-    full_docs_db: BaseKVStorage | None = None,
     *,
     diagnostics: dict | None = None,
     chunk_kg_refs: BaseKVStorage | None = None,
+    doc_status_db: DocStatusStorage | None = None,
 ) -> QueryResult | None:
     """
     Execute knowledge graph query and return unified QueryResult object.
@@ -5594,7 +5611,7 @@ async def kg_query(
         # will actually render below, not the default one.
         system_prompt=system_prompt,
         user_prompt_prefix=global_config.get("user_prompt_prefix", ""),
-        full_docs_db=full_docs_db,
+        doc_status_db=doc_status_db,
         diagnostics=diagnostics,
         chunk_kg_refs=chunk_kg_refs,
     )
@@ -7014,7 +7031,7 @@ def _fit_kg_context_to_total_budget(
             reference_list_str="\n".join(
                 f"[{ref['reference_id']}] {ref['file_path']}" for ref in references
             ),
-        )
+        ) + _document_date_guidance(rendered_chunks)
         prompt = template.format(
             context_data=context,
             content_data=context,
@@ -7142,37 +7159,58 @@ async def _attach_content_headings(
 
 
 async def _attach_document_dates(
-    chunks: list[dict], full_docs_db: BaseKVStorage | None
+    chunks: list[dict], doc_status_db: DocStatusStorage | None
 ) -> None:
-    """Attach full-document dates to in-memory query chunks only."""
-    document_dates_by_id = await _load_document_dates(chunks, full_docs_db)
+    """Set ``document_date`` on the in-memory query chunks of dated documents.
+
+    Nothing is written back: chunk records never store the date. Call it
+    before token truncation so the field is charged to the budget.
+    """
+    document_dates_by_id = await _load_document_dates(
+        (chunk.get("full_doc_id") for chunk in chunks), doc_status_db
+    )
     for chunk in chunks:
         if document_date := document_dates_by_id.get(chunk.get("full_doc_id")):
             chunk["document_date"] = document_date
 
 
 async def _load_document_dates(
-    chunks: list[dict], full_docs_db: BaseKVStorage | None
+    doc_ids: Iterable[Any], doc_status_db: DocStatusStorage | None
 ) -> dict[str, str]:
-    """Load dates for the distinct documents referenced by in-memory chunks."""
-    if not full_docs_db or not chunks:
+    """``doc_id -> document_date`` for the dated documents among ``doc_ids``.
+
+    One batched read of the lightweight doc_status projection, whatever the
+    number of chunks. Undated and unknown documents are absent from the
+    result, and so is a row the backend cannot project (non-strict read: one
+    damaged status row must not fail every query that retrieves its chunks).
+    A storage error propagates.
+    """
+    if doc_status_db is None:
         return {}
-    full_doc_ids = list(
+    distinct_ids = list(
         dict.fromkeys(
-            full_doc_id
-            for chunk in chunks
-            if isinstance(full_doc_id := chunk.get("full_doc_id"), str) and full_doc_id
+            doc_id for doc_id in doc_ids if isinstance(doc_id, str) and doc_id
         )
     )
-    if not full_doc_ids:
+    if not distinct_ids:
         return {}
-    full_doc_records = await full_docs_db.get_by_ids(full_doc_ids)
+    records = await doc_status_db.get_docs_by_ids(distinct_ids, strict=False)
     return {
-        full_doc_id: document_date
-        for full_doc_id, record in zip(full_doc_ids, full_doc_records)
-        if isinstance(record, dict)
-        and isinstance(document_date := record.get("document_date"), str)
+        doc_id: record.document_date
+        for doc_id, record in records.items()
+        if record.document_date
     }
+
+
+def _document_date_guidance(chunks: list[dict]) -> str:
+    """The paragraph explaining ``document_date``, appended to a query context.
+
+    ``""`` unless a chunk in the context carries a date, so a context without
+    dated chunks is byte-identical to one built before dates existed.
+    """
+    if any(chunk.get("document_date") for chunk in chunks):
+        return PROMPTS["query_document_date_guidance"]
+    return ""
 
 
 async def _merge_all_chunks(
@@ -7186,7 +7224,7 @@ async def _merge_all_chunks(
     chunks_vdb: BaseVectorStorage = None,
     chunk_tracking: dict = None,
     query_embedding: list[float] = None,
-    full_docs_db: BaseKVStorage | None = None,
+    doc_status_db: DocStatusStorage | None = None,
     doc_scope: query_doc_scope.DocScope | None = None,
 ) -> list[dict]:
     """
@@ -7224,6 +7262,17 @@ async def _merge_all_chunks(
             query_embedding=query_embedding,
         )
 
+    def _merged_chunk(chunk: dict, chunk_id: str) -> dict:
+        merged = {
+            "content": chunk["content"],
+            "file_path": chunk.get("file_path", "unknown_source"),
+            "chunk_id": chunk_id,
+        }
+        # Internal linkage for the document-date lookup below; never rendered.
+        if full_doc_id := chunk.get("full_doc_id"):
+            merged["full_doc_id"] = full_doc_id
+        return merged
+
     # Round-robin merge chunks from different sources with deduplication
     merged_chunks = []
     seen_chunk_ids = set()
@@ -7237,14 +7286,7 @@ async def _merge_all_chunks(
             chunk_id = chunk.get("chunk_id") or chunk.get("id")
             if chunk_id and chunk_id not in seen_chunk_ids:
                 seen_chunk_ids.add(chunk_id)
-                merged_chunks.append(
-                    {
-                        "content": chunk["content"],
-                        "file_path": chunk.get("file_path", "unknown_source"),
-                        "chunk_id": chunk_id,
-                        "full_doc_id": chunk.get("full_doc_id"),
-                    }
-                )
+                merged_chunks.append(_merged_chunk(chunk, chunk_id))
 
         # Add from entity chunks (Local mode)
         if i < len(entity_chunks):
@@ -7252,14 +7294,7 @@ async def _merge_all_chunks(
             chunk_id = chunk.get("chunk_id") or chunk.get("id")
             if chunk_id and chunk_id not in seen_chunk_ids:
                 seen_chunk_ids.add(chunk_id)
-                merged_chunks.append(
-                    {
-                        "content": chunk["content"],
-                        "file_path": chunk.get("file_path", "unknown_source"),
-                        "chunk_id": chunk_id,
-                        "full_doc_id": chunk.get("full_doc_id"),
-                    }
-                )
+                merged_chunks.append(_merged_chunk(chunk, chunk_id))
 
         # Add from relation chunks (Global mode)
         if i < len(relation_chunks):
@@ -7267,14 +7302,7 @@ async def _merge_all_chunks(
             chunk_id = chunk.get("chunk_id") or chunk.get("id")
             if chunk_id and chunk_id not in seen_chunk_ids:
                 seen_chunk_ids.add(chunk_id)
-                merged_chunks.append(
-                    {
-                        "content": chunk["content"],
-                        "file_path": chunk.get("file_path", "unknown_source"),
-                        "chunk_id": chunk_id,
-                        "full_doc_id": chunk.get("full_doc_id"),
-                    }
-                )
+                merged_chunks.append(_merged_chunk(chunk, chunk_id))
 
     logger.info(
         f"Round-robin merged chunks: {origin_len} -> {len(merged_chunks)} (deduplicated {origin_len - len(merged_chunks)})"
@@ -7289,7 +7317,7 @@ async def _merge_all_chunks(
         await _attach_content_headings(
             merged_chunks, text_chunks_db, entity_chunks, relation_chunks
         )
-    await _attach_document_dates(merged_chunks, full_docs_db)
+    await _attach_document_dates(merged_chunks, doc_status_db)
 
     return merged_chunks
 
@@ -7407,6 +7435,9 @@ async def _build_context_str(
         text_chunks_str="",
         reference_list_str="",
     )
+    # Charged when any candidate chunk is dated; the final fit below renders
+    # it only if a dated chunk survives.
+    pre_kg_context += _document_date_guidance(merged_chunks)
     kg_context_tokens = await acount_tokens(tokenizer, pre_kg_context)
 
     # Calculate preliminary system prompt tokens
@@ -7584,10 +7615,10 @@ async def _build_query_context(
     progress_callback: ProgressCallback | None = None,
     system_prompt: str | None = None,
     user_prompt_prefix: str | None = None,
-    full_docs_db: BaseKVStorage | None = None,
     *,
     diagnostics: dict | None = None,
     chunk_kg_refs: BaseKVStorage | None = None,
+    doc_status_db: DocStatusStorage | None = None,
 ) -> QueryContextResult | None:
     """
     Main query context building function using the new 4-stage architecture:
@@ -7663,7 +7694,7 @@ async def _build_query_context(
         chunks_vdb=chunks_vdb,
         chunk_tracking=search_result["chunk_tracking"],
         query_embedding=search_result["query_embedding"],
-        full_docs_db=full_docs_db,
+        doc_status_db=doc_status_db,
         doc_scope=search_result.get("doc_scope"),
     )
 
@@ -8456,7 +8487,7 @@ def _fit_naive_chunks_to_total_budget(
             reference_list_str="\n".join(
                 f"[{ref['reference_id']}] {ref['file_path']}" for ref in references
             ),
-        )
+        ) + _document_date_guidance(rendered_chunks)
         prompt = render_prompt(context)
         fits = len(tokenizer.encode(prompt)) + query_tokens <= max_total_tokens
         return fits, (references, rendered_chunks, context, prompt)
@@ -8477,9 +8508,9 @@ async def naive_query(
     system_prompt: str | None = None,
     text_chunks_db: BaseKVStorage | None = None,
     return_raw_data: Literal[True] = True,
-    full_docs_db: BaseKVStorage | None = None,
     *,
     diagnostics: dict | None = None,
+    doc_status_db: DocStatusStorage | None = None,
 ) -> dict[str, Any]: ...
 
 
@@ -8493,9 +8524,9 @@ async def naive_query(
     system_prompt: str | None = None,
     text_chunks_db: BaseKVStorage | None = None,
     return_raw_data: Literal[False] = False,
-    full_docs_db: BaseKVStorage | None = None,
     *,
     diagnostics: dict | None = None,
+    doc_status_db: DocStatusStorage | None = None,
 ) -> str | AsyncIterator[str]: ...
 
 
@@ -8508,9 +8539,9 @@ async def naive_query(
     system_prompt: str | None = None,
     text_chunks_db: BaseKVStorage | None = None,
     progress_callback: ProgressCallback | None = None,
-    full_docs_db: BaseKVStorage | None = None,
     *,
     diagnostics: dict | None = None,
+    doc_status_db: DocStatusStorage | None = None,
 ) -> QueryResult | None:
     """
     Execute naive query and return unified QueryResult object.
@@ -8522,7 +8553,8 @@ async def naive_query(
         global_config: Global configuration
         hashing_kv: Cache storage
         system_prompt: System prompt
-        full_docs_db: Full-document storage used to load document dates
+        doc_status_db: Document status storage the chunks' document dates
+            are read from; without it no chunk is dated.
         diagnostics: Optional fresh dict to retain the trace even on a None
             result when query_param.include_retrieval_diagnostics is set.
 
@@ -8576,7 +8608,7 @@ async def naive_query(
         )
         return None
 
-    await _attach_document_dates(chunks, full_docs_db)
+    await _attach_document_dates(chunks, doc_status_db)
 
     # Backfill heading path before token truncation so it counts toward the budget
     if global_config.get("enable_content_headings", False):
