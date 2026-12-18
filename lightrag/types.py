@@ -72,6 +72,9 @@ class DocumentGraph(BaseModel):
     ``exclusive_*``, ``shared_*`` and ``missing_*`` are disjoint and together
     cover every object the document's anchor rows name. A listed relation
     is exclusive if deletion removes either endpoint.
+    ``removed_with_endpoint_relations`` lists the other edges deletion
+    removes: those the rows do not name (hand-made relations) but that touch
+    an exclusive entity.
     """
 
     doc_id: str
@@ -86,6 +89,9 @@ class DocumentGraph(BaseModel):
     shared_entities: Optional[list[str]] = None
     exclusive_relations: Optional[list[list[str]]] = None
     shared_relations: Optional[list[list[str]]] = None
+    # Edges outside the rows that go with an exclusive endpoint, as sorted
+    # pairs. None when the document has no chunk list.
+    removed_with_endpoint_relations: Optional[list[list[str]]] = None
     # Names in the document's rows that are no longer in the graph.
     missing_entities: list[str] = []
     missing_relations: list[list[str]] = []

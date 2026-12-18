@@ -834,8 +834,10 @@ class DocumentGraphTooLargeError(ValueError):
     """Raised when a document names more graph objects than one preview may list.
 
     ``aget_document_graph`` checks the counts in the document's anchor rows
-    before it reads the graph, and refuses rather than truncating: a partial
-    ``exclusive_*`` list reads as the full deletion impact.
+    before it reads the graph, and again once the edges deletion removes with
+    an endpoint are added to ``relation_count``. It refuses rather than
+    truncating: a partial ``exclusive_*`` list reads as the full deletion
+    impact.
     """
 
     def __init__(self, entity_count: int, relation_count: int, limit: int) -> None:

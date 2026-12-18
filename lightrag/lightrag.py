@@ -3329,15 +3329,19 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         a running pipeline). Each object the document's ``full_entities`` /
         ``full_relations`` rows name is reported once: ``exclusive_*`` (what
         deleting the document removes), ``shared_*`` (what it keeps) or
-        ``missing_*`` (no longer in the graph). Known gaps against deletion
-        are listed in ``docs/LightRAG-API-Server.md``.
+        ``missing_*`` (no longer in the graph). Edges the rows do not name but
+        deletion removes with an exclusive endpoint are in
+        ``removed_with_endpoint_relations``. The known gap against deletion is
+        in ``docs/LightRAG-API-Server.md``.
 
         Returns:
             A :class:`DocumentGraph`, or ``None`` when ``doc_id`` is unknown.
 
         Raises:
             DocumentGraphTooLargeError: the anchors name more objects than
-                ``DOCUMENT_GRAPH_MAX_OBJECTS``; nothing is read from the graph.
+                ``DOCUMENT_GRAPH_MAX_OBJECTS`` (nothing is read from the
+                graph), or do once the edges removed with an endpoint are
+                counted too.
         """
         from lightrag.utils_graph import get_document_graph
 

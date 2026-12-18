@@ -80,6 +80,8 @@ def _rag(*, status_row=None, entity_row=None, relation_row=None):
     edges = {
         ("Alpha", "Beta"): {"source_id": "c1", "weight": 2.0},
         ("Beta", "Gamma"): {"source_id": f"c2{GRAPH_FIELD_SEP}c7"},
+        # hand-made, no source, not in the anchors: goes with Alpha
+        ("Zeta", "Alpha"): {"description": "curated"},
     }
     entity_chunks = {
         "Alpha": {"chunk_ids": ["c1"], "count": 1},
@@ -144,6 +146,7 @@ async def test_document_graph_classifies_exclusive_shared_and_missing(monkeypatc
     assert graph.exclusive_relations == [["Beta", "Alpha"]]
     assert graph.shared_relations == [["Beta", "Gamma"]]
     assert graph.missing_relations == [["Alpha", "Delta"], ["Alpha", "Gone"]]
+    assert graph.removed_with_endpoint_relations == [["Alpha", "Zeta"]]
     assert len(rag.chunk_entity_relation_graph.reads) > 2
     assert "nodes" not in graph.model_dump()
 
@@ -154,20 +157,32 @@ async def test_document_graph_classifies_exclusive_shared_and_missing(monkeypatc
     assert rescued.shared_entities == ["Beta", "Delta", "Gamma"]
 
 
-async def test_document_graph_over_the_bound_is_refused_before_graph_reads(
-    monkeypatch,
+@pytest.mark.parametrize(
+    ("limit", "relation_count", "graph_read"),
+    [
+        # Five entities (Gone included) and four relations: one over the
+        # bound, refused before any graph read.
+        pytest.param(8, 4, False, id="anchors"),
+        # The anchors fit; the hand-made Alpha-Zeta edge then tips it over.
+        pytest.param(9, 5, True, id="removed_with_endpoint"),
+    ],
+)
+async def test_document_graph_over_the_bound_is_refused(
+    monkeypatch, limit, relation_count, graph_read
 ):
-    monkeypatch.setattr(utils_graph, "DOCUMENT_GRAPH_MAX_OBJECTS", 8)
+    monkeypatch.setattr(utils_graph, "DOCUMENT_GRAPH_MAX_OBJECTS", limit)
     rag = _rag()
 
     with pytest.raises(DocumentGraphTooLargeError) as exc_info:
         await LightRAG.aget_document_graph(rag, "doc-1")
 
-    # Five entities (Gone included) and four relations: one over the bound.
-    assert (exc_info.value.entity_count, exc_info.value.relation_count) == (5, 4)
-    assert exc_info.value.limit == 8
-    assert rag.chunk_entity_relation_graph.reads == []
-    assert rag.entity_chunks.reads == []
+    assert (exc_info.value.entity_count, exc_info.value.relation_count) == (
+        5,
+        relation_count,
+    )
+    assert exc_info.value.limit == limit
+    assert bool(rag.chunk_entity_relation_graph.reads) is graph_read
+    assert bool(rag.entity_chunks.reads) is graph_read
 
 
 async def test_document_graph_without_anchors_or_chunks():
@@ -185,6 +200,7 @@ async def test_document_graph_without_anchors_or_chunks():
     assert graph.shared_entities is None
     assert graph.exclusive_relations is None
     assert graph.shared_relations is None
+    assert graph.removed_with_endpoint_relations is None
     assert graph.missing_entities == [] and graph.missing_relations == []
     assert rag.entity_chunks.reads == []
 
@@ -281,17 +297,20 @@ async def test_document_graph_exclusive_set_is_what_deletion_removes(real_rag):
     assert preview.shared_entities == ["Foo", "Gamma"]
     assert preview.exclusive_relations == [["Bar", "Foo"]]
     assert preview.shared_relations == []
+    # The curated relation is not in doc-a's rows but goes with Bar.
+    assert preview.removed_with_endpoint_relations == [["Bar", "Qux"]]
     assert preview.missing_entities == [] and preview.missing_relations == []
 
     result = await rag.adelete_by_doc_id("doc-a")
     assert result.status == "success"
 
-    assert not await graph.has_edge("Bar", "Qux")
     assert await graph.has_node("Qux")
     candidates = preview.exclusive_entities + preview.shared_entities
     survivors = await graph.get_nodes_batch(candidates)
     assert sorted(set(candidates) - set(survivors)) == preview.exclusive_entities
+    removed_with_endpoint = preview.removed_with_endpoint_relations
     pairs = preview.exclusive_relations + preview.shared_relations
+    pairs += removed_with_endpoint
     kept_edges = await graph.get_edges_batch([{"src": s, "tgt": t} for s, t in pairs])
     removed = sorted(list(pair) for pair in pairs if tuple(pair) not in kept_edges)
-    assert removed == preview.exclusive_relations
+    assert removed == sorted(preview.exclusive_relations + removed_with_endpoint)

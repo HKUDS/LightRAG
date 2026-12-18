@@ -346,8 +346,11 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
         Read-only point-in-time snapshot. ``exclusive_*`` are the objects
         deleting the document removes, ``shared_*`` the ones it keeps, and
         ``missing_*`` names the document recorded that are no longer in the
-        graph; the three are disjoint. ``exclusive_*`` / ``shared_*`` are null
-        when the document has no chunk list. ``anchors_found`` is false when
+        graph; the three are disjoint. ``removed_with_endpoint_relations``
+        lists the edges the document's rows do not name that deletion removes
+        with an exclusive endpoint. ``exclusive_*`` / ``shared_*`` /
+        ``removed_with_endpoint_relations`` are null when the document has no
+        chunk list. ``anchors_found`` is false when
         the document has no extraction rows yet.
 
         Args:

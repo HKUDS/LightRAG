@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import time
 import asyncio
-from typing import Any, Awaitable, Callable, cast
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, cast
 
 from .base import DeletionResult
 from .exceptions import CommitBookkeepingError
@@ -21,7 +21,15 @@ from .utils import (
     normalize_entity_name,
     safe_vdb_operation_with_exception,
 )
-from .base import StorageNameSpace
+from .base import (
+    BaseGraphStorage,
+    BaseKVStorage,
+    DocStatusStorage,
+    StorageNameSpace,
+)
+
+if TYPE_CHECKING:
+    from .types import DocumentGraph
 
 # Field specs for the manual entity/relation mutation APIs. The value is the
 # expected shape: "text" for a string attribute, "number" for a numeric one.
@@ -4175,27 +4183,30 @@ def _anchor_list(row: Any, key: str) -> list | None:
 
 async def get_document_graph(
     *,
-    surviving_endpoint_chunks,
+    surviving_endpoint_chunks: Callable[
+        [set[str], set[str]], Awaitable[dict[str, list[str]]]
+    ],
     doc_id: str,
-    doc_status_storage,
-    full_entities_storage,
-    full_relations_storage,
-    entity_chunks_storage,
-    relation_chunks_storage,
-    chunk_entity_relation_graph,
-):
+    doc_status_storage: DocStatusStorage,
+    full_entities_storage: BaseKVStorage,
+    full_relations_storage: BaseKVStorage,
+    entity_chunks_storage: BaseKVStorage,
+    relation_chunks_storage: BaseKVStorage,
+    chunk_entity_relation_graph: BaseGraphStorage,
+) -> DocumentGraph | None:
     """Build the :class:`~lightrag.types.DocumentGraph` of one document.
 
     Read-only, and a point-in-time snapshot: nothing is locked against a
     running pipeline. Names come from the document's ``full_entities`` /
     ``full_relations`` rows (relation endpoints included); each is read from
-    the graph and classified as deletion would. Returns ``None`` when
-    ``doc_status`` does not know ``doc_id``.
+    the graph and classified as deletion would. Edges the rows do not name
+    but deletion removes with an endpoint are listed separately. Returns
+    ``None`` when ``doc_status`` does not know ``doc_id``.
 
     Raises:
         DocumentGraphTooLargeError: the anchors name more than
-            ``DOCUMENT_GRAPH_MAX_OBJECTS`` objects. Raised before any graph
-            read.
+            ``DOCUMENT_GRAPH_MAX_OBJECTS`` objects (raised before any graph
+            read), or do once the edges removed with an endpoint are added.
     """
     from .exceptions import DocumentGraphTooLargeError
     from .types import DocumentGraph
@@ -4288,6 +4299,26 @@ async def get_document_graph(
     exclusive_entities = sorted(removed_names)
     shared_entities.sort()
 
+    # Deletion removes every edge of an entity it removes, including edges the
+    # anchors never named (hand-made relations). Only their names are kept.
+    anchored_pair_keys = {tuple(sorted(pair)) for pair in relation_pairs}
+    endpoint_pair_keys: set[tuple[str, str]] = set()
+    for start in range(0, len(exclusive_entities), DOCUMENT_GRAPH_BATCH_SIZE):
+        batch = exclusive_entities[start : start + DOCUMENT_GRAPH_BATCH_SIZE]
+        incident = await chunk_entity_relation_graph.get_nodes_edges_batch(batch)
+        for edges in incident.values():
+            for src, tgt in edges or []:
+                key = tuple(sorted((src, tgt)))
+                if key not in anchored_pair_keys:
+                    endpoint_pair_keys.add(key)
+        object_count = len(entity_names) + len(relation_pairs) + len(endpoint_pair_keys)
+        if object_count > DOCUMENT_GRAPH_MAX_OBJECTS:
+            raise DocumentGraphTooLargeError(
+                len(entity_names),
+                len(relation_pairs) + len(endpoint_pair_keys),
+                DOCUMENT_GRAPH_MAX_OBJECTS,
+            )
+
     exclusive_relations: list[list[str]] = []
     shared_relations: list[list[str]] = []
     missing_relations: list[list[str]] = []
@@ -4334,6 +4365,9 @@ async def get_document_graph(
         shared_entities=shared_entities if classify else None,
         exclusive_relations=sorted(exclusive_relations) if classify else None,
         shared_relations=sorted(shared_relations) if classify else None,
+        removed_with_endpoint_relations=(
+            [list(key) for key in sorted(endpoint_pair_keys)] if classify else None
+        ),
         missing_entities=missing_entities,
         missing_relations=sorted(missing_relations),
     )

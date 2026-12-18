@@ -1427,6 +1427,7 @@ curl -H "X-API-Key: <key>" "http://localhost:9621/graph/document?doc_id=doc-1f2e
   "shared_entities": ["Foo"],
   "exclusive_relations": [["Bar", "Foo"]],
   "shared_relations": [],
+  "removed_with_endpoint_relations": [["Bar", "Qux"]],
   "missing_entities": [],
   "missing_relations": []
 }
@@ -1438,11 +1439,12 @@ curl -H "X-API-Key: <key>" "http://localhost:9621/graph/document?doc_id=doc-1f2e
   - `shared_*`: deleting the document keeps it.
   - `missing_*`: the document recorded the name at extraction, but it is no longer in the graph, for example after a merge or a rename.
 - The sources of an object are classified with the rule deletion uses: the `entity_chunks` / `relation_chunks` row when it lists any chunk, otherwise the object's `source_id`.
-- `exclusive_*` and `shared_*` are `null` when the document has no chunk list. `anchors_found` is `false` when the document has no `full_entities` / `full_relations` rows: it is not processed yet, or it was inserted without a knowledge graph.
-- The response is not truncated. When the rows name more than 100,000 entities and relations together, the request is refused with **413** before any graph read; `detail` reports `entity_count`, `relation_count` and `limit`.
+- `removed_with_endpoint_relations` lists the relations the rows do not name (for example a relation created by hand) that deleting the document also removes, because they touch an entity in `exclusive_entities`. Each pair is sorted by name.
+- `exclusive_*`, `shared_*` and `removed_with_endpoint_relations` are `null` when the document has no chunk list. `anchors_found` is `false` when the document has no `full_entities` / `full_relations` rows: it is not processed yet, or it was inserted without a knowledge graph.
+- The response is not truncated. When the rows name more than 100,000 entities and relations together, the request is refused with **413** before any graph read; `detail` reports `entity_count`, `relation_count` and `limit`. The relations in `removed_with_endpoint_relations` count toward the same limit (in `relation_count`), checked once they are read.
 - The result is a point-in-time snapshot: the reads are not locked against a running pipeline, so a document that is being processed or deleted can change right after.
 - An incident relation that still cites a stored chunk outside the document keeps the entity in `shared_entities`. A placeholder alone cannot save an endpoint. An anchored relation that loses either endpoint belongs to `exclusive_relations`, even if it has other sources.
-- Known differences from deletion: a hand-made relation outside the document's rows can disappear with an endpoint without appearing in the preview. The preview also omits chunks staged by an in-flight custom-chunk patch.
+- Known difference from deletion: the preview omits chunks staged by an in-flight custom-chunk patch, which deletion also removes.
 - An unknown `doc_id` returns **404**. From Python, use `await rag.aget_document_graph(doc_id)`, which returns `None` for an unknown document and raises `DocumentGraphTooLargeError` over the bound.
 
 ### .env Examples
