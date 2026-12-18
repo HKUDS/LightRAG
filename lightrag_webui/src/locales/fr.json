@@ -413,7 +413,6 @@
       "copyEmpty": "Aucun contenu à copier",
       "copySuccess": "Contenu copié dans le presse-papiers",
       "copySuccessLegacy": "Contenu copié (méthode héritée)",
-      "copySuccessManual": "Contenu copié (méthode manuelle)",
       "copyFailed": "Échec de la copie du contenu",
       "copyManualInstruction": "Veuillez sélectionner et copier le texte manuellement",
       "thinking": "Réflexion en cours...",

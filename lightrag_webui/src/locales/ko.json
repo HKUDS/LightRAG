@@ -413,7 +413,6 @@
       "copyEmpty": "복사할 내용이 없습니다",
       "copySuccess": "내용이 클립보드에 복사되었습니다",
       "copySuccessLegacy": "내용이 복사되었습니다 (레거시 방식)",
-      "copySuccessManual": "내용이 복사되었습니다 (수동 방식)",
       "copyFailed": "내용 복사 실패",
       "copyManualInstruction": "텍스트를 직접 선택하여 복사하세요",
       "thinking": "생각 중...",
