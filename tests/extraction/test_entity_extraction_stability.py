@@ -1817,3 +1817,84 @@ def test_format_heading_context_arrow_in_heading_does_not_forge_level():
     assert out == "A B → C"
     # The breadcrumb still splits into exactly the two real levels.
     assert out.split(HEADING_BREADCRUMB_SEP) == ["A B", "C"]
+
+
+# ---------------------------------------------------------------------------
+# Document date context
+# ---------------------------------------------------------------------------
+
+
+async def _prompts_by_chunk(use_json: bool, **kwargs) -> dict[str, tuple[str, str]]:
+    """chunk id -> (user prompt, system prompt) of one ``extract_entities`` run
+    over a headed chunk of each of two documents, as a rebuild's call carries."""
+    from lightrag.operate import extract_entities
+
+    global_config = _make_global_config(use_json=use_json)
+    llm_func = global_config["llm_model_func"]
+    llm_func.return_value = (
+        '{"entities": [], "relationships": []}' if use_json else "<|COMPLETE|>"
+    )
+    chunks = {
+        f"chunk-{name}": {
+            "tokens": len(content),
+            "content": content,
+            "full_doc_id": f"doc-{name}",
+            "chunk_order_index": 0,
+            "heading": {
+                "level": 2,
+                "heading": "Leadership",
+                "parent_headings": ["Organization"],
+            },
+        }
+        for name, content in (
+            ("dated", "Alice led Acme."),
+            ("undated", "Bob led Initech."),
+        )
+    }
+    await extract_entities(chunks=chunks, global_config=global_config, **kwargs)
+    assert all("document_date" not in chunk for chunk in chunks.values())
+    by_chunk = {}
+    for llm_call in llm_func.await_args_list:
+        (chunk_id,) = [k for k, v in chunks.items() if v["content"] in llm_call.args[0]]
+        by_chunk[chunk_id] = (llm_call.args[0], llm_call.kwargs["system_prompt"])
+    return by_chunk
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_json", [False, True], ids=["text", "json"])
+async def test_document_date_block_is_rendered_only_for_dated_documents(use_json):
+    """The date reaches the model through one block in the user prompt.
+
+    Everything else is byte-identical to a run without dates: the undated
+    chunk's prompt (so its extraction cache key is unchanged), and the system
+    prompt of both chunks (so an undated extraction pays nothing for the
+    feature).
+    """
+    from lightrag.prompt import PROMPTS
+
+    section_marker = "---Section Context---"
+    baseline = await _prompts_by_chunk(use_json)
+    dated_run = await _prompts_by_chunk(
+        use_json, document_dates={"doc-dated": "2018-10"}
+    )
+
+    assert dated_run["chunk-undated"] == baseline["chunk-undated"]
+
+    block = PROMPTS["entity_extraction_document_context"].format(
+        document_date="2018-10"
+    )
+    baseline_user, baseline_system = baseline["chunk-dated"]
+    dated_user, dated_system = dated_run["chunk-dated"]
+    assert baseline_user.count(section_marker) == 1
+    assert dated_user == baseline_user.replace(section_marker, block + section_marker)
+    assert dated_system == baseline_system
+    assert "Document date" not in dated_system
+
+    # The block explains itself, format included: the system prompt has no
+    # rule for it.
+    assert block.startswith("---Document Context---\nDocument date: 2018-10\n")
+    assert "`YYYY-MM-DD`, shortened to `YYYY-MM` or `YYYY`" in block
+    assert "not the date of ingestion" in block
+    assert "never add a month or day it does not give" in block
+    assert "do not extract the date itself as an entity or relationship" in block

@@ -221,7 +221,15 @@ async def test_unparseable_initial_row_is_deleted_and_reextracted(tmp_path):
         corrupt = await rag.llm_response_cache.get_by_id(shared_key)
         await rag.llm_response_cache.upsert({shared_key: {**corrupt, "return": None}})
 
+        # While the survivor's status row cannot be read, its date is unknown:
+        # the deletion fails before extracting (and caching) it as undated.
+        status_row = await rag.doc_status.get_by_id("doc-v2")
+        await rag.doc_status.upsert({"doc-v2": {**status_row, "created_at": None}})
         llm.calls.clear()
+        assert (await rag.adelete_by_doc_id("doc-v3")).status == "fail"
+        assert llm.calls == []
+        await rag.doc_status.upsert({"doc-v2": status_row})
+
         await _delete_ok(rag, "doc-v3")
         assert llm.calls == [("SHARED", False)]
         assert (await rag.llm_response_cache.get_by_id(shared_key))[

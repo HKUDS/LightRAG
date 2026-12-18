@@ -17,7 +17,9 @@ import pytest
 
 from lightrag import operate
 from lightrag.base import QueryParam
+from lightrag.prompt import PROMPTS
 from lightrag.utils import TiktokenTokenizer
+from tests.operate.test_operate_entity_chunk_selection import _DatedDocStatus
 
 pytestmark = pytest.mark.offline
 
@@ -49,6 +51,7 @@ async def _naive_query(
     chunks,
     max_total_tokens,
     system_prompt=None,
+    doc_status_db=None,
     **param_fields,
 ):
     answer_model = AsyncMock(return_value="answer")
@@ -70,6 +73,7 @@ async def _naive_query(
         param,
         config,
         system_prompt=system_prompt,
+        doc_status_db=doc_status_db,
     )
     return result, answer_model
 
@@ -161,3 +165,67 @@ async def test_naive_returns_no_result_when_no_rendered_chunk_fits(
     ]
     assert len(warnings) == 1
     assert "rendered into the prompt" in warnings[0]
+
+
+_DOCUMENT_DATES = {"doc-2018": "2018-10", "doc-2024": "2024-10-01", "doc-undated": None}
+
+
+def _rows_of_three_documents():
+    # A date stored on a chunk row is never trusted: chunks do not carry one.
+    return [
+        {
+            "id": f"chunk-{name}",
+            "content": "Alice leads Acme.",
+            "file_path": f"organization-{name}.txt",
+            "full_doc_id": f"doc-{name}",
+            "document_date": "1900-01-01",
+        }
+        for name in ("2018", "2024", "undated")
+    ]
+
+
+async def test_naive_prompt_dates_chunks_and_explains_the_field_once(tokenizer):
+    guidance = PROMPTS["query_document_date_guidance"]
+    doc_status = _DatedDocStatus(_DOCUMENT_DATES)
+
+    result, answer_model = await _naive_query(
+        tokenizer, _rows_of_three_documents(), 100_000, doc_status_db=doc_status
+    )
+    prompt = answer_model.await_args.kwargs["system_prompt"]
+
+    # One batched read for the distinct documents, whatever the chunk count.
+    assert doc_status.requests == [["doc-2018", "doc-2024", "doc-undated"]]
+    assert '"document_date": "2018-10"' in prompt
+    assert '"document_date": "2024-10-01"' in prompt
+    assert prompt.count('"document_date"') == 2
+    assert prompt.count(guidance) == 1
+    assert prompt.index(guidance) > prompt.index("Reference Document List")
+    # The paragraph states the format, as the extraction block does.
+    assert "`YYYY-MM-DD` format, shortened to `YYYY-MM` or `YYYY`" in guidance
+
+    chunks_by_path = {
+        chunk["file_path"]: chunk for chunk in result.raw_data["data"]["chunks"]
+    }
+    assert chunks_by_path["organization-2018.txt"]["document_date"] == "2018-10"
+    assert chunks_by_path["organization-2024.txt"]["document_date"] == "2024-10-01"
+    assert "document_date" not in chunks_by_path["organization-undated.txt"]
+    assert all("full_doc_id" not in chunk for chunk in chunks_by_path.values())
+
+
+async def test_naive_prompt_without_a_dated_chunk_is_the_prompt_without_dates(
+    tokenizer,
+):
+    """No dated chunk in the context: no field, no paragraph, not one byte more."""
+    _, undated_model = await _naive_query(
+        tokenizer,
+        _rows_of_three_documents(),
+        100_000,
+        doc_status_db=_DatedDocStatus(dict.fromkeys(_DOCUMENT_DATES)),
+    )
+    _, no_status_model = await _naive_query(
+        tokenizer, _rows_of_three_documents(), 100_000
+    )
+
+    undated_prompt = undated_model.await_args.kwargs["system_prompt"]
+    assert undated_prompt == no_status_model.await_args.kwargs["system_prompt"]
+    assert "document_date" not in undated_prompt

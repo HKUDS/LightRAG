@@ -1872,7 +1872,9 @@ async def _reextract_chunks(
     ``extract_entities`` and return their records.
 
     The chunks may belong to several documents; each is re-extracted under its
-    own document's date, read from ``doc_status_storage``.
+    own document's date, read strictly from ``doc_status_storage`` before
+    anything is changed: a status row that cannot be read fails the rebuild
+    (retryable) instead of extracting, and caching, a dated document as undated.
 
     Before the call, an unparseable initial row is deleted (re-extracting would
     otherwise hit it again) and the chunk's extract keys are dropped from its
@@ -1884,6 +1886,9 @@ async def _reextract_chunks(
             str(chunk_data_by_id[chunk_id].get("full_doc_id") or "unknown")
             for chunk_id in to_reextract
         }
+    )
+    document_dates = await _load_document_dates(
+        doc_ids, doc_status_storage, strict=True
     )
     sample = ", ".join(doc_ids[:_REBUILD_SUMMARY_SAMPLE])
     if len(doc_ids) > _REBUILD_SUMMARY_SAMPLE:
@@ -1919,7 +1924,7 @@ async def _reextract_chunks(
         pipeline_status_lock=pipeline_status_lock,
         llm_response_cache=llm_response_cache,
         text_chunks_storage=text_chunks_storage,
-        document_dates=await _load_document_dates(doc_ids, doc_status_storage),
+        document_dates=document_dates,
     )
     return dict(zip(chunk_ids, results))
 
@@ -7166,8 +7171,10 @@ async def _attach_document_dates(
     Nothing is written back: chunk records never store the date. Call it
     before token truncation so the field is charged to the budget.
     """
+    # Relaxed: one damaged status row must not fail every query that
+    # retrieves its chunks; nothing read here is written back.
     document_dates_by_id = await _load_document_dates(
-        (chunk.get("full_doc_id") for chunk in chunks), doc_status_db
+        (chunk.get("full_doc_id") for chunk in chunks), doc_status_db, strict=False
     )
     for chunk in chunks:
         if document_date := document_dates_by_id.get(chunk.get("full_doc_id")):
@@ -7175,15 +7182,16 @@ async def _attach_document_dates(
 
 
 async def _load_document_dates(
-    doc_ids: Iterable[Any], doc_status_db: DocStatusStorage | None
+    doc_ids: Iterable[Any], doc_status_db: DocStatusStorage | None, *, strict: bool
 ) -> dict[str, str]:
     """``doc_id -> document_date`` for the dated documents among ``doc_ids``.
 
     One batched read of the lightweight doc_status projection, whatever the
     number of chunks. Undated and unknown documents are absent from the
-    result, and so is a row the backend cannot project (non-strict read: one
-    damaged status row must not fail every query that retrieves its chunks).
-    A storage error propagates.
+    result. A storage error always propagates. ``strict`` decides what a row
+    the backend cannot project does: ``True`` raises (required wherever the
+    date reaches a durable write, such as a re-extraction), ``False`` leaves
+    the document undated.
     """
     if doc_status_db is None:
         return {}
@@ -7194,7 +7202,7 @@ async def _load_document_dates(
     )
     if not distinct_ids:
         return {}
-    records = await doc_status_db.get_docs_by_ids(distinct_ids, strict=False)
+    records = await doc_status_db.get_docs_by_ids(distinct_ids, strict=strict)
     return {
         doc_id: record.document_date
         for doc_id, record in records.items()
