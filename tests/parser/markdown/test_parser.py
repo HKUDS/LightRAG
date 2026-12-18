@@ -12,6 +12,7 @@ import base64
 import codecs
 import http.client
 import io
+import sys
 import zipfile
 from pathlib import Path
 from unittest.mock import Mock
@@ -646,7 +647,9 @@ def test_textpack_unsafe_reference_is_skipped(tmp_path: Path, reference: str):
         zf.writestr("assets/file.png", _PNG_BYTES)
         zf.writestr("assets/(1).png", _PNG_BYTES)
         zf.writestr("assets/a>b>c.png", _PNG_BYTES)
-        zf.writestr("C:/Users/plot.png", _PNG_BYTES)
+        if sys.platform != "win32":
+            # Windows' zip guard refuses a drive-qualified member outright.
+            zf.writestr("C:/Users/plot.png", _PNG_BYTES)
     p = _make_parser()
     _, warnings, meta = p.extract(
         pack, parsed_dir=tmp_path, asset_dir=tmp_path, base_name="evil"
