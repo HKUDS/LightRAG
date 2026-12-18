@@ -87,7 +87,7 @@ NetworkX graph file.
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--apply` | off | Perform the migration. Without it no graph data is written (see the schema caveat below). |
-| `--workspace` | `WORKSPACE` env | Workspace to migrate, on both sides. |
+| `--workspace` | `WORKSPACE` env | Workspace to migrate, on both sides. The `WORKSPACE` default is sanitized as the server does (`my-project` becomes `my_project`); an explicit value is used exactly as written. |
 | `--source-workspace` | `--workspace` | Workspace on the source side. Naming either side lets the two sides differ. |
 | `--target-workspace` | `--workspace` | Workspace on the target side. |
 | `--force-empty-target` | off | **Dangerous.** `drop()` the whole non-empty target graph slice before migrating, instead of refusing. |

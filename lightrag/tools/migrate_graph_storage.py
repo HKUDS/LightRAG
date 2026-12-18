@@ -1461,6 +1461,8 @@ async def _async_main(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> None:
     from dotenv import load_dotenv
 
+    from lightrag.utils import normalize_server_workspace
+
     load_dotenv(dotenv_path=".env", override=False)
     parser = argparse.ArgumentParser(
         description=(
@@ -1478,10 +1480,11 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument(
         "--workspace",
-        default=os.getenv("WORKSPACE", ""),
+        default=None,
         help=(
-            "Workspace to migrate, on both sides (default: WORKSPACE env / the "
-            "default one)"
+            "Workspace to migrate, on both sides (default: WORKSPACE env, "
+            "sanitized as the server does / the default one; an explicit "
+            "--workspace keeps its exact spelling)"
         ),
     )
     parser.add_argument(
@@ -1516,6 +1519,17 @@ def main(argv: list[str] | None = None) -> None:
         help="Target graph storage class name (default: PGTableGraphStorage)",
     )
     args = parser.parse_args(argv)
+    if args.workspace is None:
+        # The server sanitizes WORKSPACE before naming its storage namespace
+        # (my-project -> my_project); read the same fallback it does. An
+        # explicit --workspace is kept verbatim.
+        try:
+            args.workspace = (
+                normalize_server_workspace(os.getenv("WORKSPACE", "")) or ""
+            )
+        except ValueError as exc:
+            print({"mode": "apply" if args.apply else "dry-run", "error": str(exc)})
+            raise SystemExit(MigrationPreconditionError.exit_code) from None
     exit_code = asyncio.run(_async_main(args))
     if exit_code:
         raise SystemExit(exit_code)
