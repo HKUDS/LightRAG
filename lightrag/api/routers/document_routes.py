@@ -2339,36 +2339,48 @@ def find_existing_file_by_file_path(input_dir: Path, file_path: str) -> Path | N
     return None
 
 
-def _archived_source_file(parsed_dir: Path, names: Sequence[str]) -> Path | None:
-    """The one archived source of a processed record, or None when unsure.
+def _archived_source_file(parsed_dir: Path, source_file: str) -> Path | None:
+    """The archived source of a processed file-backed record, or None if unsure.
 
-    A processed source is moved to ``__parsed__`` under its own name, or under
-    ``<stem>_001<suffix>`` and onwards when that name is taken. Once a numbered
-    variant exists, the plain name may hold an older document's bytes, so the
-    answer is None (reported as ``basis: "none"``, i.e. changed) rather than a
-    guess that could read as unchanged. Symlinks are never followed.
+    ``source_file`` is the record's own ``metadata.source_file``: a record
+    without it (a text insert reusing the name, or one written before
+    provenance was recorded) has no archive that provably belongs to it. A
+    processed source is moved to ``__parsed__`` under its own name, or under a
+    numbered variant (``<stem>_001<suffix>``, ``<stem>_<timestamp><suffix>``)
+    when that name is taken; once any variant exists the plain name may hold
+    another document's bytes. Both cases answer None (``basis: "none"``, i.e.
+    changed) rather than a guess that could read as unchanged. Blocking; one
+    directory listing. Symlinks are never followed.
     """
-    found: list[Path] = []
-    for name in dict.fromkeys(n for n in names if n):
-        candidate = parsed_dir / name
-        try:
-            mode = candidate.lstat().st_mode
-        except OSError:
+    if not source_file:
+        return None
+    plain = Path(source_file)
+    try:
+        entries = [entry.name for entry in os.scandir(parsed_dir)]
+    except OSError:
+        return None
+    for name in entries:
+        if name == source_file:
             continue
-        if not S_ISREG(mode):
+        entry = Path(name)
+        if (
+            entry.suffix == plain.suffix
+            and entry.stem.startswith(f"{plain.stem}_")
+            and ARCHIVED_FILE_SUFFIX_RE.fullmatch(entry.stem[len(plain.stem) :])
+        ):
             return None
-        stem, suffix = Path(name).stem, Path(name).suffix
-        if (parsed_dir / f"{stem}_001{suffix}").exists():
+    candidate = parsed_dir / source_file
+    try:
+        if not S_ISREG(candidate.lstat().st_mode):
             return None
-        found.append(candidate)
-    return found[0] if len(found) == 1 else None
+    except OSError:
+        return None
+    return candidate
 
 
-def _stored_source_digest(
-    parsed_dir: Path, names: Sequence[str]
-) -> dict[str, Any] | None:
+def _stored_source_digest(parsed_dir: Path, source_file: str) -> dict[str, Any] | None:
     """Hash the archived source of a record without a recorded digest (blocking)."""
-    source = _archived_source_file(parsed_dir, names)
+    source = _archived_source_file(parsed_dir, source_file)
     if source is None:
         return None
     try:
@@ -2437,7 +2449,9 @@ async def find_existing_upload_name(
 def _same_name_input_file(input_dir: Path, filename: str, canonical_name: str):
     """Upload's input-directory check: exact name first, then canonical scan."""
     exact = input_dir / filename
-    if exact.exists():
+    # lexists: the upload's O_EXCL|O_NOFOLLOW opener also refuses a dangling
+    # symlink under the exact name.
+    if os.path.lexists(exact):
         return exact
     return find_existing_file_by_file_path(input_dir, canonical_name)
 
@@ -7649,7 +7663,7 @@ def create_document_routes(
 
             async def indexed_input_file(filename: str, canonical: str):
                 nonlocal input_index
-                if (input_dir / filename).exists():
+                if os.path.lexists(input_dir / filename):
                     return input_dir / filename
                 if input_index is None:
                     input_index = await asyncio.to_thread(
@@ -7698,10 +7712,7 @@ def create_document_routes(
                     stored = await asyncio.to_thread(
                         _stored_source_digest,
                         input_dir / PARSED_DIR_NAME,
-                        [
-                            read_source_file_basename(metadata) or "",
-                            existing.canonical_name,
-                        ],
+                        read_source_file_basename(metadata) or "",
                     )
                     basis = "stored_file" if stored else "none"
                 unchanged = (

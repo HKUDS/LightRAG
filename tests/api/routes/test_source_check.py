@@ -90,6 +90,15 @@ def _parsed(tmp_path, name: str, data: bytes = _LOCAL) -> None:
             id="pending_file-hinted-on-disk",
         ),
         pytest.param(
+            None,
+            # The upload's O_NOFOLLOW opener refuses a dangling symlink under
+            # the exact name, so it is not "new" either.
+            lambda d: (d / "report.pdf").symlink_to(d / "elsewhere.pdf"),
+            {"state": "pending_file"},
+            id="pending_file-dangling-symlink",
+            marks=pytest.mark.skipif(sys.platform == "win32", reason="POSIX"),
+        ),
+        pytest.param(
             _row("failed", source_sha256=_LOCAL_SHA),
             None,
             {"state": "failed", "doc_id": "doc-1", "doc_status": "failed"},
@@ -124,10 +133,18 @@ def _parsed(tmp_path, name: str, data: bytes = _LOCAL) -> None:
             id="legacy-archive-by-source_file",
         ),
         pytest.param(
-            _row("processed"),
+            _row("processed", source_file="report.pdf"),
             lambda d: _parsed(d, "report.pdf", b"older bytes"),
             {"state": "changed", "basis": "stored_file"},
             id="legacy-archive-differs",
+        ),
+        pytest.param(
+            # No source_file: e.g. a text insert reusing the name of a deleted
+            # upload whose archive was kept. That archive is not its source.
+            _row("processed"),
+            lambda d: _parsed(d, "report.pdf"),
+            {"state": "changed", "basis": "none"},
+            id="no-provenance-ignores-archive",
         ),
         pytest.param(
             _row("processed"),
@@ -136,10 +153,10 @@ def _parsed(tmp_path, name: str, data: bytes = _LOCAL) -> None:
             id="legacy-no-archive",
         ),
         pytest.param(
-            # A numbered variant means the plain name may be another
-            # document's bytes: no guess, report changed.
-            _row("processed"),
-            lambda d: (_parsed(d, "report.pdf"), _parsed(d, "report_001.pdf")),
+            # Any numbered variant (not only _001) means the plain name may be
+            # another document's bytes: no guess, report changed.
+            _row("processed", source_file="report.pdf"),
+            lambda d: (_parsed(d, "report.pdf"), _parsed(d, "report_002.pdf")),
             {"state": "changed", "basis": "none"},
             id="legacy-ambiguous-archive",
         ),
