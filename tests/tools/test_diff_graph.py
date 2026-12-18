@@ -14,7 +14,7 @@ import pytest
 from lightrag.tools import diff_graph as dg
 from lightrag.tools import export_graph as eg
 
-from .test_export_graph import _networkx, _open_on_full_disk
+from .test_export_graph import _limit_spool_to_one_page, _networkx, _open_on_full_disk
 
 pytestmark = pytest.mark.offline
 
@@ -365,8 +365,15 @@ def test_cli_exit_codes_and_output_overwrite(tmp_path, capsys, monkeypatch):
     def disk_full(*_args):
         raise sqlite3.OperationalError("database or disk is full")
 
-    monkeypatch.setattr(dg.Spool, "insert", disk_full)
-    with pytest.raises(SystemExit) as failed:
-        dg.main([old, new])
-    assert failed.value.code == 2
-    assert "database or disk is full" in capsys.readouterr().err
+    monkeypatch.setattr(dg.tempfile, "tempdir", str(tmp_path))
+    for stage in ("insert", "create"):
+        with monkeypatch.context() as patch:
+            if stage == "insert":
+                patch.setattr(dg.Spool, "insert", disk_full)
+            else:
+                _limit_spool_to_one_page(patch)
+            with pytest.raises(SystemExit) as failed:
+                dg.main([old, new])
+            assert failed.value.code == 2
+            assert "database or disk is full" in capsys.readouterr().err
+            assert not list(tmp_path.glob("lightrag-diff-*"))

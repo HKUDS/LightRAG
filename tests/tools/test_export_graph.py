@@ -9,6 +9,7 @@ import csv
 import errno
 import io
 import json
+import sqlite3
 
 import networkx as nx
 import pytest
@@ -323,11 +324,29 @@ def _open_on_full_disk(path, mode, **kwargs):
     return io.TextIOWrapper(buffer, write_through=True, **kwargs)
 
 
+def _limit_spool_to_one_page(monkeypatch):
+    # Leave room for SQLite's schema page but not the first table.
+    connect = sqlite3.connect
+
+    def limited_connect(path):
+        db = connect(path)
+        db.execute("PRAGMA max_page_count = 1")
+        return db
+
+    monkeypatch.setattr(sqlite3, "connect", limited_connect)
+
+
 @pytest.mark.parametrize(
     "fmt,previous,error,message",
     [
         ("jsonl", "graph.jsonl", RuntimeError, "edge read failed"),
         ("csv", "nodes.csv", OSError, "disk full"),
+        (
+            "graphml",
+            "graph.graphml",
+            sqlite3.OperationalError,
+            "database or disk is full",
+        ),
     ],
 )
 async def test_failed_export_keeps_the_previous_output(
@@ -344,6 +363,8 @@ async def test_failed_export_keeps_the_previous_output(
     if fmt == "csv":
         # Both CSV streams fail to flush on close.
         monkeypatch.setattr(eg, "open", _open_on_full_disk, raising=False)
+    elif fmt == "graphml":
+        _limit_spool_to_one_page(monkeypatch)
     with pytest.raises(error, match=message):
         await eg.export_graph(fake, str(out), fmt=fmt, overwrite=True)
 
