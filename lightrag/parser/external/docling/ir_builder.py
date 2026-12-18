@@ -165,6 +165,7 @@ class DoclingIRBuilder:
         cb_parents: list[str] = []
 
         visited: set[str] = set()
+        visited_cell_groups: set[str] = set()
         kv_count = len(doc.get("key_value_items") or [])
         form_count = len(doc.get("form_items") or [])
 
@@ -454,6 +455,29 @@ class DoclingIRBuilder:
             )
             return f"{{{{{token}:{placeholder}}}}}"
 
+        def _visit_cell_content(ref: str) -> None:
+            # RichTableCell.text already carries the group's ordinary text, so
+            # only the tables and pictures a rich cell holds are followed.
+            # Expanded groups are tracked apart from ``visited``: marking one
+            # visited here would drop its text if body traversal reached it.
+            kind = _ref_kind(ref)
+            if kind in {"tables", "pictures"}:
+                _visit_ref(ref)
+            elif kind == "groups" and ref not in visited_cell_groups:
+                visited_cell_groups.add(ref)
+                group = ref_index.get(ref)
+                if group is None:
+                    return
+                for child in _iter_refs(group.get("children")):
+                    _visit_cell_content(child)
+
+        def _visit_cell_refs(cells: Any) -> None:
+            if not isinstance(cells, list):
+                return
+            for cell in cells:
+                if isinstance(cell, dict) and cell.get("ref"):
+                    _visit_cell_content(_ref_str(cell["ref"]))
+
         def _handle_table(item: dict) -> None:
             table = _build_ir_table(item, ref_index)
             if table is None:
@@ -467,6 +491,14 @@ class DoclingIRBuilder:
             cb_tables.append(table)
             cb_lines.append(f"{{{{TBL:{placeholder}}}}}")
             _record_positions(item)
+
+            # Docling's computed grid can omit refs retained in table_cells.
+            data = item["data"]
+            _visit_cell_refs(data.get("table_cells"))
+            grid = data.get("grid")
+            if isinstance(grid, list):
+                for row in grid:
+                    _visit_cell_refs(row)
 
         def _handle_picture(item: dict) -> None:
             built = _build_ir_drawing(

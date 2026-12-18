@@ -511,38 +511,70 @@ def test_docling_adapter_table_grid_and_header(tmp_path: Path, source: str) -> N
                             "start_row_offset_idx": 0,
                         },
                     ],
-                    [{"text": "a"}, {"text": "b"}],
+                    [
+                        {"text": "Station East", "ref": {"$ref": "#/groups/0"}},
+                        {"text": "Station West", "ref": {"$ref": "#/tables/2"}},
+                    ],
                 ],
             },
             "prov": [],
-        }
+        },
+        {"self_ref": "#/tables/1", "data": {"grid": [["Calibration", "500 hours"]]}},
+        {"self_ref": "#/tables/2", "data": {"grid": [["Inspection", "90 days"]]}},
     ]
     data = tables[0]["data"]
-    if source == "table_cells":
+    if source in {"table_cells", "both"}:
         data["table_cells"] = [
             dict(cell, start_row_offset_idx=r, start_col_offset_idx=c)
-            for r, row in enumerate(data.pop("grid"))
+            for r, row in enumerate(data["grid"])
             for c, cell in enumerate(row)
         ]
+    if source == "table_cells":
+        del data["grid"]
     elif source == "both":
-        data["table_cells"] = [{"text": "ignored"}]
+        # Docling serializes rich refs only on the flat cells.
+        for cell in data["grid"][1]:
+            del cell["ref"]
+        data["table_cells"][0]["text"] = "ignored"
 
     texts = [
         _text_item(label="caption", text="Table caption", self_ref="#/texts/0"),
         _text_item(label="footnote", text="Note: x", self_ref="#/texts/1"),
+        _text_item(label="text", text="Station East", self_ref="#/texts/2"),
     ]
+    pictures = [
+        {
+            "self_ref": "#/pictures/0",
+            "label": "picture",
+            "content_layer": "body",
+            "image": {"uri": "https://cdn.example.com/x.png", "mimetype": "image/png"},
+            "prov": [],
+        }
+    ]
+    group_children = ["#/texts/2", "#/tables/1", "#/pictures/0", "#/tables/1"]
     raw_dir = _write_doc(
         tmp_path,
         _doc(
-            body_children=["#/tables/0"],
+            # The cell's group is also reached from the body: expanding it for
+            # the cell must not mark its text as already emitted.
+            body_children=["#/tables/0", "#/groups/0"],
             texts=texts,
             tables=tables,
+            pictures=pictures,
+            groups=[{"label": "section", "children": group_children}],
         ),
     )
     ir = DoclingIRBuilder().normalize_from_workdir(raw_dir, document_name="demo.pdf")
     assert len(ir.blocks) == 1
-    table = ir.blocks[0].tables[0]
-    assert table.rows == [["h1", "h2"], ["a", "b"]]
+    block = ir.blocks[0]
+    table, calibration, inspection = block.tables
+    assert calibration.rows == [["Calibration", "500 hours"]]
+    assert inspection.rows == [["Inspection", "90 days"]]
+    assert [d.self_ref for d in block.drawings] == ["#/pictures/0"]
+    assert block.content_template == (
+        "{{TBL:tb1}}\n{{TBL:tb2}}\n{{IMG:im3}}\n{{TBL:tb4}}\nStation East"
+    )
+    assert table.rows == [["h1", "h2"], ["Station East", "Station West"]]
     assert table.num_rows == 2
     assert table.num_cols == 2
     assert table.caption == "Table caption"
