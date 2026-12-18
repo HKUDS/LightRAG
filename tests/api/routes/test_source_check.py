@@ -318,19 +318,33 @@ def test_source_check_row_read_error_is_not_read_as_changed(tmp_path, monkeypatc
     assert resp.status_code == 500
 
 
+class _Rows(dict):
+    """A JSON status map that counts full scans."""
+
+    scans = 0
+
+    def items(self):
+        self.scans += 1
+        return super().items()
+
+
+def _json_status(tmp_path, rows: dict) -> JsonDocStatusStorage:
+    status = JsonDocStatusStorage(
+        namespace="doc_status",
+        workspace="",
+        global_config={"working_dir": str(tmp_path)},
+        embedding_func=None,
+    )
+    status._storage_lock = asyncio.Lock()
+    status._data = rows
+    return status
+
+
 def test_source_check_batches_json_status_scans(tmp_path):
     """Unlike test_source_check_hint_unicode_and_duplicates_resolve_to_one_record,
     exercise the JSON resolver and count its full scans.
     """
-
-    class Rows(dict):
-        scans = 0
-
-        def items(self):
-            self.scans += 1
-            return super().items()
-
-    rows = Rows(
+    rows = _Rows(
         {
             "marker": _row("failed", is_duplicate=True),
             "primary": _row("processed", source_sha256=_LOCAL_SHA),
@@ -340,14 +354,7 @@ def test_source_check_batches_json_status_scans(tmp_path):
             "accent": _row("processed", "café.pdf", source_sha256=_LOCAL_SHA),
         }
     )
-    status = JsonDocStatusStorage(
-        namespace="doc_status",
-        workspace="",
-        global_config={"working_dir": str(tmp_path)},
-        embedding_func=None,
-    )
-    status._storage_lock = asyncio.Lock()
-    status._data = rows
+    status = _json_status(tmp_path, rows)
     names = ["report.pdf", "two.pdf", "new.pdf", "report.[native].pdf", "café.pdf"]
     files = [{"name": name, "sha256": _LOCAL_SHA} for name in names]
     response = _check(tmp_path, rows, files, storage=status)
@@ -392,16 +399,33 @@ def test_source_check_batches_json_status_scans(tmp_path):
     ]
     assert rows.scans == 2
 
-    # Simulate the row being removed between the batch scan and its point read.
-    class RemovedOnRead(Rows):
-        def get(self, key, default=None):
-            self.pop(key, None)
-            return default
 
-    status._data = RemovedOnRead({"gone": _row("processed", source_sha256=_LOCAL_SHA)})
-    response = _check(tmp_path, {}, files[:2], storage=status)
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param(None, id="deleted"),
+        pytest.param({"metadata": {"is_duplicate": True}}, id="demoted-to-duplicate"),
+        pytest.param({"file_path": "renamed.pdf"}, id="renamed"),
+    ],
+)
+def test_source_check_rechecks_a_row_changed_after_the_batch_scan(tmp_path, change):
+    """A row the batch scan selected but that a delete or a conflict repair
+    changed before its point read is resolved again, never offered as the
+    name's document."""
+
+    class ChangedOnRead(_Rows):
+        def get(self, key, default=None):
+            if change is None:
+                self.pop(key, None)
+            else:
+                self[key] = {**self[key], **change}
+            return super().get(key, default)
+
+    rows = ChangedOnRead({"gone": _row("processed", source_sha256=_LOCAL_SHA)})
+    files = [{"name": n, "sha256": _LOCAL_SHA} for n in ("report.pdf", "new.pdf")]
+    response = _check(tmp_path, {}, files, storage=_json_status(tmp_path, rows))
     assert response.status_code == 200, response.text
-    assert response.json()["files"][0]["state"] == "new"
+    assert [r["state"] for r in response.json()["files"]] == ["new", "new"]
 
 
 def test_source_check_hint_unicode_and_duplicates_resolve_to_one_record(tmp_path):
