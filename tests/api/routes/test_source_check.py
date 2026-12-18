@@ -18,6 +18,8 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from lightrag.base import SourceAbsent, SourceConflict, SourceUnique
+
 _original_argv = sys.argv[:]
 sys.argv = [sys.argv[0]]
 _document_routes = importlib.import_module("lightrag.api.routers.document_routes")
@@ -36,14 +38,28 @@ class _DocStatus:
 
     def __init__(self, rows: dict[str, dict]):
         self.rows = rows
-        self.lookups: list[str] = []
+
+    def _matches(self, basename: str) -> list[tuple[str, dict]]:
+        return [(i, r) for i, r in self.rows.items() if r["file_path"] == basename]
 
     async def get_doc_by_file_basename(self, basename: str):
-        self.lookups.append(basename)
-        for doc_id, row in self.rows.items():
-            if row["file_path"] == basename:
-                return doc_id, row
-        return None
+        # Best effort, like the Redis backend: any one of several primaries.
+        matches = self._matches(basename)
+        return matches[-1] if matches else None
+
+    async def resolve_doc_source_strict(self, canonical_source_key: str):
+        matches = self._matches(canonical_source_key)
+        if not matches:
+            return SourceAbsent()
+        if len(matches) == 1:
+            return SourceUnique(*matches[0])
+        return SourceConflict(
+            candidate_count=len(matches),
+            sample_doc_ids=tuple(doc_id for doc_id, _ in matches),
+        )
+
+    async def get_by_id(self, doc_id: str):
+        return self.rows.get(doc_id)
 
 
 def _row(status: str, file_path: str = "report.pdf", **metadata) -> dict:
@@ -121,7 +137,7 @@ def _parsed(tmp_path, name: str, data: bytes = _LOCAL) -> None:
         ),
         pytest.param(
             # A recorded digest outranks an archived file with the local bytes.
-            _row("processed", source_sha256=_OTHER_SHA),
+            _row("processed", source_file="report.pdf", source_sha256=_OTHER_SHA),
             lambda d: _parsed(d, "report.pdf"),
             {"state": "changed", "basis": "recorded"},
             id="recorded-outranks-archive",
@@ -147,10 +163,22 @@ def _parsed(tmp_path, name: str, data: bytes = _LOCAL) -> None:
             id="no-provenance-ignores-archive",
         ),
         pytest.param(
-            _row("processed"),
+            _row("processed", source_file="report.pdf"),
             None,
             {"state": "changed", "basis": "none"},
             id="legacy-no-archive",
+        ),
+        pytest.param(
+            # Two primaries own the name: neither may be offered for deletion,
+            # whichever one the best-effort lookup happens to return.
+            [_row("processed"), _row("failed")],
+            None,
+            {
+                "state": "source_conflict",
+                "doc_id": None,
+                "conflict_doc_ids": ["doc-1", "doc-2"],
+            },
+            id="source-conflict",
         ),
         pytest.param(
             # Any numbered variant (not only _001) means the plain name may be
@@ -165,7 +193,8 @@ def _parsed(tmp_path, name: str, data: bytes = _LOCAL) -> None:
 def test_source_check_states(tmp_path, row, setup, expected):
     if setup is not None:
         setup(tmp_path)
-    rows = {"doc-1": row} if row is not None else {}
+    row_list = row if isinstance(row, list) else [row] if row is not None else []
+    rows = {f"doc-{i}": r for i, r in enumerate(row_list, start=1)}
     resp = _check(
         tmp_path,
         rows,
@@ -198,7 +227,8 @@ def test_source_check_hint_unicode_and_duplicates_resolve_to_one_record(tmp_path
     assert [r["name"] for r in results] == [f["name"] for f in files]
     assert [r["state"] for r in results] == ["unchanged", "unchanged", "changed"]
     assert {r["doc_id"] for r in results} == {"doc-1"}
-    assert results[0]["canonical_name"] == nfc
+    # One conflict key for every spelling, whatever was sent.
+    assert {r["canonical_name"] for r in results} == {nfc}
 
 
 @pytest.mark.parametrize(

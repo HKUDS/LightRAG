@@ -1621,7 +1621,7 @@ curl -X POST http://localhost:9621/documents/source_check \
   -d '{"files": [{"name": "handbook.pdf", "sha256": "9f2c…", "size": 182733}]}'
 ```
 
-The answer has one entry per request entry, in order, with `name`, `canonical_name` (the name the server stores: parser hint stripped), `state`, and for an existing document `doc_id`, `doc_status`, `track_id`:
+The answer has one entry per request entry, in order, with `name`, `canonical_name` (the name the server stores: parser hint stripped, in Unicode NFC so every spelling of one name gets one key), `state`, and for an existing document `doc_id`, `doc_status`, `track_id`:
 
 | `state` | Meaning | What a sync does |
 | --- | --- | --- |
@@ -1631,6 +1631,7 @@ The answer has one entry per request entry, in order, with `name`, `canonical_na
 | `failed` | A failed document holds the name | delete, then upload |
 | `in_progress` | A document holds the name and is queued, being processed or being deleted | skip, retry later |
 | `pending_file` | No document, but a same-name file waits in the input directory for a scan | skip; scan or remove the file |
+| `source_conflict` | Several primary documents share the name (`conflict_doc_ids` lists a sample); no single document can be named for replacement | skip; repair through `/documents/source_conflicts` first |
 
 `new` is answered exactly when `/documents/upload` would not refuse the name with a same-name 409 at that moment. Names are matched like uploads: `report.[mineru].pdf` and `report.pdf` are one document, and so are the NFC and NFD spellings of a name. Several request entries with one `canonical_name` are each answered; only one of those local files can ever be uploaded, so a client should report them as a conflict.
 

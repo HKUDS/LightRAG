@@ -1416,7 +1416,13 @@ class StatusCountsResponse(BaseModel):
 SOURCE_CHECK_MAX_FILES = 1000
 
 SourceCheckState = Literal[
-    "new", "unchanged", "changed", "failed", "in_progress", "pending_file"
+    "new",
+    "unchanged",
+    "changed",
+    "failed",
+    "in_progress",
+    "pending_file",
+    "source_conflict",
 ]
 
 
@@ -1455,7 +1461,8 @@ class SourceCheckResult(BaseModel):
     canonical_name: str = Field(
         description=(
             "The document name the server stores for it: parser hint "
-            "stripped. Local files sharing one can never all be uploaded."
+            "stripped, in Unicode NFC. Local files sharing one can never all "
+            "be uploaded."
         )
     )
     state: SourceCheckState = Field(
@@ -1465,10 +1472,16 @@ class SourceCheckResult(BaseModel):
             "sent ones. failed: a failed document holds the name. in_progress: "
             "a document holds the name and is queued, being processed or being "
             "deleted. pending_file: no document, but a same-name file waits in "
-            "the input directory for a scan."
+            "the input directory for a scan. source_conflict: several primary "
+            "documents share the name; repair them through "
+            "/documents/source_conflicts before syncing it."
         )
     )
     doc_id: Optional[str] = Field(default=None)
+    conflict_doc_ids: Optional[List[str]] = Field(
+        default=None,
+        description="source_conflict only: a bounded sample of the documents",
+    )
     doc_status: Optional[str] = Field(default=None)
     track_id: Optional[str] = Field(default=None)
     basis: Optional[Literal["recorded", "stored_file", "none"]] = Field(
@@ -2339,36 +2352,55 @@ def find_existing_file_by_file_path(input_dir: Path, file_path: str) -> Path | N
     return None
 
 
-def _archived_source_file(parsed_dir: Path, source_file: str) -> Path | None:
+@dataclass(frozen=True)
+class _ArchiveIndex:
+    """``__parsed__`` listing for one source_check request."""
+
+    names: frozenset[str]
+    # Source names that also have a numbered or timestamp archive variant.
+    with_variants: frozenset[str]
+
+
+def _archive_index(parsed_dir: Path) -> _ArchiveIndex:
+    """List ``__parsed__`` once (blocking), recording which names have variants.
+
+    Variants are named as :func:`lightrag.utils.get_unique_filename_in_parsed`
+    names them (``<stem>_001<suffix>``, ``<stem>_<timestamp><suffix>``). A
+    source whose own stem ends in such a suffix also marks the shorter name:
+    that only turns an answer into ``changed``, never into ``unchanged``.
+    """
+    try:
+        names = frozenset(entry.name for entry in os.scandir(parsed_dir))
+    except OSError:
+        names = frozenset()
+    with_variants = set()
+    for name in names:
+        entry = Path(name)
+        base_stem = ARCHIVED_FILE_SUFFIX_RE.sub("", entry.stem)
+        if base_stem != entry.stem:
+            with_variants.add(f"{base_stem}{entry.suffix}")
+    return _ArchiveIndex(names, frozenset(with_variants))
+
+
+def _archived_source_file(
+    parsed_dir: Path, source_file: str, index: _ArchiveIndex
+) -> Path | None:
     """The archived source of a processed file-backed record, or None if unsure.
 
     ``source_file`` is the record's own ``metadata.source_file``: a record
     without it (a text insert reusing the name, or one written before
-    provenance was recorded) has no archive that provably belongs to it. A
-    processed source is moved to ``__parsed__`` under its own name, or under a
-    numbered variant (``<stem>_001<suffix>``, ``<stem>_<timestamp><suffix>``)
-    when that name is taken; once any variant exists the plain name may hold
-    another document's bytes. Both cases answer None (``basis: "none"``, i.e.
-    changed) rather than a guess that could read as unchanged. Blocking; one
-    directory listing. Symlinks are never followed.
+    provenance was recorded) has no archive that provably belongs to it. Once
+    any archive variant of the name exists, the plain name may hold another
+    document's bytes. Both cases answer None (``basis: "none"``, i.e.
+    changed) rather than a guess that could read as unchanged. Symlinks are
+    never followed.
     """
-    if not source_file:
+    if (
+        not source_file
+        or source_file not in index.names
+        or source_file in index.with_variants
+    ):
         return None
-    plain = Path(source_file)
-    try:
-        entries = [entry.name for entry in os.scandir(parsed_dir)]
-    except OSError:
-        return None
-    for name in entries:
-        if name == source_file:
-            continue
-        entry = Path(name)
-        if (
-            entry.suffix == plain.suffix
-            and entry.stem.startswith(f"{plain.stem}_")
-            and ARCHIVED_FILE_SUFFIX_RE.fullmatch(entry.stem[len(plain.stem) :])
-        ):
-            return None
     candidate = parsed_dir / source_file
     try:
         if not S_ISREG(candidate.lstat().st_mode):
@@ -2378,9 +2410,11 @@ def _archived_source_file(parsed_dir: Path, source_file: str) -> Path | None:
     return candidate
 
 
-def _stored_source_digest(parsed_dir: Path, source_file: str) -> dict[str, Any] | None:
+def _stored_source_digest(
+    parsed_dir: Path, source_file: str, index: _ArchiveIndex
+) -> dict[str, Any] | None:
     """Hash the archived source of a record without a recorded digest (blocking)."""
-    source = _archived_source_file(parsed_dir, source_file)
+    source = _archived_source_file(parsed_dir, source_file, index)
     if source is None:
         return None
     try:
@@ -7660,6 +7694,8 @@ def create_document_routes(
         names = [sanitize_filename(entry.name, input_dir) for entry in request.files]
         try:
             input_index: dict[str, Path] | None = None
+            archive_index: _ArchiveIndex | None = None
+            parsed_dir = input_dir / PARSED_DIR_NAME
 
             async def indexed_input_file(filename: str, canonical: str):
                 nonlocal input_index
@@ -7676,16 +7712,42 @@ def create_document_routes(
                 existing = await find_existing_upload_name(
                     rag.doc_status, name, indexed_input_file
                 )
-                result = {"name": name, "canonical_name": existing.canonical_name}
+                result = {
+                    "name": name,
+                    # One key for every Unicode spelling of one source.
+                    "canonical_name": unicodedata.normalize(
+                        "NFC", existing.canonical_name
+                    ),
+                }
                 if existing.doc is None:
                     state = "pending_file" if existing.input_file else "new"
                     results.append(SourceCheckResult(**result, state=state))
                     continue
-                status = get_doc_status_value(existing.doc) or "unknown"
+                # The best-effort lookup above may pick any of several
+                # primaries. The answer names a document a client deletes,
+                # so its identity comes from the strict, conflict-aware
+                # resolution, as scan's does.
+                doc_id, doc = existing.doc_id, existing.doc
+                resolution = await resolve_source_key_spellings(
+                    rag.doc_status, existing.canonical_name
+                )
+                if isinstance(resolution, SourceConflict):
+                    results.append(
+                        SourceCheckResult(
+                            **result,
+                            state="source_conflict",
+                            conflict_doc_ids=list(resolution.sample_doc_ids),
+                        )
+                    )
+                    continue
+                if isinstance(resolution, SourceUnique) and resolution.doc_id != doc_id:
+                    doc_id = resolution.doc_id
+                    doc = await rag.doc_status.get_by_id(doc_id) or resolution.doc
+                status = get_doc_status_value(doc) or "unknown"
                 result.update(
-                    doc_id=existing.doc_id,
+                    doc_id=doc_id,
                     doc_status=status,
-                    track_id=get_doc_track_id(existing.doc) or None,
+                    track_id=get_doc_track_id(doc) or None,
                 )
                 if status == DocStatus.FAILED.value:
                     results.append(SourceCheckResult(**result, state="failed"))
@@ -7695,9 +7757,9 @@ def create_document_routes(
                     results.append(SourceCheckResult(**result, state="in_progress"))
                     continue
                 metadata = (
-                    existing.doc.get("metadata")
-                    if isinstance(existing.doc, dict)
-                    else getattr(existing.doc, "metadata", None)
+                    doc.get("metadata")
+                    if isinstance(doc, dict)
+                    else getattr(doc, "metadata", None)
                 )
                 if not isinstance(metadata, dict):
                     metadata = {}
@@ -7709,10 +7771,15 @@ def create_document_routes(
                         "size": metadata.get(SOURCE_SIZE_METADATA_KEY),
                     }
                 else:
+                    if archive_index is None:
+                        archive_index = await asyncio.to_thread(
+                            _archive_index, parsed_dir
+                        )
                     stored = await asyncio.to_thread(
                         _stored_source_digest,
-                        input_dir / PARSED_DIR_NAME,
+                        parsed_dir,
                         read_source_file_basename(metadata) or "",
+                        archive_index,
                     )
                     basis = "stored_file" if stored else "none"
                 unchanged = (
