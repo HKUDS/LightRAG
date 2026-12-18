@@ -97,6 +97,18 @@ def is_openwebui_metadata_task(query: str) -> bool:
     return _OPENWEBUI_METADATA_TASK.search(query) is not None
 
 
+def _is_direct_chat(cleaned_query: str, mode: SearchMode, stream: bool) -> bool:
+    """Whether a chat request goes straight to the LLM and forwards system.
+
+    The request budget and the prompt-token estimate must use the same branch
+    decision as the handler: only bypass and non-stream metadata requests send
+    the top-level ``system`` field to the model. RAG requests never forward it.
+    """
+    return mode == SearchMode.bypass or (
+        not stream and is_openwebui_metadata_task(cleaned_query)
+    )
+
+
 def _bound_input_chars(total: int) -> None:
     """Reject an already-measured normalized model-input budget."""
     if total > MAX_REQUEST_TEXT_CHARS:
@@ -143,9 +155,15 @@ class OllamaChatRequest(BaseModel):
     def _bound_aggregate_text(self) -> "OllamaChatRequest":
         # The final message becomes the query; preceding messages become the
         # history passed to the LLM. Count that exact normalized representation
-        # to match QueryRequest's aggregate budget.
+        # to match QueryRequest's aggregate budget. The top-level system field
+        # is forwarded only on the direct branch; a RAG request must not be
+        # refused for text the model never receives.
         query, history = _split_chat_messages(self.messages)
-        _bound_input_chars(count_conversation_input_chars(query, self.system, history))
+        cleaned_query, mode, _, _ = parse_query_mode(query)
+        instruction = (
+            self.system if _is_direct_chat(cleaned_query, mode, self.stream) else None
+        )
+        _bound_input_chars(count_conversation_input_chars(query, instruction, history))
         return self
 
 
@@ -756,9 +774,7 @@ class OllamaAPI:
                 # and the query; retrieved context is not counted, as on /v1.
                 # Estimated before either branch, so tokenization stays in
                 # prompt_eval_duration rather than eval_duration.
-                is_direct = mode == SearchMode.bypass or (
-                    not request.stream and is_openwebui_metadata_task(cleaned_query)
-                )
+                is_direct = _is_direct_chat(cleaned_query, mode, request.stream)
                 history_texts = [turn["content"] for turn in conversation_history]
                 prompt_tokens = await aestimate_tokens(
                     _model_input_text(

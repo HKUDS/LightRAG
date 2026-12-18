@@ -204,6 +204,51 @@ def test_chat_forwards_history_shape_counted_by_the_budget(monkeypatch, stream):
 
 
 @pytest.mark.parametrize(
+    ("query", "stream", "system_forwarded"),
+    [
+        pytest.param("B" * 32_000, False, False, id="rag-non-stream"),
+        pytest.param("B" * 32_000, True, False, id="rag-stream"),
+        pytest.param("/bypass " + "B" * 32_000, False, True, id="bypass-non-stream"),
+        pytest.param("/bypass " + "B" * 32_000, True, True, id="bypass-stream"),
+        pytest.param(
+            "\n<chat_history>\nUSER: "
+            + "B" * (32_000 - len("\n<chat_history>\nUSER: ")),
+            False,
+            True,
+            id="metadata-non-stream",
+        ),
+        pytest.param(
+            "\n<chat_history>\nUSER: "
+            + "B" * (32_000 - len("\n<chat_history>\nUSER: ")),
+            True,
+            False,
+            id="metadata-stream-goes-to-rag",
+        ),
+    ],
+)
+def test_chat_budget_counts_system_only_when_forwarded(query, stream, system_forwarded):
+    """The validator uses the same direct-branch rule as the handler.
+
+    A 32 KiB system pushes four 32,000-character messages over the aggregate
+    budget; it must refuse only when the selected branch forwards it.
+    """
+    messages = [{"role": "user", "content": "B" * 32_000} for _ in range(3)] + [
+        {"role": "user", "content": query}
+    ]
+    request = dict(
+        model="lightrag:latest",
+        messages=messages,
+        stream=stream,
+        system="S" * MAX_MESSAGE_CHARS,
+    )
+    if system_forwarded:
+        with pytest.raises(_ollama_api.ValidationError):
+            _ollama_api.OllamaChatRequest(**request)
+    else:
+        _ollama_api.OllamaChatRequest(**request)
+
+
+@pytest.mark.parametrize(
     "query, stream",
     # The weight table is swept in tests/test_query_validation.py; here one
     # short query per branch: non-stream, after a mode prefix, and stream.
