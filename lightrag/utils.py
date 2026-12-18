@@ -6938,11 +6938,11 @@ def remove_exposed_outer_quotes(text: str) -> str:
     runs it itself on the final value, so it is a function of the previous
     result and can only merge names; only :func:`remove_arabic_tatweel`,
     :func:`compose_unicode` and :func:`remove_invisible_format_characters`,
-    which remove no mark, run after it. It makes a
-    name shorter, so a caller that cuts a name to a length limit runs it on
-    the cut name, after :func:`remove_quotes_next_to_hangul`. Do not move it
-    in front of the other quote passes: they remove marks too, and a pair
-    removed before them splits names they used to merge.
+    which remove no mark, run after it. It makes a name shorter, so a caller
+    that cuts a name to a length limit runs it on the cut name, after
+    :func:`remove_quotes_next_to_hangul`. Do not move it in front of the other
+    quote passes: they remove marks too, and a pair removed before them
+    splits names they used to merge.
 
     A pair stays when nothing would be left without it (``""``, ``《》``,
     ``«»``), or only what the numeric filters reject (``"12"``): the caller's
@@ -7083,8 +7083,10 @@ def remove_invisible_format_characters(text: str) -> str:
     cleaned = _INVISIBLE_FORMAT_CHARACTERS.sub("", text)
     if cleaned == text:
         return text
-    # Only the spaces a removed character exposed are touched: a capped key
-    # may end in a space, and that key must stay as it is.
+    # Spaces are collapsed and stripped only when a character was removed: a
+    # capped key may end in a space, and a key with nothing to remove must
+    # stay as it is. Once one was, the whole name is collapsed and stripped,
+    # which still takes only the previous key.
     cleaned = re.sub(r" {2,}", " ", cleaned).strip()
     if not cleaned or _is_filtered_numeric_name(cleaned):
         return text
@@ -7143,8 +7145,8 @@ def normalize_entity_name(input_text: str, *, final_space_pass: bool = True) -> 
     :func:`remove_quotes_next_to_hangul`,
     :func:`remove_exposed_outer_quotes`, :func:`remove_arabic_tatweel`,
     :func:`compose_unicode` and :func:`remove_invisible_format_characters`,
-    on the capped result, as the
-    extraction parsers in ``lightrag.operate`` do (see
+    on the capped result, as the extraction parsers in ``lightrag.operate``
+    do (see
     :func:`normalize_extracted_info`).
     """
     return sanitize_and_normalize_extracted_text(
@@ -7218,16 +7220,16 @@ def normalize_extracted_info(
         final_space_pass: ``False`` leaves out the last seven rules above
             (the second run of the space rules, the interpunct rule, the
             Hangul quote rule, the second outer quote pass, the tatweel rule,
-            NFC and the invisible character rule). A caller that cuts the value to a length limit passes
-            ``False`` and runs :func:`remove_spaces_next_to_chinese`, then
-            :func:`replace_araea_with_middle_dot`, then
-            :func:`remove_quotes_next_to_hangul`, then
-            :func:`remove_exposed_outer_quotes`, then
-            :func:`remove_arabic_tatweel`, then :func:`compose_unicode`, then
-            :func:`remove_invisible_format_characters`, on the cut value: each can change a value's length (most make it
-            shorter, the interpunct rule in bytes; NFC can make it longer),
-            so running them before the cut lets two spellings that used to
-            be cut to the same key be cut to different ones.
+            NFC and the invisible character rule). A caller that cuts the
+            value to a length limit passes ``False`` and runs, on the cut
+            value, :func:`remove_spaces_next_to_chinese`,
+            :func:`replace_araea_with_middle_dot`,
+            :func:`remove_quotes_next_to_hangul`,
+            :func:`remove_exposed_outer_quotes`, :func:`remove_arabic_tatweel`,
+            :func:`compose_unicode` and
+            :func:`remove_invisible_format_characters`, in that order: each
+            can change a value's length (NFC can lengthen it), so run before
+            the cut they let two spellings cut to one key get different ones.
 
     Returns:
         Normalized entity name
@@ -7359,9 +7361,10 @@ def normalize_extracted_info(
         name = remove_arabic_tatweel(name)
         # NFC changes no quote, space or tatweel. Last, so it only merges.
         name = compose_unicode(name)
-        # Removing an invisible character can expose a quote pair or a space
-        # next to Chinese that the rules above no longer see: accepted, it
-        # only leaves names apart. Last, so it only merges.
+        # Removing an invisible character can expose a quote pair, a space
+        # next to Chinese or a combining mark that NFC would have composed,
+        # which the rules above no longer see: accepted, it only leaves names
+        # apart. Last, so it only merges.
         name = remove_invisible_format_characters(name)
 
     return name

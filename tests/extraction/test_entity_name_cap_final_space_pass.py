@@ -197,9 +197,9 @@ _TAIL_PIECES = ["A", "苹", " ", '"', "“", "ㆍ", "가", "ب", "\u0640"]
 # the letter that gives, and U+0958 (composes to two code points, longer).
 _NFC_TAIL_PIECES = ["e", "é", "\u0301", "\u0958"]
 # The invisible character rule runs after NFC on the cut key: the format
-# characters next to a space (collapsed, stripped), a quote and a digit (the
-# numeric filters).
-_INVISIBLE_TAIL_PIECES = ["A", "苹", " ", '"', "1", "\u200b", "\u200f"]
+# character next to a space (collapsed, stripped), a quote and a digit (the
+# numeric filters). One is enough: the rule removes them all alike.
+_INVISIBLE_TAIL_PIECES = ["A", "苹", " ", '"', "1", "\u200b"]
 
 
 @pytest.mark.parametrize(

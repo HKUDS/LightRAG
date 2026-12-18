@@ -290,8 +290,9 @@ def _finalize_extracted_identifier(
     ``identifier`` must come from ``normalize_entity_name(...,
     final_space_pass=False)``. The passes (the second space pass, the
     interpunct rule, the Hangul quote rule, the second outer quote pass, the
-    tatweel rule, NFC and, last, the invisible character rule) run after the cap, never before it: each can make
-    a name shorter (the interpunct rule in bytes), so cutting its output can
+    tatweel rule, NFC and, last, the invisible character rule) run after the
+    cap, never before it: each can make a name shorter (the interpunct rule in
+    bytes), so cutting its output can
     give two spellings different keys where the cut of the previous rules gave
     them one, which breaks the merge-only rule of
     :func:`normalize_extracted_info`.
