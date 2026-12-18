@@ -453,27 +453,14 @@ def _write_textpack(path: Path, *, text: str, assets: dict[str, bytes]) -> None:
             zf.writestr(f"assets/{name}", data)
 
 
-def test_textpack_file_reference_resolved(tmp_path: Path):
-    pack = tmp_path / "note.textpack"
-    _write_textpack(
-        pack,
-        text="# Note\n\n![pic](assets/pic.png)\n",
-        assets={"pic.png": _PNG_BYTES},
-    )
-    p = _make_parser()
-    blocks, warnings, meta = p.extract(
-        pack, parsed_dir=tmp_path, asset_dir=tmp_path, base_name="note"
-    )
-    assert len(meta["md_assets"]) == 1
-    (asset,) = meta["md_assets"].values()
-    assert asset["data"] == _PNG_BYTES
-    assert asset["suggested_name"] == "pic.png"
-    assert not warnings
-
-
 @pytest.mark.parametrize(
     ("destination", "expected_src", "expected_name", "expected_data"),
     [
+        pytest.param(
+            "assets/pic.png", "assets/pic.png", "pic.png", _PNG_BYTES, id="plain"
+        ),
+        # CommonMark decodes character references in a destination, so these
+        # name R&D.png; reading the literal R&amp;D.png decoy is the old bug.
         pytest.param(
             "assets/R&amp;D.png",
             "assets/R&D.png",
@@ -495,6 +482,7 @@ def test_textpack_file_reference_resolved(tmp_path: Path):
             _PNG_BYTES,
             id="percent-encoded",
         ),
+        # Without a semicolon it is no reference: it must stay literal.
         pytest.param(
             "assets/R&ampD.png",
             "assets/R&ampD.png",
@@ -504,21 +492,19 @@ def test_textpack_file_reference_resolved(tmp_path: Path):
         ),
     ],
 )
-def test_textpack_image_destination_decodes_character_references(
+def test_textpack_file_reference_resolved(
     tmp_path: Path,
     destination: str,
     expected_src: str,
     expected_name: str,
     expected_data: bytes,
 ):
-    # All three files exist.  The entity destination names ``R&D.png`` per
-    # CommonMark; reading literal ``R&amp;D.png`` is the old bug.  The
-    # semicolonless control must stay literal instead of becoming R&D.png.
     pack = tmp_path / "note.textpack"
     _write_textpack(
         pack,
-        text=f"# Note\n\n![plot]({destination})\n",
+        text=f"# Note\n\n![pic]({destination})\n",
         assets={
+            "pic.png": _PNG_BYTES,
             "R&D.png": _PNG_BYTES,
             "R&amp;D.png": _SECOND_PNG_BYTES,
             "R&ampD.png": _SECOND_PNG_BYTES,
@@ -531,8 +517,8 @@ def test_textpack_image_destination_decodes_character_references(
     (drawing,) = meta["md_drawings"].values()
     (asset,) = meta["md_assets"].values()
     assert drawing["src"] == expected_src
-    assert asset["suggested_name"] == expected_name
     assert asset["data"] == expected_data
+    assert asset["suggested_name"] == expected_name
     assert not warnings
 
 
