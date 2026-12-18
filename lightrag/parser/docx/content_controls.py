@@ -25,6 +25,11 @@ table that mixes a bibliography cell with other content stays body, keeping
 the bibliography text rather than dropping the rest. Content a TOC or
 placeholder control already hides from extraction does not count against
 that: it never reaches the table either way.
+
+A compatibility wrapper (``mc:AlternateContent``) holding blocks, rows or
+cells is read through the same way, by its selected branch only: the first
+``mc:Choice``, or the ``mc:Fallback`` without one (``ooxml.iter_selected_children``).
+Content in the other branches is neither extracted nor counted.
 """
 
 from docx.oxml.ns import qn
@@ -148,7 +153,8 @@ def is_hidden_inline_control(node) -> bool:
 def iter_blocks(container, tags: frozenset):
     """Yield the children of ``container`` whose tag is in ``tags``, in order.
 
-    Includes wrapped blocks, except deleted rows and the contents of controls
+    Includes wrapped blocks and the selected branch of an
+    ``mc:AlternateContent``, except deleted rows and the contents of controls
     :func:`is_hidden_control` names. Use it for body blocks, table rows and
     the paragraphs of a cell. Never for cells: a hidden cell still takes its
     grid columns, so use :func:`iter_cells`.

@@ -264,8 +264,9 @@ def _docx_table_grid_rows(tbl, budget) -> Iterator[list[str]]:
       column and leaves the other spanned columns empty.
     - A vertically merged cell repeats the text of the row above at the same
       grid column; with no cell there, the slot is empty.
-    - Rows and cells inside a content control or custom XML markup (a
-      repeating section) count like direct ones. A cell inside a table of
+    - Rows and cells inside a content control, custom XML markup (a
+      repeating section) or the selected branch of an ``mc:AlternateContent``
+      count like direct ones. A cell inside a table of
       contents or placeholder control keeps its grid columns but no text.
 
     The two merge rules are the native table extractor's.
