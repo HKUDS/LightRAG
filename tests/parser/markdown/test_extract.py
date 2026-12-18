@@ -455,6 +455,13 @@ def test_fenced_code_suppresses_all_detection(lead, opener, inner, closer):
             ["Preface/Uncategorized", "Real"],
             id="fence-opened-in-div-ends-at-raw-html",
         ),
+        pytest.param(
+            # The equation consumes the <pre> opener the block parser saw.
+            "$$\n<pre>\n$$\n\n# Real\n![real](real.png)\n",
+            ["real.png"],
+            ["Preface/Uncategorized", "Real"],
+            id="opener-consumed-by-equation",
+        ),
     ],
 )
 def test_literal_html_block_boundaries_keep_real_content(

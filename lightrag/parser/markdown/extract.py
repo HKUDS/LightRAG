@@ -877,6 +877,7 @@ def extract_markdown(
     block_parse = _BlockParse(text, lines, i)
     code_lines = _indented_code_lines(text, lines, i, block_parse)
     html_block_lines, html_block_starts = _html_block_lines(text, lines, i, block_parse)
+    in_html_block = False
     while i < n:
         line = lines[i]
         stripped = line.strip()
@@ -891,7 +892,15 @@ def extract_markdown(
         # ...) keep existing extraction, so tables wrapped in a <div> still
         # reach the table branch.  Nothing inside these raw-text blocks becomes
         # an image, heading, table or equation payload.
-        if i in html_block_lines:
+        #
+        # A block counts only once this loop reaches its first line: when a
+        # ``$$`` equation or a table the block parser does not know consumed
+        # that line as payload, the rest of the block's range is read as usual.
+        if i in html_block_starts:
+            in_html_block = True
+        elif i not in html_block_lines:
+            in_html_block = False
+        if in_html_block:
             # CommonMark never opens an HTML block inside a fence, so a fence
             # still open here is one the extractor opened where CommonMark
             # did not (in a <div> block, or an over-indented marker): close it,
