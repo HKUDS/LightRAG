@@ -397,7 +397,7 @@ class LightRAGClient:
         if isinstance(doc_ids, str) or not doc_ids:
             raise LightRAGValidationError("doc_ids must be a non-empty list")
         body = {
-            "doc_ids": [_require_non_empty_str(d, "doc_id") for d in doc_ids],
+            "doc_ids": _optional_str_list(doc_ids, "doc_id", strip=False),
             "delete_file": _validate_bool(delete_file, "delete_file"),
             "delete_llm_cache": _validate_bool(delete_llm_cache, "delete_llm_cache"),
         }

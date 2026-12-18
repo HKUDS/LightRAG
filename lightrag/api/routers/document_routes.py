@@ -1141,17 +1141,13 @@ class DeleteDocRequest(BaseModel):
         if not doc_ids:
             raise ValueError("Document IDs list cannot be empty")
 
-        validated_ids = []
-        for doc_id in doc_ids:
-            if not doc_id or not doc_id.strip():
-                raise ValueError("Document ID cannot be empty")
-            validated_ids.append(doc_id.strip())
+        if any(not doc_id.strip() for doc_id in doc_ids):
+            raise ValueError("Document ID cannot be empty")
 
-        # Check for duplicates
-        if len(validated_ids) != len(set(validated_ids)):
+        if len(doc_ids) != len(set(doc_ids)):
             raise ValueError("Document IDs must be unique")
 
-        return validated_ids
+        return doc_ids
 
 
 # doc_status.metadata keys that are internal pipeline bookkeeping and must

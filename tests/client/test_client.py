@@ -237,13 +237,13 @@ def test_client_config_normalizes_and_hides_api_key():
         ),
         (
             "delete_documents",
-            (["doc-1", "doc-2"],),
+            (["receipt-17", " receipt-17 "],),
             {"delete_llm_cache": True},
             "DELETE",
             "/api/documents/delete_document",
             {},
             {
-                "doc_ids": ["doc-1", "doc-2"],
+                "doc_ids": ["receipt-17", " receipt-17 "],
                 "delete_file": False,
                 "delete_llm_cache": True,
             },
