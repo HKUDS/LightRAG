@@ -197,9 +197,17 @@ async def test_dangling_edges_are_skipped_and_counted_on_request(tmp_path):
         # provenance held only in source_ids survives as source_id.
         _node("a", entity_type="t", _id="a", source_ids=["c1", "c2"]),
         # A stale entity_id would rename the node on Neo4j and orphan its edges.
-        _node("b", entity_id="stale"),
+        _node("b", entity_id="stale", source_id="", source_ids=["old"]),
         _edge("a", "ghost"),
-        _edge("a", "b", weight=1.0, _id="0f", source_node_id="a", target_node_id="b"),
+        _edge(
+            "a",
+            "b",
+            weight=1.0,
+            description="first",
+            _id="0f",
+            source_node_id="a",
+            target_node_id="b",
+        ),
         _edge("b", "a", weight=3.0),
     )
     storage = RecordingGraph()
@@ -212,10 +220,11 @@ async def test_dangling_edges_are_skipped_and_counted_on_request(tmp_path):
             "nodes",
             [
                 ("a", {"entity_type": "t", "source_id": "c1<SEP>c2", "entity_id": "a"}),
-                ("b", {"entity_id": "b"}),
+                ("b", {"entity_id": "b", "source_id": ""}),
             ],
         ),
-        ("edges", [("a", "b", {"weight": 1.0}), ("b", "a", {"weight": 3.0})]),
+        ("edges", [("a", "b", {"weight": 1.0, "description": "first"})]),
+        ("edges", [("b", "a", {"weight": 3.0})]),
         ("commit", None),
     ]
     out = report.as_dict()

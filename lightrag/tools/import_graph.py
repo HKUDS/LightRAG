@@ -250,7 +250,7 @@ def _properties(number: int, record: dict[str, Any]) -> dict:
     source_ids = props.get("source_ids")
     # A legacy row may hold its provenance in source_ids alone: keep it.
     if (
-        not props.get("source_id")
+        "source_id" not in props
         and isinstance(source_ids, list)
         and source_ids
         and all(isinstance(sid, str) for sid in source_ids)
@@ -352,6 +352,7 @@ def _batched(
 ) -> Iterator[list[Any]]:
     """Re-read the validated file, yielding batches of one record kind."""
     batch: list[Any] = []
+    pairs: set[tuple[str, str]] = set()
     for number, record in _records(path):
         if record.get("type") != kind:
             continue
@@ -362,10 +363,19 @@ def _batched(
             source, target, props = _edge(number, record)
             if not (spool.has_node(source) and spool.has_node(target)):
                 continue  # dangling, counted by _scan
+            # Some backends keep only the last update per pair in a batch.
+            # Flush first so partial updates apply in file order.
+            pair = (min(source, target), max(source, target))
+            if pair in pairs:
+                yield batch
+                batch = []
+                pairs.clear()
+            pairs.add(pair)
             batch.append((source, target, props))
         if len(batch) >= batch_size:
             yield batch
             batch = []
+            pairs.clear()
     if batch:
         yield batch
 
