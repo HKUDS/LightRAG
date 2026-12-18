@@ -1,10 +1,12 @@
 """
 Download all necessary cache files for offline deployment.
 
-This module provides a CLI command to download tiktoken model cache files
-for offline environments where internet access is not available.
+This module provides a CLI command to download tiktoken model cache files,
+the pinned spaCy models and the bundled Hugging Face tokenizer files, for
+offline environments where internet access is not available.
 """
 
+import hashlib
 import os
 import sys
 from pathlib import Path
@@ -27,6 +29,115 @@ SPACY_MODEL_WHEELS = {
     "en_core_web_sm": "https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl",
     "spacy-pkuseg": "spacy-pkuseg==1.0.2",
 }
+
+
+# Hugging Face tokenizer files the Docker images ship, as
+# ``name: (revision, sha256 of tokenizer.json)``. A name is what
+# ``EMBEDDING_TOKENIZER=hf:<name>`` refers to; the file lands at
+# ``<tokenizer dir>/hf/<name>/tokenizer.json``. Pinned to a repository commit
+# and verified by hash, so a build reproduces the same counter. The docs and
+# the setup wizard name hf:BAAI/bge-m3 as the bundled tokenizer.
+#   BAAI/bge-m3: MIT license. The XLM-R family (multilingual-e5,
+#   jina-embeddings-v3, ...) counts within one token of it.
+HF_TOKENIZERS = {
+    "BAAI/bge-m3": (
+        "5617a9f61b028005a4858fdac845db406aefb181",
+        "21106b6d7dab2952c1d496fb21d5dc9db75c28ed361a05f5020bbba27810dd08",
+    ),
+}
+
+
+def _sha256_of(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def download_hf_tokenizers(tokenizer_dir: str | None = None):
+    """Download the pinned ``tokenizer.json`` files of ``HF_TOKENIZERS``.
+
+    Args:
+        tokenizer_dir: Root of local tokenizer files. Defaults to
+            ``$TOKENIZER_DIR`` when set, else ``./tokenizers`` -- the same root
+            ``hf:<name>`` resolves under.
+
+    A file already present with the pinned hash is kept. A download is
+    verified before it replaces anything, so a mismatch (a proxy, a mirror
+    serving another revision) leaves no file behind. ``HF_ENDPOINT`` selects a
+    mirror, as for the Hugging Face tools.
+
+    Returns:
+        Tuple of (success_count, failed_names)
+    """
+    import tempfile
+    import urllib.request
+
+    from lightrag.constants import DEFAULT_TOKENIZER_DIR
+
+    root = Path(
+        tokenizer_dir or os.getenv("TOKENIZER_DIR") or DEFAULT_TOKENIZER_DIR
+    ).expanduser()
+    root = root.resolve()
+    endpoint = (os.getenv("HF_ENDPOINT") or "https://huggingface.co").rstrip("/")
+
+    print(f"\nDownloading {len(HF_TOKENIZERS)} Hugging Face tokenizer files...")
+    print(f"Using tokenizer directory: {root}")
+    print("=" * 70)
+
+    success_count = 0
+    failed = []
+    for i, (name, (revision, sha256)) in enumerate(sorted(HF_TOKENIZERS.items()), 1):
+        dest = root / "hf" / name / "tokenizer.json"
+        print(f"[{i}/{len(HF_TOKENIZERS)}] {name}...", end=" ", flush=True)
+        try:
+            if dest.is_file() and _sha256_of(dest) == sha256:
+                print("✓ Already present")
+                success_count += 1
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            url = f"{endpoint}/{name}/resolve/{revision}/tokenizer.json"
+            fd, tmp_name = tempfile.mkstemp(dir=dest.parent, suffix=".part")
+            tmp = Path(tmp_name)
+            try:
+                with (
+                    os.fdopen(fd, "wb") as out,
+                    urllib.request.urlopen(url, timeout=60) as response,
+                ):
+                    for block in iter(lambda: response.read(1 << 20), b""):
+                        out.write(block)
+                actual = _sha256_of(tmp)
+                if actual != sha256:
+                    raise ValueError(
+                        f"SHA-256 mismatch for {url}: expected {sha256}, got {actual}"
+                    )
+                # mkstemp creates 0600; the file must stay readable for a
+                # container run under another UID.
+                os.chmod(tmp, 0o644)
+                os.replace(tmp, dest)
+            finally:
+                tmp.unlink(missing_ok=True)
+            print("✓ Done")
+            success_count += 1
+        except Exception as e:
+            print(f"✗ Failed: {e}")
+            failed.append((name, str(e)))
+
+    print("=" * 70)
+    print(
+        f"\n✓ Successfully prepared {success_count}/{len(HF_TOKENIZERS)} tokenizer files"
+    )
+    if failed:
+        print(f"\n✗ Failed tokenizer files ({len(failed)}):")
+        for name, error in failed:
+            print(f"  - {name}: {error}")
+    print(f"\nTokenizer files location: {root}/hf/")
+    print("Select one with EMBEDDING_TOKENIZER=hf:<name>, e.g. hf:BAAI/bge-m3,")
+    print("and copy the directory along for an offline host (set TOKENIZER_DIR")
+    print("when it is not ./tokenizers under the server's working directory).")
+
+    return success_count, failed
 
 
 def _spacy_installer_command(install: bool) -> list[str] | None:
@@ -289,6 +400,11 @@ Examples:
   # with --spacy/--spacy-install explicitly
   lightrag-download-cache --tiktoken --spacy-install
 
+  # Download the pinned Hugging Face tokenizer files (BAAI/bge-m3) for
+  # EMBEDDING_TOKENIZER=hf:<name>, to $TOKENIZER_DIR or ./tokenizers
+  lightrag-download-cache --hf-tokenizers
+  lightrag-download-cache --tokenizer-dir /srv/lightrag/tokenizers
+
 For more information, visit: https://github.com/HKUDS/LightRAG
         """,
     )
@@ -296,9 +412,8 @@ For more information, visit: https://github.com/HKUDS/LightRAG
     parser.add_argument(
         "--tiktoken",
         action="store_true",
-        help="Download the tiktoken cache. This is the default when neither "
-        "--spacy nor --spacy-install is given; pass it explicitly to combine "
-        "with a spaCy flag",
+        help="Download the tiktoken cache. This is the default when no spaCy "
+        "or tokenizer flag is given; pass it explicitly to combine with one",
     )
     parser.add_argument(
         "--cache-dir",
@@ -334,15 +449,37 @@ For more information, visit: https://github.com/HKUDS/LightRAG
         "wheels, independently of tiktoken",
     )
     parser.add_argument(
+        "--hf-tokenizers",
+        action="store_true",
+        help="Download the pinned Hugging Face tokenizer files (BAAI/bge-m3) "
+        "used by EMBEDDING_TOKENIZER=hf:<name>, independently of tiktoken",
+    )
+    parser.add_argument(
+        "--tokenizer-dir",
+        help="Root for the tokenizer files (default: $TOKENIZER_DIR if set, "
+        "else ./tokenizers); they land under <dir>/hf/<name>/. Selects the "
+        "tokenizer download on its own, same as --hf-tokenizers",
+        default=None,
+    )
+    parser.add_argument(
         "--version", action="version", version="%(prog)s (LightRAG cache downloader)"
     )
 
     args = parser.parse_args()
 
+    # Read the same .env the server reads (cwd, process environment first), so
+    # a TOKENIZER_DIR / TIKTOKEN_CACHE_DIR set only there picks the same root.
+    from dotenv import load_dotenv
+
+    load_dotenv(dotenv_path=".env", override=False)
+
     tiktoken_detail_given = args.cache_dir is not None or args.models is not None
     spacy_detail_given = args.spacy_dir is not None
     want_spacy = args.spacy or args.spacy_install or spacy_detail_given
-    want_tiktoken = args.tiktoken or tiktoken_detail_given or not want_spacy
+    want_hf = args.hf_tokenizers or args.tokenizer_dir is not None
+    want_tiktoken = (
+        args.tiktoken or tiktoken_detail_given or not (want_spacy or want_hf)
+    )
 
     print("=" * 70)
     print("LightRAG Offline Cache Downloader")
@@ -361,6 +498,11 @@ For more information, visit: https://github.com/HKUDS/LightRAG
             )
             success_count += spacy_success
             failed_models.extend(spacy_failed)
+
+        if want_hf:
+            hf_success, hf_failed = download_hf_tokenizers(args.tokenizer_dir)
+            success_count += hf_success
+            failed_models.extend(hf_failed)
 
         print("\n" + "=" * 70)
         print("Download Complete")

@@ -2932,8 +2932,16 @@ class MilvusVectorDBStorage(BaseVectorStorage):
         finally:
             gate.release_read()
 
+    def doc_filter_unavailable(self) -> str | None:
+        return self._chunk_doc_filter_unavailable()
+
     async def query(
-        self, query: str, top_k: int, query_embedding: list[float] = None
+        self,
+        query: str,
+        top_k: int,
+        query_embedding: list[float] = None,
+        *,
+        doc_ids: Collection[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Similarity search against the persisted Milvus collection.
 
@@ -2944,7 +2952,13 @@ class MilvusVectorDBStorage(BaseVectorStorage):
         a search issued right after the flush can still miss those rows: it
         reads at the collection's default Bounded consistency (see
         ``MILVUS_POINT_READ_CONSISTENCY_LEVEL`` for why it stays there).
+
+        ``doc_ids`` becomes a ``full_doc_id in [...]`` filter, served by the
+        chunk collection's INVERTED index.
         """
+        allowed = self._doc_filter_ids(doc_ids)
+        if allowed is not None and not allowed:
+            return []
         # Ensure collection is loaded before querying. MilvusClient is a
         # synchronous SDK (blocking gRPC calls) -- run it off the event loop
         # thread so a search doesn't stall every other concurrent task, and off
@@ -2974,6 +2988,11 @@ class MilvusVectorDBStorage(BaseVectorStorage):
             },
         }
 
+        filter_kwargs = {}
+        if allowed is not None:
+            quoted = ", ".join(f'"{_escape_milvus_str(d)}"' for d in allowed)
+            filter_kwargs["filter"] = f"full_doc_id in [{quoted}]"
+
         # Re-gated: the embedding round trip above can have taken seconds.
         results = await self._run_gated(
             self._client.search,
@@ -2982,6 +3001,7 @@ class MilvusVectorDBStorage(BaseVectorStorage):
             limit=top_k,
             output_fields=output_fields,
             search_params=search_params,
+            **filter_kwargs,
         )
         return [
             {
@@ -3106,46 +3126,21 @@ class MilvusVectorDBStorage(BaseVectorStorage):
             ]
 
             if docs_to_embed:
-                contents = [pdoc.content for _, pdoc in docs_to_embed]
-                batches = [
-                    contents[i : i + self._max_batch_size]
-                    for i in range(0, len(contents), self._max_batch_size)
-                ]
-                logger.info(
-                    f"[{self.workspace}] {self.namespace} flush: embedding "
-                    f"{len(docs_to_embed)} vectors in {len(batches)} batch(es) "
-                    f"(batch_num={self._max_batch_size})"
-                )
-                try:
-                    embeddings_list = await asyncio.gather(
-                        *[
-                            self.embedding_func(batch, context="document")
-                            for batch in batches
-                        ]
-                    )
-                except Exception as e:
-                    logger.error(
-                        f"[{self.workspace}] Error embedding pending vector ops "
-                        f"(upserts={len(docs_to_embed)}): {e}"
-                    )
-                    raise
 
-                embeddings = np.concatenate(embeddings_list)
-                if len(embeddings) != len(docs_to_embed):
-                    raise RuntimeError(
-                        f"[{self.workspace}] Embedding count mismatch: expected "
-                        f"{len(docs_to_embed)}, got {len(embeddings)}"
-                    )
-                for i, ((_, pdoc), embedding) in enumerate(
-                    zip(docs_to_embed, embeddings), start=1
-                ):
-                    # Cache as float32 so a second flush after a server-side
-                    # error doesn't re-embed, and so the upsert JSON payload
-                    # stays compact (float32 serializes to a shorter string
-                    # than float64, and Milvus stores FLOAT_VECTOR as float32
-                    # anyway, so the cast is lossless).
-                    pdoc.vector = np.array(embedding, dtype=np.float32).tolist()
-                    await _cooperative_yield(i)
+                def _store(batch, vectors) -> None:
+                    for (_, pdoc), embedding in zip(batch, vectors):
+                        # Cache as float32 so a second flush after a server-side
+                        # error doesn't re-embed, and so the upsert JSON payload
+                        # stays compact (float32 serializes to a shorter string
+                        # than float64, and Milvus stores FLOAT_VECTOR as float32
+                        # anyway, so the cast is lossless).
+                        pdoc.vector = np.array(embedding, dtype=np.float32).tolist()
+
+                await self._embed_pending_batches(
+                    docs_to_embed,
+                    [pdoc.content for _, pdoc in docs_to_embed],
+                    _store,
+                )
 
             # Assemble final upsert payload. After the embed loop above every
             # pending doc has a non-None vector (count-mismatch was checked),
@@ -3683,7 +3678,7 @@ class MilvusVectorDBStorage(BaseVectorStorage):
                     if pending.vector is None:
                         docs_to_embed.append((doc_id, pending))
                     else:
-                        result[doc_id] = pending.vector
+                        result[doc_id] = pending.vector.copy()
                     continue
                 remaining.append(doc_id)
 
@@ -3718,7 +3713,7 @@ class MilvusVectorDBStorage(BaseVectorStorage):
                     # Cache float32 to match the flush path so the buffered
                     # vector dtype is uniform regardless of which path embedded.
                     pdoc.vector = np.array(embedding, dtype=np.float32).tolist()
-                    result[doc_id] = pdoc.vector
+                    result[doc_id] = pdoc.vector.copy()
                     await _cooperative_yield(i)
 
         if not remaining:

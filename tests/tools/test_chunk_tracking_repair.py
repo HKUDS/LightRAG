@@ -1088,6 +1088,30 @@ async def test_cli_defaults_to_a_read_only_plan(monkeypatch, capsys):
     )
 
 
+@pytest.mark.parametrize(
+    ("embedding_dim", "expected_embedding_dim"), [("", 1024), ("1536", 1536)]
+)
+async def test_build_rag_uses_configured_embedding_dimension(
+    monkeypatch, embedding_dim, expected_embedding_dim
+):
+    """The existing CLI tests replace ``_build_rag``."""
+    import lightrag
+
+    opened: dict[str, object] = {}
+
+    class _FakeRAG:
+        def __init__(self, **kwargs):
+            opened.update(kwargs)
+
+    monkeypatch.setenv("EMBEDDING_DIM", embedding_dim)
+    # The server sanitizes this name to "off_line"; the tool must open the same.
+    monkeypatch.setenv("WORKSPACE", "off-line")
+    monkeypatch.setattr(lightrag, "LightRAG", _FakeRAG)
+    await chunk_tracking_repair._build_rag()
+    assert opened["embedding_func"].embedding_dim == expected_embedding_dim
+    assert opened["workspace"] == "off_line"
+
+
 async def test_cli_returns_failure_for_an_unsafe_apply_without_dropping(monkeypatch):
     docs, chunks, _, graph = _two_chunk_corpus()
     repairer = _Repairer(docs=docs, chunks=chunks, cache={}, graph=graph)

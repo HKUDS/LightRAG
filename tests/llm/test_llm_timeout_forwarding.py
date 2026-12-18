@@ -62,24 +62,6 @@ _WRAPPERS = [
         "anthropic_complete_if_cache",
         None,
     ),
-    (
-        "lightrag.llm.anthropic",
-        "claude_3_opus_complete",
-        "anthropic_complete_if_cache",
-        None,
-    ),
-    (
-        "lightrag.llm.anthropic",
-        "claude_3_sonnet_complete",
-        "anthropic_complete_if_cache",
-        None,
-    ),
-    (
-        "lightrag.llm.anthropic",
-        "claude_3_haiku_complete",
-        "anthropic_complete_if_cache",
-        None,
-    ),
     ("lightrag.llm.gemini", "gemini_model_complete", "gemini_complete_if_cache", None),
     ("lightrag.llm.ollama", "ollama_model_complete", "_ollama_model_if_cache", None),
     ("lightrag.llm.lollms", "lollms_model_complete", "lollms_model_if_cache", None),
@@ -186,6 +168,10 @@ def test_openai_client_config_timeout_survives_without_top_level_timeout():
     [
         pytest.param({}, id="no-hashing-kv"),
         pytest.param({"hashing_kv": object()}, id="hashing-kv-without-config"),
+        pytest.param(
+            {"hashing_kv": SimpleNamespace(global_config={"llm_model_name": "m"})},
+            id="config-without-default-key",
+        ),
     ],
 )
 def test_apply_llm_timeout_outside_role_without_config_sets_nothing(kwargs):

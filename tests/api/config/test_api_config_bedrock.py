@@ -33,11 +33,13 @@ def test_bedrock_env_binding_alias_is_normalized(monkeypatch):
     monkeypatch.setenv("EMBEDDING_BINDING", "aws_bedrock")
     # Also the case that a bearer token alone is accepted.
     monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "absk-test")
+    monkeypatch.setenv("BEDROCK_EMBEDDING_BASE_MODEL", "cohere.embed-v4:0")
 
     args = parse_args()
 
     assert args.llm_binding == "bedrock"
     assert args.embedding_binding == "bedrock"
+    assert args.bedrock_embedding_base_model == "cohere.embed-v4:0"
 
 
 def test_bedrock_cli_binding_alias_is_not_supported(monkeypatch):

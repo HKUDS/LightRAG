@@ -1,12 +1,14 @@
 /// <reference types="bun" />
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, jest, mock, test } from 'bun:test'
 import { readFileSync } from 'fs'
 import { join } from 'path'
 import type { ComponentType } from 'react'
 import { act, cleanup } from '@testing-library/react'
+import type { Window as HappyDomWindow } from 'happy-dom'
 
 import { renderWithProviders } from '@/test/render'
 import { relativePath, sourceFiles } from '@/test/sourceScan'
+import { useSettingsStore } from '@/stores/settings'
 import type { MessageWithError } from '@/types/retrieval'
 
 /**
@@ -228,6 +230,117 @@ describe('mermaid renderer loads but the diagram does not', () => {
     // really does fill the container when the renderer works.
     expect(container().innerHTML).toContain('data-testid="diagram"')
     expect(container().textContent ?? '').not.toContain('failed to load')
+  })
+})
+
+describe('mermaid follows the resolved color scheme', () => {
+  // Mermaid bakes its theme into the SVG. A light-theme diagram on the dark
+  // message bubble draws its #333 edges on a near-black background, so the
+  // arrows vanish. Both tests drive the SETTING, as the user does.
+  const device = (window as unknown as HappyDomWindow).happyDOM.settings.device
+  const initialScheme = device.prefersColorScheme
+  const initialTheme = useSettingsStore.getState().theme
+
+  let themes: string[]
+  // While true, renders stay pending until `releaseRender` is called.
+  let holdRenders: boolean
+  let releaseRender: () => void
+
+  /** Records every theme mermaid is initialized with and echoes it in the SVG. */
+  const recordingMermaid = () => {
+    let current = ''
+    return {
+      initialize: (config: { theme?: string }) => {
+        current = String(config.theme)
+        themes.push(current)
+      },
+      render: () => {
+        const result = { svg: `<svg data-theme="${current}"></svg>` }
+        if (!holdRenders) return Promise.resolve(result)
+        return new Promise((resolve) => {
+          releaseRender = () => resolve(result)
+        })
+      }
+    }
+  }
+
+  /**
+   * Fires the effect's 300 ms debounce on the fake clock, then lets the
+   * stubbed loader and render settle (a few microtask hops, no real time).
+   */
+  const fireDebounce = async (): Promise<void> => {
+    await act(async () => {
+      jest.advanceTimersByTime(300)
+      for (let i = 0; i < 10; i++) await Promise.resolve()
+    })
+  }
+
+  beforeEach(() => {
+    themes = []
+    holdRenders = false
+    releaseRender = () => {}
+    stubLoader(workingLoader(recordingMermaid()))
+    jest.useFakeTimers()
+  })
+
+  afterEach(() => {
+    jest.useRealTimers()
+    device.prefersColorScheme = initialScheme
+    useSettingsStore.setState({ theme: initialTheme })
+  })
+
+  test('the default system setting on a dark OS renders a dark diagram', async () => {
+    // The shipped default. The raw setting is 'system' here, so a
+    // `theme === 'dark'` check picked mermaid's light theme on a dark page.
+    device.prefersColorScheme = 'dark'
+    useSettingsStore.setState({ theme: 'system' })
+
+    renderDiagram()
+    await fireDebounce()
+
+    expect(themes).toEqual(['dark'])
+    expect(container().innerHTML).toContain('data-theme="dark"')
+  })
+
+  test('switching the theme re-renders an already rendered diagram', async () => {
+    useSettingsStore.setState({ theme: 'light' })
+    renderDiagram()
+    await fireDebounce()
+    expect(container().innerHTML).toContain('data-theme="default"')
+
+    holdRenders = true
+    await act(async () => {
+      useSettingsStore.setState({ theme: 'dark' })
+    })
+    await fireDebounce()
+    // The dark render has started but not finished: the old diagram stays up
+    // instead of being replaced by a loading spinner.
+    expect(themes).toEqual(['default', 'dark'])
+    expect(container().innerHTML).toContain('data-theme="default"')
+
+    await act(async () => {
+      releaseRender()
+      for (let i = 0; i < 10; i++) await Promise.resolve()
+    })
+    expect(container().innerHTML).toContain('data-theme="dark"')
+  })
+  test('a diagram sits on the bubble, not on the dark prose <pre>', async () => {
+    // The prose plugin paints <pre> gray-800 even in light mode, so a light
+    // diagram inside it lost its #333 edges. Code blocks keep their <pre>.
+    renderWithProviders(
+      <ChatMessage
+        message={{
+          ...diagramMessage(),
+          content: '```mermaid\n' + DIAGRAM + '\n```\n\n```js\nconst a = 1\n```'
+        }}
+      />
+    )
+    await fireDebounce()
+
+    expect(container().innerHTML).toContain('data-theme="default"')
+    expect(container().closest('pre') !== null).toBe(false)
+    expect(document.querySelectorAll('.prose pre').length).toBe(1)
+    expect(document.querySelector('.prose pre')?.textContent ?? '').toContain('const a = 1')
   })
 })
 

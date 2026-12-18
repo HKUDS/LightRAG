@@ -220,6 +220,12 @@ _SPAN_ROWS = _rows('<td rowspan="2">A</td><td>a1</td>', "<td>a2</td>")
             id="omitted-end-tag",
         ),
         pytest.param(
+            # ``split_html_rows`` keeps the last row; the grammar does not.
+            _SPAN_ROWS + "<tr><td>B</td><td>b1</td>",
+            "content outside the rows",
+            id="omitted-row-end-tag",
+        ),
+        pytest.param(
             _rows('<td rowspan="2">A</td>stray<td>a1</td>', "<td>a2</td>"),
             "not a complete cell",
             id="text-between-cells",

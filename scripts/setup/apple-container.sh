@@ -346,6 +346,7 @@ start_neo4j() {
   run_service neo4j -- -m "$MEM_HEAVY" \
     -e NEO4J_AUTH="${NEO4J_USER}/${NEO4J_PASS}" \
     -e NEO4J_dbms_default__database="neo4j" \
+    -e NEO4J_PLUGINS='["apoc"]' \
     --mount "type=volume,source=$(vname neo4j),target=/data" \
     "$IMG_NEO4J"
 }

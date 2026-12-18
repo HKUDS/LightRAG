@@ -10,6 +10,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import numpy as np
 import pytest
 
+from lightrag.embedding_usage import EmbeddingUsageMonitor
+
 
 pytestmark = pytest.mark.offline
 
@@ -23,6 +25,7 @@ def fake_voyage_response():
         rows = [rng.tolist() for _ in range(n)]
         resp = MagicMock()
         resp.embeddings = rows
+        resp.total_tokens = 17
         return resp
 
     return _make
@@ -52,14 +55,43 @@ async def test_voyageai_embed_passes_model(patched_async_client):
     captured, _ = patched_async_client
     from lightrag.llm.voyageai import voyageai_embed
 
-    out = await voyageai_embed.func(
-        texts=["hello", "world"], model="voyage-3-lite", api_key="fake"
-    )
+    with EmbeddingUsageMonitor(limit=100).collecting() as reported:
+        out = await voyageai_embed.func(
+            texts=["hello", "world"], model="voyage-3-lite", api_key="fake"
+        )
 
     assert isinstance(out, np.ndarray)
     assert out.shape[0] == 2
     assert len(captured) == 1
     assert captured[0]["model"] == "voyage-3-lite"
+    # The SDK's token total reaches the embedding token counter check.
+    assert reported.prompt_tokens == 17
+
+
+@pytest.mark.parametrize(
+    ("base_url", "expected"),
+    [
+        (None, None),
+        ("  ", None),
+        ("DEFAULT_VOYAGEAI_ENDPOINT", None),
+        (" https://voyage-gw.example/v1 ", "https://voyage-gw.example/v1"),
+    ],
+    ids=["unset", "blank", "sentinel", "gateway"],
+)
+@pytest.mark.asyncio
+async def test_voyageai_embed_base_url_reaches_client(
+    patched_async_client, base_url, expected
+):
+    """An unset/sentinel endpoint must leave base_url to the SDK (it derives
+    the host from the key type); a real URL is passed through, stripped."""
+    _, client_cls = patched_async_client
+    from lightrag.llm.voyageai import voyageai_embed
+
+    await voyageai_embed.func(texts=["x"], api_key="fake", base_url=base_url)
+
+    client_kwargs = client_cls.call_args.kwargs
+    assert client_kwargs.get("base_url") == expected
+    assert ("base_url" in client_kwargs) == (expected is not None)
 
 
 @pytest.mark.asyncio
@@ -167,21 +199,77 @@ def test_anthropic_embed_deprecation_shim():
     )
 
 
-@pytest.mark.asyncio
-async def test_voyageai_embed_reraises_original_error_after_retries(monkeypatch):
-    """Exhausted retries surface the provider's own error, not RetryError."""
+def _rate_limited(headers=None):
+    # Let the SDK build the error from a 429 response, with the aiohttp headers
+    # its async client hands it, so a change to the error type or to where it
+    # keeps the headers is caught.
+    from multidict import CIMultiDict, CIMultiDictProxy
+    from voyageai.api_resources.api_requestor import APIRequestor
     from voyageai.error import RateLimitError
 
-    from lightrag.llm.voyageai import voyageai_embed
+    with pytest.raises(RateLimitError) as exc_info:
+        APIRequestor(key="fake")._interpret_response_line(
+            '{"detail": "rate limited, try again later"}',
+            429,
+            CIMultiDictProxy(CIMultiDict(headers or {})),
+        )
+    return exc_info.value
 
-    error = RateLimitError("rate limited, try again later")
+
+def _unavailable():
+    from voyageai.error import ServiceUnavailableError
+
+    return ServiceUnavailableError("overloaded", http_status=503)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "make_error, timeout, expected_sleeps",
+    [
+        # The backoff doubles until the next wait would overrun the 30 s
+        # default embedding timeout. It used to stop at 4, 4.
+        pytest.param(_rate_limited, None, [4, 8, 16], id="429-backoff"),
+        # A raised EMBEDDING_TIMEOUT widens the window.
+        pytest.param(_rate_limited, 90, [4, 8, 16, 32], id="429-raised-timeout"),
+        # The SDK keeps the response headers on the error; Retry-After is read
+        # from them.
+        pytest.param(
+            lambda: _rate_limited({"Retry-After": "20"}),
+            None,
+            [20],
+            id="429-retry-after",
+        ),
+        # Every other retryable error keeps three attempts on its own wait.
+        pytest.param(_unavailable, None, [4, 4], id="503-unchanged"),
+    ],
+)
+async def test_voyageai_embed_reraises_original_error_after_retries(
+    monkeypatch, make_error, timeout, expected_sleeps
+):
+    """A throughput 429 backs off 4, 8, 16, 32, 60 s, never sooner than the
+    server's Retry-After, within the embedding timeout (the shared schedule
+    pinned in tests/llm/openai_impl/test_openai_permanent_rate_limit.py).
+    Exhausted retries surface the provider's own error, not RetryError."""
+    from lightrag.llm.voyageai import voyageai_embed
+    from lightrag.utils import bind_embedding_timeout
+
+    errors = [make_error() for _ in range(len(expected_sleeps) + 1)]
     fake_client = MagicMock()
-    fake_client.embed = AsyncMock(side_effect=error)
-    monkeypatch.setattr(voyageai_embed.func.retry, "sleep", AsyncMock())
+    fake_client.embed = AsyncMock(side_effect=errors)
+    sleeps = []
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(voyageai_embed.func.retry, "sleep", sleep)
 
     with patch("lightrag.llm.voyageai.voyageai.AsyncClient", return_value=fake_client):
-        with pytest.raises(RateLimitError) as exc_info:
-            await voyageai_embed.func(["hello"], api_key="fake")
+        with pytest.raises(type(errors[0])) as exc_info:
+            # ``timeout`` binds the embedding timeout the queue was sized from.
+            await bind_embedding_timeout(voyageai_embed.func, timeout)(
+                ["hello"], api_key="fake"
+            )
 
-    assert exc_info.value is error
-    assert fake_client.embed.await_count == 3
+    assert exc_info.value is errors[-1]
+    assert sleeps == expected_sleeps
+    assert fake_client.embed.await_count == len(expected_sleeps) + 1

@@ -1170,3 +1170,476 @@ def test_object_only_paragraph_stays_body_at_chain_sz(monkeypatch, tmp_path) -> 
         if r["summary"].lstrip().startswith(("<drawing", "<equation"))
     ]
     assert all(r["is_heading"] is False for r in placeholder_rows)
+
+
+@pytest.mark.parametrize(
+    ("letter_fmt", "first", "second"),
+    [
+        pytest.param("lowerLetter", "a", "b", id="latin"),
+        pytest.param("ganada", "가", "나", id="ganada"),
+    ],
+)
+def test_paren_digit_and_letter_lists_keep_their_siblings_level(
+    letter_fmt, first, second, tmp_path, monkeypatch
+) -> None:
+    """In a 1. a. 1) a) (1) (a) outline, (2) is (1)'s sibling and 2) is 1)'s.
+
+    1) and a) share EnSingleParen, (1) and (a) EnDoubleParen. Grouped as one
+    series, (2) took the level of the (a) before it and 2) dropped below
+    everything (RFC #4863 proposal 1b). The Korean outline 1. 가. 1) 가) (1)
+    (가) reads the same through its letter shadows, three letter series from
+    three list levels (proposal 1). Depths are counted over the levels in
+    use: the size band leaves one level unused under a., which is out of
+    scope here.
+    """
+    from docx import Document
+    from docx.oxml import parse_xml
+
+    from lightrag.parser.docx.parse_document import extract_docx_blocks
+
+    w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    doc = Document()
+    levels = "".join(
+        f'<w:lvl w:ilvl="{ilvl}"><w:start w:val="1"/><w:numFmt w:val="{fmt}"/>'
+        f'<w:lvlText w:val="{text}"/></w:lvl>'
+        for ilvl, (fmt, text) in enumerate(
+            [
+                ("decimal", "%1."),
+                (letter_fmt, "%2."),
+                ("decimal", "%3)"),
+                (letter_fmt, "%4)"),
+                ("decimal", "(%5)"),
+                (letter_fmt, "(%6)"),
+            ]
+        )
+    )
+    numbering = doc.part.numbering_part.element
+    numbering.append(
+        parse_xml(
+            f'<w:abstractNum xmlns:w="{w}" w:abstractNumId="91">{levels}</w:abstractNum>'
+        )
+    )
+    numbering.append(
+        parse_xml(
+            f'<w:num xmlns:w="{w}" w:numId="91"><w:abstractNumId w:val="91"/></w:num>'
+        )
+    )
+    outline = [
+        (0, "Overview"),
+        (1, "Background"),
+        (2, "Current state"),
+        (3, "Data collection"),
+        (4, "Survey design"),
+        (5, "Sampling"),
+        (4, "Pilot run"),
+        (3, "Analysis plan"),
+        (2, "Reporting"),
+        (1, "Budget"),
+    ]
+    for ilvl, title in outline:
+        _p(doc, title, bold=True)._p.get_or_add_pPr().append(
+            parse_xml(
+                f'<w:numPr xmlns:w="{w}"><w:ilvl w:val="{ilvl}"/>'
+                '<w:numId w:val="91"/></w:numPr>'
+            )
+        )
+        for _ in range(2):
+            _p(
+                doc,
+                "This paragraph describes the planned work in enough detail to "
+                "read as body text. It names the schedule, the owner and the "
+                "budget line for the item.",
+            )
+    path = tmp_path / "paren_outline.docx"
+    doc.save(str(path))
+
+    monkeypatch.setenv("DOCX_SMART_MIN_TOKENS", "10")
+    blocks = extract_docx_blocks(
+        str(path),
+        parse_warnings={},
+        parse_metadata={},
+        smart_heading_runtime=_Runtime(_make_llm({})),
+    )
+    level = {b["heading"]: b["level"] for b in blocks}
+    in_use = sorted(set(level.values()))
+    assert {heading: in_use.index(lv) + 1 for heading, lv in level.items()} == {
+        "1. Overview": 1,
+        f"{first}. Background": 2,
+        "1) Current state": 3,
+        f"{first}) Data collection": 4,
+        "(1) Survey design": 5,
+        f"({first}) Sampling": 6,
+        "(2) Pilot run": 5,
+        f"{second}) Analysis plan": 4,
+        "2) Reporting": 3,
+        f"{second}. Budget": 2,
+    }
+
+
+def _numbered_outline_blocks(
+    num_fmt: str,
+    tmp_path,
+    monkeypatch,
+    *,
+    letter_start: int | None = None,
+    parent_fmt: str | None = None,
+    chapter_outline: int | None = 0,
+    chapters: int = 2,
+):
+    """Extract a two-level auto-numbered outline rendered in ``num_fmt``
+    (the parent level in ``parent_fmt`` when given), the first ``chapters``
+    parents of two, with ``chapter_outline`` as their outline level."""
+    from docx import Document
+    from docx.oxml import OxmlElement, parse_xml
+    from docx.oxml.ns import qn
+
+    from lightrag.parser.docx.parse_document import extract_docx_blocks
+
+    w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    doc = Document()
+    numbering = doc.part.numbering_part.element
+    if parent_fmt is None:
+        parent_fmt = "decimal" if letter_start is not None else num_fmt
+    child_label = "%2." if letter_start is not None else "%1.%2"
+    child_start = 1 if letter_start is None else letter_start
+    numbering.append(
+        parse_xml(
+            f'<w:abstractNum xmlns:w="{w}" w:abstractNumId="90">'
+            f'<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="{parent_fmt}"/>'
+            '<w:lvlText w:val="%1."/></w:lvl>'
+            f'<w:lvl w:ilvl="1"><w:start w:val="{child_start}"/>'
+            f'<w:numFmt w:val="{num_fmt}"/>'
+            f'<w:lvlText w:val="{child_label}"/></w:lvl></w:abstractNum>'
+        )
+    )
+    numbering.append(
+        parse_xml(
+            f'<w:num xmlns:w="{w}" w:numId="90"><w:abstractNumId w:val="90"/></w:num>'
+        )
+    )
+
+    def numbered(text: str, ilvl: int, *, outline: int | None = None) -> None:
+        ppr = _p(doc, text)._p.get_or_add_pPr()
+        ppr.append(
+            parse_xml(
+                f'<w:numPr xmlns:w="{w}"><w:ilvl w:val="{ilvl}"/>'
+                '<w:numId w:val="90"/></w:numPr>'
+            )
+        )
+        if outline is not None:
+            lvl = OxmlElement("w:outlineLvl")
+            lvl.set(qn("w:val"), str(outline))
+            ppr.append(lvl)
+
+    for chapter in ("추진 배경", "추진 계획")[:chapters]:
+        numbered(chapter, 0, outline=chapter_outline)
+        _body_filler(doc, 3)
+        for section in ("세부 현황", "세부 항목"):
+            numbered(section, 1)
+            _body_filler(doc, 3)
+    path = tmp_path / f"{parent_fmt}-{num_fmt}.docx"
+    doc.save(str(path))
+
+    monkeypatch.setenv("DOCX_SMART_MIN_TOKENS", "10")
+    warnings: dict = {}
+    blocks = extract_docx_blocks(
+        str(path),
+        parse_warnings=warnings,
+        parse_metadata={},
+        smart_heading_runtime=_Runtime(_make_llm({})),
+    )
+    return blocks, warnings
+
+
+@pytest.mark.parametrize(
+    ("parent_fmt", "child_fmt", "labels", "chapter_outline", "levels"),
+    [
+        pytest.param(
+            "koreanCounting",
+            "koreanCounting",
+            ("일.", "일.일", "일.이", "이.", "이.일", "이.이"),
+            0,
+            (1, 2, 2, 1, 2, 2),
+            id="korean-counting",
+        ),
+        # A mixed compound label: a Hangul letter child under a decimal
+        # parent. Read as Word renders it, 1.가 takes the leading "1." for
+        # the parent's own label (1.a alike; the resolver test pins that
+        # shadow). Without outline levels the decimal outline nests 1.1
+        # under 1., so the case shows the nesting.
+        pytest.param(
+            "decimal",
+            "ganada",
+            ("1.", "1.가", "1.나", "2.", "2.가", "2.나"),
+            None,
+            (1, 2, 2, 1, 2, 2),
+            id="ganada-child",
+        ),
+        # A document with one outlined parent: its two children are a list
+        # of their own, which nests them under it. Left beside the parent,
+        # the shadow would nest worse than the plain reading and be dropped.
+        pytest.param(
+            "decimal",
+            "ganada",
+            ("1.", "1.가", "1.나"),
+            0,
+            (1, 2, 2),
+            id="ganada-child-lone-parent",
+        ),
+    ],
+)
+def test_shadow_format_outline_matches_decimal_except_for_labels(
+    parent_fmt, child_fmt, labels, chapter_outline, levels, monkeypatch, tmp_path
+) -> None:
+    """An outline whose labels have a decimal shadow gets the decimal
+    outline's smart result, with Word's labels in the text.
+
+    Read with its Hangul labels, the smart pass takes "일." for a sentence and
+    demotes the first outline heading to body (strong_body_multi_sentence),
+    and "일.일" is no multi-level number. A mixed compound child (1.가, 1.a)
+    reads as its leading "1.", the parent's own label. On the shadow
+    rendering the pass sees what the decimal outline shows, and the labels
+    are restored afterwards.
+    """
+    decimal, decimal_warnings = _numbered_outline_blocks(
+        "decimal",
+        tmp_path,
+        monkeypatch,
+        chapter_outline=chapter_outline,
+        chapters=len(labels) // 3,
+    )
+    shadowed, shadowed_warnings = _numbered_outline_blocks(
+        child_fmt,
+        tmp_path,
+        monkeypatch,
+        parent_fmt=parent_fmt,
+        chapter_outline=chapter_outline,
+        chapters=len(labels) // 3,
+    )
+
+    titles = (
+        "추진 배경",
+        "세부 현황",
+        "세부 항목",
+        "추진 계획",
+        "세부 현황",
+        "세부 항목",
+    )
+    assert [(b["heading"], b["level"]) for b in shadowed] == [
+        (f"{label} {title}", level)
+        for label, title, level in zip(labels, titles, levels)
+    ]
+    expected = json.dumps(decimal, ensure_ascii=False)
+    decimal_labels = ("1.", "1.1", "1.2", "2.", "2.1", "2.2")
+    for decimal_label, label, title in zip(decimal_labels, labels, titles):
+        decimal_line = f"{decimal_label} {title}"
+        assert decimal_line in expected
+        expected = expected.replace(decimal_line, f"{label} {title}")
+    assert json.dumps(shadowed, ensure_ascii=False) == expected
+    assert shadowed_warnings == decimal_warnings
+
+
+def test_korean_letter_children_keep_word_labels_and_outline_levels(
+    tmp_path, monkeypatch
+) -> None:
+    """Dotted chosung children get the lowerLetter outline's smart result,
+    with Word's labels in the text. Starting at 14 crosses Word's restart:
+    item 15 shows ㄱ. again but reads as o., not as a second item 1.
+    """
+    latin, latin_warnings = _numbered_outline_blocks(
+        "lowerLetter", tmp_path, monkeypatch, letter_start=14
+    )
+    korean, korean_warnings = _numbered_outline_blocks(
+        "chosung", tmp_path, monkeypatch, letter_start=14
+    )
+    assert [(block["heading"], block["level"]) for block in korean] == [
+        ("1. 추진 배경", 1),
+        ("ㅎ. 세부 현황", 2),
+        ("ㄱ. 세부 항목", 2),
+        ("2. 추진 계획", 1),
+        ("ㅎ. 세부 현황", 2),
+        ("ㄱ. 세부 항목", 2),
+    ]
+    expected = json.dumps(latin, ensure_ascii=False)
+    expected = expected.replace("n. 세부 현황", "ㅎ. 세부 현황")
+    expected = expected.replace("o. 세부 항목", "ㄱ. 세부 항목")
+    assert json.dumps(korean, ensure_ascii=False) == expected
+    assert korean_warnings == latin_warnings
+
+
+@pytest.mark.parametrize(
+    ("lists", "paragraphs", "expected"),
+    [
+        # Outlined 1.a children under Article parents: read as 1.1 the
+        # children cannot nest under the clauses, and the Articles would
+        # sink below them.
+        pytest.param(
+            {"90": [("decimal", "Article %1"), ("lowerLetter", "%1.%2")]},
+            [("90", 0, None), ("90", 1, 1), ("90", 0, None), ("90", 1, 1)],
+            [("Article 1", 1), ("1.a", 2), ("Article 2", 1), ("2.a", 2)],
+            id="outlined-children-under-clauses",
+        ),
+        # A second list whose compound children do nest: reading it as 1.1
+        # makes the first list's 1.a children rank as its parents.
+        pytest.param(
+            {
+                "90": [
+                    ("decimal", "Article %1"),
+                    ("lowerLetter", "%1.%2"),
+                    ("lowerRoman", "%3."),
+                ],
+                "91": [("decimal", "%1."), ("lowerLetter", "%1.%2")],
+            },
+            [("90", 0, None), ("90", 1, None), ("90", 2, None)] * 2
+            + [("91", 0, None), ("91", 1, None)] * 2,
+            [
+                ("Article 1", 1),
+                ("1.a", 2),
+                ("i.", 3),
+                ("Article 2", 1),
+                ("2.a", 2),
+                ("i.", 3),
+            ],
+            id="second-list-shares-the-series",
+        ),
+    ],
+)
+def test_compound_shadows_are_dropped_when_they_break_the_lists_nesting(
+    lists, paragraphs, expected, monkeypatch, tmp_path
+) -> None:
+    """A document whose compound labels (1.a) would nest worse read as 1.1
+    than as Word renders them keeps the plain reading: its first list
+    nests as the list levels say."""
+    from docx import Document
+    from docx.oxml import OxmlElement, parse_xml
+    from docx.oxml.ns import qn
+
+    from lightrag.parser.docx.parse_document import extract_docx_blocks
+
+    w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    doc = Document()
+    numbering = doc.part.numbering_part.element
+    for num_id, list_levels in lists.items():
+        body = "".join(
+            f'<w:lvl w:ilvl="{ilvl}"><w:start w:val="1"/>'
+            f'<w:numFmt w:val="{fmt}"/><w:lvlText w:val="{text}"/></w:lvl>'
+            for ilvl, (fmt, text) in enumerate(list_levels)
+        )
+        numbering.append(
+            parse_xml(
+                f'<w:abstractNum xmlns:w="{w}" w:abstractNumId="{num_id}">'
+                f"{body}</w:abstractNum>"
+            )
+        )
+        numbering.append(
+            parse_xml(
+                f'<w:num xmlns:w="{w}" w:numId="{num_id}">'
+                f'<w:abstractNumId w:val="{num_id}"/></w:num>'
+            )
+        )
+    for k, (num_id, ilvl, outline) in enumerate(paragraphs):
+        ppr = _p(doc, f"Topic {k}", bold=True)._p.get_or_add_pPr()
+        ppr.append(
+            parse_xml(
+                f'<w:numPr xmlns:w="{w}"><w:ilvl w:val="{ilvl}"/>'
+                f'<w:numId w:val="{num_id}"/></w:numPr>'
+            )
+        )
+        if outline is not None:
+            lvl = OxmlElement("w:outlineLvl")
+            lvl.set(qn("w:val"), str(outline))
+            ppr.append(lvl)
+        _body_filler(doc, 3)
+    path = tmp_path / "compound.docx"
+    doc.save(str(path))
+
+    monkeypatch.setenv("DOCX_SMART_MIN_TOKENS", "10")
+    blocks = extract_docx_blocks(
+        str(path),
+        parse_warnings={},
+        parse_metadata={},
+        smart_heading_runtime=_Runtime(_make_llm({})),
+    )
+
+    headings = [
+        (b["heading"].split(" Topic")[0], b["level"])
+        for b in blocks
+        if b.get("heading")
+    ]
+    assert headings[: len(expected)] == expected
+
+
+def _typed_statute_blocks(lang: str, tmp_path, monkeypatch):
+    """Extract a two-chapter statute whose labels are typed at body size."""
+    from docx import Document
+
+    from lightrag.parser.docx.parse_document import extract_docx_blocks
+
+    if lang == "ko":
+        chapters = (
+            (
+                "제1장 총칙",
+                (
+                    "제1조(목적) 이 법은 공공기록물의 관리에 필요한 사항을 정함을 목적으로 한다.",
+                    "제2조(정의) 이 법에서 사용하는 용어의 뜻은 다음과 같다.",
+                ),
+            ),
+            (
+                "제2장 기록물관리기관",
+                (
+                    "제3조(설치) 중앙기록물관리기관을 둔다.",
+                    "제4조(기능) 기관은 다음 각 호의 업무를 수행한다.",
+                ),
+            ),
+        )
+        filler = "본문 내용을 설명하는 문장입니다. 세부 사항은 시행령으로 정한다."
+    else:
+        chapters = (
+            (
+                "第一章 总则",
+                (
+                    "第一条 为了加强公共档案管理，制定本法。",
+                    "第二条 本法所称档案，是指下列材料。",
+                ),
+            ),
+            (
+                "第二章 档案机构",
+                ("第三条 设立中央档案管理机构。", "第四条 机构履行下列职责。"),
+            ),
+        )
+        filler = "正文内容说明句子。具体事项由实施条例规定。"
+    doc = Document()
+    for chapter, articles in chapters:
+        _p(doc, chapter)
+        for article in articles:
+            _p(doc, article)
+            _p(doc, filler)
+            _p(doc, filler)
+    path = tmp_path / f"statute_{lang}.docx"
+    doc.save(str(path))
+
+    monkeypatch.setenv("DOCX_SMART_MIN_TOKENS", "10")
+    warnings: dict = {}
+    blocks = extract_docx_blocks(
+        str(path),
+        parse_warnings=warnings,
+        parse_metadata={},
+        smart_heading_runtime=_Runtime(_make_llm({})),
+    )
+    return blocks, warnings
+
+
+def test_typed_korean_statute_labels_read_like_chinese(monkeypatch, tmp_path) -> None:
+    """제N장 / 제N조 get the decisions 第N章 / 第N条 get.
+
+    With no size, bold or outline evidence the chapter labels are the only
+    heading signal; a pass that cannot read them leaves the whole statute
+    under one preface block.
+    """
+    chinese, chinese_warnings = _typed_statute_blocks("zh", tmp_path, monkeypatch)
+    korean, korean_warnings = _typed_statute_blocks("ko", tmp_path, monkeypatch)
+
+    assert [b["heading"] for b in chinese] == ["第一章 总则", "第二章 档案机构"]
+    assert [b["heading"] for b in korean] == ["제1장 총칙", "제2장 기록물관리기관"]
+    assert [b["level"] for b in korean] == [b["level"] for b in chinese]
+    assert korean_warnings == chinese_warnings

@@ -8,6 +8,7 @@ import { toast } from 'sonner'
 import { copyToClipboard } from '@/utils/clipboard'
 import { useDebounce } from '@/hooks/useDebounce'
 import { streamedContentKey } from './streamedContentKey'
+import { announcementLines } from './announcementLines'
 
 /**
  * Shared message list layer: iterates messages, renders `ChatMessage`, the
@@ -24,6 +25,11 @@ const NEAR_BOTTOM_PX = 100
 // as browser clamping after content shrinkage (e.g. a thinking block collapsing),
 // not as user intent to scroll up.
 const BOTTOM_CLAMP_EPSILON_PX = 2
+// How long the finished answer stays in the hidden announcement region. A
+// screen reader takes the text when it lands, so this only has to outlast
+// that hand-off; afterwards the region is emptied so the answer is not met a
+// second time when the user browses the page.
+export const ANNOUNCEMENT_LINGER_MS = 7000
 
 export interface MessageListProps {
   messages: MessageWithError[]
@@ -207,6 +213,54 @@ export default function MessageList({
     }
   }, [debouncedMessages, scrollToBottom])
 
+  // Screen-reader announcement. The visible list is NOT a live region: a
+  // streamed answer mutates it on every chunk, and a screen reader that is
+  // handed changes faster than it can speak drops the queued ones, so only
+  // the tail of the answer was ever read. Instead a visually hidden status
+  // region says what the query is doing while it runs, and receives the
+  // WHOLE finished answer in one update when it ends (stopped and failed
+  // queries included). Restored conversations never pass through a running
+  // query, so they are not announced.
+  // The announcement is tied to the message it was read from and is rendered
+  // only while that message is still the last one. Clearing the conversation
+  // or finishing a later query therefore drops it at once, so a removed or
+  // superseded answer is never left in (or re-announced from) the region.
+  const [announced, setAnnounced] = useState<{ id: string | null; lines: string[] } | null>(null)
+  const wasLoadingRef = useRef(isLoading)
+  useEffect(() => {
+    const justFinished = wasLoadingRef.current && !isLoading
+    wasLoadingRef.current = isLoading
+    if (!justFinished) return
+    // Read from the DOM, after the commit that rendered the final answer.
+    const bubbles = messagesContainerRef.current?.querySelectorAll(
+      '[data-message-role="assistant"]'
+    )
+    const lastBubble = bubbles?.[bubbles.length - 1]
+    if (!lastBubble) return
+    setAnnounced({
+      id: lastBubble.getAttribute('data-message-id'),
+      lines: announcementLines(lastBubble)
+    })
+    const timer = setTimeout(() => setAnnounced(null), ANNOUNCEMENT_LINGER_MS)
+    return () => clearTimeout(timer)
+  }, [isLoading])
+
+  const lastMessage = messages[messages.length - 1]
+  const answerLines =
+    announced && lastMessage && announced.id === lastMessage.id ? announced.lines : []
+  const progressKey = !isLoading
+    ? null
+    : lastMessage?.isThinking
+      ? 'thinking'
+      : queryProgress
+        ? `progress.${queryProgress}`
+        : lastMessage?.role === 'assistant' && lastMessage.displayContent
+          ? 'progress.generating_response'
+          : null
+  const progressText = progressKey
+    ? t(`retrievePanel.chatMessage.${progressKey}`, queryProgress ?? '')
+    : ''
+
   // Handle copying message content with robust clipboard support
   const handleCopyMessage = useCallback(
     async (message: MessageWithError) => {
@@ -288,8 +342,19 @@ export default function MessageList({
 
   return (
     <div className="relative grow">
+      <div role="status" className="sr-only">
+        {isLoading
+          ? progressText
+          : answerLines.map((line, idx) => <div key={idx}>{line}</div>)}
+      </div>
       <div
         ref={messagesContainerRef}
+        // A named log that stays SILENT (navigable, not announced): the
+        // status region above does the announcing. `aria-live="off"`
+        // overrides the polite default of the log role.
+        role="log"
+        aria-live="off"
+        aria-label={t('retrievePanel.retrieval.conversationLabel')}
         // Vertical scrolling only. The list must NEVER scroll horizontally:
         // its children legitimately paint outside the content box (the copy
         // buttons' ::after touch targets extend 10px past the message row),

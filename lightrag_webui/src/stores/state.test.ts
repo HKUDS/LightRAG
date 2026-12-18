@@ -66,6 +66,12 @@ describe('apiDocsCapability state transitions', () => {
   test('unknown → retained on failure → set only by successful responses', async () => {
     const backend = () => stateModule.useBackendState.getState()
 
+    // The store is a process-wide singleton and bun evaluates every test file
+    // in one process, in an order that is not fixed: a file that mounted a
+    // component running real health checks may already have resolved the
+    // capability. Start from the store's own initial state, not the inherited one.
+    stateModule.useBackendState.setState(stateModule.useBackendState.getInitialState())
+
     // Initial state: no successful response yet — the docs entry point must
     // stay hidden rather than guessed.
     expect(backend().apiDocsCapability).toBe('unknown')

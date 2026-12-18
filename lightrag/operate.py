@@ -12,19 +12,28 @@ import json_repair
 from typing import Any, AsyncIterator, overload, Literal, Callable, Awaitable
 from collections import Counter, defaultdict
 
+from lightrag import query_doc_scope
+from lightrag.config_store import CORPUS_VERSION_EMPTY, read_corpus_version
 from lightrag.exceptions import (
     EmptySummaryResponseError,
     IndexFlushError,
     PipelineCancelledException,
+    QueryDocFilterError,
 )
 from lightrag.utils import (
     logger,
     compute_mdhash_id,
     parse_cache_key,
     Tokenizer,
+    EmbeddingFunc,
     TokenBudgetError,
     normalize_entity_name,
+    compose_unicode,
+    remove_arabic_tatweel,
+    remove_exposed_outer_quotes,
     remove_spaces_next_to_chinese,
+    remove_quotes_next_to_hangul,
+    replace_araea_with_middle_dot,
     sanitize_and_normalize_extracted_text,
     sanitize_text_for_encoding,
     repair_vlm_json_escape_damage_nested,
@@ -53,6 +62,7 @@ from lightrag.utils import (
     pick_by_weighted_polling,
     pick_by_vector_similarity,
     process_chunks_unified,
+    record_chunk_stage,
     safe_vdb_operation_with_exception,
     create_prefixed_exception,
     fix_tuple_delimiter_corruption,
@@ -69,6 +79,8 @@ from lightrag.utils import (
     performance_timing_log,
 )
 from lightrag.base import (
+    DocStatusStorage,
+    DocStatus,
     BaseGraphStorage,
     BaseKVStorage,
     BaseVectorStorage,
@@ -94,6 +106,10 @@ from lightrag.constants import (
     DEFAULT_QUERY_PRIORITY,
     DEFAULT_SUMMARY_PRIORITY,
     DEFAULT_RELATED_CHUNK_NUMBER,
+    DEFAULT_ENABLE_RELATION_CANDIDATE_LIMIT,
+    RELATION_CANDIDATE_LIMIT_FLOOR,
+    RELATION_CANDIDATE_LIMIT_MULTIPLIER,
+    RELATION_CANDIDATE_MIN_RECORD_TOKENS,
     DEFAULT_KG_CHUNK_PICK_METHOD,
     DEFAULT_SUMMARY_LANGUAGE,
     SOURCE_IDS_LIMIT_METHOD_KEEP,
@@ -123,6 +139,10 @@ class QueryProgress:
 
     These string constants are sent to the frontend via the progress_callback
     so the UI can show which pipeline step is currently executing.
+
+    The KG search branches run concurrently: their ``RETRIEVING_*`` events are
+    all sent, in that order, before any branch starts, so the latest event
+    names the last active branch, not the only one still running.
     """
 
     EXTRACTING_KEYWORDS = "extracting_keywords"
@@ -264,19 +284,37 @@ def _truncate_entity_identifier(
 def _finalize_extracted_identifier(
     identifier: str, chunk_key: str, identifier_role: str
 ) -> str:
-    """Cap an extracted entity identifier, then run the final space pass.
+    """Cap an extracted entity identifier, then run the final passes.
 
     ``identifier`` must come from ``normalize_entity_name(...,
-    final_space_pass=False)``. The pass runs after the cap, never before it:
-    the pass shortens a name, so cutting its output can give two spellings
-    different keys where the cut of the previous rules gave them one, which
-    breaks the merge-only rule of :func:`normalize_extracted_info`. Running it
-    on the capped key keeps the new key a function of the stored one.
+    final_space_pass=False)``. The passes (the second space pass, the
+    interpunct rule, the Hangul quote rule, the second outer quote pass, the
+    tatweel rule and, last, NFC) run after the cap, never before it: each can make
+    a name shorter (the interpunct rule in bytes), so cutting its output can
+    give two spellings different keys where the cut of the previous rules gave
+    them one, which breaks the merge-only rule of
+    :func:`normalize_extracted_info`.
+    Running them on the capped key keeps the new key a function of the stored
+    one.
     """
     capped = _truncate_entity_identifier(
         identifier, DEFAULT_ENTITY_NAME_MAX_LENGTH, chunk_key, identifier_role
     )
-    return remove_spaces_next_to_chinese(capped)
+    finalized = remove_arabic_tatweel(
+        remove_exposed_outer_quotes(
+            remove_quotes_next_to_hangul(
+                replace_araea_with_middle_dot(remove_spaces_next_to_chinese(capped))
+            )
+        )
+    )
+    # NFC can lengthen a few characters (U+0958 becomes two code points), so
+    # the composed key is cut again. Both steps take only the previous key.
+    return _truncate_entity_identifier(
+        compose_unicode(finalized),
+        DEFAULT_ENTITY_NAME_MAX_LENGTH,
+        chunk_key,
+        identifier_role,
+    )
 
 
 def _truncate_section_context(
@@ -310,17 +348,21 @@ def _truncate_section_context(
     # form that is still over budget). Prefer a trailing ellipsis when it fits,
     # but re-encode each candidate because custom/BPE tokenizers may tokenize
     # the suffix differently when it is appended to decoded prefix text.
+    # A token prefix can end mid-character, which decodes to a trailing
+    # U+FFFD that is not in the heading: drop it before trimming whitespace.
     tokens = tokenizer.encode(heading_path)
     if len(tokens) > max_tokens:
         ellipsis = "…"
         ellipsis_token_count = len(tokenizer.encode(ellipsis))
         if ellipsis_token_count <= max_tokens:
             for keep in range(max_tokens - ellipsis_token_count, -1, -1):
-                candidate = tokenizer.decode(tokens[:keep]).rstrip() + ellipsis
+                candidate = (
+                    tokenizer.decode(tokens[:keep]).rstrip("\ufffd").rstrip() + ellipsis
+                )
                 if len(tokenizer.encode(candidate)) <= max_tokens:
                     return candidate
         for keep in range(max_tokens, -1, -1):
-            candidate = tokenizer.decode(tokens[:keep]).rstrip()
+            candidate = tokenizer.decode(tokens[:keep]).rstrip("\ufffd").rstrip()
             if len(tokenizer.encode(candidate)) <= max_tokens:
                 return candidate
         return ""
@@ -342,7 +384,10 @@ def _truncate_vdb_content(content: str, global_config: dict, content_label: str)
 
     embedding_token_limit = global_config.get("embedding_token_limit")
     tokenizer: Tokenizer | None = global_config.get("tokenizer")
-    if embedding_token_limit is None or tokenizer is None:
+    embedding_func = global_config.get("embedding_func")
+    if not isinstance(embedding_func, EmbeddingFunc):
+        embedding_func = None
+    if embedding_token_limit is None or (tokenizer is None and embedding_func is None):
         return content
 
     threshold = int(embedding_token_limit)
@@ -350,7 +395,13 @@ def _truncate_vdb_content(content: str, global_config: dict, content_label: str)
         return content
 
     try:
-        span = tokenizer.truncate_by_token_limit(content, threshold)
+        span = (
+            embedding_func.truncate_by_token_limit(content, threshold)
+            if embedding_func is not None
+            else tokenizer.truncate_by_token_limit(content, threshold)
+        )
+        if embedding_func is not None:
+            embedding_func.check_limit_risk(span.token_count)
     except TokenBudgetError as e:
         # Only possible if even the first Unicode code point can't fit the
         # embedding model's own context limit — not a real-world budget.
@@ -400,6 +451,11 @@ def _parse_mm_display_name(content: str, fallback: str) -> str:
             if candidate:
                 return candidate
     return fallback
+
+
+def _summary_description_line(description: str) -> str:
+    """Render one description as a line of the summary prompt's JSONL list."""
+    return json.dumps({"Description": description}, ensure_ascii=False)
 
 
 async def _handle_entity_relation_summary(
@@ -453,25 +509,14 @@ async def _handle_entity_relation_summary(
 
     # Iterative map-reduce process
     while True:
-        # Calculate total tokens in current list while periodically yielding so
-        # a large merge does not monopolize the event loop in single-worker mode.
-        total_tokens = 0
-        # Tokenize each description once; the chunk-building pass below
-        # reuses these counts instead of re-encoding the same strings.
-        desc_token_counts = []
-        for i, desc in enumerate(current_list, start=1):
-            tokens = len(tokenizer.encode(desc))
-            desc_token_counts.append(tokens)
-            total_tokens += tokens
-            await _cooperative_yield(i, every=32)
-
-        # If total length is within limits, perform final summarization
-        if total_tokens <= summary_context_size or len(current_list) <= 2:
-            if (
-                len(current_list) < force_llm_summary_on_merge
-                and total_tokens < summary_max_tokens
+        # A short list whose bare texts fit is stored as their join, with no
+        # LLM call and no prompt, so the prompt's JSON overhead must not decide
+        # this exit: it is measured on the bare texts, exactly as it is stored.
+        if len(current_list) < force_llm_summary_on_merge:
+            bare_tokens = sum(len(tokenizer.encode(desc)) for desc in current_list)
+            if bare_tokens < summary_max_tokens and (
+                bare_tokens <= summary_context_size or len(current_list) <= 2
             ):
-                # no LLM needed, just join the descriptions
                 # Sanitize for the same reason as the single-description
                 # early return above: inputs merged from pre-existing graph
                 # data are not guaranteed XML-safe.
@@ -479,22 +524,40 @@ async def _handle_entity_relation_summary(
                     separator.join(current_list)
                 )
                 return final_description if final_description else "", llm_was_used
-            else:
-                if total_tokens > summary_context_size and len(current_list) <= 2:
-                    logger.warning(
-                        f"Summarizing {entity_or_relation_name}: Oversize description found"
-                    )
-                # Final summarization of remaining descriptions - LLM will be used
-                final_summary = await _summarize_descriptions(
-                    description_type,
-                    entity_or_relation_name,
-                    current_list,
-                    global_config,
-                    llm_response_cache,
-                    truncation_tally=truncation_tally,
-                    truncation_write_ahead=truncation_write_ahead,
+
+        # Calculate total tokens in current list while periodically yielding so
+        # a large merge does not monopolize the event loop in single-worker mode.
+        total_tokens = 0
+        # Tokenize each description once; the chunk-building pass below
+        # reuses these counts instead of re-encoding the same strings.
+        # Count a description as _summarize_descriptions renders it (a JSON
+        # line plus its newline), because that rendering is what it trims to
+        # summary_context_size. Counting the bare text undercounts every group,
+        # and the trim then silently drops the descriptions at its tail.
+        desc_token_counts = []
+        for i, desc in enumerate(current_list, start=1):
+            tokens = len(tokenizer.encode(_summary_description_line(desc) + "\n"))
+            desc_token_counts.append(tokens)
+            total_tokens += tokens
+            await _cooperative_yield(i, every=32)
+
+        # If total length is within limits, perform final summarization
+        if total_tokens <= summary_context_size or len(current_list) <= 2:
+            if total_tokens > summary_context_size and len(current_list) <= 2:
+                logger.warning(
+                    f"Summarizing {entity_or_relation_name}: Oversize description found"
                 )
-                return final_summary, True  # LLM was used for final summarization
+            # Final summarization of remaining descriptions - LLM will be used
+            final_summary = await _summarize_descriptions(
+                description_type,
+                entity_or_relation_name,
+                current_list,
+                global_config,
+                llm_response_cache,
+                truncation_tally=truncation_tally,
+                truncation_write_ahead=truncation_write_ahead,
+            )
+            return final_summary, True  # LLM was used for final summarization
 
         # Need to split into chunks - Map phase
         # Ensure each chunk has minimum 2 descriptions to guarantee progress
@@ -615,21 +678,27 @@ async def _summarize_descriptions(
     tokenizer = global_config["tokenizer"]
     summary_context_size = global_config["summary_context_size"]
 
-    # Create list of JSON objects with "Description" field
-    json_descriptions = [{"Description": desc} for desc in description_list]
-
     # Use truncate_list_by_token_size for length truncation
-    truncated_json_descriptions = await atruncate_list_by_token_size(
-        json_descriptions,
-        key=lambda x: json.dumps(x, ensure_ascii=False),
+    truncated_descriptions = await atruncate_list_by_token_size(
+        description_list,
+        key=_summary_description_line,
         separator="\n",
         max_token_size=summary_context_size,
         tokenizer=tokenizer,
     )
+    # The map phase sizes groups to fit, so a trim here means an oversize
+    # description (a forced pair, or a final list of two): say what is lost.
+    dropped = len(description_list) - len(truncated_descriptions)
+    if dropped:
+        logger.warning(
+            f"Summarizing {description_type}:{description_name}: {dropped} of "
+            f"{len(description_list)} descriptions exceed summary_context_size "
+            f"({summary_context_size} tokens) and are left out of the summary"
+        )
 
     # Convert to JSONL format (one JSON object per line)
     joined_descriptions = "\n".join(
-        json.dumps(desc, ensure_ascii=False) for desc in truncated_json_descriptions
+        _summary_description_line(desc) for desc in truncated_descriptions
     )
 
     # Prepare context for the prompt
@@ -689,9 +758,13 @@ async def _summarize_descriptions(
 
     # Check summary token length against embedding limit
     embedding_token_limit = global_config.get("embedding_token_limit")
-    if embedding_token_limit is not None and summary:
-        tokenizer = global_config["tokenizer"]
-        summary_token_count = len(tokenizer.encode(summary))
+    if embedding_token_limit is not None and int(embedding_token_limit) > 0 and summary:
+        embedding_func = global_config.get("embedding_func")
+        summary_token_count = (
+            embedding_func.count_tokens(summary)
+            if isinstance(embedding_func, EmbeddingFunc)
+            else len(global_config["tokenizer"].encode(summary))
+        )
         threshold = int(embedding_token_limit)
 
         if summary_token_count > threshold:
@@ -909,11 +982,32 @@ def _handle_single_relationship_extraction(
         return None
 
 
+def _starts_with_record_keyword(record: str) -> bool:
+    """Whether a text-mode record opens with its type keyword, in any case.
+
+    Only the opening keyword is case-insensitive. The inline splitters in
+    ``_process_extraction_result`` stay lowercase-only: a whole field reading
+    ``Entity`` or ``Relation`` is an entity name as often as a keyword, so
+    capitalized records that a model also put on one line are not recovered.
+    """
+    return record.lower().startswith(("entity", "relation"))
+
+
 def _normalize_text_extraction_record_attributes(
     record_attributes: list[str], chunk_key: str
 ) -> list[str]:
-    """Recover the known text-mode failure where relation rows use the entity prefix."""
+    """Normalize the record-type field of one text-mode record.
 
+    The opening type keyword is matched case-insensitively, so it is
+    lowercased here for the entity and relation handlers. Also recovers the
+    known failure where relation rows use the entity prefix.
+    """
+
+    if record_attributes:
+        record_attributes = [
+            record_attributes[0].lower(),
+            *record_attributes[1:],
+        ]
     if len(record_attributes) != 5:
         return record_attributes
 
@@ -956,10 +1050,43 @@ def _looks_like_json_extraction_result(result: str) -> bool:
     if stripped.startswith(("{", "[")):
         return True
 
-    if stripped.startswith("```"):
+    if stripped.startswith(("```", "~~~")):
         return strip_markdown_code_fence(stripped).strip().startswith(("{", "["))
 
     return False
+
+
+def _json_extraction_field_text(
+    value: Any, list_separator: str | None, context: str = ""
+) -> str:
+    """Read one JSON extraction field as the text the record parsers expect.
+
+    A JSON ``null`` is an empty field, never the string ``"None"``. With a
+    ``list_separator``, an array (``"keywords": ["a", "b"]``) is joined into
+    the separated string the delimited text format carries, so it is not
+    stored as its Python repr; ``null`` and blank items are skipped.
+
+    Without one the field is an identifier (entity name, relation endpoint):
+    a one-item array is that item, and any other array or an object is read
+    as empty, so the caller drops the record instead of storing a repr as a
+    name. Joining or picking one of several names would invent an entity or
+    guess the wrong one. ``context`` names the field in that warning. This
+    split old names that used to be equal, an accepted one-time residue: see
+    docs/design/PurgeRecoveryContract.md, "Accepted split: JSON identifiers
+    that are not strings".
+    """
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple)):
+        items = [item for item in value if item is not None and str(item).strip()]
+        if list_separator is not None:
+            return list_separator.join(str(item) for item in items)
+        if len(items) == 1 and not isinstance(items[0], (list, tuple, dict)):
+            return str(items[0])
+    elif list_separator is not None or not isinstance(value, dict):
+        return str(value)
+    logger.warning(f"{context}: JSON identifier is not a single name, dropped")
+    return ""
 
 
 async def _process_json_extraction_result(
@@ -1031,7 +1158,10 @@ async def _process_json_extraction_result(
 
         try:
             entity_name = normalize_entity_name(
-                str(entity_data.get("name", "")), final_space_pass=False
+                _json_extraction_field_text(
+                    entity_data.get("name"), None, f"{chunk_key}: entity name"
+                ),
+                final_space_pass=False,
             )
             if not entity_name or not entity_name.strip():
                 logger.info(
@@ -1040,7 +1170,8 @@ async def _process_json_extraction_result(
                 continue
 
             entity_type = sanitize_and_normalize_extracted_text(
-                str(entity_data.get("type", "")), remove_inner_quotes=True
+                _json_extraction_field_text(entity_data.get("type"), ", "),
+                remove_inner_quotes=True,
             )
             entity_type = _normalize_and_validate_entity_type(
                 entity_type, f"{chunk_key}: entity '{entity_name}'"
@@ -1049,7 +1180,8 @@ async def _process_json_extraction_result(
                 continue
 
             entity_description = sanitize_and_normalize_extracted_text(
-                str(entity_data.get("description", "")), multiline=True
+                _json_extraction_field_text(entity_data.get("description"), "\n"),
+                multiline=True,
             )
             if not entity_description.strip():
                 logger.warning(
@@ -1093,10 +1225,16 @@ async def _process_json_extraction_result(
 
         try:
             source = normalize_entity_name(
-                str(rel_data.get("source", "")), final_space_pass=False
+                _json_extraction_field_text(
+                    rel_data.get("source"), None, f"{chunk_key}: relation source"
+                ),
+                final_space_pass=False,
             )
             target = normalize_entity_name(
-                str(rel_data.get("target", "")), final_space_pass=False
+                _json_extraction_field_text(
+                    rel_data.get("target"), None, f"{chunk_key}: relation target"
+                ),
+                final_space_pass=False,
             )
 
             if not source:
@@ -1114,12 +1252,14 @@ async def _process_json_extraction_result(
                 continue
 
             edge_keywords = sanitize_and_normalize_extracted_text(
-                str(rel_data.get("keywords", "")), remove_inner_quotes=True
+                _json_extraction_field_text(rel_data.get("keywords"), ", "),
+                remove_inner_quotes=True,
             )
             edge_keywords = edge_keywords.replace("，", ",")
 
             edge_description = sanitize_and_normalize_extracted_text(
-                str(rel_data.get("description", "")), multiline=True
+                _json_extraction_field_text(rel_data.get("description"), "\n"),
+                multiline=True,
             )
 
             if not edge_description.strip():
@@ -1138,7 +1278,7 @@ async def _process_json_extraction_result(
                 chunk_key,
                 "Relation entity",
             )
-            # The cap and the final space pass can make the endpoints equal.
+            # The cap and the final passes can make the endpoints equal.
             if truncated_source == truncated_target:
                 logger.debug(
                     f"{chunk_key}: Source and target are the same: '{truncated_source}'"
@@ -1648,6 +1788,33 @@ async def _parse_extract_row(
     )
 
 
+def _align_edge_to_held(
+    held_keys: set[tuple[str, str]],
+    edge_key: tuple[str, str],
+    records: list[dict],
+) -> tuple[tuple[str, str], list[dict]]:
+    """Return ``edge_key`` and ``records`` as an earlier pass holds the relation.
+
+    Relations are undirected, so a later pass that names a held relation with
+    its endpoints swapped names the same relation. When ``held_keys`` has only
+    the reversed key, that key is returned with copies of ``records`` whose
+    ``src_id`` / ``tgt_id`` follow it, so a key always equals its records'
+    endpoints. Otherwise both arguments are returned unchanged.
+
+    ``held_keys`` must be the keys held BEFORE the pass being folded in: two
+    directions first emitted by one pass are both kept, as they are for the
+    initial extraction, so passing the live dict would drop one of them.
+    """
+    if edge_key not in held_keys:
+        held_key = (edge_key[1], edge_key[0])
+        if held_key in held_keys:
+            return held_key, [
+                {**record, "src_id": held_key[0], "tgt_id": held_key[1]}
+                for record in records
+            ]
+    return edge_key, records
+
+
 def _merge_chunk_records(
     nodes: dict[str, list[dict]],
     edges: dict[tuple[str, str], list[dict]],
@@ -1657,12 +1824,16 @@ def _merge_chunk_records(
     """Fold one row's records into a chunk's records.
 
     Same rule as ``extract_entities`` uses for gleaning: for a name already
-    present, the version with the longer description wins.
+    present, the version with the longer description wins. A relation matches
+    in either direction, but only against the rows folded in before this one.
     """
+    held_edge_keys = set(edges)
     for target, incoming in ((nodes, new_nodes), (edges, new_edges)):
         for key, records in incoming.items():
             if not records:
                 continue
+            if target is edges:
+                key, records = _align_edge_to_held(held_edge_keys, key, records)
             existing = target.get(key)
             if not existing:
                 target[key] = list(records)
@@ -1902,9 +2073,7 @@ async def _process_extraction_result(
         for idx, entity_record in enumerate(entity_records):
             if idx > 0 or first_piece_split:
                 entity_record = f"entity{tuple_delimiter}{entity_record}"
-            elif not entity_record.startswith(
-                "entity"
-            ) and not entity_record.startswith("relation"):
+            elif not _starts_with_record_keyword(entity_record):
                 entity_record = f"entity<|{entity_record}"
             entity_relation_records = split_string_by_multi_markers(
                 # treat "relationship" and "relation" interchangeable
@@ -1917,9 +2086,8 @@ async def _process_extraction_result(
             # entity_record now starts with a record keyword, never with a
             # marker, so exactly the pieces after the first lost one.
             for rel_idx, entity_relation_record in enumerate(entity_relation_records):
-                if rel_idx > 0 or (
-                    not entity_relation_record.startswith("entity")
-                    and not entity_relation_record.startswith("relation")
+                if rel_idx > 0 or not _starts_with_record_keyword(
+                    entity_relation_record
                 ):
                     entity_relation_record = (
                         f"relation{tuple_delimiter}{entity_relation_record}"
@@ -1982,7 +2150,7 @@ async def _process_extraction_result(
                 chunk_key,
                 "Relation entity",
             )
-            # The cap and the final space pass can make the endpoints equal.
+            # The cap and the final passes can make the endpoints equal.
             if truncated_source == truncated_target:
                 logger.debug(
                     f"Relationship source and target are the same in: {record_attributes}"
@@ -2008,8 +2176,11 @@ async def _rebuild_from_extraction_result(
     """Parse cached extraction result using the same logic as extract_entities.
 
     Supports both JSON and delimiter-based formats for backward compatibility.
-    Attempts JSON parsing first; if the cached result looks like JSON (starts with '{'),
-    uses the JSON parser. Otherwise, falls back to the traditional delimiter-based parser.
+    A result that looks like JSON (starts with '{' or is a closed fence) is read
+    by the JSON parser, any other result by the delimiter parser. A row that
+    reads nothing that way goes to the other parser when it carries that
+    format's records (the tuple delimiter, or an object with an extraction
+    field), since initial extraction may have read it in the other mode.
 
     Args:
         text_chunks_storage: Text chunks storage to get chunk data
@@ -2029,15 +2200,16 @@ async def _rebuild_from_extraction_result(
         else "unknown_source"
     )
 
-    # Auto-detect format: try JSON first if the result looks like JSON
+    # Parse once here and hand the payload down. The parse outcome, not the
+    # emptiness of what was extracted from it, is what decides below whether
+    # the failure being recovered from was already reported -- the two are
+    # different things, and a payload carrying the wrong schema
+    # ({"answer": "none found"}) extracts nothing while parsing perfectly.
+    parsed = tolerant_load_json_dict(extraction_result)
+    has_extraction_fields = "entities" in parsed or "relationships" in parsed
+    has_tuple_delimiter = PROMPTS["DEFAULT_TUPLE_DELIMITER"] in extraction_result
     json_parse_reported_failure = False
     if _looks_like_json_extraction_result(extraction_result):
-        # Parse once here and hand the payload down. The parse outcome, not the
-        # emptiness of what was extracted from it, is what decides below whether
-        # the failure being recovered from was already reported -- the two are
-        # different things, and a payload carrying the wrong schema
-        # ({"answer": "none found"}) extracts nothing while parsing perfectly.
-        parsed = tolerant_load_json_dict(extraction_result)
         # Likely JSON format (from entity_extraction_use_json mode)
         nodes, edges = await _process_json_extraction_result(
             extraction_result,
@@ -2047,16 +2219,49 @@ async def _rebuild_from_extraction_result(
             parsed=parsed,
         )
         # A successful parse (tolerant_load_json_dict's own non-empty-dict
-        # signal) is accepted even when it legitimately yields no nodes/edges.
-        if nodes or edges or parsed:
+        # signal) is accepted even when it legitimately yields no nodes/edges,
+        # unless it carries no extraction field and delimiter records follow
+        # it: a text-mode answer opening with a "{note: ...}" line, whose
+        # records initial extraction in text mode read.
+        if (
+            nodes
+            or edges
+            or (parsed and (has_extraction_fields or not has_tuple_delimiter))
+        ):
             return nodes, edges
-        # Only an unrecoverable payload can reach here, and
-        # _process_json_extraction_result has already logged that failure. The
-        # delimiter parser below is a speculative rescue for a payload that
-        # merely looked like JSON, so its own "no completion delimiter"
-        # complaint would report that same single failure a second time; it is
-        # demoted to DEBUG for this call.
-        json_parse_reported_failure = True
+        # An unrecoverable payload has already been logged by
+        # _process_json_extraction_result. The delimiter parser below is a
+        # speculative rescue for a payload that merely looked like JSON, so its
+        # own "no completion delimiter" complaint would report that same single
+        # failure a second time; it is demoted to DEBUG for that payload. The
+        # "{note: ...}" answer reported nothing and keeps the WARNING.
+        json_parse_reported_failure = not parsed
+    elif has_extraction_fields:
+        # Initial extraction in JSON mode also recovers an object behind
+        # leading prose, a bare "json" tag, a BOM, or a fence that is unclosed
+        # or followed by a remark, none of which starts with "{". The delimiter
+        # parser reads nothing from such a row and does not raise, so read it
+        # as JSON when, and only when, the delimiter parser finds no record:
+        # a text-mode answer quoting {"entities": ...} in a description keeps
+        # its records.
+        nodes, edges = await _process_extraction_result(
+            extraction_result,
+            chunk_id,
+            timestamp,
+            file_path,
+            tuple_delimiter=PROMPTS["DEFAULT_TUPLE_DELIMITER"],
+            completion_delimiter=PROMPTS["DEFAULT_COMPLETION_DELIMITER"],
+            warn_on_missing_completion_delimiter=has_tuple_delimiter,
+        )
+        if nodes or edges:
+            return nodes, edges
+        return await _process_json_extraction_result(
+            extraction_result,
+            chunk_id,
+            timestamp,
+            file_path,
+            parsed=parsed,
+        )
 
     # Fall back to traditional delimiter-based parsing
     return await _process_extraction_result(
@@ -2102,6 +2307,21 @@ def _surviving_chunk_file_paths(
         f"...{placeholder}...({limit_method} {max_file_paths}/{len(file_paths)})"
     )
     return limited
+
+
+def _rebuild_record_chunk_ids(
+    chunk_ids: list[str], limited_chunk_ids: list[str], limit_method: str
+) -> list[str]:
+    """Chunks whose records a rebuild reads, matching the insert merge.
+
+    Under KEEP the merge drops records of chunks past the cap, so only the
+    capped list counts. Under FIFO the cap trims ``source_id`` alone and every
+    chunk's records stay, so a rebuild from the capped list would drop the
+    facts and weight of surviving chunks outside the window.
+    """
+    if limit_method == SOURCE_IDS_LIMIT_METHOD_KEEP:
+        return limited_chunk_ids
+    return chunk_ids
 
 
 async def _rebuild_single_entity(
@@ -2218,9 +2438,13 @@ async def _rebuild_single_entity(
         identifier=f"`{entity_name}`",
     )
 
-    # Collect all entity data from relevant (limited) chunks
+    # Collect entity data from the chunks the insert merge reads it from:
+    # _merge_nodes_then_upsert keeps only the capped chunks' records under KEEP
+    # and every chunk's records under FIFO, where the cap trims source_id only.
     all_entity_data = []
-    for chunk_id in limited_chunk_ids:
+    for chunk_id in _rebuild_record_chunk_ids(
+        normalized_chunk_ids, limited_chunk_ids, limit_method
+    ):
         if chunk_id in chunk_entities and entity_name in chunk_entities[chunk_id]:
             all_entity_data.extend(chunk_entities[chunk_id][entity_name])
 
@@ -2457,9 +2681,13 @@ async def _rebuild_single_relationship(
     # directions); each chunk contributes weight once, keeping its first record's
     # weight -- the same rule _merge_edges_then_upsert applies on insert, so a
     # rebuild does not re-inflate a weight the insert counted once.
+    # The chunks are those _merge_edges_then_upsert reads records from (see
+    # _rebuild_record_chunk_ids).
     all_relationship_data = []
     weight_by_chunk: dict[str, float] = {}
-    for chunk_id in limited_chunk_ids:
+    for chunk_id in _rebuild_record_chunk_ids(
+        normalized_chunk_ids, limited_chunk_ids, limit_method
+    ):
         if chunk_id in chunk_relationships:
             # Check both (src, tgt) and (tgt, src) since relationships can be bidirectional
             for edge_key in [(src, tgt), (tgt, src)]:
@@ -2542,8 +2770,10 @@ async def _rebuild_single_relationship(
         if kw_str:
             all_keywords.update(k.strip() for k in kw_str.split(",") if k.strip())
 
+    # Joined exactly as _merge_edges_then_upsert joins them, so a rebuilt
+    # relation stores and embeds the same keyword string ingestion wrote.
     combined_keywords = (
-        ", ".join(sorted(all_keywords))
+        ",".join(sorted(all_keywords))
         if all_keywords
         else current_relationship.get("keywords", "")
     )
@@ -3305,6 +3535,129 @@ async def _merge_edges_then_upsert(
         else:  # In FIFO mode, keep all edges - truncation happens at source_ids level only
             edges_data = list(edges_data)
 
+        async def merge_endpoints(edge_description: str, edge_file_path: str) -> None:
+            """Record the incoming chunks for each endpoint before returning the edge."""
+            entity_limit = global_config.get("max_source_ids_per_entity")
+            for name in (src_id, tgt_id):
+                existing_node = await knowledge_graph_inst.get_node(name)
+                tracking_changed = False
+                if existing_node is None:
+                    endpoint_chunks = full_source_ids
+                    node_data = {
+                        "entity_id": name,
+                        "description": edge_description,
+                        "entity_type": "UNKNOWN",
+                        "file_path": edge_file_path,
+                        "created_at": int(time.time()),
+                        "truncate": "",
+                    }
+                else:
+                    node_data = existing_node
+                    row = None
+                    if entity_chunks_storage is not None:
+                        row = await entity_chunks_storage.get_by_id(name)
+                    # An empty tracking row is authoritative. Only this batch's
+                    # records attest the endpoint anew, even when the edge is capped.
+                    if has_chunk_tracking_row(row):
+                        baseline = row["chunk_ids"]
+                    else:
+                        previous = existing_node.get("source_id")
+                        baseline = previous.split(GRAPH_FIELD_SEP) if previous else []
+                    endpoint_chunks = merge_source_ids(baseline, new_source_ids)
+                    if (
+                        entity_chunks_storage is not None
+                        and endpoint_chunks != baseline
+                    ):
+                        await entity_chunks_storage.upsert(
+                            {
+                                name: {
+                                    "chunk_ids": endpoint_chunks,
+                                    "count": len(endpoint_chunks),
+                                }
+                            }
+                        )
+                        tracking_changed = True
+
+                endpoint_source_id = GRAPH_FIELD_SEP.join(
+                    apply_source_ids_limit(
+                        endpoint_chunks,
+                        entity_limit,
+                        limit_method,
+                        identifier=f"`{name}`",
+                    )
+                )
+                update_node = (
+                    existing_node is None
+                    or endpoint_source_id != existing_node.get("source_id", "")
+                )
+                if update_node:
+                    node_data = {**node_data, "source_id": endpoint_source_id}
+                    # Verify vector content before publishing the corresponding node.
+                    if entity_vdb is not None:
+                        content = _truncate_vdb_content(
+                            f"{name}\n{node_data.get('description', '')}",
+                            global_config,
+                            f"entity:{name}",
+                        )
+                        vdb_data = {
+                            compute_mdhash_id(name, prefix="ent-"): {
+                                "content": content,
+                                "entity_name": name,
+                                "source_id": endpoint_source_id,
+                                "entity_type": node_data.get("entity_type", "UNKNOWN"),
+                                "file_path": node_data.get(
+                                    "file_path", "unknown_source"
+                                ),
+                            }
+                        }
+                    await knowledge_graph_inst.upsert_node(name, node_data=node_data)
+                    if (
+                        existing_node is None
+                        and entity_chunks_storage is not None
+                        and endpoint_chunks
+                    ):
+                        await entity_chunks_storage.upsert(
+                            {
+                                name: {
+                                    "chunk_ids": endpoint_chunks,
+                                    "count": len(endpoint_chunks),
+                                }
+                            }
+                        )
+                    if entity_vdb is not None:
+                        await safe_vdb_operation_with_exception(
+                            operation=lambda payload=vdb_data: entity_vdb.upsert(
+                                payload
+                            ),
+                            operation_name="added_entity_upsert"
+                            if existing_node is None
+                            else "existing_entity_update",
+                            entity_name=f"{name} [relation:{relation_key}]",
+                            max_retries=3,
+                            retry_delay=0.1,
+                            timeout_seconds=_get_relationship_vdb_timeout_seconds(
+                                global_config
+                            ),
+                            log_start=False,
+                            success_log_threshold_seconds=5.0,
+                        )
+
+                if existing_node is None and added_entities is not None:
+                    added_entities.append(
+                        {
+                            "entity_name": name,
+                            "entity_type": "UNKNOWN",
+                            "description": edge_description,
+                            "source_id": endpoint_source_id,
+                            "file_path": edge_file_path,
+                            "created_at": node_data["created_at"],
+                        }
+                    )
+                elif existing_node is not None and (tracking_changed or update_node):
+                    message = f"Chunks appended from relation: `{name}`"
+                    logger.info(message)
+                    status_logger.log(message)
+
         # 5. Check if we need to skip summary due to source_ids limit
         if (
             limit_method == SOURCE_IDS_LIMIT_METHOD_KEEP
@@ -3316,8 +3669,11 @@ async def _merge_edges_then_upsert(
                     f"Skipped `{src_id}`~`{tgt_id}`: KEEP old chunks "
                     f"{len(existing_full_source_ids)}/{len(full_source_ids)} (limit {max_source_limit})"
                 )
-                existing_edge_data = dict(already_edge)
-                return existing_edge_data
+                await merge_endpoints(
+                    already_edge.get("description", ""),
+                    already_edge.get("file_path", ""),
+                )
+                return dict(already_edge)
             else:
                 logger.error(
                     f"Internal Error: already_node missing for `{src_id}`~`{tgt_id}`"
@@ -3538,219 +3894,7 @@ async def _merge_edges_then_upsert(
         else:
             logger.debug(status_message)
 
-        # 11. Update both graph and vector db.
-        for need_insert_id in [src_id, tgt_id]:
-            # Optimization: Use get_node instead of has_node + get_node
-            existing_node = await knowledge_graph_inst.get_node(need_insert_id)
-
-            if existing_node is None:
-                # Node doesn't exist - create new node
-                node_created_at = int(time.time())
-                node_data = {
-                    "entity_id": need_insert_id,
-                    "source_id": source_id,
-                    "description": description,
-                    "entity_type": "UNKNOWN",
-                    "file_path": file_path,
-                    "created_at": node_created_at,
-                    "truncate": "",
-                }
-
-                # Construct and verify the VDB payload BEFORE the first
-                # graph mutation: if truncation fails (a deterministic,
-                # non-retryable content-shape problem), nothing has been
-                # written yet. The actual VDB I/O call still happens after
-                # the graph write below.
-                vdb_data = None
-                if entity_vdb is not None:
-                    entity_vdb_id = compute_mdhash_id(need_insert_id, prefix="ent-")
-                    entity_content = _truncate_vdb_content(
-                        f"{need_insert_id}\n{description}",
-                        global_config,
-                        f"entity:{need_insert_id}",
-                    )
-                    vdb_data = {
-                        entity_vdb_id: {
-                            "content": entity_content,
-                            "entity_name": need_insert_id,
-                            "source_id": source_id,
-                            "entity_type": "UNKNOWN",
-                            "file_path": file_path,
-                        }
-                    }
-
-                await knowledge_graph_inst.upsert_node(
-                    need_insert_id, node_data=node_data
-                )
-
-                # Update entity_chunks_storage for the newly created entity
-                if entity_chunks_storage is not None:
-                    chunk_ids = [chunk_id for chunk_id in full_source_ids if chunk_id]
-                    if chunk_ids:
-                        await entity_chunks_storage.upsert(
-                            {
-                                need_insert_id: {
-                                    "chunk_ids": chunk_ids,
-                                    "count": len(chunk_ids),
-                                }
-                            }
-                        )
-
-                if entity_vdb is not None:
-                    await safe_vdb_operation_with_exception(
-                        operation=lambda payload=vdb_data: entity_vdb.upsert(payload),
-                        operation_name="added_entity_upsert",
-                        entity_name=f"{need_insert_id} [relation:{relation_key}]",
-                        max_retries=3,
-                        retry_delay=0.1,
-                        timeout_seconds=_get_relationship_vdb_timeout_seconds(
-                            global_config
-                        ),
-                        log_start=False,
-                        success_log_threshold_seconds=5.0,
-                    )
-
-                # Track entities added during edge processing
-                if added_entities is not None:
-                    added_entities.append(
-                        {
-                            "entity_name": need_insert_id,
-                            "entity_type": "UNKNOWN",
-                            "description": description,
-                            "source_id": source_id,
-                            "file_path": file_path,
-                            "created_at": node_created_at,
-                        }
-                    )
-            else:
-                # Node exists - update its source_ids by merging with new source_ids
-                updated = False  # Track if any update occurred
-
-                # 1. Get existing full source_ids from entity_chunks_storage
-                existing_full_source_ids = []
-                has_tracking_row = False
-                if entity_chunks_storage is not None:
-                    stored_chunks = await entity_chunks_storage.get_by_id(
-                        need_insert_id
-                    )
-                    # Row presence by schema, never list truthiness (see
-                    # has_chunk_tracking_row): a present-but-empty row is
-                    # authoritative and must NOT be reseeded from the graph
-                    # node's possibly-stale source_id.
-                    has_tracking_row = has_chunk_tracking_row(stored_chunks)
-                    if has_tracking_row:
-                        existing_full_source_ids = [
-                            chunk_id
-                            for chunk_id in stored_chunks.get("chunk_ids", [])
-                            if chunk_id
-                        ]
-
-                # If no tracking row exists at all, fall back to graph database
-                if not has_tracking_row:
-                    if existing_node.get("source_id"):
-                        existing_full_source_ids = existing_node["source_id"].split(
-                            GRAPH_FIELD_SEP
-                        )
-
-                # 2. Merge with new source_ids from this relationship
-                new_source_ids_from_relation = [
-                    chunk_id for chunk_id in source_ids if chunk_id
-                ]
-                merged_full_source_ids = merge_source_ids(
-                    existing_full_source_ids, new_source_ids_from_relation
-                )
-
-                # 3. Save merged full list to entity_chunks_storage (conditional)
-                if (
-                    entity_chunks_storage is not None
-                    and merged_full_source_ids != existing_full_source_ids
-                ):
-                    updated = True
-                    await entity_chunks_storage.upsert(
-                        {
-                            need_insert_id: {
-                                "chunk_ids": merged_full_source_ids,
-                                "count": len(merged_full_source_ids),
-                            }
-                        }
-                    )
-
-                # 4. Apply source_ids limit for graph and vector db
-                limit_method = global_config.get(
-                    "source_ids_limit_method", SOURCE_IDS_LIMIT_METHOD_KEEP
-                )
-                max_source_limit = global_config.get("max_source_ids_per_entity")
-                limited_source_ids = apply_source_ids_limit(
-                    merged_full_source_ids,
-                    max_source_limit,
-                    limit_method,
-                    identifier=f"`{need_insert_id}`",
-                )
-
-                # 5. Update graph database and vector database with limited source_ids (conditional)
-                limited_source_id_str = GRAPH_FIELD_SEP.join(limited_source_ids)
-
-                if limited_source_id_str != existing_node.get("source_id", ""):
-                    updated = True
-                    updated_node_data = {
-                        **existing_node,
-                        "source_id": limited_source_id_str,
-                    }
-
-                    # Construct and verify the VDB payload BEFORE the first
-                    # graph mutation: if truncation fails, nothing has been
-                    # written yet. The actual VDB I/O call still happens
-                    # after the graph write below.
-                    vdb_data = None
-                    if entity_vdb is not None:
-                        entity_vdb_id = compute_mdhash_id(need_insert_id, prefix="ent-")
-                        entity_content = _truncate_vdb_content(
-                            f"{need_insert_id}\n{existing_node.get('description', '')}",
-                            global_config,
-                            f"entity:{need_insert_id}",
-                        )
-                        vdb_data = {
-                            entity_vdb_id: {
-                                "content": entity_content,
-                                "entity_name": need_insert_id,
-                                "source_id": limited_source_id_str,
-                                "entity_type": existing_node.get(
-                                    "entity_type", "UNKNOWN"
-                                ),
-                                "file_path": existing_node.get(
-                                    "file_path", "unknown_source"
-                                ),
-                            }
-                        }
-
-                    await knowledge_graph_inst.upsert_node(
-                        need_insert_id, node_data=updated_node_data
-                    )
-
-                    # Update vector database
-                    if entity_vdb is not None:
-                        await safe_vdb_operation_with_exception(
-                            operation=lambda payload=vdb_data: entity_vdb.upsert(
-                                payload
-                            ),
-                            operation_name="existing_entity_update",
-                            entity_name=f"{need_insert_id} [relation:{relation_key}]",
-                            max_retries=3,
-                            retry_delay=0.1,
-                            timeout_seconds=_get_relationship_vdb_timeout_seconds(
-                                global_config
-                            ),
-                            log_start=False,
-                            success_log_threshold_seconds=5.0,
-                        )
-
-                # 6. Log once at the end if any update occurred
-                if updated:
-                    status_message = (
-                        f"Chunks appended from relation: `{need_insert_id}`"
-                    )
-                    logger.info(status_message)
-                    status_logger.log(status_message)
+        await merge_endpoints(description, file_path)
 
         edge_created_at = int(time.time())
 
@@ -3894,6 +4038,35 @@ def collect_kg_merge_candidates(
     return candidate_entities, candidate_relations
 
 
+def collect_chunk_kg_refs(
+    chunk_ids: list[str], chunk_results: list
+) -> dict[str, dict[str, list]]:
+    """Build the ``chunk_kg_refs`` row of every chunk of a merge.
+
+    ``chunk_ids[i]`` is the chunk ``chunk_results[i]`` was extracted from.
+    Each row holds that chunk's candidates under the same rule as
+    :func:`collect_kg_merge_candidates`, so a relation's endpoints are always
+    in its row. A chunk that extracted nothing gets an empty row: a missing
+    row then only ever means data indexed before the forward index existed.
+    An empty ``chunk_results`` (an extraction that returned no results at
+    all) gives every chunk an empty row; any other length mismatch raises.
+    """
+    if not chunk_results:
+        chunk_results = [({}, {})] * len(chunk_ids)
+    if len(chunk_ids) != len(chunk_results):
+        raise ValueError(
+            f"{len(chunk_ids)} chunk ids for {len(chunk_results)} chunk results"
+        )
+    rows: dict[str, dict[str, list]] = {}
+    for chunk_id, result in zip(chunk_ids, chunk_results):
+        entities, relations = collect_kg_merge_candidates([result])
+        rows[chunk_id] = {
+            "entity_names": sorted(entities),
+            "relation_pairs": [list(pair) for pair in sorted(relations)],
+        }
+    return rows
+
+
 async def merge_nodes_and_edges(
     chunk_results: list,
     knowledge_graph_inst: BaseGraphStorage,
@@ -3915,6 +4088,8 @@ async def merge_nodes_and_edges(
     truncation_tally: TokenLimitTruncationTally | None = None,
     truncation_write_ahead: Callable[[TokenLimitTruncationTally], Awaitable[None]]
     | None = None,
+    chunk_ids: list[str] | None = None,
+    chunk_kg_refs_storage: BaseKVStorage | None = None,
 ) -> None:
     """Merge extracted entities/relations into the KG behind write-ahead anchors.
 
@@ -3941,6 +4116,13 @@ async def merge_nodes_and_edges(
         llm_response_cache: LLM response cache
         entity_chunks_storage: Storage tracking full chunk lists per entity
         relation_chunks_storage: Storage tracking full chunk lists per relation
+        chunk_ids: The chunk each ``chunk_results`` entry came from, in order.
+            Required with ``chunk_kg_refs_storage``; a length mismatch raises
+            before any write.
+        chunk_kg_refs_storage: The chunk -> objects forward index. Written in
+            create AND patch mode (unlike the anchors), not flushed here: it
+            is a query candidate list, not recovery evidence. See
+            docs/design/PurgeRecoveryContract.md.
         current_file_number: Current file number for logging
         total_files: Total files for logging
         file_path: File path for logging
@@ -3978,6 +4160,12 @@ async def merge_nodes_and_edges(
         async with pipeline_status_lock:
             if pipeline_status.get("cancellation_requested", False):
                 raise PipelineCancelledException("User cancelled during merge phase")
+
+    chunk_kg_refs = (
+        collect_chunk_kg_refs(chunk_ids or [], chunk_results)
+        if chunk_kg_refs_storage is not None
+        else None
+    )
 
     # Operation-scoped status logger shared by all entity/relation merge tasks
     # of this document: the first history write fetches the shared list once;
@@ -4101,6 +4289,9 @@ async def merge_nodes_and_edges(
         # with the anchors already in place — the safe direction.
         if on_anchors_durable is not None:
             await on_anchors_durable()
+
+    if chunk_kg_refs:
+        await chunk_kg_refs_storage.upsert(chunk_kg_refs)
 
     entity_tasks: list[asyncio.Task] = []
     edge_tasks: list[asyncio.Task] = []
@@ -4586,9 +4777,8 @@ async def extract_entities(
     # The system prompt (and, in JSON mode, the continue prompt) is built
     # solely from context_base, which is fixed for the whole extraction run.
     # Format them once here instead of re-formatting per chunk, and reuse a
-    # precomputed token count for the same strings in the gleaning guard —
-    # the system prompt embeds the multi-thousand-token examples block. The
-    # encodes stay lazy behind the same condition that gates the gleaning
+    # precomputed token count for the same strings in the gleaning guard.
+    # The encodes stay behind the same condition that gates the gleaning
     # guard, so runs with gleaning off never pay them.
     gleaning_precheck = (
         entity_extract_max_gleaning > 0
@@ -4882,9 +5072,14 @@ async def extract_entities(
                     maybe_nodes[entity_name] = list(glean_entities)
                 await _cooperative_yield(i, every=8)
 
+            held_edge_keys = set(maybe_edges)
             for i, (edge_key, glean_edge_list) in enumerate(
                 glean_edges.items(), start=1
             ):
+                # A held relation re-emitted with swapped endpoints is the same one.
+                edge_key, glean_edge_list = _align_edge_to_held(
+                    held_edge_keys, edge_key, glean_edge_list
+                )
                 if edge_key in maybe_edges:
                     # Compare description lengths and keep the better one
                     original_desc_len = len(
@@ -5149,6 +5344,84 @@ def _answer_cache_kv(
     return hashing_kv
 
 
+async def _answer_cache_with_corpus_version(
+    query_param: QueryParam,
+    hashing_kv: BaseKVStorage | None,
+    global_config: dict[str, Any],
+) -> tuple[BaseKVStorage | None, str]:
+    """``(answer cache storage or None, corpus version)`` for one query.
+
+    Call it ONCE, before retrieval: the same token must key both the cache
+    lookup and the cache write, so an answer computed while the corpus moves
+    is filed under the version it started from, where no later query looks.
+
+    - A request that does not use the answer cache does not read the version:
+      one ``_answer_cache_kv`` already bypasses, a context or prompt preview,
+      or a deployment with ``enable_llm_cache`` off.
+    - A read that FAILS returns ``(None, "")``: the query bypasses the answer
+      cache (no lookup, no write) and still answers. It must never be taken
+      for the empty token, which would serve answers cached before the first
+      version write.
+    - Keyword rows are not versioned; they depend on the query text alone, so
+      keyword extraction keeps using ``hashing_kv`` directly.
+    """
+    answer_cache_kv = _answer_cache_kv(query_param, hashing_kv)
+    if (
+        answer_cache_kv is None
+        or query_param.only_need_context
+        or query_param.only_need_prompt
+        or not answer_cache_kv.global_config.get("enable_llm_cache")
+    ):
+        return answer_cache_kv, CORPUS_VERSION_EMPTY
+    config = global_config.get("configuration_storage")
+    if config is None:
+        # No configuration storage: a direct caller of the query functions.
+        return answer_cache_kv, CORPUS_VERSION_EMPTY
+    try:
+        return answer_cache_kv, await read_corpus_version(
+            config, global_config.get("workspace", "")
+        )
+    except Exception as e:
+        logger.warning(
+            " == LLM cache == Could not read the corpus version; bypassing the "
+            f"query-answer cache for this request: {type(e).__name__}: {e}"
+        )
+        return None, CORPUS_VERSION_EMPTY
+
+
+def _rerank_cache_key(
+    rerank_applied: bool, config: dict[str, Any], context: str
+) -> tuple:
+    """Answer-cache key components for chunk reranking; empty when none was used.
+
+    A reranker reorders the chunks and drops those under ``min_rerank_score``,
+    and the reference list is numbered from what is left, so configuring one or
+    changing the threshold changes the context an answer cites.
+
+    Rules:
+    - ``rerank_applied`` is what ``process_chunks_unified`` reported for THIS
+      request, not whether a reranker is configured. A reranker that raised or
+      returned nothing usable leaves the chunks in retrieval order, the same
+      context as no reranker, so that answer goes to the no-reranker key: it is
+      never stored under, nor served from, the reranked key.
+    - ``config`` must be the dict ``process_chunks_unified`` read.
+    - Without a reranker this adds nothing. KG vector selection keys on its
+      own evidence in ``kg_query``.
+
+    The same threshold can yield a different ranking, even from the same
+    provider. Include the final rendered evidence so a cached citation refers
+    to the same source as the reference list returned with it.
+
+    Gotcha: a reranker whose scores are not reproducible (ties broken
+    differently, jittering remote scores) yields a different context, and so a
+    cache miss, whenever its ranking moves. That costs a regeneration, never a
+    wrong citation.
+    """
+    if not rerank_applied:
+        return ()
+    return ("\n<rerank>\n", config.get("min_rerank_score", 0.5), context)
+
+
 def _drop_reasoning_only_cache_hit(
     cached_result: tuple[str, int] | None,
 ) -> tuple[str, int] | None:
@@ -5168,6 +5441,34 @@ def _drop_reasoning_only_cache_hit(
     return cached_result
 
 
+_DEFAULT_RESPONSE_TYPE = "Multiple Paragraphs"
+
+
+def _resolve_response_type(response_type: str | None) -> str:
+    """Default a blank ``response_type`` while leaving non-blank text untouched.
+
+    ``None``, ``""``, and whitespace-only strings fall back to
+    ``"Multiple Paragraphs"`` so prompt rendering, token budgeting, and
+    answer-cache keying always agree. Non-blank strings are returned verbatim
+    so existing cache entries keep hitting.
+    """
+    if isinstance(response_type, str) and response_type.strip():
+        return response_type
+    return _DEFAULT_RESPONSE_TYPE
+
+
+def _start_retrieval_diagnostics(
+    query_param: QueryParam, diagnostics: dict | None
+) -> dict | None:
+    """Start a trace after search, using the caller's per-request dict if supplied."""
+    if not query_param.include_retrieval_diagnostics:
+        return None
+    if diagnostics is None:
+        diagnostics = {}
+    diagnostics["stages"] = {}
+    return diagnostics
+
+
 async def kg_query(
     query: str,
     knowledge_graph_inst: BaseGraphStorage,
@@ -5181,6 +5482,9 @@ async def kg_query(
     chunks_vdb: BaseVectorStorage = None,
     progress_callback: ProgressCallback | None = None,
     full_docs_db: BaseKVStorage | None = None,
+    *,
+    diagnostics: dict | None = None,
+    chunk_kg_refs: BaseKVStorage | None = None,
 ) -> QueryResult | None:
     """
     Execute knowledge graph query and return unified QueryResult object.
@@ -5196,6 +5500,8 @@ async def kg_query(
         hashing_kv: Cache storage
         system_prompt: System prompt
         chunks_vdb: Document chunks vector database
+        diagnostics: Optional fresh dict to retain the trace even on a None
+            result when query_param.include_retrieval_diagnostics is set.
 
     Returns:
         QueryResult | None: Unified query result object containing:
@@ -5211,7 +5517,19 @@ async def kg_query(
         - default: content contains LLM response text, raw_data contains complete data
 
         Returns None when no relevant context could be constructed for the query.
+
+    Raises:
+        QueryDocFilterError: ``query_param.doc_ids`` is set and ``chunks_vdb``
+            or ``chunk_kg_refs`` (the chunk -> objects forward index) is not
+            given: the answer must never fall back to every document.
+            ``validate_query_doc_ids`` is the caller's job, as for
+            ``naive_query``.
     """
+    doc_ids = normalize_query_doc_ids(query_param.doc_ids)
+    if doc_ids is not None and (chunks_vdb is None or chunk_kg_refs is None):
+        raise QueryDocFilterError(
+            "doc_ids needs the chunk vector storage and the chunk_kg_refs forward index"
+        )
     if not query:
         return QueryResult(content=PROMPTS["fail_response"], llm_generated=False)
 
@@ -5220,6 +5538,11 @@ async def kg_query(
         global_config["role_llm_funcs"]["query"], _priority=DEFAULT_QUERY_PRIORITY
     )
     llm_cache_identity = get_llm_cache_identity(global_config, "query")
+
+    # Read once, before retrieval; see the helper for the rules.
+    answer_cache_kv, corpus_version = await _answer_cache_with_corpus_version(
+        query_param, hashing_kv, global_config
+    )
 
     if progress_callback:
         await progress_callback(QueryProgress.EXTRACTING_KEYWORDS)
@@ -5248,7 +5571,8 @@ async def kg_query(
         if len(query) < 50:
             logger.warning(f"Forced low_level_keywords to origin query: {query}")
             ll_keywords = [query]
-        else:
+        # Mix can still search the chunk store with the original question.
+        elif query_param.mode != "mix" or not chunks_vdb:
             return QueryResult(content=PROMPTS["fail_response"], llm_generated=False)
 
     ll_keywords_str = ", ".join(ll_keywords) if ll_keywords else ""
@@ -5271,6 +5595,8 @@ async def kg_query(
         system_prompt=system_prompt,
         user_prompt_prefix=global_config.get("user_prompt_prefix", ""),
         full_docs_db=full_docs_db,
+        diagnostics=diagnostics,
+        chunk_kg_refs=chunk_kg_refs,
     )
 
     if context_result is None:
@@ -5297,11 +5623,7 @@ async def kg_query(
         global_config.get("user_prompt_prefix", ""),
         query_param.disable_user_prompt_prefix,
     )
-    response_type = (
-        query_param.response_type
-        if query_param.response_type
-        else "Multiple Paragraphs"
-    )
+    response_type = _resolve_response_type(query_param.response_type)
 
     # Build system prompt
     sys_prompt_temp = system_prompt if system_prompt else PROMPTS["rag_response"]
@@ -5309,6 +5631,7 @@ async def kg_query(
         response_type=response_type,
         user_prompt=effective_user_prompt.slot,
         context_data=context_result.context,
+        content_data=context_result.context,
     )
 
     user_query = query
@@ -5336,14 +5659,14 @@ async def kg_query(
         )
 
     # Handle cache
-    answer_cache_kv = _answer_cache_kv(query_param, hashing_kv)
     # The chunk-selection settings must be read from the STORAGE snapshot, not
     # from the `global_config` parameter, even though the two usually agree.
     # A storage captures `asdict(self)` once at construction, while `aquery`
     # rebuilds `global_config` on every call, so the two diverge as soon as the
     # attribute is mutated on a live LightRAG. The code that actually consumes
     # these settings (`_find_most_related_text_unit_from_entities` /
-    # `..._from_relationships`) reads the snapshot, so keying on the same dict
+    # `..._from_relationships`, and `_merge_all_chunks` for the content
+    # headings) reads the snapshot, so keying on the same dict
     # the consumer reads is what keeps the key and the retrieved context in
     # sync. Do NOT "unify" this with the `global_config` reads above.
     retrieval_config = (
@@ -5355,16 +5678,50 @@ async def kg_query(
     kg_chunk_pick_method = retrieval_config.get(
         "kg_chunk_pick_method", DEFAULT_KG_CHUNK_PICK_METHOD
     )
+    enable_content_headings = retrieval_config.get("enable_content_headings", False)
     keyword_fallback = _kg_keyword_fallback(
         query_param.mode, ll_keywords_str, hl_keywords_str
     )
+    # Each store filters its search by its own threshold; storage kwargs can
+    # override the top-level one. chunks_vdb is optional, hence the default.
+    cosine_thresholds = {
+        name: getattr(vdb, "cosine_better_than_threshold", None)
+        for name, vdb in (
+            ("entities", entities_vdb),
+            ("relationships", relationships_vdb),
+            ("chunks", chunks_vdb),
+        )
+    }
+    evidence_key = _rerank_cache_key(
+        context_result.raw_data.get("metadata", {})
+        .get("processing_info", {})
+        .get("rerank_applied", False),
+        retrieval_config,
+        context_result.context,
+    )
+    # VECTOR selection falls back to candidate order when a chunk-vector read
+    # fails, so the same request can render different evidence once reads
+    # recover; key on what was rendered so a cached citation always matches the
+    # returned reference list. WEIGHT has no such fallback and keeps its key.
+    # A KG answer cached under VECTOR before this component existed misses
+    # once, which is why _ANSWER_CACHE_POLICY_VERSION does not need a bump.
+    if not evidence_key and kg_chunk_pick_method == "VECTOR":
+        evidence_key = ("\n<vector_evidence>\n", context_result.context)
+
     args_hash = compute_args_hash(
         _ANSWER_CACHE_POLICY_VERSION,
         query_param.mode,
         query,
-        query_param.response_type,
+        # The defaulted value the prompt renders, so a blank response_type
+        # shares the default's entries and no longer serves answers cached
+        # while the sent prompt carried a whitespace-only value. A non-blank
+        # value is unchanged, so existing entries keep hitting.
+        response_type,
         query_param.top_k,
-        query_param.chunk_top_k,
+        # The chunk limit the context was built with: None means top_k. An
+        # explicit value keeps its key; None moves to top_k's, retiring answers
+        # cached while None let every merged chunk through.
+        query_param.chunk_top_k or query_param.top_k,
         query_param.max_entity_tokens,
         query_param.max_relation_tokens,
         query_param.max_total_tokens,
@@ -5380,9 +5737,9 @@ async def kg_query(
         # split the cache between two requests that build identical prompts.
         effective_user_prompt.text,
         query_param.enable_rerank,
-        global_config.get("enable_content_headings", False),
-        # Unconditional, and read from `retrieval_config` -- see the comment on
-        # its assignment above for why the source differs from the line above.
+        enable_content_headings,
+        # Unconditional, and read from `retrieval_config` like the line above --
+        # see the comment on its assignment for why.
         "\n<kg_chunk_selection>\n",
         related_chunk_number,
         kg_chunk_pick_method,
@@ -5391,14 +5748,30 @@ async def kg_query(
         # (with regenerated reference IDs) than the code that wrote an older
         # entry. Serving that entry pairs its citations with a reference list
         # that no longer has them, so every KG answer written before must
-        # miss. Only the KG key carries it: the naive context is unchanged.
+        # miss. Only the KG key carries it unconditionally: a naive request
+        # changes context only when its own check drops chunks, and marks the
+        # key then (see naive_query).
         "\n<kg_total_budget>\n",
+        # Unconditional, like the naive key's: a KG answer cached before the
+        # key carried the thresholds was retrieved under unknown ones, so it
+        # misses once. All three stores are listed whatever the mode searches;
+        # they are configured together, so that splits no cache in practice.
+        "\n<cosine_threshold>\n",
+        *cosine_thresholds.values(),
         *(("\n<system_prompt>\n", system_prompt) if system_prompt else ()),
         # Present only when the search swaps keyword lists between stores. An
         # answer cached before that routing existed was written from another
         # store's context, so it must miss; every other entry keeps hitting,
         # which is why _ANSWER_CACHE_POLICY_VERSION does not need a bump.
         *(("\n<kg_keyword_fallback>\n", keyword_fallback) if keyword_fallback else ()),
+        # Present only with doc_ids, so every other key is unchanged.
+        *(("\n<doc_ids>\n", *doc_ids) if doc_ids else ()),
+        *evidence_key,
+        # The corpus version, so an answer computed against an older corpus is
+        # never looked up again. Keywords stay unversioned: they depend on the
+        # query text alone.
+        "\n<corpus_version>\n",
+        corpus_version,
         "\n<llm_identity>\n",
         serialize_llm_cache_identity(llm_cache_identity),
     )
@@ -5436,6 +5809,7 @@ async def kg_query(
         ):
             queryparam_dict = {
                 "answer_cache_version": _ANSWER_CACHE_POLICY_VERSION,
+                "corpus_version": corpus_version,
                 "mode": query_param.mode,
                 "response_type": query_param.response_type,
                 "top_k": query_param.top_k,
@@ -5447,11 +5821,10 @@ async def kg_query(
                 "ll_keywords": ll_keywords_str,
                 "user_prompt": query_param.user_prompt or "",
                 "enable_rerank": query_param.enable_rerank,
-                "enable_content_headings": global_config.get(
-                    "enable_content_headings", False
-                ),
+                "enable_content_headings": enable_content_headings,
                 "related_chunk_number": related_chunk_number,
                 "kg_chunk_pick_method": kg_chunk_pick_method,
+                "cosine_better_than_threshold": cosine_thresholds,
             }
             await save_to_cache(
                 answer_cache_kv,
@@ -5499,9 +5872,16 @@ async def get_keywords_from_query(
     Returns:
         A tuple containing (high_level_keywords, low_level_keywords)
     """
-    # Check if pre-defined keywords are already provided
-    if query_param.hl_keywords or query_param.ll_keywords:
-        return query_param.hl_keywords, query_param.ll_keywords
+    # Only usable overrides should skip extraction. Strip each item on its
+    # own so a supplied phrase such as "Washington, D.C." stays intact.
+    hl_keywords = [
+        word for word in map(str.strip, query_param.hl_keywords or ()) if word
+    ]
+    ll_keywords = [
+        word for word in map(str.strip, query_param.ll_keywords or ()) if word
+    ]
+    if hl_keywords or ll_keywords:
+        return hl_keywords, ll_keywords
 
     # Extract keywords directly from the current query text.
     hl_keywords, ll_keywords = await extract_keywords_only(
@@ -5520,8 +5900,10 @@ def _normalize_keyword_list(raw_values: Any, field_name: str) -> list[str]:
     """Normalize keyword payloads into a clean list of strings.
 
     When the field is a plain string (e.g. LLM returned CSV), split on
-    newlines/commas/semicolons. List-shaped payloads are preserved per-item so
-    multi-word phrases that legitimately contain commas are not broken apart.
+    newlines, commas and semicolons, including fullwidth forms and the
+    ideographic comma (full and halfwidth). List-shaped payloads are preserved
+    per-item so multi-word phrases that legitimately contain commas are not
+    broken apart.
     """
 
     if raw_values is None:
@@ -5530,7 +5912,7 @@ def _normalize_keyword_list(raw_values: Any, field_name: str) -> list[str]:
     if isinstance(raw_values, str):
         raw_values = [
             part.strip()
-            for part in re.split(r"[\n,;]+", raw_values)
+            for part in re.split(r"[\n,;，；、､]+", raw_values)
             if part and part.strip()
         ]
 
@@ -5858,11 +6240,80 @@ async def extract_keywords_only(
     return hl_keywords, ll_keywords
 
 
+def normalize_query_doc_ids(doc_ids: Any) -> tuple[str, ...] | None:
+    """``QueryParam.doc_ids`` deduplicated and sorted; ``None`` if unset.
+
+    Ids are kept exactly as given, never stripped: a custom document id is
+    stored verbatim, so ``" doc-a "`` and ``"doc-a"`` name different
+    documents. Blank entries are ignored. Raises :class:`QueryDocFilterError` for a value that is not a list of ids
+    or holds no id, so a typo can never be answered from every document.
+    """
+    if doc_ids is None:
+        return None
+    if isinstance(doc_ids, str) or not isinstance(
+        doc_ids, (list, tuple, set, frozenset)
+    ):
+        raise QueryDocFilterError("doc_ids must be a list of document ids")
+    wanted = tuple(sorted({str(d) for d in doc_ids if str(d).strip()}))
+    if not wanted:
+        raise QueryDocFilterError("doc_ids is empty; omit it to search every document")
+    return wanted
+
+
+_DOC_IDS_MODES = ("naive", "local", "global", "hybrid", "mix")
+
+
+async def validate_query_doc_ids(
+    query_param: QueryParam,
+    doc_status: DocStatusStorage,
+    chunks_vdb: BaseVectorStorage,
+) -> tuple[str, ...] | None:
+    """Check ``query_param.doc_ids`` before any retrieval; return it normalized.
+
+    Raises :class:`QueryDocFilterError` when the mode does not retrieve
+    (``bypass``), the chunk vector storage cannot filter by document,
+    or an id does not name a PROCESSED document. Reads ``doc_status`` only when
+    ``doc_ids`` is set, strictly: a failed read raises its own error and is
+    never reported as an unknown id. Returns ``None`` when ``doc_ids`` is unset.
+    """
+    wanted = normalize_query_doc_ids(query_param.doc_ids)
+    if wanted is None:
+        return None
+    if query_param.mode not in _DOC_IDS_MODES:
+        raise QueryDocFilterError(
+            f"doc_ids needs a retrieval mode ({', '.join(_DOC_IDS_MODES)}), "
+            f"not mode='{query_param.mode}'"
+        )
+    reason = chunks_vdb.doc_filter_unavailable()
+    if reason is not None:
+        raise QueryDocFilterError(f"doc_ids cannot be used: {reason}")
+    # Strict: a failed read raises instead of passing for an unknown id.
+    records = await doc_status.get_docs_by_ids(list(wanted), strict=True)
+    unknown, unready = [], []
+    for doc_id in wanted:
+        record = records.get(doc_id)
+        if record is None:
+            unknown.append(doc_id)
+            continue
+        status = getattr(record.status, "value", record.status)
+        if status != DocStatus.PROCESSED.value:
+            unready.append(f"{doc_id} ({status})")
+    if unknown or unready:
+        parts = []
+        if unknown:
+            parts.append(f"unknown: {unknown[:10]}")
+        if unready:
+            parts.append(f"not processed: {unready[:10]}")
+        raise QueryDocFilterError("doc_ids cannot be used; " + "; ".join(parts))
+    return wanted
+
+
 async def _get_vector_context(
     query: str,
     chunks_vdb: BaseVectorStorage,
     query_param: QueryParam,
     query_embedding: list[float] = None,
+    doc_ids: tuple[str, ...] | None = None,
 ) -> list[dict]:
     """
     Retrieve text chunks from the vector database without reranking or truncation.
@@ -5875,6 +6326,9 @@ async def _get_vector_context(
         chunks_vdb: Vector database containing document chunks
         query_param: Query parameters including chunk_top_k and ids
         query_embedding: Optional pre-computed query embedding to avoid redundant embedding calls
+        doc_ids: Search only the chunks of these documents (normalized, see
+            ``normalize_query_doc_ids``). Each returned row's ``full_doc_id``
+            is checked again, and a row outside them is dropped and logged.
 
     Returns:
         List of text chunks with metadata
@@ -5888,32 +6342,46 @@ async def _get_vector_context(
     search_top_k = query_param.chunk_top_k or query_param.top_k
     cosine_threshold = chunks_vdb.cosine_better_than_threshold
 
-    results = await chunks_vdb.query(
-        query, top_k=search_top_k, query_embedding=query_embedding
-    )
+    if doc_ids is None:
+        results = await chunks_vdb.query(
+            query, top_k=search_top_k, query_embedding=query_embedding
+        )
+    else:
+        results = await chunks_vdb.query(
+            query,
+            top_k=search_top_k,
+            query_embedding=query_embedding,
+            doc_ids=doc_ids,
+        )
+        results = query_doc_scope.rows_in_selection(chunks_vdb, results, doc_ids)
     if not results:
         logger.info(
             f"Naive query: 0 chunks (chunk_top_k:{search_top_k} cosine:{cosine_threshold})"
         )
         return []
 
-    valid_chunks = []
-    for result in results:
-        if "content" in result:
-            chunk_with_metadata = {
-                "content": result["content"],
-                "created_at": result.get("created_at", None),
-                "file_path": result.get("file_path", "unknown_source"),
-                "full_doc_id": result.get("full_doc_id"),
-                "source_type": "vector",  # Mark the source type
-                "chunk_id": result.get("id"),  # Add chunk_id for deduplication
-            }
-            valid_chunks.append(chunk_with_metadata)
+    valid_chunks = _vector_chunks(results)
 
     logger.info(
         f"Naive query: {len(valid_chunks)} chunks (chunk_top_k:{search_top_k} cosine:{cosine_threshold})"
     )
     return valid_chunks
+
+
+def _vector_chunks(results: list[dict]) -> list[dict]:
+    """Chunk search rows in the shape the chunk merge takes."""
+    return [
+        {
+            "content": result["content"],
+            "created_at": result.get("created_at", None),
+            "file_path": result.get("file_path", "unknown_source"),
+            "full_doc_id": result.get("full_doc_id"),
+            "source_type": "vector",  # Mark the source type
+            "chunk_id": result.get("id"),  # Add chunk_id for deduplication
+        }
+        for result in results
+        if "content" in result
+    ]
 
 
 def _kg_keyword_fallback(mode: str, ll_keywords: str, hl_keywords: str) -> str:
@@ -5982,28 +6450,23 @@ async def _perform_kg_search(
     query_param: QueryParam,
     chunks_vdb: BaseVectorStorage = None,
     progress_callback: ProgressCallback | None = None,
+    chunk_kg_refs: BaseKVStorage | None = None,
 ) -> dict[str, Any]:
     """
     Pure search logic that retrieves raw entities, relations, and vector chunks.
     No token truncation or formatting - just raw search results.
+
+    With ``query_param.doc_ids`` the search starts from the selected
+    documents' chunks: local and global retrieval run on the sub-graph those
+    chunks name (``chunk_kg_refs``), mix takes its vector chunks from the
+    question's filtered search, and every record carries only the selected
+    documents' chunks. The result then holds the ``doc_scope``.
     """
-
-    # Initialize result containers
-    local_entities = []
-    local_relations = []
-    global_entities = []
-    global_relations = []
-    vector_chunks = []
-    chunk_tracking = {}
-
-    # Handle different query modes
-
-    # Track chunk sources and metadata for final logging
-    chunk_tracking = {}  # chunk_id -> {source, frequency, order}
+    doc_ids = normalize_query_doc_ids(query_param.doc_ids)
 
     # Pre-compute embeddings needed by the selected mode in a single batch call.
     # Only embed texts that the active retrieval branches will actually use:
-    #   - query        → used by _get_vector_context (chunks VDB)
+    #   - query        → used by mix-mode chunk search or VECTOR chunk selection
     #   - ll_keywords  → used by _get_node_data (entities VDB) in local/hybrid/mix
     #   - hl_keywords  → used by _get_edge_data (relationships VDB) in global/hybrid/mix
     # Batching avoids 2-3 sequential API round-trips.
@@ -6017,97 +6480,132 @@ async def _perform_kg_search(
     hl_embedding = None
 
     mode = query_param.mode
+    search_vector_chunks = mode == "mix" and bool(chunks_vdb)
     entity_query, relation_query = _resolve_kg_search_queries(
         mode, ll_keywords, hl_keywords
     )
-    need_ll = bool(entity_query)
-    need_hl = bool(relation_query)
-
     if actual_embedding_func:
-        texts_to_embed: list[str] = []
-        text_purposes: list[str] = []
-
-        if query and (kg_chunk_pick_method == "VECTOR" or chunks_vdb):
-            texts_to_embed.append(query)
-            text_purposes.append("query")
-
-        if need_ll:
-            texts_to_embed.append(entity_query)
-            text_purposes.append("ll")
-
-        # A fallback can route one keyword string to both stores; embed it once.
-        share_keyword_embedding = need_ll and relation_query == entity_query
-        if need_hl and not share_keyword_embedding:
-            texts_to_embed.append(relation_query)
-            text_purposes.append("hl")
+        chunk_query = (
+            query
+            if kg_chunk_pick_method == "VECTOR"
+            or search_vector_chunks
+            or doc_ids is not None
+            else None
+        )
+        # Short-query fallback or explicit keywords can send the same text to
+        # several stores, and all three use the same embedding context: embed
+        # each distinct nonempty text once, in first-use order, and keep the
+        # retrieval paths that use it for the debug log.
+        purposes_by_text: dict[str, list[str]] = {}
+        for purpose, text in (
+            ("query", chunk_query),
+            ("ll", entity_query),
+            ("hl", relation_query),
+        ):
+            if text:
+                purposes_by_text.setdefault(text, []).append(purpose)
+        texts_to_embed = list(purposes_by_text)
 
         if texts_to_embed:
             try:
                 all_embeddings = await actual_embedding_func(
                     texts_to_embed, context="query", _priority=DEFAULT_QUERY_PRIORITY
                 )
-                for i, purpose in enumerate(text_purposes):
-                    if purpose == "query":
-                        query_embedding = all_embeddings[i]
-                    elif purpose == "ll":
-                        ll_embedding = all_embeddings[i]
-                    elif purpose == "hl":
-                        hl_embedding = all_embeddings[i]
-                if share_keyword_embedding:
-                    hl_embedding = ll_embedding
+                by_text = dict(zip(texts_to_embed, all_embeddings, strict=True))
+                query_embedding = by_text.get(chunk_query)
+                ll_embedding = by_text.get(entity_query)
+                hl_embedding = by_text.get(relation_query)
                 logger.debug(
-                    "Pre-computed %d embeddings in single batch (purposes: %s)",
+                    "Pre-computed %d distinct query embeddings in a single batch "
+                    "(purposes: %s)",
                     len(texts_to_embed),
-                    ", ".join(text_purposes),
+                    ", ".join("+".join(p) for p in purposes_by_text.values()),
                 )
             except Exception as e:
                 logger.warning(f"Failed to batch pre-compute embeddings: {e}")
 
-    # Each store is searched with the query string resolved above, so a mode
-    # never reaches a store it does not own (see _resolve_kg_search_queries).
-    if entity_query:
-        if progress_callback:
+    # Announce the active branches in order before starting any reads: a
+    # callback can itself fail or be cancelled.
+    if progress_callback:
+        if entity_query:
             await progress_callback(QueryProgress.RETRIEVING_ENTITIES)
-        local_entities, local_relations = await _get_node_data(
-            entity_query,
-            knowledge_graph_inst,
-            entities_vdb,
-            query_param,
-            query_embedding=ll_embedding,
-        )
-
-    if relation_query:
-        if progress_callback:
+        if relation_query:
             await progress_callback(QueryProgress.RETRIEVING_RELATIONS)
-        global_relations, global_entities = await _get_edge_data(
-            relation_query,
-            knowledge_graph_inst,
-            relationships_vdb,
-            query_param,
-            query_embedding=hl_embedding,
+        if search_vector_chunks:
+            await progress_callback(QueryProgress.RETRIEVING_CHUNKS)
+
+    doc_scope = None
+    filtered_lists: list[list[dict]] = []
+    if doc_ids is not None:
+        doc_scope, filtered_lists = await query_doc_scope.build_doc_scope(
+            chunks_vdb,
+            chunk_kg_refs,
+            [
+                (query, query_embedding),
+                (entity_query, ll_embedding),
+                (relation_query, hl_embedding),
+            ],
+            query_param.chunk_top_k or query_param.top_k,
+            doc_ids,
         )
 
-    # Get vector chunks for mix mode
-    if query_param.mode == "mix" and chunks_vdb:
-        if progress_callback:
-            await progress_callback(QueryProgress.RETRIEVING_CHUNKS)
-        vector_chunks = await _get_vector_context(
-            query,
-            chunks_vdb,
-            query_param,
-            query_embedding,
+    local_task = global_task = vector_task = None
+    if entity_query:
+        local_task = asyncio.create_task(
+            _get_node_data(
+                entity_query,
+                knowledge_graph_inst,
+                entities_vdb,
+                query_param,
+                query_embedding=ll_embedding,
+                doc_scope=doc_scope,
+                text_chunks_db=text_chunks_db,
+            )
         )
-        # Track vector chunks with source metadata
-        for i, chunk in enumerate(vector_chunks):
-            chunk_id = chunk.get("chunk_id") or chunk.get("id")
-            if chunk_id:
-                chunk_tracking[chunk_id] = {
-                    "source": "C",
-                    "frequency": 1,  # Vector chunks always have frequency 1
-                    "order": i + 1,  # 1-based order in vector search results
-                }
-            else:
-                logger.warning(f"Vector chunk missing chunk_id: {chunk}")
+    if relation_query:
+        global_task = asyncio.create_task(
+            _get_edge_data(
+                relation_query,
+                knowledge_graph_inst,
+                relationships_vdb,
+                query_param,
+                query_embedding=hl_embedding,
+                doc_scope=doc_scope,
+            )
+        )
+    if search_vector_chunks and doc_scope is None:
+        vector_task = asyncio.create_task(
+            _get_vector_context(query, chunks_vdb, query_param, query_embedding)
+        )
+
+    # Drain siblings on failure, but merge by branch, not by completion order.
+    await wait_tasks_with_drain(
+        [task for task in (local_task, global_task, vector_task) if task],
+        context="KG search",
+    )
+    local_entities, local_relations = local_task.result() if local_task else ([], [])
+    global_relations, global_entities = (
+        global_task.result() if global_task else ([], [])
+    )
+    vector_chunks = vector_task.result() if vector_task else []
+    if search_vector_chunks and doc_scope is not None:
+        # The question's own filtered search, cut to what mix asks for.
+        vector_chunks = _vector_chunks(
+            filtered_lists[0][: query_param.chunk_top_k or query_param.top_k]
+        )
+
+    # Track vector chunks with source metadata
+    chunk_tracking = {}
+    for i, chunk in enumerate(vector_chunks):
+        chunk_id = chunk.get("chunk_id") or chunk.get("id")
+        if chunk_id:
+            chunk_tracking[chunk_id] = {
+                "source": "C",
+                "frequency": 1,  # Vector chunks always have frequency 1
+                "order": i + 1,  # 1-based order in vector search results
+            }
+        else:
+            logger.warning(f"Vector chunk missing chunk_id: {chunk}")
 
     # Round-robin merge entities
     final_entities = []
@@ -6165,6 +6663,14 @@ async def _perform_kg_search(
                 final_relations.append(relation)
                 seen_relations.add(rel_key)
 
+    if doc_scope is not None:
+        final_entities = await query_doc_scope.scope_records(
+            final_entities, text_chunks_db, doc_scope
+        )
+        final_relations = await query_doc_scope.scope_records(
+            final_relations, text_chunks_db, doc_scope
+        )
+
     logger.info(
         f"Raw search results: {len(final_entities)} entities, {len(final_relations)} relations, {len(vector_chunks)} vector chunks"
     )
@@ -6175,6 +6681,7 @@ async def _perform_kg_search(
         "vector_chunks": vector_chunks,
         "chunk_tracking": chunk_tracking,
         "query_embedding": query_embedding,
+        "doc_scope": doc_scope,
     }
 
 
@@ -6419,6 +6926,28 @@ async def _apply_token_truncation(
     }
 
 
+def _fit_prefix(count: int, candidate: Callable[[int], tuple[bool, Any]]) -> Any:
+    """Return ``candidate``'s result for the longest prefix length that fits.
+
+    ``candidate(n)`` renders the first ``n`` records and returns
+    ``(fits, result)``. Search prefixes, then verify the exact survivor
+    rendering: tokenization need not be strictly monotonic at record or
+    template boundaries. The result for length 0 is returned unchecked.
+    """
+    low, high = 0, count
+    while low < high:
+        mid = (low + high + 1) // 2
+        if candidate(mid)[0]:
+            low = mid
+        else:
+            high = mid - 1
+    fits, result = candidate(low)
+    while not fits and low:
+        low -= 1
+        fits, result = candidate(low)
+    return result
+
+
 def _fit_kg_context_to_total_budget(
     entities: list[dict],
     relations: list[dict],
@@ -6443,6 +6972,7 @@ def _fit_kg_context_to_total_budget(
     tokenizer = global_config["tokenizer"]
     limit = query_param.max_total_tokens
     template = system_prompt or PROMPTS["rag_response"]
+    response_type = _resolve_response_type(query_param.response_type)
     user_prompt = resolve_user_prompt(
         query_param.user_prompt,
         global_config.get("user_prompt_prefix", ""),
@@ -6487,7 +7017,8 @@ def _fit_kg_context_to_total_budget(
         )
         prompt = template.format(
             context_data=context,
-            response_type=query_param.response_type or "Multiple Paragraphs",
+            content_data=context,
+            response_type=response_type,
             user_prompt=user_prompt,
         )
         fits = count_tokens(prompt) + query_tokens <= limit
@@ -6520,55 +7051,42 @@ def _fit_kg_context_to_total_budget(
             [record for kind, record in records if kind == "relation"],
         )
 
-    # Search prefixes, then verify the exact survivor rendering. Tokenization
-    # need not be strictly monotonic at record or template boundaries.
-    def fit_prefix(count, candidate):
-        low, high = 0, count
-        while low < high:
-            mid = (low + high + 1) // 2
-            if candidate(mid)[0]:
-                low = mid
-            else:
-                high = mid - 1
-        fits, result = candidate(low)
-        while not fits and low:
-            low -= 1
-            fits, result = candidate(low)
-        return result
-
     if not render(entities, relations, [])[0]:
         all_entities, all_relations = entities, relations
-        entities, relations, _, _, _ = fit_prefix(
+        entities, relations, _, _, _ = _fit_prefix(
             len(ranked), lambda count: render(*graph_prefix(count), [])
         )
         # An oversized row in one source must not block the other source's
         # smaller records. Extend each remaining source prefix independently.
-        entities, relations, _, _, _ = fit_prefix(
+        entities, relations, _, _, _ = _fit_prefix(
             len(all_entities),
             lambda count: render(all_entities[:count], relations, []),
         )
-        entities, relations, _, _, _ = fit_prefix(
+        entities, relations, _, _, _ = _fit_prefix(
             len(all_relations),
             lambda count: render(entities, all_relations[:count], []),
         )
     fits, result = render(entities, relations, chunks)
     if fits:
         return result
-    return fit_prefix(
+    return _fit_prefix(
         len(chunks), lambda count: render(entities, relations, chunks[:count])
     )
 
 
 async def _attach_content_headings(
-    chunks: list[dict], text_chunks_db: BaseKVStorage | None
+    chunks: list[dict],
+    text_chunks_db: BaseKVStorage | None,
+    *graph_sources: list[dict],
 ) -> None:
     """Backfill the ``content_headings`` field onto chunks in place.
 
-    Vector chunks never carry a ``heading`` field (chunks_vdb does not store it),
-    and the round-robin merge drops the entity/relation headings too. So we look
-    the chunks up by ``chunk_id`` in text_chunks storage and attach the parent
-    heading path. Only chunks that actually have parent headings get the field,
-    so empty paths are omitted from the JSON sent to the LLM.
+    Vector chunks do not carry headings, and the round-robin merge drops them
+    from entity and relation chunks too. When ``graph_sources`` are passed,
+    reuse those already-fetched text rows by ``chunk_id`` (even when a vector
+    hit won the merge for the same ID) and query ``text_chunks_db`` only for
+    missing IDs; a graph row without headings already tells us to omit the
+    field. Without ``graph_sources``, every chunk is fetched from storage.
 
     Each level is char-capped inside ``format_parent_headings`` and the joined
     path is token-budgeted against ``DEFAULT_MAX_SECTION_CONTEXT_TOKENS`` here —
@@ -6580,8 +7098,26 @@ async def _attach_content_headings(
     if not text_chunks_db or not chunks:
         return
     tokenizer = text_chunks_db.global_config.get("tokenizer")
-    chunk_ids = [c.get("chunk_id") for c in chunks]
-    chunk_data_list = await text_chunks_db.get_by_ids(chunk_ids)
+    rows = {
+        chunk_id: row
+        for source in graph_sources
+        for row in source
+        if (chunk_id := row.get("chunk_id"))
+    }
+    if rows:
+        missing = list(
+            dict.fromkeys(
+                chunk_id
+                for chunk in chunks
+                if (chunk_id := chunk.get("chunk_id")) and chunk_id not in rows
+            )
+        )
+        if missing:
+            rows.update(zip(missing, await text_chunks_db.get_by_ids(missing)))
+        chunk_data_list = [rows.get(chunk.get("chunk_id")) for chunk in chunks]
+    else:
+        chunk_ids = [c.get("chunk_id") for c in chunks]
+        chunk_data_list = await text_chunks_db.get_by_ids(chunk_ids)
 
     def _backfill() -> None:
         for chunk, data in zip(chunks, chunk_data_list):
@@ -6651,9 +7187,11 @@ async def _merge_all_chunks(
     chunk_tracking: dict = None,
     query_embedding: list[float] = None,
     full_docs_db: BaseKVStorage | None = None,
+    doc_scope: query_doc_scope.DocScope | None = None,
 ) -> list[dict]:
     """
     Merge chunks from different sources: vector_chunks + entity_chunks + relation_chunks.
+    With ``doc_scope`` a merged chunk outside the selected documents is dropped.
     """
     if chunk_tracking is None:
         chunk_tracking = {}
@@ -6741,12 +7279,16 @@ async def _merge_all_chunks(
     logger.info(
         f"Round-robin merged chunks: {origin_len} -> {len(merged_chunks)} (deduplicated {origin_len - len(merged_chunks)})"
     )
+    if doc_scope is not None:
+        merged_chunks = query_doc_scope.drop_chunks_outside(merged_chunks, doc_scope)
 
     # Backfill heading path before token truncation so it counts toward the budget
     if text_chunks_db and text_chunks_db.global_config.get(
         "enable_content_headings", False
     ):
-        await _attach_content_headings(merged_chunks, text_chunks_db)
+        await _attach_content_headings(
+            merged_chunks, text_chunks_db, entity_chunks, relation_chunks
+        )
     await _attach_document_dates(merged_chunks, full_docs_db)
 
     return merged_chunks
@@ -6765,6 +7307,7 @@ async def _build_context_str(
     progress_callback: ProgressCallback | None = None,
     system_prompt: str | None = None,
     token_memo: dict[str, int] | None = None,
+    diagnostics: dict | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """
     Build the final LLM context string with token processing.
@@ -6809,6 +7352,8 @@ async def _build_context_str(
     )
 
     def budget_failure():
+        # Every exit through here means the rendered prompt had no room left.
+        record_chunk_stage(diagnostics, "final_context", [])
         raw_data = convert_to_user_format([], [], [], [], query_param.mode)
         raw_data["status"] = "failure"
         raw_data["message"] = "max_total_tokens cannot fit the query context."
@@ -6846,11 +7391,7 @@ async def _build_context_str(
         global_config.get("user_prompt_prefix", ""),
         query_param.disable_user_prompt_prefix,
     )
-    response_type = (
-        query_param.response_type
-        if query_param.response_type
-        else "Multiple Paragraphs"
-    )
+    response_type = _resolve_response_type(query_param.response_type)
 
     entities_str = "\n".join(
         json.dumps(entity, ensure_ascii=False) for entity in entities_context
@@ -6877,6 +7418,7 @@ async def _build_context_str(
     # number the live path never delivers.
     pre_sys_prompt = sys_prompt_template.format(
         context_data="",  # Empty for overhead calculation
+        content_data="",
         response_type=response_type,
         user_prompt=effective_user_prompt.text,
     )
@@ -6907,6 +7449,7 @@ async def _build_context_str(
     )
 
     # Apply token truncation to chunks using the dynamic limit
+    rerank_outcome: dict[str, bool] = {}
     truncated_chunks = await process_chunks_unified(
         query=query,
         unique_chunks=merged_chunks,
@@ -6915,6 +7458,8 @@ async def _build_context_str(
         source_type=query_param.mode,
         chunk_token_limit=available_chunk_tokens,  # Pass dynamic limit
         progress_callback=progress_callback,
+        rerank_outcome=rerank_outcome,
+        diagnostics=diagnostics,
     )
 
     # The reference paths and repeated template slots are part of the total
@@ -6935,6 +7480,7 @@ async def _build_context_str(
     entities_context, relations_context, retained_chunks, result, reference_list = (
         fitted
     )
+    record_chunk_stage(diagnostics, "final_context", retained_chunks)
     if truncated_chunks and not retained_chunks:
         outcome = (
             "the answer uses graph context only"
@@ -6943,7 +7489,7 @@ async def _build_context_str(
         )
         logger.warning(
             f"Token budget left no room for any of {len(truncated_chunks)} "
-            f"retrieved chunks once their reference list was rendered "
+            f"retrieved chunks once the context was rendered into the prompt "
             f"(max_total_tokens: {max_total_tokens}); {outcome}. "
             "Raise max_total_tokens or lower max_entity_tokens / max_relation_tokens."
         )
@@ -7005,6 +7551,10 @@ async def _build_context_str(
         entity_id_to_original,
         relation_id_to_original,
     )
+    # kg_query keys the answer cache on this (see _rerank_cache_key).
+    final_data.setdefault("metadata", {}).setdefault("processing_info", {})[
+        "rerank_applied"
+    ] = rerank_outcome.get("applied", False)
     final_data_payload = final_data.get("data", {})
     logger.debug(
         f"[_build_context_str] Final data after conversion: {len(final_data_payload.get('entities', []))} entities, {len(final_data_payload.get('relationships', []))} relationships, {len(final_data_payload.get('chunks', []))} chunks"
@@ -7012,7 +7562,15 @@ async def _build_context_str(
     return result, final_data
 
 
-# Now let's update the old _build_query_context to use the new architecture
+def _record_kg_retrieval(diagnostics: dict | None, search_result: dict) -> None:
+    """Snapshot vector hits and any graph picks made before retrieval stopped."""
+    if diagnostics is not None:
+        diagnostics["retrieved"] = [
+            {"chunk_id": cid, "source": t["source"], "order": t["order"]}
+            for cid, t in search_result["chunk_tracking"].items()
+        ]
+
+
 async def _build_query_context(
     query: str,
     ll_keywords: str,
@@ -7027,6 +7585,9 @@ async def _build_query_context(
     system_prompt: str | None = None,
     user_prompt_prefix: str | None = None,
     full_docs_db: BaseKVStorage | None = None,
+    *,
+    diagnostics: dict | None = None,
+    chunk_kg_refs: BaseKVStorage | None = None,
 ) -> QueryContextResult | None:
     """
     Main query context building function using the new 4-stage architecture:
@@ -7051,14 +7612,17 @@ async def _build_query_context(
         query_param,
         chunks_vdb,
         progress_callback=progress_callback,
+        chunk_kg_refs=chunk_kg_refs,
     )
 
-    if not search_result["final_entities"] and not search_result["final_relations"]:
-        if query_param.mode != "mix":
-            return None
-        else:
-            if not search_result["chunk_tracking"]:
-                return None
+    diagnostics = _start_retrieval_diagnostics(query_param, diagnostics)
+    if (
+        not search_result["final_entities"]
+        and not search_result["final_relations"]
+        and (query_param.mode != "mix" or not search_result["chunk_tracking"])
+    ):
+        _record_kg_retrieval(diagnostics, search_result)
+        return None
 
     # Prompt rendering uses the live query config, while chunk selection must
     # keep the storage snapshot. Override only the prefix for token budgeting.
@@ -7082,6 +7646,9 @@ async def _build_query_context(
     )
 
     if truncation_result.get("token_budget_exceeded"):
+        # The prompt without any evidence already exceeds max_total_tokens.
+        _record_kg_retrieval(diagnostics, search_result)
+        record_chunk_stage(diagnostics, "final_context", [])
         return None
 
     # Stage 3: Merge chunks using filtered entities/relations
@@ -7097,13 +7664,17 @@ async def _build_query_context(
         chunk_tracking=search_result["chunk_tracking"],
         query_embedding=search_result["query_embedding"],
         full_docs_db=full_docs_db,
+        doc_scope=search_result.get("doc_scope"),
     )
 
+    # Graph picks update chunk_tracking during the merge.
+    _record_kg_retrieval(diagnostics, search_result)
     if (
         not merged_chunks
         and not truncation_result["entities_context"]
         and not truncation_result["relations_context"]
     ):
+        record_chunk_stage(diagnostics, "merged", [])
         return None
 
     # Stage 4: Build final LLM context with dynamic token processing
@@ -7121,10 +7692,14 @@ async def _build_query_context(
         progress_callback=progress_callback,
         system_prompt=system_prompt,
         token_memo=token_memo,
+        diagnostics=diagnostics,
     )
 
-    # A budget failure also returns an empty context, so this covers both.
     if not context:
+        # The prompt can exhaust the budget before process_chunks_unified
+        # gets a chance to record the merge.
+        if diagnostics is not None and "merged" not in diagnostics["stages"]:
+            record_chunk_stage(diagnostics, "merged", merged_chunks)
         return None
 
     # Add processing info to raw_data (preserve existing metadata including
@@ -7132,18 +7707,24 @@ async def _build_query_context(
     if "metadata" not in raw_data:
         raw_data["metadata"] = {}
 
-    raw_data["metadata"]["processing_info"] = {
-        "total_entities_found": len(search_result.get("final_entities", [])),
-        "total_relations_found": len(search_result.get("final_relations", [])),
-        "entities_after_truncation": len(
-            truncation_result.get("filtered_entities", [])
-        ),
-        "relations_after_truncation": len(
-            truncation_result.get("filtered_relations", [])
-        ),
-        "merged_chunks_count": len(merged_chunks),
-        "final_chunks_count": len(raw_data.get("data", {}).get("chunks", [])),
-    }
+    if diagnostics is not None:
+        raw_data["metadata"]["retrieval_diagnostics"] = diagnostics
+
+    # update, not assign: _build_context_str already set "rerank_applied".
+    raw_data["metadata"].setdefault("processing_info", {}).update(
+        {
+            "total_entities_found": len(search_result.get("final_entities", [])),
+            "total_relations_found": len(search_result.get("final_relations", [])),
+            "entities_after_truncation": len(
+                truncation_result.get("filtered_entities", [])
+            ),
+            "relations_after_truncation": len(
+                truncation_result.get("filtered_relations", [])
+            ),
+            "merged_chunks_count": len(merged_chunks),
+            "final_chunks_count": len(raw_data.get("data", {}).get("chunks", [])),
+        }
+    )
 
     logger.debug(
         f"[_build_query_context] Context length: {len(context) if context else 0}"
@@ -7161,14 +7742,28 @@ async def _get_node_data(
     entities_vdb: BaseVectorStorage,
     query_param: QueryParam,
     query_embedding=None,
+    doc_scope: query_doc_scope.DocScope | None = None,
+    text_chunks_db: BaseKVStorage | None = None,
 ):
+    """Local retrieval. With ``doc_scope`` the entities are ranked among the
+    sub-graph's only, and their relations keep only edges a chunk of the
+    selected documents names (``text_chunks_db`` is then required)."""
     logger.info(
         f"Query nodes: {query} (top_k:{query_param.top_k}, cosine:{entities_vdb.cosine_better_than_threshold})"
     )
 
-    results = await entities_vdb.query(
-        query, top_k=query_param.top_k, query_embedding=query_embedding
-    )
+    if doc_scope is None:
+        results = await entities_vdb.query(
+            query, top_k=query_param.top_k, query_embedding=query_embedding
+        )
+    else:
+        results = await query_doc_scope.rank_sub_graph_entities(
+            entities_vdb,
+            doc_scope.sub_graph,
+            query,
+            query_embedding,
+            query_param.top_k,
+        )
 
     if not len(results):
         return [], []
@@ -7176,15 +7771,11 @@ async def _get_node_data(
     # Extract all entity IDs from your results list
     node_ids = [r["entity_name"] for r in results]
 
-    # Call the batch node retrieval and degree functions concurrently.
-    nodes_dict, degrees_dict = await asyncio.gather(
-        knowledge_graph_inst.get_nodes_batch(node_ids),
-        knowledge_graph_inst.node_degrees_batch(node_ids),
-    )
+    # Entity order follows vector similarity and neither prompts nor public
+    # payloads expose entity degree, so only fetch node payloads here.
+    nodes_dict = await knowledge_graph_inst.get_nodes_batch(node_ids)
 
-    # Now, if you need the node data and degree in order:
     node_datas = [nodes_dict.get(nid) for nid in node_ids]
-    node_degrees = [degrees_dict.get(nid, 0) for nid in node_ids]
 
     if not all([n is not None for n in node_datas]):
         logger.warning("Some nodes are missing, maybe the storage is damaged")
@@ -7193,10 +7784,9 @@ async def _get_node_data(
         {
             **n,
             "entity_name": k["entity_name"],
-            "rank": d,
             "created_at": k.get("created_at"),
         }
-        for k, n, d in zip(results, node_datas, node_degrees)
+        for k, n in zip(results, node_datas)
         if n is not None
     ]
 
@@ -7204,6 +7794,8 @@ async def _get_node_data(
         node_datas,
         query_param,
         knowledge_graph_inst,
+        doc_scope=doc_scope,
+        text_chunks_db=text_chunks_db,
     )
 
     logger.info(
@@ -7219,36 +7811,26 @@ async def _find_most_related_edges_from_entities(
     node_datas: list[dict],
     query_param: QueryParam,
     knowledge_graph_inst: BaseGraphStorage,
+    doc_scope: query_doc_scope.DocScope | None = None,
+    text_chunks_db: BaseKVStorage | None = None,
 ):
     node_names = [dp["entity_name"] for dp in node_datas]
-    batch_edges_dict = await knowledge_graph_inst.get_nodes_edges_batch(node_names)
+    limit = _relation_candidate_limit(query_param, knowledge_graph_inst)
+    ranked_edges, total = await knowledge_graph_inst.get_ranked_edges_batch(
+        node_names, limit
+    )
+    if len(ranked_edges) < total:
+        logger.info(
+            f"Relation candidate limit hit: kept {len(ranked_edges)} of {total} relations"
+        )
 
-    all_edges = []
-    seen = set()
-
-    for node_name in node_names:
-        this_edges = batch_edges_dict.get(node_name, [])
-        for e in this_edges:
-            sorted_edge = tuple(sorted(e))
-            if sorted_edge not in seen:
-                seen.add(sorted_edge)
-                all_edges.append(sorted_edge)
-
-    # Prepare edge pairs in two forms:
-    # For the batch edge properties function, use dicts.
-    edge_pairs_dicts = [{"src": e[0], "tgt": e[1]} for e in all_edges]
-    # For edge degrees, use tuples.
-    edge_pairs_tuples = list(all_edges)  # all_edges is already a list of tuples
-
-    # Call the batched functions concurrently.
-    edge_data_dict, edge_degrees_dict = await asyncio.gather(
-        knowledge_graph_inst.get_edges_batch(edge_pairs_dicts),
-        knowledge_graph_inst.edge_degrees_batch(edge_pairs_tuples),
+    edge_data_dict = await knowledge_graph_inst.get_edges_batch(
+        [{"src": src, "tgt": tgt} for src, tgt, _ in ranked_edges]
     )
 
-    # Reconstruct edge_datas list in the same order as the deduplicated results.
     all_edges_data = []
-    for pair in all_edges:
+    for src, tgt, rank in ranked_edges:
+        pair = (src, tgt)
         edge_props = edge_data_dict.get(pair)
         if edge_props is not None:
             if "weight" not in edge_props:
@@ -7259,16 +7841,40 @@ async def _find_most_related_edges_from_entities(
 
             combined = {
                 "src_tgt": pair,
-                "rank": edge_degrees_dict.get(pair, 0),
+                "rank": rank,
                 **edge_props,
             }
             all_edges_data.append(combined)
 
-    all_edges_data = sorted(
-        all_edges_data, key=lambda x: (x["rank"], x["weight"]), reverse=True
-    )
+    if doc_scope is not None:
+        # Before the merge with global relations, so a dropped edge takes no
+        # place there; inside the candidate limit, so it is not replaced.
+        all_edges_data = await query_doc_scope.keep_edges_mentioned_by_the_selection(
+            all_edges_data, text_chunks_db, doc_scope
+        )
+
+    # Pair first, so (rank, weight) ties don't follow the storage's order.
+    all_edges_data.sort(key=lambda x: x["src_tgt"])
+    all_edges_data.sort(key=lambda x: (x["rank"], x["weight"]), reverse=True)
 
     return all_edges_data
+
+
+def _relation_candidate_limit(
+    query_param: QueryParam, knowledge_graph_inst: BaseGraphStorage
+) -> int | None:
+    config = knowledge_graph_inst.global_config
+    if not config.get(
+        "enable_relation_candidate_limit", DEFAULT_ENABLE_RELATION_CANDIDATE_LIMIT
+    ):
+        return None
+    max_relations = (
+        query_param.max_relation_tokens // RELATION_CANDIDATE_MIN_RECORD_TOKENS
+    )
+    return max(
+        RELATION_CANDIDATE_LIMIT_FLOOR,
+        RELATION_CANDIDATE_LIMIT_MULTIPLIER * max_relations,
+    )
 
 
 def _vector_chunk_quota(max_related_chunks: int, group_count: int) -> int:
@@ -7498,14 +8104,27 @@ async def _get_edge_data(
     relationships_vdb: BaseVectorStorage,
     query_param: QueryParam,
     query_embedding=None,
+    doc_scope: query_doc_scope.DocScope | None = None,
 ):
+    """Global retrieval. With ``doc_scope`` the relations are ranked among
+    the sub-graph's only, and their entities are the endpoints the sub-graph
+    holds."""
     logger.info(
         f"Query edges: {keywords} (top_k:{query_param.top_k}, cosine:{relationships_vdb.cosine_better_than_threshold})"
     )
 
-    results = await relationships_vdb.query(
-        keywords, top_k=query_param.top_k, query_embedding=query_embedding
-    )
+    if doc_scope is None:
+        results = await relationships_vdb.query(
+            keywords, top_k=query_param.top_k, query_embedding=query_embedding
+        )
+    else:
+        results = await query_doc_scope.rank_sub_graph_relations(
+            relationships_vdb,
+            doc_scope.sub_graph,
+            keywords,
+            query_embedding,
+            query_param.top_k,
+        )
 
     if not len(results):
         return [], []
@@ -7542,6 +8161,7 @@ async def _get_edge_data(
         edge_datas,
         query_param,
         knowledge_graph_inst,
+        doc_scope=doc_scope,
     )
 
     logger.info(
@@ -7555,9 +8175,20 @@ async def _find_most_related_entities_from_relationships(
     edge_datas: list[dict],
     query_param: QueryParam,
     knowledge_graph_inst: BaseGraphStorage,
+    doc_scope: query_doc_scope.DocScope | None = None,
 ):
     entity_names = []
-    seen = set()
+    # With doc_scope only the endpoints the sub-graph holds.
+    seen = (
+        set()
+        if doc_scope is None
+        else {
+            name
+            for e in edge_datas
+            for name in (e["src_id"], e["tgt_id"])
+            if name not in doc_scope.sub_graph.entities
+        }
+    )
 
     for e in edge_datas:
         if e["src_id"] not in seen:
@@ -7797,6 +8428,45 @@ async def _find_related_text_unit_from_relations(
     return result_chunks
 
 
+def _fit_naive_chunks_to_total_budget(
+    chunks: list[dict],
+    query: str,
+    max_total_tokens: int,
+    tokenizer: Tokenizer,
+    render_prompt: Callable[[str], str],
+) -> tuple[list[dict], list[dict], str, str] | None:
+    """Keep the leading chunks whose rendered naive prompt fits the total budget.
+
+    Run in the tokenizer executor. ``render_prompt`` turns a context into the
+    system prompt that is sent, so the reference list, the context template and
+    every place the caller's template renders the context are all charged.
+    Return ``(references, chunks_with_reference_ids, context, system_prompt)``
+    for the longest fitting prefix, with reference IDs rebuilt from the chunks
+    that are kept, or None when not even the first chunk fits. Conversation
+    history and provider message framing are outside this query-context budget.
+    """
+    query_tokens = len(tokenizer.encode(query))
+
+    def render(count):
+        references, rendered_chunks = generate_reference_list_from_chunks(
+            chunks[:count]
+        )
+        context = PROMPTS["naive_query_context"].format(
+            text_chunks_str=render_chunks_context_text(rendered_chunks),
+            reference_list_str="\n".join(
+                f"[{ref['reference_id']}] {ref['file_path']}" for ref in references
+            ),
+        )
+        prompt = render_prompt(context)
+        fits = len(tokenizer.encode(prompt)) + query_tokens <= max_total_tokens
+        return fits, (references, rendered_chunks, context, prompt)
+
+    fits, result = render(len(chunks))
+    if not fits:
+        result = _fit_prefix(len(chunks) - 1, render)
+    return result if result[1] else None
+
+
 @overload
 async def naive_query(
     query: str,
@@ -7808,6 +8478,8 @@ async def naive_query(
     text_chunks_db: BaseKVStorage | None = None,
     return_raw_data: Literal[True] = True,
     full_docs_db: BaseKVStorage | None = None,
+    *,
+    diagnostics: dict | None = None,
 ) -> dict[str, Any]: ...
 
 
@@ -7822,6 +8494,8 @@ async def naive_query(
     text_chunks_db: BaseKVStorage | None = None,
     return_raw_data: Literal[False] = False,
     full_docs_db: BaseKVStorage | None = None,
+    *,
+    diagnostics: dict | None = None,
 ) -> str | AsyncIterator[str]: ...
 
 
@@ -7835,6 +8509,8 @@ async def naive_query(
     text_chunks_db: BaseKVStorage | None = None,
     progress_callback: ProgressCallback | None = None,
     full_docs_db: BaseKVStorage | None = None,
+    *,
+    diagnostics: dict | None = None,
 ) -> QueryResult | None:
     """
     Execute naive query and return unified QueryResult object.
@@ -7847,6 +8523,8 @@ async def naive_query(
         hashing_kv: Cache storage
         system_prompt: System prompt
         full_docs_db: Full-document storage used to load document dates
+        diagnostics: Optional fresh dict to retain the trace even on a None
+            result when query_param.include_retrieval_diagnostics is set.
 
     Returns:
         QueryResult | None: Unified query result object containing:
@@ -7867,6 +8545,11 @@ async def naive_query(
     )
     llm_cache_identity = get_llm_cache_identity(global_config, "query")
 
+    # Read once, before retrieval; see the helper for the rules.
+    answer_cache_kv, corpus_version = await _answer_cache_with_corpus_version(
+        query_param, hashing_kv, global_config
+    )
+
     tokenizer: Tokenizer = global_config["tokenizer"]
     if not tokenizer:
         logger.error("Tokenizer not found in global configuration.")
@@ -7874,9 +8557,20 @@ async def naive_query(
 
     if progress_callback:
         await progress_callback(QueryProgress.RETRIEVING_CHUNKS)
-    chunks = await _get_vector_context(query, chunks_vdb, query_param, None)
+    # Storage kwargs can override the top-level threshold.
+    cosine_threshold = chunks_vdb.cosine_better_than_threshold
+    doc_ids = normalize_query_doc_ids(query_param.doc_ids)
+    chunks = await _get_vector_context(
+        query, chunks_vdb, query_param, None, doc_ids=doc_ids
+    )
 
-    if chunks is None or len(chunks) == 0:
+    diagnostics = _start_retrieval_diagnostics(query_param, diagnostics)
+    if diagnostics is not None:
+        diagnostics["retrieved"] = [
+            {"chunk_id": c.get("chunk_id"), "source": "C", "order": i + 1}
+            for i, c in enumerate(chunks or [])
+        ]
+    if not chunks:
         logger.info(
             "[naive_query] No relevant document chunks found; returning no-result."
         )
@@ -7901,11 +8595,7 @@ async def naive_query(
         global_config.get("user_prompt_prefix", ""),
         query_param.disable_user_prompt_prefix,
     )
-    response_type = (
-        query_param.response_type
-        if query_param.response_type
-        else "Multiple Paragraphs"
-    )
+    response_type = _resolve_response_type(query_param.response_type)
 
     # Use the provided system prompt or default
     sys_prompt_template = (
@@ -7920,6 +8610,7 @@ async def naive_query(
         response_type=response_type,
         user_prompt=effective_user_prompt.slot,
         content_data="",  # Empty for overhead calculation
+        context_data="",
     )
 
     # Calculate available tokens for chunks
@@ -7935,6 +8626,7 @@ async def naive_query(
     )
 
     # Process chunks using unified processing with dynamic token limit
+    rerank_outcome: dict[str, bool] = {}
     processed_chunks = await process_chunks_unified(
         query=query,
         unique_chunks=chunks,
@@ -7943,7 +8635,10 @@ async def naive_query(
         source_type="vector",
         chunk_token_limit=available_chunk_tokens,  # Pass dynamic limit
         progress_callback=progress_callback,
+        rerank_outcome=rerank_outcome,
+        diagnostics=diagnostics,
     )
+    rerank_applied = rerank_outcome.get("applied", False)
 
     if not processed_chunks:
         logger.info(
@@ -7951,10 +8646,38 @@ async def naive_query(
         )
         return None
 
-    # Generate reference list from processed chunks using the new common function
-    reference_list, processed_chunks_with_ref_ids = generate_reference_list_from_chunks(
-        processed_chunks
+    # The chunk limit above reserves a fixed allowance for the reference list
+    # and the context template, and counts the context slot once. Check the
+    # prompt that is actually sent and drop trailing chunks until it fits, so
+    # max_total_tokens bounds naive queries the same way it bounds graph modes.
+    def render_sys_prompt(context: str) -> str:
+        return sys_prompt_template.format(
+            response_type=response_type,
+            user_prompt=effective_user_prompt.slot,
+            content_data=context,
+            context_data=context,
+        )
+
+    fitted = await run_in_tokenizer_executor(
+        _fit_naive_chunks_to_total_budget,
+        processed_chunks,
+        query,
+        max_total_tokens,
+        tokenizer,
+        render_sys_prompt,
     )
+    if fitted is None:
+        record_chunk_stage(diagnostics, "final_context", [])
+        logger.warning(
+            f"Token budget left no room for any of {len(processed_chunks)} "
+            f"retrieved chunks once the context was rendered into the prompt "
+            f"(max_total_tokens: {max_total_tokens}); the query returns no result. "
+            "Raise max_total_tokens."
+        )
+        return None
+    reference_list, processed_chunks_with_ref_ids, context_content, sys_prompt = fitted
+    budget_dropped_chunks = len(processed_chunks_with_ref_ids) < len(processed_chunks)
+    record_chunk_stage(diagnostics, "final_context", processed_chunks_with_ref_ids)
 
     logger.info(f"Final context: {len(processed_chunks_with_ref_ids)} chunks")
 
@@ -7977,32 +8700,15 @@ async def naive_query(
     raw_data["metadata"]["processing_info"] = {
         "total_chunks_found": len(chunks),
         "final_chunks_count": len(processed_chunks_with_ref_ids),
+        "rerank_applied": rerank_applied,
     }
-
-    # Build chunks_context from processed chunks with reference IDs
-    text_units_str = render_chunks_context_text(processed_chunks_with_ref_ids)
-    reference_list_str = "\n".join(
-        f"[{ref['reference_id']}] {ref['file_path']}"
-        for ref in reference_list
-        if ref["reference_id"]
-    )
-
-    naive_context_template = PROMPTS["naive_query_context"]
-    context_content = naive_context_template.format(
-        text_chunks_str=text_units_str,
-        reference_list_str=reference_list_str,
-    )
+    if diagnostics is not None:
+        raw_data["metadata"]["retrieval_diagnostics"] = diagnostics
 
     if query_param.only_need_context and not query_param.only_need_prompt:
         return QueryResult(
             content=context_content, raw_data=raw_data, llm_generated=False
         )
-
-    sys_prompt = sys_prompt_template.format(
-        response_type=query_param.response_type,
-        user_prompt=effective_user_prompt.slot,
-        content_data=context_content,
-    )
 
     user_query = query
 
@@ -8013,12 +8719,15 @@ async def naive_query(
         )
 
     # Handle cache
-    answer_cache_kv = _answer_cache_kv(query_param, hashing_kv)
     args_hash = compute_args_hash(
         _ANSWER_CACHE_POLICY_VERSION,
         query_param.mode,
         query,
-        query_param.response_type,
+        # The defaulted value the prompt renders, so a blank response_type
+        # shares the default's entries and no longer serves answers cached
+        # while the sent prompt carried the raw blank value. A non-blank value
+        # leaves this component unchanged.
+        response_type,
         query_param.top_k,
         query_param.chunk_top_k,
         query_param.max_entity_tokens,
@@ -8027,15 +8736,34 @@ async def naive_query(
         # The COMPOSED instructions, so changing the server-side prefix
         # invalidates entries generated under the old one. With no prefix
         # configured this is byte-identical to the previous
-        # `query_param.user_prompt or ""`, so existing entries keep hitting --
-        # which is why _ANSWER_CACHE_POLICY_VERSION does not need a bump.
+        # `query_param.user_prompt or ""`, so this component leaves the key
+        # unchanged -- which is why _ANSWER_CACHE_POLICY_VERSION does not need
+        # a bump.
         # `disable_user_prompt_prefix` is deliberately NOT a separate key
         # component: it only ever acts through this value, and adding it would
         # split the cache between two requests that build identical prompts.
         effective_user_prompt.text,
         query_param.enable_rerank,
         global_config.get("enable_content_headings", False),
+        # Unconditional, so even the default misses every naive answer cached
+        # before the key carried it: the threshold that answer was retrieved
+        # under is unknown. Each is regenerated once, on its first lookup.
+        "\n<cosine_threshold>\n",
+        cosine_threshold,
+        # Present only when the rendered-prompt check dropped chunks. Before
+        # that check existed the same request sent every chunk, so an answer
+        # cached then cites references the rebuilt list no longer has and must
+        # miss. A request that fits builds the same context as before, so its
+        # key carries no marker, which is why _ANSWER_CACHE_POLICY_VERSION does
+        # not need a bump.
+        *(("\n<naive_total_budget>\n",) if budget_dropped_chunks else ()),
         *(("\n<system_prompt>\n", system_prompt) if system_prompt else ()),
+        *_rerank_cache_key(rerank_applied, global_config, context_content),
+        # Present only with doc_ids, so every other key is unchanged.
+        *(("\n<doc_ids>\n", *doc_ids) if doc_ids else ()),
+        # The corpus version -- see kg_query. Only the answer cache carries it.
+        "\n<corpus_version>\n",
+        corpus_version,
         "\n<llm_identity>\n",
         serialize_llm_cache_identity(llm_cache_identity),
     )
@@ -8069,6 +8797,8 @@ async def naive_query(
         ):
             queryparam_dict = {
                 "answer_cache_version": _ANSWER_CACHE_POLICY_VERSION,
+                "corpus_version": corpus_version,
+                "cosine_better_than_threshold": cosine_threshold,
                 "mode": query_param.mode,
                 "response_type": query_param.response_type,
                 "top_k": query_param.top_k,

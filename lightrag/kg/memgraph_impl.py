@@ -8,6 +8,7 @@ import configparser
 from ..utils import logger, get_env_value, validate_workspace
 from ..base import BaseGraphStorage
 from ..constants import DEFAULT_MAX_GRAPH_NODES
+from ..exceptions import GraphEntityIdNotUniqueError
 from ..types import KnowledgeGraph, KnowledgeGraphNode, KnowledgeGraphEdge
 from ..kg.shared_storage import get_data_init_lock
 import pipmaster as pm
@@ -18,7 +19,7 @@ from neo4j import (
     AsyncGraphDatabase,
     AsyncManagedTransaction,
 )
-from neo4j.exceptions import TransientError, ResultFailedError
+from neo4j.exceptions import ClientError, TransientError, ResultFailedError
 
 from dotenv import load_dotenv
 
@@ -32,6 +33,20 @@ MAX_GRAPH_NODES = get_env_value("MAX_GRAPH_NODES", DEFAULT_MAX_GRAPH_NODES, int)
 
 config = configparser.ConfigParser()
 config.read("config.ini", "utf-8")
+
+
+def _lost_merge_race(error: BaseException, raw_label: str) -> bool:
+    """True when a commit was refused by this workspace's ``entity_id`` constraint.
+
+    Two transactions that ``MERGE`` one new entity at the same time both
+    create it, and the later commit is refused. Running the ``MERGE`` again
+    finds the vertex the other transaction created, so the write is retried
+    like a transient conflict. Memgraph reports it as a ``ClientError`` with
+    its generic code; only the message tells it apart, and it names the
+    constraint. A violation of any other constraint is permanent and must not
+    be retried.
+    """
+    return f"unique constraint violation on :{raw_label}(entity_id)" in str(error)
 
 
 @final
@@ -126,6 +141,7 @@ class MemgraphStorage(BaseGraphStorage):
                         logger.warning(
                             f"[{self.workspace}] Index creation on :{workspace_label}(entity_id) may have failed or already exists: {e}"
                         )
+                    await self._ensure_entity_id_unique(session, workspace_label)
                     await session.run("RETURN 1")
                     logger.info(f"[{self.workspace}] Connected to Memgraph at {URI}")
             except Exception as e:
@@ -133,6 +149,59 @@ class MemgraphStorage(BaseGraphStorage):
                     f"[{self.workspace}] Failed to connect to Memgraph at {URI}: {e}"
                 )
                 raise
+
+    async def _ensure_entity_id_unique(self, session, workspace_label: str) -> None:
+        """Hold a uniqueness constraint on ``entity_id`` for this workspace.
+
+        The reads assume one vertex per ``entity_id``, and without the
+        constraint two transactions that ``MERGE`` one new entity at the same
+        time each create it. The constraint does not replace the index; both
+        are kept.
+
+        - Creating it again is a no-op, so this runs on every start.
+        - Raises ``GraphEntityIdNotUniqueError`` when the workspace already
+          holds duplicates; Memgraph then leaves it as it was. Never catch it
+          to continue: the reads would answer wrongly.
+        - Any other failure is raised too. A start without the constraint is
+          not a degraded start, it is an unguarded one.
+        """
+        try:
+            result = await session.run(
+                f"CREATE CONSTRAINT ON (n:`{workspace_label}`) "
+                "ASSERT n.entity_id IS UNIQUE"
+            )
+            await result.consume()
+        except ClientError:
+            # Memgraph reports a violated constraint with its generic code, so
+            # ask the data whether that is what happened.
+            # A sample and a count, so the duplicated ids are never collected
+            # into one list; the grouping itself still holds every distinct id.
+            duplicated = f"""
+                MATCH (n:`{workspace_label}`)
+                WHERE n.entity_id IS NOT NULL
+                WITH n.entity_id AS entity_id, count(*) AS vertices
+                WHERE vertices > 1
+            """
+            result = await session.run(
+                duplicated + "RETURN entity_id ORDER BY entity_id LIMIT 10"
+            )
+            sample = [row["entity_id"] for row in await result.data()]
+            await result.consume()
+            if not sample:
+                raise
+            result = await session.run(duplicated + "RETURN count(*) AS total")
+            total = (await result.data())[0]["total"]
+            await result.consume()
+            raise GraphEntityIdNotUniqueError(
+                storage="MemgraphStorage",
+                workspace_label=workspace_label,
+                total=total,
+                sample=sample,
+            ) from None
+        logger.info(
+            f"[{self.workspace}] Ensured uniqueness constraint on "
+            f":{workspace_label}(entity_id) in Memgraph."
+        )
 
     async def finalize(self):
         if self._driver is not None:
@@ -210,10 +279,17 @@ class MemgraphStorage(BaseGraphStorage):
             result = None
             try:
                 workspace_label = self._get_workspace_label()
-                query = (
-                    f"MATCH (a:`{workspace_label}` {{entity_id: $source_entity_id}})-[r]-(b:`{workspace_label}` {{entity_id: $target_entity_id}}) "
-                    "RETURN COUNT(r) > 0 AS edgeExists"
-                )
+                # Expand from the end with fewer relationships, as get_edge
+                # does: a single path pattern expands from its first node, so
+                # a hub as source would walk every relationship of the hub.
+                query = f"""
+                MATCH (a:`{workspace_label}` {{entity_id: $source_entity_id}}),
+                      (b:`{workspace_label}` {{entity_id: $target_entity_id}})
+                WITH CASE WHEN degree(a) <= degree(b) THEN a ELSE b END AS lo,
+                     CASE WHEN degree(a) <= degree(b) THEN b ELSE a END AS hi
+                MATCH (lo)-[r]-(hi)
+                RETURN COUNT(r) > 0 AS edgeExists
+                """
                 result = await session.run(
                     query,
                     source_entity_id=source_node_id,
@@ -505,9 +581,19 @@ class MemgraphStorage(BaseGraphStorage):
             result = None
             try:
                 workspace_label = self._get_workspace_label()
+                # Expand from the end with fewer relationships, as
+                # get_edges_batch does. Memgraph returns a node's
+                # relationships in no fixed order, so with several edges
+                # between the pair the one with the lowest id is taken, here
+                # and in get_edges_batch, whichever way the pair is asked.
                 query = f"""
-                MATCH (start:`{workspace_label}` {{entity_id: $source_entity_id}})-[r]-(end:`{workspace_label}` {{entity_id: $target_entity_id}})
+                MATCH (start:`{workspace_label}` {{entity_id: $source_entity_id}}),
+                      (end:`{workspace_label}` {{entity_id: $target_entity_id}})
+                WITH CASE WHEN degree(start) <= degree(end) THEN start ELSE end END AS lo,
+                     CASE WHEN degree(start) <= degree(end) THEN end ELSE start END AS hi
+                MATCH (lo)-[r]-(hi)
                 RETURN properties(r) as edge_properties
+                ORDER BY id(r)
                 """
                 result = await session.run(
                     query,
@@ -586,7 +672,7 @@ class MemgraphStorage(BaseGraphStorage):
                     await session.execute_write(execute_upsert)
                     break  # Success - exit retry loop
 
-            except (TransientError, ResultFailedError) as e:
+            except (TransientError, ResultFailedError, ClientError) as e:
                 # Check if the root cause is a TransientError
                 root_cause = e
                 while hasattr(root_cause, "__cause__") and root_cause.__cause__:
@@ -598,6 +684,7 @@ class MemgraphStorage(BaseGraphStorage):
                     or isinstance(e, TransientError)
                     or "TransientError" in str(e)
                     or "Cannot resolve conflicting transactions" in str(e)
+                    or _lost_merge_race(e, self._get_raw_workspace_label())
                 )
 
                 if is_transient:
@@ -773,7 +860,7 @@ class MemgraphStorage(BaseGraphStorage):
 
                     await session.execute_write(execute_batch)
                     break
-            except (TransientError, ResultFailedError) as e:
+            except (TransientError, ResultFailedError, ClientError) as e:
                 root_cause = e
                 while hasattr(root_cause, "__cause__") and root_cause.__cause__:
                     root_cause = root_cause.__cause__
@@ -782,6 +869,7 @@ class MemgraphStorage(BaseGraphStorage):
                     or isinstance(e, TransientError)
                     or "TransientError" in str(e)
                     or "Cannot resolve conflicting transactions" in str(e)
+                    or _lost_merge_race(e, self._get_raw_workspace_label())
                 )
                 if is_transient:
                     if attempt < max_retries - 1:
@@ -832,12 +920,12 @@ class MemgraphStorage(BaseGraphStorage):
                 query = f"""
                 UNWIND $ids AS id
                 MATCH (n:`{workspace_label}` {{entity_id: id}})
-                RETURN n.entity_id AS entity_id
+                RETURN collect(n.entity_id) AS ids
                 """
                 result = await session.run(query, ids=node_ids)
-                records = await result.data()
+                record = await result.single()
                 await result.consume()
-                return {r["entity_id"] for r in records}
+                return set(record["ids"]) if record else set()
         except Exception as e:
             logger.error(
                 f"[{self.workspace}] Error during batch node existence check: {str(e)}"
@@ -862,27 +950,28 @@ class MemgraphStorage(BaseGraphStorage):
             async with self._driver.session(
                 database=self._DATABASE, default_access_mode="READ"
             ) as session:
+                # One record for the whole batch, as in get_edges_batch.
+                # properties(n) is what dict(n) gave.
                 query = f"""
                 UNWIND $ids AS id
                 MATCH (n:`{workspace_label}` {{entity_id: id}})
-                RETURN id AS entity_id, n
+                RETURN collect([id, properties(n)]) AS rows
                 """
                 result = await session.run(query, ids=list(dict.fromkeys(node_ids)))
-                records = [record async for record in result]
+                record = await result.single()
                 await result.consume()
         except Exception as e:
             logger.error(f"[{self.workspace}] Error batch-getting nodes: {str(e)}")
             raise
         nodes: dict[str, dict] = {}
-        for record in records:
-            entity_id = record["entity_id"]
+        for entity_id, properties in record["rows"] if record else []:
             if entity_id in nodes:
                 logger.warning(
                     f"[{self.workspace}] Multiple nodes found with label "
                     f"'{entity_id}'. Using first node."
                 )
                 continue
-            node_dict = dict(record["n"])
+            node_dict = dict(properties)
             if "labels" in node_dict:
                 node_dict["labels"] = [
                     label for label in node_dict["labels"] if label != workspace_label
@@ -896,9 +985,9 @@ class MemgraphStorage(BaseGraphStorage):
         """Fetch several edges in one UNWIND query.
 
         Same result per pair as :meth:`get_edge`: keyed by the pair as
-        requested, direction-independent, the first edge kept on a duplicate,
-        and missing core properties filled with the same defaults. An absent
-        edge is left out.
+        requested, direction-independent, the edge with the lowest id kept
+        when several join the pair, and missing core properties filled with
+        the same defaults. An absent edge is left out.
         """
         if not pairs:
             return {}
@@ -911,26 +1000,42 @@ class MemgraphStorage(BaseGraphStorage):
             async with self._driver.session(
                 database=self._DATABASE, default_access_mode="READ"
             ) as session:
+                # Both ends are found by index first and the expand starts at
+                # the end with fewer relationships. Matching the path in one
+                # pattern expands from start, so a pair whose start is a hub
+                # walks every relationship of the hub. Memgraph returns a
+                # node's relationships in no fixed order, so the rows are
+                # sorted by edge id: with several edges between a pair the
+                # lowest id is kept, as in get_edge. The whole batch comes
+                # back as one record, which saves the driver decoding one
+                # record per row; collect() keeps the sorted order.
                 query = f"""
                 UNWIND $pairs AS pair
-                MATCH (start:`{workspace_label}` {{entity_id: pair.src}})-[r]-(end:`{workspace_label}` {{entity_id: pair.tgt}})
-                RETURN pair.src AS src, pair.tgt AS tgt, properties(r) AS edge_properties
+                MATCH (start:`{workspace_label}` {{entity_id: pair.src}}),
+                      (end:`{workspace_label}` {{entity_id: pair.tgt}})
+                WITH pair,
+                     CASE WHEN degree(start) <= degree(end) THEN start ELSE end END AS lo,
+                     CASE WHEN degree(start) <= degree(end) THEN end ELSE start END AS hi
+                MATCH (lo)-[r]-(hi)
+                WITH pair, r ORDER BY id(r)
+                RETURN collect([pair.src, pair.tgt, properties(r)]) AS rows
                 """
                 result = await session.run(
                     query,
                     pairs=[{"src": p["src"], "tgt": p["tgt"]} for p in pairs],
                 )
-                records = [record async for record in result]
+                record = await result.single()
                 await result.consume()
         except Exception as e:
             logger.error(f"[{self.workspace}] Error batch-getting edges: {str(e)}")
             raise
+        rows = record["rows"] if record is not None else None
         edges: dict[tuple[str, str], dict] = {}
-        for record in records:
-            key = (record["src"], record["tgt"])
+        for src, tgt, edge_properties in rows or []:
+            key = (src, tgt)
             if key in edges:
                 continue
-            edge_result = dict(record["edge_properties"])
+            edge_result = dict(edge_properties)
             for prop, default_value in {
                 "weight": 1.0,
                 "source_id": None,
@@ -946,6 +1051,166 @@ class MemgraphStorage(BaseGraphStorage):
                     )
             edges[key] = edge_result
         return edges
+
+    async def node_degrees_batch(self, node_ids: list[str]) -> dict[str, int]:
+        """Degrees of several nodes in one UNWIND query.
+
+        Same count per id as :meth:`node_degree`: every vertex carrying the
+        ``entity_id`` is summed, a self-loop counts once, and an id with no
+        node or no edge gets ``0``.
+        """
+        if not node_ids:
+            return {}
+        if self._driver is None:
+            raise RuntimeError(
+                "Memgraph driver is not initialized. Call 'await initialize()' first."
+            )
+        workspace_label = self._get_workspace_label()
+        # A repeated id would be unwound twice and counted twice.
+        unique_ids = list(dict.fromkeys(node_ids))
+        degrees = {node_id: 0 for node_id in unique_ids}
+        try:
+            async with self._driver.session(
+                database=self._DATABASE, default_access_mode="READ"
+            ) as session:
+                query = f"""
+                UNWIND $node_ids AS id
+                MATCH (n:`{workspace_label}` {{entity_id: id}})
+                OPTIONAL MATCH (n)-[r]-()
+                WITH id, count(r) AS degree
+                RETURN collect([id, degree]) AS rows
+                """
+                result = await session.run(query, node_ids=unique_ids)
+                record = await result.single()
+                await result.consume()
+                for entity_id, degree in record["rows"] if record else []:
+                    degrees[entity_id] = degree
+        except Exception as e:
+            logger.error(
+                f"[{self.workspace}] Error batch-getting node degrees: {str(e)}"
+            )
+            raise
+        return degrees
+
+    async def edge_degrees_batch(
+        self, edge_pairs: list[tuple[str, str]]
+    ) -> dict[tuple[str, str], int]:
+        """Sum both endpoint degrees per pair from ONE :meth:`node_degrees_batch`.
+
+        The inherited default is two awaited ``node_degree`` round trips per pair.
+        """
+        if not edge_pairs:
+            return {}
+        degrees = await self.node_degrees_batch(
+            list({node_id for pair in edge_pairs for node_id in pair})
+        )
+        return {(src, tgt): degrees[src] + degrees[tgt] for src, tgt in edge_pairs}
+
+    async def get_nodes_edges_batch(
+        self, node_ids: list[str]
+    ) -> dict[str, list[tuple[str, str]]]:
+        """Edges of several nodes in one UNWIND query.
+
+        Same edges per id as :meth:`get_node_edges`, in their stored direction.
+        An id with no node gets ``[]``, as the inherited default answers.
+
+        Keep the seed in its own MATCH: written as one pattern, Memgraph starts
+        from the neighbour's ``entity_id`` index and scans every node per seed.
+        """
+        if not node_ids:
+            return {}
+        if self._driver is None:
+            raise RuntimeError(
+                "Memgraph driver is not initialized. Call 'await initialize()' first."
+            )
+        workspace_label = self._get_workspace_label()
+        # A repeated id would be unwound twice and list every edge twice.
+        unique_ids = list(dict.fromkeys(node_ids))
+        edges: dict[str, list[tuple[str, str]]] = {nid: [] for nid in unique_ids}
+        try:
+            async with self._driver.session(
+                database=self._DATABASE, default_access_mode="READ"
+            ) as session:
+                query = f"""
+                UNWIND $node_ids AS id
+                MATCH (n:`{workspace_label}` {{entity_id: id}})
+                OPTIONAL MATCH (n)-[r]-(connected:`{workspace_label}`)
+                WHERE connected.entity_id IS NOT NULL
+                WITH id,
+                     collect(CASE WHEN connected IS NULL THEN null
+                             ELSE [connected.entity_id, startNode(r).entity_id]
+                             END) AS incident
+                RETURN collect([id, incident]) AS rows
+                """
+                result = await session.run(query, node_ids=unique_ids)
+                record = await result.single()
+                await result.consume()
+                for queried_id, incident in record["rows"] if record else []:
+                    for connected_id, start_id in incident:
+                        if connected_id is None:
+                            continue
+                        # Keep the stored direction, as get_node_edges does.
+                        if start_id == queried_id:
+                            edges[queried_id].append((queried_id, connected_id))
+                        else:
+                            edges[queried_id].append((connected_id, queried_id))
+        except Exception as e:
+            logger.error(f"[{self.workspace}] Error batch-getting node edges: {str(e)}")
+            raise
+        return edges
+
+    async def get_ranked_edges_batch(
+        self, node_ids: list[str], limit: int | None
+    ) -> tuple[list[tuple[str, str, int]], int]:
+        """Rank and cut in one query; only the kept rows come back.
+
+        Client memory is bounded by ``limit``, and the inherited default's one
+        round trip per seed and two per edge are gone. Edges and degrees count
+        like :meth:`get_node_edges` and :meth:`node_degree`, by ``entity_id``:
+        nothing makes it unique here, and vertices sharing one are one entity.
+        The seed keeps its own MATCH, as in :meth:`get_nodes_edges_batch`.
+        """
+        if not node_ids:
+            return [], 0
+        if self._driver is None:
+            raise RuntimeError(
+                "Memgraph driver is not initialized. Call 'await initialize()' first."
+            )
+        workspace_label = self._get_workspace_label()
+        try:
+            async with self._driver.session(
+                database=self._DATABASE, default_access_mode="READ"
+            ) as session:
+                query = f"""
+                UNWIND $node_ids AS id
+                MATCH (n:`{workspace_label}` {{entity_id: id}})
+                OPTIONAL MATCH (n)-[]-(m:`{workspace_label}`)
+                WHERE m.entity_id IS NOT NULL
+                WITH n, m WHERE m IS NOT NULL
+                WITH DISTINCT
+                    CASE WHEN n.entity_id <= m.entity_id
+                         THEN n.entity_id ELSE m.entity_id END AS src,
+                    CASE WHEN n.entity_id <= m.entity_id
+                         THEN m.entity_id ELSE n.entity_id END AS tgt
+                WITH src, tgt,
+                     count {{ (:`{workspace_label}` {{entity_id: src}})--() }}
+                     + count {{ (:`{workspace_label}` {{entity_id: tgt}})--() }} AS rank
+                ORDER BY rank DESC, src ASC, tgt ASC
+                WITH collect([src, tgt, rank]) AS edges
+                RETURN size(edges) AS total,
+                       CASE WHEN $limit IS NULL THEN edges ELSE edges[..$limit] END AS kept
+                """
+                result = await session.run(query, node_ids=node_ids, limit=limit)
+                record = await result.single()
+                await result.consume()
+        except Exception as e:
+            logger.error(f"[{self.workspace}] Error batch-ranking edges: {str(e)}")
+            raise
+        if record is None:
+            return [], 0
+        # Re-sort each pair in Python: the query compares strings its own way.
+        kept = [(*sorted((src, tgt)), rank) for src, tgt, rank in record["kept"]]
+        return kept, record["total"]
 
     async def upsert_edges_batch(
         self, edges: list[tuple[str, str, dict[str, str]]]
@@ -1516,7 +1781,8 @@ class MemgraphStorage(BaseGraphStorage):
                 "Memgraph driver is not initialized. Call 'await initialize()' first."
             )
 
-        query_lower = query.lower().strip()
+        query = query.strip()
+        query_lower = query.lower()
 
         if not query_lower:
             return []
@@ -1527,15 +1793,25 @@ class MemgraphStorage(BaseGraphStorage):
             async with self._driver.session(
                 database=self._DATABASE, default_access_mode="READ"
             ) as session:
+                # Memgraph's toLower() folds only ASCII letters ("ÖSTERREICH"
+                # becomes "Österreich"), while str.lower() folds every letter.
+                # The label is therefore also matched against the query folded
+                # by toLower(): folded the same way on both sides, a label is
+                # found by its own name whatever letters it holds. Case is still
+                # ignored only for ASCII letters, as far as toLower() goes.
                 cypher_query = f"""
                 MATCH (n:`{workspace_label}`)
                 WHERE n.entity_id IS NOT NULL
-                WITH n.entity_id AS label, toLower(n.entity_id) AS label_lower
+                WITH n.entity_id AS label, toLower(n.entity_id) AS label_lower,
+                     toLower($query_text) AS query_folded
                 WHERE label_lower CONTAINS $query_lower
+                   OR label_lower CONTAINS query_folded
                 WITH label, label_lower,
                      CASE
-                         WHEN label_lower = $query_lower THEN 1000
-                         WHEN label_lower STARTS WITH $query_lower THEN 500
+                         WHEN label_lower = $query_lower
+                           OR label_lower = query_folded THEN 1000
+                         WHEN label_lower STARTS WITH $query_lower
+                           OR label_lower STARTS WITH query_folded THEN 500
                          ELSE 100 - size(label)
                      END AS score
                 ORDER BY score DESC, label ASC
@@ -1543,7 +1819,9 @@ class MemgraphStorage(BaseGraphStorage):
                 RETURN label
                 """
 
-                result = await session.run(cypher_query, query_lower=query_lower)
+                result = await session.run(
+                    cypher_query, query_lower=query_lower, query_text=query
+                )
                 labels = []
                 async for record in result:
                     labels.append(record["label"])

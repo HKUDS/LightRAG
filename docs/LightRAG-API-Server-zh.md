@@ -99,7 +99,7 @@ source .venv/bin/activate  # 激活虚拟环境 (Linux/macOS)
 # 或使用 pip 与虚拟环境
 # python -m venv .venv
 # source .venv/bin/activate  # Windows: .venv\Scripts\activate
-# pip install -e ".[test,offline]"
+# pip install -e ./lightrag-cli -e ".[test,offline]"
 
 # 构建前端代码
 cd lightrag_webui
@@ -175,17 +175,108 @@ EMBEDDING_DIM=1024
 # EMBEDDING_BINDING_API_KEY=your_api_key
 ```
 
+* OpenAI LLM + VoyageAI 嵌入
+
+```
+LLM_BINDING=openai
+LLM_MODEL=gpt-4o
+LLM_BINDING_HOST=https://api.openai.com/v1
+LLM_BINDING_API_KEY=your_api_key
+
+EMBEDDING_BINDING=voyageai
+EMBEDDING_BINDING_HOST=DEFAULT_VOYAGEAI_ENDPOINT
+EMBEDDING_MODEL=voyage-3
+EMBEDDING_DIM=1024
+EMBEDDING_BINDING_API_KEY=your_voyage_api_key
+```
+
+> `DEFAULT_VOYAGEAI_ENDPOINT`（或不设置、留空 `EMBEDDING_BINDING_HOST`）表示由 VoyageAI SDK 按 key 类型选择地址：MongoDB Atlas 的 key（`al-...`）发往 `https://ai.mongodb.com/v1`，其他 key 发往 `https://api.voyageai.com/v1`。VoyageAI 不会使用 `LLM_BINDING_HOST`。只有需要经过网关或代理时才填写 URL；不要在这里保留其他服务的地址，否则请求会发到那里。
+
 > **重要提示**：在文档索引前必须确定使用的 Embedding 模型和非对称嵌入配置，且在查询阶段必须沿用相同设置。有些存储（例如 PostgreSQL）在首次建立表时需要确定向量维度。更换 Embedding 模型、向量维度、`EMBEDDING_ASYMMETRIC`、query/document 前缀或 provider task 行为后，必须清空现有 LightRAG workspace/向量数据并重新索引源文件。
 
 #### 非对称嵌入配置
 
 LightRAG 默认使用对称嵌入。只有显式设置 `EMBEDDING_ASYMMETRIC=true` 时，才会开启 query/document 非对称嵌入。
 
-- `jina`、`gemini`、`voyageai` 等 provider task 型绑定通过 provider 参数（`task` / `task_type` / `input_type`）区分 query/document，不应配置 query/document 前缀。
+- `jina`、`gemini`、`voyageai`、`bedrock`（仅 Cohere Embed 模型）等 provider task 型绑定通过 provider 参数（`task` / `task_type` / `input_type`）区分 query/document，不应配置 query/document 前缀。
 - `openai`、`azure_openai`、`ollama` 等前缀型绑定必须同时配置 `EMBEDDING_QUERY_PREFIX` 和 `EMBEDDING_DOCUMENT_PREFIX`。如果某一侧明确不需要前缀，请使用 `NO_PREFIX`。
 - 任何非对称嵌入配置的有效变更，都需要清空已有数据并重新索引文件。
 
 完整校验规则和示例请参阅 [Asymmetric Embedding Configuration](./AsymmetricEmbedding.md)。
+
+#### Embedding 分词器
+
+`EMBEDDING_TOKEN_LIMIT` 在本地执行：LightRAG 在发送前统计每段文本的 token 数，超过上限的文本会被切分。未配置时，计数器是 OpenAI `EMBEDDING_MODEL` 对应的 tiktoken 编码，其它模型一律使用 `cl100k_base`。对很多非 OpenAI 模型来说这会少算。在拉丁文本上，`BAAI/bge-m3`、`multilingual-e5`、`jina-embeddings-v3` 的分词器统计出的 token 数约为 `cl100k_base` 的 1.3 倍（最多 1.5 倍），所以 LightRAG 认为没超限的文本，仍可能被服务端截断或拒绝。
+
+当 Embedding 模型不是 OpenAI 模型、且文本会接近上限时，或者服务器日志报告服务端/本地 token 比值大于 1、或提示有文本存在超限风险时（见 [Custom Embedding Functions](./ProgramingWithCore.md#custom-embedding-functions) 中的用量检查），请设置 `EMBEDDING_TOKENIZER`。命令行参数 `--embedding-tokenizer` 优先于它。
+
+| 取值 | 计数器 |
+| --- | --- |
+| `hf:<name>`，如 `hf:BAAI/bge-m3` | 模型的 `tokenizer.json`，位于 `$TOKENIZER_DIR/hf/<name>/tokenizer.json`。`<name>` 也可以直接指向该文件。 |
+| `hf:/绝对路径` | 一个 `tokenizer.json`，或包含它的目录，按原样使用。 |
+| `tiktoken:<encoding>` | tiktoken 编码，如 `tiktoken:cl100k_base`。 |
+| `tiktoken-model:<model>` | tiktoken 为某个 OpenAI 模型名分配的编码，例如 Azure 部署名或代理别名无法被 tiktoken 识别时。 |
+
+`hf:` 需要 `hf-tokenizer` extra（`pip install "lightrag-hku[hf-tokenizer]"`），`offline` extra、`make dev` 和两个 Docker 镜像都已包含。只需要 `tokenizer.json`，不需要模型权重、`transformers` 或 `torch`。服务器运行时不会下载分词器。
+
+**`BAAI/bge-m3` 已内置。** 两个 Docker 镜像都自带它的 `tokenizer.json`（固定版本，构建时校验 SHA-256），所以在容器里设置 `EMBEDDING_TOKENIZER=hf:BAAI/bge-m3` 即可使用，无需其它准备。XLM-R 系列模型（`multilingual-e5`、`jina-embeddings-v3`、`snowflake-arctic-embed-l-v2.0` 等）用它计数，误差不超过 1 个 token。从源码运行时，先把固定版本的文件下载到 `TOKENIZER_DIR`：
+
+```bash
+lightrag-download-cache --hf-tokenizers      # -> ./tokenizers/hf/BAAI/bge-m3/tokenizer.json
+```
+
+请在服务器的运行目录下执行：它和服务器一样从环境变量或 `.env` 读取 `TOKENIZER_DIR`（`--tokenizer-dir` 优先），并支持用 `HF_ENDPOINT` 指定镜像站。**其它模型**需要自行下载 `tokenizer.json`，版本要与服务端部署的模型一致：
+
+```bash
+mkdir -p tokenizers/hf/mixedbread-ai/mxbai-embed-large-v1
+hf download mixedbread-ai/mxbai-embed-large-v1 tokenizer.json \
+  --local-dir tokenizers/hf/mixedbread-ai/mxbai-embed-large-v1
+# 或者不安装 huggingface_hub：
+curl -L -o tokenizers/hf/mixedbread-ai/mxbai-embed-large-v1/tokenizer.json \
+  https://huggingface.co/mixedbread-ai/mxbai-embed-large-v1/resolve/main/tokenizer.json
+```
+
+然后设置 `EMBEDDING_TOKENIZER=hf:mixedbread-ai/mxbai-embed-large-v1`。
+
+- 相对名称在 `TOKENIZER_DIR`（默认 `./tokenizers`）下解析，不会相对当前工作目录解析。每种分词器各有一个子目录（目前只有 `hf/`）。
+- 文件在启动时加载一次。文件缺失或无法读取时服务器会停止启动，报错中给出 spec 和尝试读取的路径。启动日志会写明实际使用的计数器：`Tokenizers: content=...; embedding limit counter=... (selected by: ...)`。
+- 与 Embedding 模型不同，分词器随时可以设置、更换或移除。它只决定文本如何按上限计数和切分，已存储的向量依然有效，不需要重建。分块大小、存储的分块 `tokens` 和 LLM 上下文预算仍使用内容分词器。
+- Docker 部署，包括挂载镜像未自带的分词器，见 [Embedding tokenizer files](./DockerDeployment.md#embedding-tokenizer-files)。
+
+#### Embedding 限流与额度
+
+向量在文档提交时才嵌入，而不是在抽取过程中：一次提交会一起嵌入该文档的 chunk、实体和关系，以及此时其他并行处理中的文档（`MAX_PARALLEL_INSERT`）已合并的内容。提交遇到服务商限流时，LightRAG 会保留已成功的批次并等待：
+
+- `openai`、`azure_openai`、`jina`、`zhipu`、`gemini`、`voyageai`、`bedrock` 和 `ollama` binding 对每个被限流（429）的请求最多等待 `EMBEDDING_TIMEOUT` 秒，并在服务商提供时遵循 `Retry-After`（`gemini` 为 `RetryInfo` 的延迟；`bedrock` 和 `ollama` 不提供，按 4、8、16、32 秒、之后每次 60 秒退避）。若 `Retry-After` 要求的等待超过该请求剩余的时间，请求会立即失败；
+- 若提交仍被限流，流水线会在 15 秒、30 秒、60 秒后各重新提交一次，每次只嵌入尚缺的部分。
+
+因此一次提交有一个时间窗口 **W** 来完成嵌入：
+
+- 在上述 binding 上，**W ≈ 4 × `EMBEDDING_TIMEOUT` + 105 秒**，前提是 `EMBEDDING_TIMEOUT` 不小于服务商发出的最长 `Retry-After`。按分钟计的额度可能要求等待 60 秒，这时请把 `EMBEDDING_TIMEOUT` 设为 60 或更大。
+- 其他情况下 **W ≈ 2 分钟**：其他 binding 对 429 只做短暂重试；上述 binding 在 `Retry-After` 超过 `EMBEDDING_TIMEOUT`（包括默认值 30）时也是如此。这时只剩流水线的重新提交。
+
+若一次提交所需额度超过服务商在 W 内给出的额度，整批文档都会失败，重试这些文档时这次提交又从头开始。请按**最大的文档**估算额度：
+
+```
+向量数 ≈ 44 × 最大文档的 chunk 数
+每分钟最低条数 ≈ 向量数 / (W / 60)
+每分钟最低 token 数 ≈ 3,000 × chunk 数 / (W / 60)
+```
+
+这两个比例在一个中英文混合语料上测得，使用默认 `CHUNK_SIZE`（1200）：每个 chunk 约 17 个实体、26 条关系，连同实体和关系文本约 2,600 个 token（`cl100k_base`），上面取整为 3,000。它们取决于内容和抽取所用的 LLM，请用自己的数据核对（文档列表会显示每个文档的 chunk 数）。多个大文档可能同时完成时，再乘以 `MAX_PARALLEL_INSERT`。
+
+单个文档所需的每分钟最低条数：
+
+| 最大文档 | W ≈ 2 分钟 | `EMBEDDING_TIMEOUT=60` | `EMBEDDING_TIMEOUT=300` | `EMBEDDING_TIMEOUT=600` |
+|---|---|---|---|---|
+| 10 个 chunk（约 440 个向量） | 220 | 77 | 21 | 11 |
+| 30 个 chunk（约 1,300 个向量） | 660 | 230 | 61 | 32 |
+| 100 个 chunk（约 4,400 个向量） | 2,200 | 766 | 203 | 106 |
+
+- **无论窗口多长，每个请求本身也必须放得进额度**：`EMBEDDING_BATCH_NUM` 不能超过每分钟条数额度，`EMBEDDING_BATCH_NUM` 乘以最大单条输入的 token 数不能超过每分钟 token 额度。一个 chunk 约为 `CHUNK_SIZE` 个 token，但合并后的实体或关系描述可能更长，最多到 `EMBEDDING_TOKEN_LIMIT`，因此 `EMBEDDING_BATCH_NUM × EMBEDDING_TOKEN_LIMIT` 是始终成立的上限。否则请调低 `EMBEDDING_BATCH_NUM`，不然该请求每次都会被限流。
+- 额度低于上表时，**调大 `EMBEDDING_TIMEOUT`**，直到 `4 × EMBEDDING_TIMEOUT + 105` 不小于 `60 × 向量数 / 额度` 秒。这也会让被限流的查询嵌入在失败前等待同样长的时间。
+- 除了上述单个请求的限制，调低 `EMBEDDING_FUNC_MAX_ASYNC` 或 `EMBEDDING_BATCH_NUM` **不会**增加容量：它只是把同样的请求分散开，减少同时被限流的请求数。
+- 若服务商按请求数而不是条数限流，对一个请求发送一整批的 binding，每次提交需要的请求数为 `向量数 / EMBEDDING_BATCH_NUM`。Bedrock Titan 模型每个请求只接受一条文本，因此每次提交需要 `向量数` 个请求。
 
 ### 使用 Setup 工具创建 .env 文件
 
@@ -438,7 +529,7 @@ docker compose -f docker-compose.final.yml up -d
 处理生产数据前请注意：
 
 - 首次上传前确定 Embedding 模型、向量维度和非对称嵌入设置。之后修改这些配置需要清空对应 workspace/向量数据并重新索引文档。
-- 首次上传前确定存储后端。当前不支持在不同存储实现之间直接迁移，但有一个例外：已抽取的图可以从 `PGGraphStorage` 迁移到 `PGTableGraphStorage` 而无需重新索引 —— 参见下文*从 Apache AGE 迁移图数据到 PostgreSQL 表*。
+- 首次上传前确定存储后端。当前不支持在不同存储实现之间直接迁移，但有以下例外：已抽取的图可以从 `PGGraphStorage` 迁移到 `PGTableGraphStorage`，或在 `NetworkXStorage` 与 `Neo4JStorage` 之间迁移，而无需重新索引 —— 参见下文*在图存储后端之间迁移图数据*。单个工作空间的 KV 与文档状态数据可以从 `JsonKVStorage` / `JsonDocStatusStorage` 迁移到 `PGKVStorage` / `PGDocStatusStorage` —— 参见 [README_MIGRATE_KV_STORAGE.md](../lightrag/tools/README_MIGRATE_KV_STORAGE.md)。
 - 修改 `LIGHTRAG_PARSER` 只影响新上传文件。如需让已有文档使用新的解析路由，请删除后重新上传。
 
 ### Nginx 反向代理配置
@@ -519,6 +610,7 @@ server {
    - **查询不得为空**：去除首尾空白后为空的查询在所有路径上都会被拒绝，包括 `bypass`、Open WebUI 元数据任务和 `/api/generate`。豁免下面的最小长度并不等于可以不带提示词。
    - **RAG 查询最小长度**：去除首尾空白后，检索模式要求查询的英文等效长度至少为 3。每个中日韩字符按 2 计算，其他 Unicode 字符按 1 计算。该规则适用于核心查询 API、`/query*` 和 `/api/chat` 的 RAG 分支；`bypass`、直接转发给 LLM 的 Open WebUI 元数据任务以及 `/api/generate` 仅豁免最小长度这一条。`/query` 与 `/query/stream` 返回 **422**，`/query/data` 返回 **400**，`/api/*` 返回 **400**。
    - `MAX_TEXTS_PER_REQUEST` 限制单个 `/documents/texts` 请求可携带的文本数量，在任何逐条存储查询之前就返回 **413**。它限制的是单个请求的扇出，因此与下面的容量上限不同，**不是**"稍后重试"类条件：超限的批次无论等多久都不会被接受，必须拆分。
+   - `MAX_DOCUMENT_TEXT_BYTES`（默认 5 MiB，`0` 关闭）按 UTF-8 字节数限制单篇文档解析后的文本。文档以整篇为单位处理，因此它限制了单篇文档能占用的内存。`/documents/text` 和 `/documents/texts` 对超限文本返回 **413**；其他路径（上传、扫描、`ainsert`）会在分块前把文档标记为 `FAILED`，错误信息中写明实际大小。它限制的是文本而非文件大小：图片很多的大 PDF 解析出的文本往往很少。
    - `MAX_PENDING_DOCUMENTS` 限制可同时处于活跃状态（`PENDING`/`PARSING`/`ANALYZING`/`PROCESSING`）或被在飞请求预留的文档数。超容量时返回 **429**,带 `Retry-After` 头,detail 里给出当前数量、本次请求数量与容量——且**在 body 传输之前**就拒绝。`/documents/scan` 与人工重试按设计突破该上限;它们产生的文档会让普通上传排队等待。
 
 ### 离线部署
@@ -656,6 +748,29 @@ Open WebUI 使用 LLM 来执行会话标题和会话关键词生成任务。因�
 /mix[使用mermaid格式画图] 请画出 Scrooge 的人物关系图谱
 ```
 
+## OpenAI 兼容聊天 API
+
+服务器还在 `/v1` 下提供 OpenAI 兼容接口，供使用 OpenAI Chat Completions 协议而不是 Ollama 协议的客户端访问：
+
+- `GET /v1/models` 列出模拟的 LightRAG 模型（默认 `lightrag:latest`）。
+- `POST /v1/chat/completions` 将最后一条用户消息交给 LightRAG 处理，返回 `chat.completion` 对象；当 `stream: true` 时返回服务器发送事件（`chat.completion.chunk` 增量，最后以 `data: [DONE]` 结束）。`stream_options.include_usage` 会在末尾添加一个带估算 token 用量的 usage 块（prompt 计数只包含发送的消息，不包含检索到的上下文）。
+
+查询模式沿用 Ollama 端点的消息前缀，也可以通过可选的 `mode` 字段指定（例如通过 OpenAI SDK 的 `extra_body`）。system 和 developer 消息在 RAG 模式下成为查询的 `user_prompt`，在 `/bypass` 模式下成为底层 LLM 的 `system_prompt`。与 Ollama 端点相同，Open WebUI 生成会话标题和标签的请求会直接交给 LLM，不做检索。消息的 `content` 可以是字符串或 `text` 内容块列表；图片内容块会返回 400。
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:9621/v1", api_key="<LIGHTRAG_API_KEY or anything>")
+r = client.chat.completions.create(
+    model="lightrag:latest",
+    messages=[{"role": "user", "content": "What are the top themes?"}],
+    extra_body={"mode": "hybrid"},
+)
+print(r.choices[0].message.content)
+```
+
+与 Ollama 端点相同，`/v1` 端点接受 `Authorization: Bearer <key>` 或 `X-API-Key` 形式的 API 密钥。与 `/api/*` 不同，`/v1/*` 不在默认 `WHITELIST_PATHS` 中，因此遵循服务器正常的认证设置（包括账户 JWT bearer token）。服务器既未设置 API 密钥也未设置 `AUTH_ACCOUNTS` 时，任何 bearer 值都会被接受，SDK 的占位密钥即可使用。设置了 `AUTH_ACCOUNTS` 时，请为 OpenAI 客户端配置 `LIGHTRAG_API_KEY`：作为密钥使用的登录 JWT 过期后会失效。
+
 ## API 密钥和认证
 
 默认情况下，LightRAG 服务器可以在没有任何认证的情况下访问。我们可以使用 API 密钥或账户凭证配置服务器以确保其安全。
@@ -698,6 +813,8 @@ lightrag-hash-password --username admin
 ```
 
 该命令会安全提示输入密码，并输出可直接粘贴到 `.env` 的 `admin:{bcrypt}...` 条目。bcrypt 只使用密码的前 72 个字节，因此该命令会拒绝更长的密码（按 UTF-8 字节计算，而非字符数）；请改用更短的密码。
+
+`AUTH_ACCOUNTS` 在启动时读取，账户变更需重启后生效。token 只在其签发账户仍存在且密码条目未变时有效：重启后，删除账户或修改其密码，会使此前签发给该账户的所有 token 失效，包括经 `TOKEN_AUTO_RENEW` 续期得到的 token。修改 `TOKEN_SECRET` 会使所有已签发的 token 一起失效。升级前（无此检查的版本）签发的 token 在升级后会失效一次，用户需重新登录。
 
 > 目前仅支持配置一个管理员账户和密码。尚未开发和实现完整的账户系统。
 
@@ -799,6 +916,22 @@ LLM_MODEL=us.amazon.nova-lite-v1:0
 AWS_REGION=us-west-2
 # 使用 AWS credential chain，或设置 AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY，
 # 或在启动服务器前设置 AWS_BEARER_TOKEN_BEDROCK。
+```
+
+Bedrock 嵌入支持 Amazon Titan 和 Cohere Embed v4。不支持 Cohere Embed v3（`cohere.embed-english-v3`、`cohere.embed-multilingual-v3`），配置后服务器会拒绝启动：Bedrock 对这两个模型拒绝任何超过 2,048 个字符的文本，这比 LightRAG 的分块短。使用 Cohere 模型时，`EMBEDDING_BATCH_NUM` 不要超过 96，这是 Bedrock 每次请求接受的文本条数上限。
+
+通过 Bedrock 的[应用推理配置](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-use.html)生成嵌入时，将 `EMBEDDING_MODEL` 设为该配置的 ARN。如果 ARN 末尾是无法识别模型的标识符，将 `BEDROCK_EMBEDDING_BASE_MODEL` 设为该配置实际使用的模型 ID。LightRAG 根据底层模型 ID 构建嵌入请求体，并把配置 ARN 作为 `modelId` 发送给 Bedrock。
+
+以下示例使用 Titan Text Embeddings V2 的应用推理配置。请替换示例 ARN，并将 `AWS_REGION` 设为配置 ARN 中的区域：应用推理配置只能在该区域调用。
+
+```env
+EMBEDDING_BINDING=bedrock
+EMBEDDING_BINDING_HOST=DEFAULT_BEDROCK_ENDPOINT
+EMBEDDING_MODEL=arn:aws:bedrock:us-west-2:111122223333:application-inference-profile/abc123
+BEDROCK_EMBEDDING_BASE_MODEL=amazon.titan-embed-text-v2:0
+EMBEDDING_DIM=512
+EMBEDDING_SEND_DIM=true
+AWS_REGION=us-west-2
 ```
 
 非对称嵌入需要显式开启。仅当所选嵌入后端支持 provider task 参数或任务前缀时，才设置 `EMBEDDING_ASYMMETRIC=true`。修改这些设置前请先阅读 [Asymmetric Embedding Configuration](./AsymmetricEmbedding.md)，因为任何变更后都必须清空已有数据并重新索引文件。
@@ -947,16 +1080,18 @@ LightRAG 使用 4 种类型的存储用于不同目的：
 `NanoVectorDBStorage` 是默认本地实现，`PGVectorStorage` 是对应的 PostgreSQL
 实现；在 KV 职责下，`JsonKVStorage` 与 `PGKVStorage` 同样是可替换实现。
 
-> **已废弃：** `RedisKVStorage`、`RedisDocStatusStorage` 与 `PGGraphStorage` 已被标记为废弃，将在未来版本中移除。目前仍可正常使用，但启动时会输出警告，Server 启动画面也会标注。请迁移到 `PGKVStorage` / `PGDocStatusStorage` / `PGTableGraphStorage`（PostgreSQL）。图的迁移方法见下文“从 Apache AGE 迁移图数据到 PostgreSQL 表”。
+> **已废弃：** `RedisKVStorage`、`RedisDocStatusStorage` 与 `PGGraphStorage` 已被标记为废弃，将在未来版本中移除。目前仍可正常使用，但启动时会输出警告，Server 启动画面也会标注。请迁移到 `PGKVStorage` / `PGDocStatusStorage` / `PGTableGraphStorage`（PostgreSQL）。图的迁移方法见下文“在图存储后端之间迁移图数据”。
 
-在生产环境中，如果希望用单一后端同时承担全部四种存储，可以选择 PostgreSQL（推荐）、MongoDB 或 OpenSearch；也可以为不同存储类型分别选择专用数据库，例如用 Milvus 或 Qdrant 承担向量存储，用 Neo4j 或 Memgraph 承担图存储。
+> **已废弃 —— OpenSearch 存储将在 LightRAG 2.0 中移除：** `OpenSearchKVStorage`、`OpenSearchVectorDBStorage`、`OpenSearchGraphStorage` 与 `OpenSearchDocStatusStorage` 已被标记为废弃，计划在 LightRAG 2.0 中正式移除，新部署请不要选择它们。OpenSearch 不是强一致性的数据库：写入要等索引刷新（refresh）之后才对搜索可见，因此 LightRAG 必须为它增加专门的机制，才能保证流水线和图编辑流程的正确性（刷新状态跟踪、chunk tracking 的进程内写缓冲，以及包住每一次图编辑写入的工作空间级闸门），这些机制的维护成本很高。现有的 OpenSearch 部署在 1.x 版本中仍可继续使用，但必须在升级到 2.0 之前迁移到 PostgreSQL，方法见下文“从 OpenSearch 存储迁出”。
+
+在生产环境中，如果希望用单一后端同时承担全部四种存储，可以选择 PostgreSQL（推荐）或 MongoDB（OpenSearch 也可以，但已废弃并将在 2.0 中移除，见上文）；也可以为不同存储类型分别选择专用数据库，例如用 Milvus 或 Qdrant 承担向量存储，用 Neo4j 或 Memgraph 承担图存储。
 
 **PostgreSQL 图存储使用 `PGTableGraphStorage`：** `PGTableGraphStorage` 是 PostgreSQL 上的 `GRAPH_STORAGE` 实现，用于替代已废弃的 `PGGraphStorage`。它不经由 Apache AGE，而是把实体关系图直接存放在普通表中（JSONB 属性配合 B-tree 索引），由此带来两点实际优势：
 
 * **无需安装扩展。** `PGGraphStorage` 依赖 Apache AGE 扩展，而多数托管 PostgreSQL 服务（Amazon RDS、Cloud SQL、Supabase、Neon）并不提供该扩展，导致图存储往往无法与其余三类存储共用同一个数据库。`PGTableGraphStorage` 可运行在任意原生 PostgreSQL 14 及以上版本，所需的表在 `initialize()` 阶段自动创建。在 Docker 部署中，这也意味着使用官方镜像 `pgvector/pgvector:pg18` 即可；内置 AGE 的 `gzdaniel/postgres-for-rag:pg18-age-pgvector` 镜像仅 `PGGraphStorage` 需要。
 * **性能大幅提升。** 查询是带索引的普通 SQL，而非基于 `agtype` 的 Cypher；`get_knowledge_graph` 采用受 `max_nodes` 约束的前沿限幅 BFS。根据 [PR #3103](https://github.com/HKUDS/LightRAG/pull/3103) 随附的实测数据（PostgreSQL 18，8k 节点 / 约 40k 边的图，两个后端在测量前均已执行 `VACUUM ANALYZE`）：`get_knowledge_graph` p50 为 **39 ms 对 1,099 ms（约 28 倍）**，图数据批量装载 **3.0 s 对 434 s**，混合负载吞吐 **1,431 对 73 RPS**。
 
-两种实现读取相同的 `POSTGRES_*` 环境变量，但图数据的存放位置不同 —— `PGTableGraphStorage` 使用自己的 `lightrag_graph_nodes` / `lightrag_graph_edges` 表，`PGGraphStorage` 则存放在 AGE 图内部。因此对已有部署而言，切换实现并不是原地变更：切换之后，此前抽取的图对新后端不可见。此时可以选择重新索引文档，或使用下文*从 Apache AGE 迁移图数据到 PostgreSQL 表*所述的离线迁移工具把已有的图搬过去（LLM 缓存可以单独沿用，参见*在不同存储类型之间迁移LLM缓存*）。对于已经运行在 AGE 上的部署，`PGGraphStorage` 仍继续支持。
+两种实现读取相同的 `POSTGRES_*` 环境变量，但图数据的存放位置不同 —— `PGTableGraphStorage` 使用自己的 `lightrag_graph_nodes` / `lightrag_graph_edges` 表，`PGGraphStorage` 则存放在 AGE 图内部。因此对已有部署而言，切换实现并不是原地变更：切换之后，此前抽取的图对新后端不可见。此时可以选择重新索引文档，或使用下文*在图存储后端之间迁移图数据*所述的离线迁移工具把已有的图搬过去（LLM 缓存可以单独沿用，参见*在不同存储类型之间迁移LLM缓存*）。对于已经运行在 AGE 上的部署，`PGGraphStorage` 仍继续支持。
 
 各存储实现启动时必须配置的环境变量如下（未列出的实现无需额外配置，仅依赖 WORKING_DIR 下的文件持久化）：
 
@@ -970,6 +1105,8 @@ LightRAG 使用 4 种类型的存储用于不同目的：
 | `QdrantVectorDBStorage` | `QDRANT_URL`（`QDRANT_API_KEY` 可选） |
 | `MemgraphStorage` | `MEMGRAPH_URI` |
 | `OpenSearchKVStorage` / `OpenSearchVectorDBStorage` / `OpenSearchGraphStorage` / `OpenSearchDocStatusStorage` | `OPENSEARCH_HOSTS` |
+
+PostgreSQL 存储默认在启动时建表并执行迁移，因此所配置的数据库角色需要 DDL 权限。如果表结构由管理员预先创建、运行时角色只有 `SELECT`、`INSERT`、`UPDATE`、`DELETE` 权限，请设置 `POSTGRES_AUTO_MIGRATE=false`（`PGGraphStorage` 不支持该模式）；初始化、版本升级和启动拒绝的处理见 [PostgreSQLNoDDL.md](./PostgreSQLNoDDL.md)。
 
 此外，`WORKSPACE` 环境变量用于在同一后端上隔离多个 LightRAG 实例的数据（合法字符为 `a-z`、`A-Z`、`0-9` 和 `_`）；各存储后端也提供形如 `POSTGRES_WORKSPACE`、`NEO4J_WORKSPACE` 的专属覆盖变量，仅为兼容旧配置保留，正常情况下应统一使用 `WORKSPACE`。
 
@@ -986,7 +1123,7 @@ LIGHTRAG_GRAPH_STORAGE=PGTableGraphStorage
 LIGHTRAG_DOC_STATUS_STORAGE=PGDocStatusStorage
 ```
 
-在向 LightRAG 添加文档后，您不能更改存储实现选择。目前尚不支持从一个存储实现迁移到另一个存储实现，但图数据从 `PGGraphStorage` 迁移到 `PGTableGraphStorage`（参见下文*从 Apache AGE 迁移图数据到 PostgreSQL 表*）以及 LLM 缓存迁移（参见下文*在不同存储类型之间迁移LLM缓存*）除外。更多配置信息请阅读示例 `env.example` 文件。
+在向 LightRAG 添加文档后，您不能更改存储实现选择。目前尚不支持从一个存储实现迁移到另一个存储实现，但图数据从 `PGGraphStorage` 迁移到 `PGTableGraphStorage` 或在 `NetworkXStorage` 与 `Neo4JStorage` 之间迁移（参见下文*在图存储后端之间迁移图数据*）以及 LLM 缓存迁移（参见下文*在不同存储类型之间迁移LLM缓存*）除外。更多配置信息请阅读示例 `env.example` 文件。
 
 > 开发分支 [dev-lancedb](https://github.com/HKUDS/LightRAG/tree/dev-lancedb) 提供了由社区贡献的 LanceDB 存储实现，支持键值（KV）、向量、图及文档状态四类存储。开发分支 [dev-nebula-graph](https://github.com/HKUDS/LightRAG/tree/dev-nebula-graph) 则提供了社区贡献的 Nebula 图存储实现。欢迎有需求的开发者试用并持续完善上述两项存储方案。
 
@@ -994,7 +1131,7 @@ LIGHTRAG_DOC_STATUS_STORAGE=PGDocStatusStorage
 
 当LightRAG更换存储实现方式的时候，可以LLM缓存从就的存储迁移到新的存储。先以后在新的存储上重新上传文件时，将利用利用原有存储的LLM缓存大幅度加快文件处理的速度。LLM缓存迁移工具的使用方法请参考 [README_MIGRATE_LLM_CACHE.md](../lightrag/tools/README_MIGRATE_LLM_CACHE.md)
 
-### 从 Apache AGE 迁移图数据到 PostgreSQL 表
+### 在图存储后端之间迁移图数据
 
 已经运行 `PGGraphStorage` 的部署，可以把已抽取的图迁移到 `PGTableGraphStorage`，无需重新处理源文档。该离线工具通过公共存储 API 复制图数据：
 
@@ -1004,9 +1141,25 @@ python -m lightrag.tools.migrate_graph_storage
 python -m lightrag.tools.migrate_graph_storage --apply
 ```
 
-只有图数据被迁移；向量与 KV 数据不受影响且继续有效，因为迁移后的图保持相同的实体与关系标识。该工具要求目标图分片为空，并且在写入任何数据之前，会拒绝所有它能观察到、且无法完整迁移的结构——缺少可用标识的节点、重复的节点 ID、互为反向的边对，以及 PostgreSQL `jsonb` 无法存储的取值。若写入过程中失败，它只移除本次运行实际写入的内容。有一点限制需要知悉：Apache AGE 使用 `SELECT DISTINCT` 枚举边，因此同一对节点之间两条完全相同的关系只会返回一行，工具无法察觉图的度数将会改变。更换存储后端的通用建议仍然是重新索引 —— 本工具是针对这一特定组合的进阶路径。前置条件、报告格式与失败处理请参考 [README_MIGRATE_GRAPH_STORAGE.md](../lightrag/tools/README_MIGRATE_GRAPH_STORAGE.md)
+只有图数据被迁移；向量与 KV 数据不受影响且继续有效，因为迁移后的图保持相同的实体与关系标识。该工具要求目标图分片为空，并且在写入任何数据之前，会拒绝所有它能观察到、且无法完整迁移的结构——缺少可用标识的节点、重复的节点 ID、互为反向的边对，以及 PostgreSQL `jsonb` 无法存储的取值。若写入过程中失败，它只移除本次运行实际写入的内容。有一点限制需要知悉：Apache AGE 使用 `SELECT DISTINCT` 枚举边，因此同一对节点之间两条完全相同的关系只会返回一行，工具无法察觉图的度数将会改变。更换存储后端的通用建议仍然是重新索引 —— 本工具是针对所支持组合的进阶路径。前置条件、报告格式与失败处理请参考 [README_MIGRATE_GRAPH_STORAGE.md](../lightrag/tools/README_MIGRATE_GRAPH_STORAGE.md)
 
 使用 Docker Compose 部署时，请在 `lightrag` 服务的一次性容器中运行该工具，并按照 [Migrate from PGGraphStorage to PGTableGraphStorage](DockerDeployment.md#migrate-from-pggraphstorage-to-pgtablegraphstorage) 的步骤操作；这些步骤也包括在切换 PostgreSQL 镜像之前删除 AGE 图。
+
+同一工具也可以在 `NetworkXStorage` 与 `Neo4JStorage` 之间双向迁移图数据，检查项与默认 dry run 行为相同。指定迁移组合即可，例如 `--source-backend NetworkXStorage --target-backend Neo4JStorage`，并使用与服务器相同的 `NEO4J_*` 变量和 `WORKING_DIR` 运行。
+
+### 从 OpenSearch 存储迁出
+
+OpenSearch 存储已被标记为废弃，计划在 LightRAG 2.0 中正式移除（见上文“支持的存储类型”中的说明）。新部署请直接使用 PostgreSQL；现有部署请在升级到 2.0 之前完成迁移，2.0 将无法再读取 OpenSearch 中的数据。
+
+目前没有工具能把文档、文本块、向量和图从 OpenSearch 中直接复制出来，因此迁移就是把文档重新索引到新后端。下面两个工具可以降低成本，并保持服务器自身的记录完整：
+
+1. **停止所有使用这些 OpenSearch 数据和该 `WORKING_DIR` 的服务器、SDK 进程和维护工具**，并准备好原始文件（或 `INPUT_DIR`）以便重新上传。
+2. **把 LLM 缓存迁移到 `PGKVStorage`**，方法见上文“在不同存储类型之间迁移LLM缓存”。重新索引时，未变化的文本块会复用缓存中的抽取、摘要和分析结果，而不必再次调用 LLM。
+3. **迁移配置存储**（当 `LIGHTRAG_CONFIG_STORAGE` 未设置且 `LIGHTRAG_KV_STORAGE=OpenSearchKVStorage` 时，配置存储就在 OpenSearch 上）：运行 `lightrag-migrate-config --target-backend PGKVStorage`（详见 [README_MIGRATE_CONFIG.md](../lightrag/tools/README_MIGRATE_CONFIG.md)），然后设置 `LIGHTRAG_CONFIG_STORAGE=PGKVStorage`，或在 KV 存储也换成 PostgreSQL 后保持不设置。跳过这一步，下一次启动会被拒绝，因为该部署已绑定到 OpenSearch 上的配置容器。
+4. **把四种存储切换为** `PGKVStorage`、`PGVectorStorage`、`PGTableGraphStorage` 和 `PGDocStatusStorage`，保持同一个 Embedding 模型，启动服务器后重新上传文档。
+5. **核对结果**（文档数量、几条查询）之后，再删除 OpenSearch 中的索引。
+
+如果是用安装向导部署的，重新运行 `make env-storage`，为四种存储选择 PostgreSQL；向导随后会把 PostgreSQL 配置写入 `.env`，并生成 PostgreSQL 服务。
 
 ### LightRAG API 服务器命令行选项
 
@@ -1138,6 +1291,67 @@ RERANK_BY_DEFAULT=False
 - 此参数仅用于配合 `include_references=true` 参数工作. 如果没有包含引用参数，`include_chunk_content=true` 设置是不会生效的.
 - **破坏性变化**: 之前版本返回的 `content` 是一个链接在一起的字符串。现在返回的是一个字符串数组，每个字符串代表一个分块的内容。这是为了保留分块边界，避免在合并时丢失信息。如果需要将所有分块合并为一个字符串，可使用 `"\n\n".join(content)` 等方法。
 
+### 检索阶段诊断
+
+`POST /query/data` 接受可选参数 `include_retrieval_diagnostics`（默认 `false`）。设为 `true` 时，`metadata.retrieval_diagnostics` 会列出同一次查询在各检索阶段保留下来的 chunk ID，用于定位所需 chunk 在哪一步丢失。该参数不增加检索和 LLM 调用，也不改变查询结果。
+
+```json
+{
+  "query": "your question",
+  "mode": "mix",
+  "include_retrieval_diagnostics": true
+}
+```
+
+```json
+{
+  "metadata": {
+    "retrieval_diagnostics": {
+      "retrieved": [{"chunk_id": "chunk-1", "source": "C", "order": 1}],
+      "stages": {
+        "merged": ["chunk-1", "chunk-2", "chunk-3"],
+        "after_rerank_top_n": ["chunk-1", "chunk-2"],
+        "after_rerank": ["chunk-1", "chunk-2"],
+        "after_top_k": ["chunk-1", "chunk-2"],
+        "after_token_truncation": ["chunk-1"],
+        "final_context": ["chunk-1"]
+      }
+    }
+  }
+}
+```
+
+**说明**:
+- `retrieved` 是合并前由向量检索（`C`）、实体查找（`E`）或关系查找（`R`）得到的 chunk，附带来源标记和顺序。chunk 以 ID 为键，被多个来源找到的 chunk 保留最后写入的来源和顺序（`C`，然后 `E`，然后 `R`）。
+- `stages` 中缺少某个阶段表示该阶段没有执行，空列表表示该阶段执行了但没有保留任何 chunk。
+- 检索已执行但没有可用证据时，原有的 `failure` 响应会包含 `metadata.retrieval_diagnostics`。检索无命中时，`retrieved` 为 `[]`，`stages` 为 `{}`。如果 `after_rerank_top_n` 有 ID 但 `after_rerank` 为空，说明所有 chunk 都被分数阈值过滤了。`final_context` 为空表示没有 chunk 进入提示词。如果更早的某个阶段已经为空（例如 `after_rerank`），chunk 是在那个阶段被去掉的。如果其他阶段都仍有 ID，或者 `final_context` 是唯一的阶段，原因是 token 预算：渲染后的提示词放不下剩余的 chunk，或者提示词模板、查询和图谱上下文本身就已用完 `max_total_tokens`。
+- 查询在检索前结束时（例如未能提取关键词而提前返回），响应中没有 `retrieval_diagnostics`。
+- `after_rerank_top_n` 只在运行了重排序器且采用了它的排序时记录。重排序器以 `top_n=chunk_top_k` 调用，即使它返回更多结果也会被截断到这个数量，所以 `chunk_top_k` 的截断发生在这一阶段。`after_rerank` 是经过 `min_rerank_score` 过滤之后的列表，没有运行重排序器时与合并结果相同。
+- 有重排序器时：出现在 `merged` 而不在 `after_rerank_top_n` 的 chunk 被 `chunk_top_k` 截掉；出现在 `after_rerank_top_n` 而不在 `after_rerank` 的 chunk 被 `min_rerank_score` 过滤掉。
+- 没有重排序器时：出现在 `after_rerank` 而不在 `after_top_k` 的 chunk 被 `chunk_top_k` 截掉。
+- 只有 `/query/data` 会返回诊断信息。`/query` 和 `/query/stream` 接受该字段，但不返回。
+- 在 `naive` 模式以及 `mix` 的向量部分，向量检索本身最多返回 `chunk_top_k` 个 chunk，排在该上限之外的 chunk 不会出现在任何阶段中。
+
+### 按文档限定查询
+
+`/query`、`/query/stream` 和 `/query/data` 接受可选的 `doc_ids` 列表（最多 1000 个 id），适用于除 `bypass` 之外的所有模式。回答中的每个 chunk 和每条引用都来自这些文档。
+
+- 在 `"mode": "naive"` 下，向量检索只读取这些文档的 chunk，并返回所选文档自身最相近的 `chunk_top_k` 个 chunk。
+- 在 `local`、`global`、`hybrid` 或 `mix` 下，查询从所选文档的 chunk 出发，只展示这些 chunk 提到的实体和关系，且每个实体和关系只带所选文档的 chunk 和文件路径。实体和关系的**描述不会被过滤**：每条描述都是对提到该对象的所有文档的汇总。
+- 在 `chunk_kg_refs` 正向索引出现之前建立索引的文档，在运行 [`lightrag-rebuild-chunk-kg-refs`](../lightrag/tools/README_REBUILD_CHUNK_KG_REFS.md) 之前不会在图谱模式中贡献任何实体或关系；查询遇到这类 chunk 时，服务器会记录一条警告。
+
+```json
+{
+  "query": "your question",
+  "mode": "mix",
+  "doc_ids": ["doc-1f2e...", "doc-9a0b..."]
+}
+```
+
+以下情况会在任何检索之前以 **400** 拒绝请求：`doc_ids` 为空；模式为 `bypass`；某个 id 不对应任何文档，或对应的文档状态不是 `processed`；或所配置的 chunk 向量存储无法按文档或按该选择过滤（见[存储表](ProgramingWithCore.md#restricting-a-query-to-documents-doc_ids)：在支持 `doc_ids` 之前创建的 MongoDB 索引，在运行 `lightrag-migrate-mongo-doc-filter` 或由 `/documents/clear` 重建之前；或 OpenSearch 索引无法过滤的选择）。`/query/data` 以通常的 `failure` 响应返回原因；`/query` 和 `/query/stream` 在 `detail` 中返回原因，但 `include_progress=true` 的流已经开始，会以一行 `{"error": ...}` 报告原因。
+
+`doc_ids` 用于缩小相关范围，不是访问控制。省略它即检索全部文档。各存储的支持情况和细节见 [Restricting a query to documents](ProgramingWithCore.md#restricting-a-query-to-documents-doc_ids)。
+
 ### .env 文件示例
 
 下面示例适合作为已有部署的调优参考。首次运行建议优先阅读[渐进式配置示例](#渐进式配置示例)，而不是直接手动复制完整 `env.example`。
@@ -1266,10 +1480,7 @@ memo.[native-R!].docx
 notes.[-R].md
 ```
 
-`/documents/upload` 和 `/documents/scan` 会读取文件名 hint 和
-`LIGHTRAG_PARSER`。`/documents/text` 与 `/documents/texts` 则通过请求体中的
-`chunking` 对象接收 `strategy` 及该策略的 `params`；省略时使用
-`fixed_token`。
+`/documents/upload` 和 `/documents/scan` 会读取文件名 hint 和 `LIGHTRAG_PARSER`。`/documents/text` 与 `/documents/texts` 插入调用方提供的纯文本，默认使用固定 token 分块。要选择分块策略或设置参数，可在请求体中传入 `chunking`。具体字段见服务端 Swagger UI（`/docs`）中的请求结构。
 
 ### 处理选项
 
@@ -1299,7 +1510,7 @@ notes.[-R].md
 
 `MAX_PARALLEL_INSERT` 控制并行处理的文件数量，不控制单个文档内的 chunk 或图合并 task 上限。`MAX_ASYNC_LLM`（兼容旧名：`MAX_ASYNC`）是基础 LLM 并发；对每个文档，它将 chunk 的实体/关系抽取 task 限制为 `MAX_ASYNC_LLM` 个，并将每个实体合并或关系合并阶段限制为 `2 × MAX_ASYNC_LLM` 个 task。实际 Extract 角色 LLM 请求在设置了 `EXTRACT_MAX_ASYNC_LLM` 时使用该值，否则使用 `MAX_ASYNC_LLM`；该角色覆盖不会改变流水线 task 上限。解析压力较大的部署可以使用可选的分阶段流水线变量，例如 `MAX_PARALLEL_PARSE_NATIVE`、`MAX_PARALLEL_PARSE_MINERU`、`MAX_PARALLEL_PARSE_DOCLING` 和 `MAX_PARALLEL_ANALYZE`。完整拓扑见[文件处理流水线规格](./FileProcessingPipeline-zh.md#86-流水线并发参数)。
 
-当处理循环 busy 时，上传和文本插入仍可被接受；运行中的循环会被通知并拾取新 pending 文档。`/documents/clear`、单文档删除等破坏性任务，以及 `/documents/scan` 的分类阶段仍会拒绝并发入队，以保护存储一致性。失败文件可通过 WebUI 重新处理，也可以触发 `/documents/scan`。
+当处理循环 busy 时，上传和文本插入仍可被接受；运行中的循环会被通知并拾取新 pending 文档。`DELETE /documents`、单文档删除等破坏性任务，以及 `/documents/scan` 的分类阶段仍会拒绝并发入队，以保护存储一致性。失败文件可通过 WebUI 重新处理，也可以触发 `/documents/scan`。
 
 ## API 端点
 
@@ -1309,6 +1520,8 @@ notes.[-R].md
 - ReDoc：http://localhost:9621/redoc
 
 设置 `ENABLE_API_DOCS=false` 可完全关闭交互式接口文档——`/docs`、`/redoc`、`/openapi.json` 及内置 Swagger UI 静态资源全部返回 404（建议加固的生产部署使用）。`/health` 以 `api_docs_available` 字段报告该状态，WebUI 会据此隐藏 API 文档入口。
+
+设置 `ENABLE_METRICS=true` 后，服务器会在 `GET /metrics` 以 Prometheus 文本格式暴露全局指标（各状态文档数、流水线状态、LLM / 嵌入 / 重排队列统计）。详见 [PrometheusMetrics.md](PrometheusMetrics.md)。
 
 您可以使用提供的 curl 命令或通过 Swagger UI 界面测试 API 端点。确保：
 

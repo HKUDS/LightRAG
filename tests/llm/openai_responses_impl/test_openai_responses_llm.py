@@ -7,14 +7,19 @@ offline CI job with no network and no API key.
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
+from openai import APIError, BadRequestError, PermissionDeniedError
 from tenacity import wait_none
 
-from lightrag.exceptions import EmptyTruncatedResponseError
+from lightrag.exceptions import ContentPolicyViolationError, EmptyTruncatedResponseError
 from lightrag.llm.openai_responses import (
     InvalidResponseError,
     ResponseRefusedError,
     openai_responses_complete_if_cache,
+)
+from tests.llm.openai_impl.test_openai_stream_generatorexit_cot_cleanup import (
+    _FailingOpenAIStream,
 )
 from lightrag.utils import TruncatedResponse, is_truncated_response
 
@@ -95,13 +100,21 @@ def _response(
     return payload
 
 
-def _usage(input_tokens: int, output_tokens: int, reasoning_tokens: int = 0):
-    return SimpleNamespace(
+def _usage(
+    input_tokens: int,
+    output_tokens: int,
+    reasoning_tokens: int = 0,
+    input_details: Any = None,
+):
+    usage = SimpleNamespace(
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         total_tokens=input_tokens + output_tokens,
         output_tokens_details=SimpleNamespace(reasoning_tokens=reasoning_tokens),
     )
+    if input_details is not None:
+        usage.input_tokens_details = input_details
+    return usage
 
 
 def _patch_client(monkeypatch, payload: Any) -> _FakeClient:
@@ -299,19 +312,40 @@ async def test_structured_output_disables_cot(monkeypatch):
     assert result == '{"a": 1}'
 
 
-async def test_token_tracker_maps_responses_usage_keys(monkeypatch):
+@pytest.mark.parametrize(
+    ("input_details", "expected_cached", "reported_total"),
+    [
+        pytest.param(None, None, 20, id="details-absent"),
+        pytest.param(SimpleNamespace(cached_tokens=None), None, 18, id="cached-null"),
+        pytest.param(SimpleNamespace(cached_tokens=0), 0, 18, id="cached-zero"),
+        pytest.param(SimpleNamespace(cached_tokens=5), 5, 18, id="cached-reported"),
+        pytest.param(None, None, None, id="total-missing"),
+        pytest.param(None, None, 0, id="total-zero"),
+    ],
+)
+async def test_token_tracker_maps_responses_usage_keys(
+    monkeypatch, input_details, expected_cached, reported_total
+):
+    usage = _usage(11, 7, input_details=input_details)
+    usage.total_tokens = reported_total
     _patch_client(
         monkeypatch,
-        _response(output=[_message("ok")], usage=_usage(11, 7)),
+        _response(
+            output=[_message("ok")],
+            usage=usage,
+        ),
     )
     recorded: list[dict[str, int]] = []
     tracker = SimpleNamespace(add_usage=recorded.append)
 
     await openai_responses_complete_if_cache("gpt-5.6", "hi", token_tracker=tracker)
 
-    assert recorded == [
-        {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}
-    ]
+    expected = {"prompt_tokens": 11, "completion_tokens": 7}
+    if reported_total is not None:
+        expected["total_tokens"] = reported_total
+    if expected_cached is not None:
+        expected["cached_prompt_tokens"] = expected_cached
+    assert recorded == [expected]
 
 
 async def test_truncated_output_is_wrapped_for_the_cache_layer(monkeypatch):
@@ -412,6 +446,15 @@ class _FakeStream:
         self.aclosed = True
 
 
+class _CloseOnlyStream(_FakeStream):
+    """openai 2.x ``AsyncStream`` shape: async ``close()`` and no ``aclose``."""
+
+    aclose = None
+
+    async def close(self) -> None:
+        self.aclosed = True
+
+
 def _delta(event_type: str, delta: str) -> SimpleNamespace:
     return SimpleNamespace(type=event_type, delta=delta)
 
@@ -428,21 +471,180 @@ async def _collect(agen) -> str:
     return "".join([chunk async for chunk in agen])
 
 
-async def test_streaming_yields_output_text_deltas(monkeypatch):
-    stream = _FakeStream(
-        [
-            _delta("response.output_text.delta", "hel"),
-            _delta("response.output_text.delta", "lo"),
-            _completed(),
-        ]
+def _text_event(event_type: str, **fields: Any) -> SimpleNamespace:
+    return SimpleNamespace(type=event_type, output_index=0, content_index=0, **fields)
+
+
+def _terminal(
+    event_type: str = "response.completed", text: str = "hello", **kwargs: Any
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        type=event_type,
+        response=_response(output=[_message(text)], usage=_usage(3, 2), **kwargs),
     )
+
+
+_DELTAS = [
+    _delta("response.output_text.delta", "hel"),
+    _delta("response.output_text.delta", "lo"),
+    _completed(),
+]
+
+
+@pytest.mark.parametrize(
+    ("events", "client_configs", "enable_cot", "expected", "truncated"),
+    [
+        pytest.param(_DELTAS, {}, False, ["hel", "lo"], False, id="sdk-owned"),
+        # A caller-shared httpx client outlives the call, so the stream itself
+        # must be released even when it has close() only (openai 2.x).
+        pytest.param(
+            _DELTAS,
+            {"http_client": object()},
+            False,
+            ["hel", "lo"],
+            False,
+            id="caller-http-client-close-only-stream",
+        ),
+        # The rows below are servers that omit the deltas: the body arrives
+        # only in `response.output_text.done` or only in the terminal payload.
+        pytest.param(
+            [_terminal(text=r"hello\u0021")],
+            {},
+            False,
+            ["hello!"],
+            False,
+            id="terminal-only-unicode-escape",
+        ),
+        pytest.param(
+            [
+                _text_event("response.output_text.done", text=r"hello\u0021"),
+                SimpleNamespace(
+                    type="response.completed", response=_response(usage=_usage(3, 2))
+                ),
+            ],
+            {},
+            False,
+            ["hello!"],
+            False,
+            id="done-only-unicode-escape",
+        ),
+        # Unindexed `.done` parts with no deltas at all are each a part of
+        # their own; an earlier fallback must not suppress the next one.
+        pytest.param(
+            [
+                SimpleNamespace(type="response.output_text.done", text="first "),
+                SimpleNamespace(type="response.output_text.done", text="second"),
+                _terminal(text="first second"),
+            ],
+            {},
+            False,
+            ["first ", "second"],
+            False,
+            id="unindexed-done-parts-without-deltas",
+        ),
+        # The normal OpenAI stream carries the text three times; it must be
+        # emitted once.
+        pytest.param(
+            [
+                _text_event("response.output_text.delta", delta="hel"),
+                _text_event("response.output_text.delta", delta="lo"),
+                _text_event("response.output_text.done", text="hello"),
+                _terminal(),
+            ],
+            {},
+            False,
+            ["hel", "lo"],
+            False,
+            id="deltas-plus-done-plus-terminal-no-dup",
+        ),
+        pytest.param(
+            [
+                _delta("response.output_text.delta", "hel"),
+                _delta("response.output_text.delta", "lo"),
+                _text_event("response.output_text.done", text="hello"),
+                _terminal(),
+            ],
+            {},
+            False,
+            ["hel", "lo"],
+            False,
+            id="unindexed-deltas-plus-indexed-done-no-dup",
+        ),
+        pytest.param(
+            [
+                _text_event("response.output_text.delta", delta="hel"),
+                _text_event("response.output_text.delta", delta="lo"),
+                SimpleNamespace(type="response.output_text.done", text="hello"),
+                _terminal(),
+            ],
+            {},
+            False,
+            ["hel", "lo"],
+            False,
+            id="indexed-deltas-plus-unindexed-done-no-dup",
+        ),
+        pytest.param(
+            [
+                _delta("response.reasoning_summary_text.delta", "trace"),
+                _text_event("response.output_text.done", text="hello"),
+                _terminal(),
+            ],
+            {},
+            True,
+            ["<think>", "trace", "</think>", "hello"],
+            False,
+            id="reasoning-deltas-then-done",
+        ),
+        pytest.param(
+            [_delta("response.reasoning_summary_text.delta", "trace"), _terminal()],
+            {},
+            True,
+            ["<think>", "trace", "</think>", "hello"],
+            False,
+            id="reasoning-deltas-then-terminal",
+        ),
+        pytest.param(
+            [
+                _terminal(
+                    "response.incomplete",
+                    "partial",
+                    status="incomplete",
+                    incomplete_reason="max_output_tokens",
+                )
+            ],
+            {},
+            False,
+            ["partial", ""],
+            True,
+            id="incomplete-max-tokens-terminal-only",
+        ),
+    ],
+)
+async def test_streaming_yields_body_text(
+    monkeypatch, events, client_configs, enable_cot, expected, truncated
+):
+    """Body text is yielded once, from the deltas or, for a server that omits
+    them, from `response.output_text.done` or the terminal payload (mirroring
+    `_extract_text`); the stream is released either way."""
+    stream_cls = _CloseOnlyStream if "http_client" in client_configs else _FakeStream
+    stream = stream_cls(events)
     client = _patch_client(monkeypatch, stream)
 
-    result = await openai_responses_complete_if_cache("gpt-5.6", "hi", stream=True)
+    result = await openai_responses_complete_if_cache(
+        "gpt-5.6",
+        "hi",
+        stream=True,
+        enable_cot=enable_cot,
+        openai_client_configs=client_configs,
+    )
+    chunks = [chunk async for chunk in result]
 
-    assert await _collect(result) == "hello"
+    assert chunks == expected
+    assert [i for i, c in enumerate(chunks) if is_truncated_response(c)] == (
+        [len(chunks) - 1] if truncated else []
+    )
     assert stream.aclosed
-    assert client.closed
+    assert client.closed is ("http_client" not in client_configs)
 
 
 async def test_streaming_wraps_reasoning_in_think_tags(monkeypatch):
@@ -461,6 +663,29 @@ async def test_streaming_wraps_reasoning_in_think_tags(monkeypatch):
 
     # The reasoning block must be closed as soon as body text starts.
     assert await _collect(result) == "<think>step one</think>answer"
+
+
+async def test_streaming_decodes_escapes_split_across_deltas(monkeypatch):
+    # Reasoning and body are two texts; the reasoning's open escape is flushed
+    # before </think>, the body's at the end of the stream.
+    stream = _FakeStream(
+        [
+            _delta("response.reasoning_summary_text.delta", r"think \ud83d"),
+            _delta("response.reasoning_summary_text.delta", r"\ude00 \u4f"),
+            _delta("response.output_text.delta", r"ans\u00"),
+            _delta("response.output_text.delta", r"41 \u4f"),
+            _completed(),
+        ]
+    )
+    _patch_client(monkeypatch, stream)
+
+    result = await openai_responses_complete_if_cache(
+        "gpt-5.6", "hi", stream=True, enable_cot=True
+    )
+
+    assert await _collect(result) == (
+        "<think>think 😀 " + r"\u4f" + "</think>ansA " + r"\u4f"
+    )
 
 
 async def test_streaming_closes_think_tag_when_no_body_text_follows(monkeypatch):
@@ -500,7 +725,9 @@ async def test_streaming_records_usage_from_completed_event(monkeypatch):
             _delta("response.output_text.delta", "ok"),
             SimpleNamespace(
                 type="response.completed",
-                response=SimpleNamespace(usage=_usage(3, 4)),
+                response=SimpleNamespace(
+                    usage=_usage(3, 4, input_details=SimpleNamespace(cached_tokens=2))
+                ),
             ),
         ]
     )
@@ -513,7 +740,14 @@ async def test_streaming_records_usage_from_completed_event(monkeypatch):
     )
     await _collect(result)
 
-    assert recorded == [{"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7}]
+    assert recorded == [
+        {
+            "prompt_tokens": 3,
+            "completion_tokens": 4,
+            "total_tokens": 7,
+            "cached_prompt_tokens": 2,
+        }
+    ]
 
 
 async def test_streaming_records_usage_from_incomplete_event(monkeypatch):
@@ -537,8 +771,11 @@ async def test_streaming_records_usage_from_incomplete_event(monkeypatch):
     result = await openai_responses_complete_if_cache(
         "gpt-5.6", "hi", stream=True, token_tracker=tracker
     )
+    chunks = [chunk async for chunk in result]
 
-    assert await _collect(result) == "partial", "partial output is kept"
+    assert chunks == ["partial", ""], "partial output is kept with truncation marker"
+    assert is_truncated_response(chunks[-1])
+    assert not is_truncated_response(chunks[0])
     assert recorded == [{"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7}]
 
 
@@ -563,13 +800,16 @@ async def test_streaming_empty_truncation_raises_non_retryable(monkeypatch):
         await _collect(result)
 
 
-def _incomplete(reason: str, usage: Any = None) -> SimpleNamespace:
+def _incomplete(
+    reason: str, usage: Any = None, output: list[Any] | None = None
+) -> SimpleNamespace:
     return SimpleNamespace(
         type="response.incomplete",
         response=SimpleNamespace(
             status="incomplete",
             incomplete_details=SimpleNamespace(reason=reason),
             usage=usage,
+            output=output or [],
         ),
     )
 
@@ -577,16 +817,25 @@ def _incomplete(reason: str, usage: Any = None) -> SimpleNamespace:
 async def test_streaming_non_budget_incomplete_terminal_raises(monkeypatch):
     """`response.incomplete` also covers stops that are not token-limit
     truncation. Without a branch of its own, a content-filtered stream with no
-    text ends successfully and empty."""
+    text ends successfully and empty. A content_filter stop is a provider
+    moderation verdict, so it raises the non-retryable typed error. The text
+    the terminal carries must not be yielded through the terminal fallback
+    before the raise."""
     _patch_client(
-        monkeypatch, _FakeStream([_incomplete("content_filter", _usage(3, 0))])
+        monkeypatch,
+        _FakeStream(
+            [_incomplete("content_filter", _usage(3, 0), [_message("blocked")])]
+        ),
     )
 
     result = await openai_responses_complete_if_cache("gpt-5.6", "hi", stream=True)
 
-    with pytest.raises(InvalidResponseError) as excinfo:
-        await _collect(result)
+    chunks: list[str] = []
+    with pytest.raises(ContentPolicyViolationError) as excinfo:
+        async for chunk in result:
+            chunks.append(chunk)
     assert "content_filter" in str(excinfo.value)
+    assert chunks == []
 
 
 async def test_streaming_non_budget_incomplete_is_not_masked_by_partial_text(
@@ -605,7 +854,7 @@ async def test_streaming_non_budget_incomplete_is_not_masked_by_partial_text(
     result = await openai_responses_complete_if_cache("gpt-5.6", "hi", stream=True)
 
     chunks: list[str] = []
-    with pytest.raises(InvalidResponseError):
+    with pytest.raises(ContentPolicyViolationError):
         async for chunk in result:
             chunks.append(chunk)
     assert "".join(chunks) == "par"
@@ -625,7 +874,7 @@ async def test_streaming_non_budget_incomplete_still_counts_usage(monkeypatch):
         token_tracker=SimpleNamespace(add_usage=recorded.append),
     )
 
-    with pytest.raises(InvalidResponseError):
+    with pytest.raises(ContentPolicyViolationError):
         await _collect(result)
     # The attempt spent its budget whether or not the output was usable.
     assert recorded == [{"prompt_tokens": 4, "completion_tokens": 1, "total_tokens": 5}]
@@ -633,14 +882,16 @@ async def test_streaming_non_budget_incomplete_still_counts_usage(monkeypatch):
 
 async def test_streaming_refusal_deltas_raise_with_the_refusal_text(monkeypatch):
     """A refusal streams on its own event type and can still end with
-    `response.completed`, so an unhandled one ends the iterator empty."""
+    `response.completed`, so an unhandled one ends the iterator empty. Text in
+    the terminal payload must not be yielded through the terminal fallback
+    before the raise."""
     stream = _FakeStream(
         [
             _delta("response.refusal.delta", "I cannot "),
             _delta("response.refusal.delta", "help with that"),
             SimpleNamespace(
                 type="response.completed",
-                response=SimpleNamespace(status="completed", usage=_usage(6, 4)),
+                response=_response(output=[_message("leaked")], usage=_usage(6, 4)),
             ),
         ]
     )
@@ -648,9 +899,12 @@ async def test_streaming_refusal_deltas_raise_with_the_refusal_text(monkeypatch)
 
     result = await openai_responses_complete_if_cache("gpt-5.6", "hi", stream=True)
 
+    chunks: list[str] = []
     with pytest.raises(ResponseRefusedError) as excinfo:
-        await _collect(result)
+        async for chunk in result:
+            chunks.append(chunk)
     assert "I cannot help with that" in str(excinfo.value)
+    assert chunks == []
 
 
 async def test_streaming_refusal_done_event_is_used_when_no_deltas_arrived(
@@ -797,8 +1051,11 @@ async def test_streaming_reasoning_only_truncation_is_not_treated_as_empty(monke
     result = await openai_responses_complete_if_cache(
         "gpt-5.6", "hi", stream=True, enable_cot=True
     )
+    chunks = [chunk async for chunk in result]
 
-    assert await _collect(result) == "<think>thinking</think>"
+    assert chunks == ["<think>", "thinking", "</think>", ""]
+    assert is_truncated_response(chunks[-1])
+    assert not any(is_truncated_response(chunk) for chunk in chunks[:-1])
 
 
 async def test_streaming_failed_terminal_raises_with_the_provider_reason(monkeypatch):
@@ -956,20 +1213,37 @@ async def test_refusal_content_part_raises_rather_than_reporting_empty_output(
     assert "I will not answer that" in str(error)
 
 
-async def test_non_budget_incomplete_status_raises(monkeypatch):
+@pytest.mark.parametrize(
+    "reason, error_cls, attempts",
+    [
+        # A provider moderation verdict: the non-retryable typed error.
+        pytest.param("content_filter", ContentPolicyViolationError, 1, id="policy"),
+        # Any other non-budget stop keeps the retryable InvalidResponseError.
+        pytest.param("upstream_stop", InvalidResponseError, 3, id="other-stop"),
+    ],
+)
+async def test_non_budget_incomplete_status_raises(
+    monkeypatch, reason, error_cls, attempts
+):
     """The non-streaming sibling of the stopped terminal: content on a payload
-    stopped by a content filter is the tail of a generation that did not
+    stopped for a non-budget reason is the tail of a generation that did not
     finish, so returning it would present it as a complete answer."""
-    payload = _response(
-        output=[_message("partial")],
-        status="incomplete",
-        incomplete_reason="content_filter",
+    client = _patch_client(
+        monkeypatch,
+        _response(
+            output=[_message("partial")],
+            status="incomplete",
+            incomplete_reason=reason,
+        ),
     )
 
-    error = await _non_streaming_failure(monkeypatch, payload)
+    with pytest.raises(error_cls) as excinfo:
+        await openai_responses_complete_if_cache("gpt-5.6", "hi")
 
-    assert isinstance(error, InvalidResponseError)
-    assert "content_filter" in str(error)
+    assert type(excinfo.value) is error_cls
+    assert reason in str(excinfo.value)
+    assert len(client.responses.calls) == attempts
+    assert client.closed
 
 
 async def test_budget_truncation_still_returns_its_partial_content(monkeypatch):
@@ -1035,3 +1309,87 @@ async def test_streaming_completed_with_reasoning_only_does_not_raise(monkeypatc
     )
 
     assert await _collect(result) == "<think>trace</think>"
+
+
+# --------------------------------------------------------------------------
+# Content-moderation verdicts (ContentPolicyViolationError)
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "status, error_cls, body",
+    [
+        # DashScope: the BadRequestError branch.
+        pytest.param(
+            400,
+            BadRequestError,
+            {
+                "code": "data_inspection_failed",
+                "type": "invalid_request_error",
+                "message": "Input data may contain inappropriate content.",
+            },
+            id="dashscope-400",
+        ),
+        # Baidu Qianfan: a 403 verdict reaches the generic except branch.
+        pytest.param(
+            403,
+            PermissionDeniedError,
+            {
+                "code": "system_unsafe",
+                "type": "unsafe_request",
+                "message": "system message contains inappropriate content",
+            },
+            id="qianfan-403",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ("client_configs", "client_closed"),
+    [
+        pytest.param({}, True, id="sdk-owned"),
+        pytest.param({"http_client": object()}, False, id="caller-http-client"),
+    ],
+)
+async def test_policy_status_error_fails_after_one_attempt(
+    monkeypatch, status, error_cls, body, client_configs, client_closed
+):
+    """Each except branch classifies a moderation verdict once, keeping the
+    provider's reason, and closes only a client the driver owns."""
+    request = httpx.Request("POST", "https://proxy.example/v1/responses")
+    response = httpx.Response(status_code=status, request=request)
+    error = error_cls(f"Error code: {status} - {body}", response=response, body=body)
+    client = _patch_client(monkeypatch, error)
+
+    with pytest.raises(ContentPolicyViolationError) as excinfo:
+        await openai_responses_complete_if_cache(
+            "gpt-5.6", "hi", openai_client_configs=client_configs
+        )
+
+    assert len(client.responses.calls) == 1
+    assert "inappropriate content" in str(excinfo.value)
+    assert client.closed is client_closed
+
+
+async def test_streaming_mid_stream_policy_apierror_raises(monkeypatch):
+    """The streaming except branch must classify a mid-stream moderation
+    APIError too; partial text already yielded is preserved, cleanup runs."""
+    body = {
+        "code": "data_inspection_failed",
+        "message": "Output data may contain inappropriate content.",
+    }
+    request = httpx.Request("POST", "https://proxy.example/v1/responses")
+    error = APIError(f"Error code: 400 - {body}", request=request, body=body)
+    stream = _FailingOpenAIStream([_delta("response.output_text.delta", "par")], error)
+    client = _patch_client(monkeypatch, stream)
+
+    result = await openai_responses_complete_if_cache("gpt-5.6", "hi", stream=True)
+
+    chunks: list[str] = []
+    with pytest.raises(ContentPolicyViolationError) as excinfo:
+        async for chunk in result:
+            chunks.append(chunk)
+
+    assert "".join(chunks) == "par"
+    assert "inappropriate content" in str(excinfo.value)
+    stream.aclose.assert_awaited()
+    assert client.closed

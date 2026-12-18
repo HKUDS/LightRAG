@@ -62,7 +62,8 @@ _TOO_SHORT_MESSAGE = (
 
 
 class QueryValidationError(ValueError):
-    """Base class for rejections of user-supplied query text."""
+    """Base class for rejections of a user-supplied query: its text or its
+    retrieval parameters."""
 
 
 class EmptyQueryError(QueryValidationError):
@@ -76,6 +77,27 @@ class EmptyQueryError(QueryValidationError):
 
 class RAGQueryTooShortError(QueryValidationError):
     """Raised when query text is too short for meaningful RAG retrieval."""
+
+
+class QueryTopKError(QueryValidationError):
+    """Raised when ``top_k`` or ``chunk_top_k`` asks for fewer than one item."""
+
+
+def validate_query_top_k(top_k: int, chunk_top_k: int | None) -> None:
+    """Reject a retrieval size below 1 before any storage is queried.
+
+    A non-positive size selects nothing meaningful, and the vector backends
+    disagree on it (an error, an empty result, or every stored row), so it is
+    refused here rather than left to the backend. ``chunk_top_k`` may be
+    ``None``, which means "use ``top_k``".
+    """
+
+    if top_k is None or top_k < 1:
+        raise QueryTopKError(f"top_k must be a positive integer (got {top_k!r}).")
+    if chunk_top_k is not None and chunk_top_k < 1:
+        raise QueryTopKError(
+            f"chunk_top_k must be a positive integer or None (got {chunk_top_k!r})."
+        )
 
 
 def _is_wide_character(character: str) -> bool:

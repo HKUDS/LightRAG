@@ -16,6 +16,8 @@ from lightrag.chunker.paragraph_semantic import (
 )
 from lightrag.utils import Tokenizer, TokenizerInterface
 
+from .test_fixed_token_char_windows import _ByteTokenizer
+
 
 class _CharTokenizer(TokenizerInterface):
     """1:1 character-to-token mapping — keeps math obvious in assertions."""
@@ -283,6 +285,50 @@ def test_bridge_single_side_budget_capped_at_half_target_max():
 
 
 @pytest.mark.offline
+def test_bridge_copies_are_cut_on_character_boundaries():
+    # One token per byte makes each Hangul syllable three tokens, so both
+    # 100-token side budgets end inside a syllable. A syllable cut in two is
+    # left out of that copy, not written as U+FFFD. The bridge's own U+FFFD
+    # at either end is not at a cut and stays.
+    tokenizer = Tokenizer(model_name="bytes", tokenizer=_ByteTokenizer())
+    bridge = "\ufffd" + "가나다라마바사아자차카타파하" * 8 + "가나다라마바\ufffd"
+    block = {
+        "heading": "Section",
+        "parent_headings": [],
+        "level": 2,
+        "paragraphs": [
+            {
+                "text": _build_oversized_table_text(num_rows=4, row_payload_size=200),
+                "is_table": True,
+            },
+            {"text": bridge, "is_table": False},
+            {
+                "text": _build_oversized_table_text(num_rows=4, row_payload_size=200),
+                "is_table": True,
+            },
+        ],
+    }
+
+    out = _expand_block_with_table_splits(
+        block,
+        tokenizer=tokenizer,
+        table_max=400,
+        table_ideal=300,
+        table_min_last=128,
+        target_max=800,
+        chunk_overlap_token_size=100,
+    )
+
+    copies = [p["text"] for b in out for p in b["paragraphs"] if not p["is_table"]]
+    # A part of the bridge went left and a part went right, and the middle
+    # block carries all of it.
+    assert any(bridge.startswith(c) and c != bridge for c in copies), copies
+    assert any(bridge.endswith(c) and c != bridge for c in copies), copies
+    assert bridge in copies, copies
+    assert all(c in bridge for c in copies), copies
+
+
+@pytest.mark.offline
 def test_public_chunking_adds_part_suffixes_to_all_table_split_fragments(tmp_path):
     tokenizer = _make_tokenizer()
     body = "\n".join(
@@ -316,23 +362,40 @@ def test_public_chunking_adds_part_suffixes_to_all_table_split_fragments(tmp_pat
 
 @pytest.mark.offline
 @pytest.mark.parametrize(
-    "table_text",
+    ("table_text", "markers"),
     [
         # One row: there is no row boundary to cut at.
         pytest.param(
             '<table id="tb-1" format="json">'
             + json.dumps([[{"col": "x" * 2000}]])
             + "</table>",
+            (),
             id="single-row",
         ),
         # No format attribute and a body that is neither JSON nor HTML.
         pytest.param(
             '<table id="weird">' + ("plain row text " * 300) + "</table>",
+            (),
             id="unknown-format",
+        ),
+        # The table tag match ends the body at the inner ``</table>``, and
+        # its two inner rows still split into two rows; before the
+        # nested-table guard the chunker serialized that truncated table
+        # (one 119-token piece) and dropped "after"/"tail".
+        pytest.param(
+            '<table id="tb-nested" format="html">'
+            "<tr><td>before<table><tr><td>inner one</td></tr>"
+            "<tr><td>inner two</td></tr></table>after</td><td>tail</td><td>"
+            + "P" * 400
+            + "</td></tr></table>",
+            ("before", "inner", "after", "tail"),
+            id="nested-table",
         ),
     ],
 )
-def test_split_table_text_without_row_boundary_falls_to_character_split(table_text):
+def test_split_table_text_without_row_boundary_falls_to_character_split(
+    table_text, markers
+):
     # The table cannot be reduced at a row boundary, so it is character-split
     # and every piece still honors target_max.
     tokenizer = _make_tokenizer()
@@ -347,6 +410,9 @@ def test_split_table_text_without_row_boundary_falls_to_character_split(table_te
 
     assert len(pieces) >= 2
     assert all(_count_tokens(tokenizer, p) <= 500 for p in pieces)
+    joined = "".join(pieces)
+    for marker in markers:
+        assert marker in joined
 
 
 @pytest.mark.offline

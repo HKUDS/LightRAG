@@ -10,6 +10,7 @@ defeated by a ``?u=<i>`` query parameter.
 from __future__ import annotations
 
 import base64
+import http.client
 import tracemalloc
 import zipfile
 from pathlib import Path
@@ -30,19 +31,17 @@ def _png(index: int, size: int = 1024) -> bytes:
     return _PNG_HEADER + body + b"\x00" * (size - len(_PNG_HEADER) - len(body))
 
 
-class _FakeHeaders:
-    def __init__(self, content_type: str) -> None:
-        self._ct = content_type
-
-    def get_content_type(self) -> str:
-        return self._ct
+def _png_headers() -> http.client.HTTPMessage:
+    headers = http.client.HTTPMessage()
+    headers["Content-Type"] = "image/png"
+    return headers
 
 
 class _FakeResponse:
     def __init__(self, data: bytes) -> None:
         self._data = data
         self._pos = 0
-        self.headers = _FakeHeaders("image/png")
+        self.headers = _png_headers()
 
     def read(self, n: int = -1) -> bytes:
         if n < 0:
@@ -72,7 +71,7 @@ class _StreamingResponse:
         self._head = _PNG_HEADER + str(index).encode().rjust(16, b"0")
         self._size = size
         self._pos = 0
-        self.headers = _FakeHeaders("image/png")
+        self.headers = _png_headers()
 
     def read(self, n: int = -1) -> bytes:
         remaining = self._size - self._pos

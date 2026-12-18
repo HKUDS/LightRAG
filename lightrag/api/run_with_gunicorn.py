@@ -29,6 +29,17 @@ def check_and_install_dependencies():
             print(f"{package} installed successfully")
 
 
+def _gunicorn_bind(host: str, port: int) -> str:
+    """Join host and port into a Gunicorn ``bind`` value.
+
+    Gunicorn splits ``host:port`` at the first colon, so a bare IPv6 host
+    such as ``::1`` must be bracketed or the server refuses to start.
+    """
+    from lightrag.api.utils_api import format_host_for_url
+
+    return f"{format_host_for_url(host)}:{port}"
+
+
 def _build_global_concurrency_limits(args) -> dict:
     """Derive cross-worker concurrency limits from the MAX_ASYNC settings.
 
@@ -219,7 +230,7 @@ def main():
                 if global_args.port != 9621
                 else get_env_value("PORT", 9621, int)
             )
-            gunicorn_config.bind = f"{host}:{port}"
+            gunicorn_config.bind = _gunicorn_bind(host, port)
 
             # Log level configuration prioritizes command line arguments
             gunicorn_config.loglevel = (

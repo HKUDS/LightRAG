@@ -883,3 +883,7 @@ class TestWhitelistUnderApiPrefix:
             # GET, matching the real registration; GET /api/chat would be a 405
             # from the router without the dependency ever running.
             assert client.get(f"{prefix}/api/tags").status_code not in (401, 403)
+            # The OpenAI-compatible routes are mounted under the same prefix
+            # but stay outside the whitelist: without the key they answer 403
+            # (a missing mount would be a 404).
+            assert client.get(f"{prefix}/v1/models").status_code == 403

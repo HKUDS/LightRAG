@@ -31,6 +31,8 @@ This deployment option uses built-in lightweight storage components that are per
 
 You can deploy LightRAG using either the provided convenience script or direct Helm commands. Both methods configure the same environment variables defined in the `lightrag/values.yaml` file.
 
+Both convenience scripts wait for the rollout of the LightRAG workload - the Deployment, or the StatefulSet under `workload.kind: StatefulSet` (which needs the default `RollingUpdate` strategy, as `kubectl rollout status` cannot follow `OnDelete`) - before displaying the URL and starting port forwarding. If Helm or the rollout fails, the script returns the failing command's exit status. For the rollout check, the Kubernetes identity running the script needs `get`, `list`, and `watch` access to Deployments and StatefulSets in the release namespace.
+
 ### Using the convenience script (recommended):
 
 ```bash

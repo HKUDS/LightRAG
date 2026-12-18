@@ -3,6 +3,8 @@ tie-breaker, and the indexes that serve them."""
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 
 pytest.importorskip("pymongo", reason="pymongo is required for Mongo storage tests")
@@ -192,6 +194,35 @@ async def test_tied_sort_values_do_not_skip_or_repeat_across_pages(storage):
 
     seen = [doc_id for doc_id, _ in first + second]
     assert sorted(seen) == sorted(doc["_id"] for doc in tied)
+
+
+async def test_paginated_docs_skip_a_row_missing_a_required_field(
+    storage, lightrag_caplog
+):
+    broken = {
+        key: value
+        for key, value in storage._data.documents[0].items()
+        if key != "content_length"
+    }
+    storage._data.documents = storage._data.documents + [
+        {**broken, "_id": "doc-broken"}
+    ]
+
+    with lightrag_caplog.at_level(logging.ERROR, logger="lightrag"):
+        documents, total = await storage.get_docs_paginated(
+            page_size=50, sort_field="id", sort_direction="asc"
+        )
+
+    assert [doc_id for doc_id, _ in documents] == [
+        f"doc-{index:02}" for index in range(13)
+    ]
+    # The total comes from count_documents and still counts the skipped row.
+    assert total == 14
+    assert [r.getMessage() for r in lightrag_caplog.records] == [
+        "[test] Missing required field for document doc-broken: "
+        "DocProcessingStatus.__init__() missing 1 required positional argument: "
+        "'content_length'"
+    ]
 
 
 class _IndexCollection:

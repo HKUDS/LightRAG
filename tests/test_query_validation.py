@@ -1,6 +1,8 @@
 import pytest
 
 from lightrag.query_validation import (
+    QueryTopKError,
+    validate_query_top_k,
     _WIDE_CODEPOINT_RANGES,
     EmptyQueryError,
     RAGQueryTooShortError,
@@ -284,3 +286,23 @@ def test_the_frontend_range_table_matches_this_one():
         )
 
     assert parse("WIDE_CODEPOINT_RANGES") == _WIDE_CODEPOINT_RANGES
+
+
+@pytest.mark.parametrize(
+    ("top_k", "chunk_top_k", "named"),
+    [
+        (0, 7, r"^top_k must .*\(got 0\)"),
+        (-1, None, r"^top_k must .*\(got -1\)"),
+        (None, 7, r"^top_k must .*\(got None\)"),
+        (5, 0, r"^chunk_top_k must .*\(got 0\)"),
+        (5, -2, r"^chunk_top_k must .*\(got -2\)"),
+    ],
+)
+def test_validate_query_top_k_rejects_sizes_below_one(top_k, chunk_top_k, named):
+    with pytest.raises(QueryTopKError, match=named):
+        validate_query_top_k(top_k, chunk_top_k)
+
+
+@pytest.mark.parametrize("chunk_top_k", [None, 1])
+def test_validate_query_top_k_accepts_one_and_an_unset_chunk_size(chunk_top_k):
+    validate_query_top_k(1, chunk_top_k)

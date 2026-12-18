@@ -5,6 +5,7 @@ import sys
 
 import asyncio
 import contextvars
+import heapq
 import html
 import csv
 import inspect
@@ -12,16 +13,18 @@ import json
 import logging
 import logging.handlers
 import math
+import numbers
 import configparser
 import os
 import re
+import unicodedata
 import time
 import uuid
 import threading
 import warnings
 from collections import deque
 from concurrent.futures import Future as ConcurrentFuture, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial, wraps
 from hashlib import md5
@@ -31,6 +34,7 @@ from typing import (
     Awaitable,
     Protocol,
     Callable,
+    Literal,
     TYPE_CHECKING,
     List,
     NamedTuple,
@@ -61,6 +65,7 @@ from lightrag.constants import (
     VALID_SOURCE_IDS_LIMIT_METHODS,
     SOURCE_IDS_LIMIT_METHOD_FIFO,
     PARSED_DIR_NAME,
+    DEFAULT_TOKENIZER_DIR,
     DEFAULT_GLOBAL_SLOT_POLL_MIN,
     DEFAULT_GLOBAL_SLOT_POLL_DEFERRED_MAX,
     DEFAULT_GLOBAL_SLOT_DRAIN_LIMIT,
@@ -286,6 +291,8 @@ def validate_file_path_security(file_path_str: str, base_dir: Path) -> Optional[
             may not exist; the caller decides what "inside but absent" means.
     """
     if not file_path_str or not file_path_str.strip():
+        return None
+    if "\x00" in file_path_str:
         return None
 
     try:
@@ -686,6 +693,70 @@ class TaskState:
     cleanup_done: bool = False
 
 
+class TokenCounter(Protocol):
+    """Count the full input without truncating it or needing to decode tokens."""
+
+    def count(self, text: str) -> int: ...
+
+
+class _HuggingFaceTokenCounter:
+    """Count one model input using a local tokenizer.json, including special tokens.
+
+    ``path`` is the file, or a directory holding ``tokenizer.json``. A relative
+    path is a name under ``$TOKENIZER_DIR/hf/`` (default ``./tokenizers/hf/``),
+    never under the working directory, so one ``.env`` serves a host run and a
+    container whose compose file sets ``TOKENIZER_DIR`` to the mounted path.
+    """
+
+    def __init__(self, path: str):
+        try:
+            from tokenizers import Tokenizer as HFTokenizer
+        except ImportError as exc:
+            raise ImportError(
+                "Install lightrag-hku[hf-tokenizer] to use an hf: embedding tokenizer."
+            ) from exc
+
+        spec = path
+        if not os.path.isabs(path):
+            root = os.path.expanduser(
+                os.getenv("TOKENIZER_DIR") or DEFAULT_TOKENIZER_DIR
+            )
+            path = os.path.abspath(os.path.join(root, "hf", path))
+        if os.path.isdir(path):
+            path = os.path.join(path, "tokenizer.json")
+        self.path = path
+        try:
+            self._tokenizer = HFTokenizer.from_file(path)
+        except Exception as exc:
+            # The Rust binding reports both I/O and JSON errors as Exception.
+            raise ValueError(
+                f"Cannot load embedding tokenizer hf:{spec} at {path}: {exc}"
+            ) from exc
+        self._tokenizer.no_truncation()
+        self._tokenizer.no_padding()
+
+    def count(self, text: str) -> int:
+        return len(self._tokenizer.encode(text, add_special_tokens=True))
+
+    def __deepcopy__(self, memo):
+        # Configuration is fixed before publication. Share the read-only vocabulary
+        # when LightRAG copies its configuration for storage backends.
+        return self
+
+
+def describe_token_counter(counter: Any) -> str:
+    """A short name for a tokenizer or token counter, for log lines."""
+    if isinstance(counter, _HuggingFaceTokenCounter):
+        return f"hf:{counter.path}"
+    if isinstance(counter, TiktokenTokenizer):
+        encoding_name = getattr(counter.tokenizer, "name", None)
+        if isinstance(encoding_name, str):
+            return f"tiktoken:{encoding_name}"
+    model_name = getattr(counter, "model_name", None)
+    kind = type(counter).__name__
+    return f"{kind}({model_name})" if isinstance(model_name, str) else kind
+
+
 @dataclass
 class EmbeddingFunc:
     """Embedding function wrapper with dimension validation
@@ -741,14 +812,23 @@ class EmbeddingFunc:
           normalizes the output to one vector per input.
         - An empty input list may return any empty array, including a bare
           ``np.array([])``.
+        - Every component must be finite: a NaN or infinite value fails the
+          call, and with it the indexing batch or the query that made it.
 
     Args:
         embedding_dim: Expected dimension of the embeddings(For dimension checking and workspace data isolation in vector DB)
         func: The actual embedding function to wrap
-        max_token_size: Enable embedding token limit checking for description summarization(Set embedding_token_limit in LightRAG)
-        send_dimensions: Whether to inject embedding_dim argument to underlying function
+        max_token_size: Embedding token limit, also forwarded when the binding accepts it as a keyword and the call omits it.
+        send_dimensions: Whether to inject embedding_dim argument to underlying function. The declared value replaces one the caller passes, by keyword or by position.
         model_name: Model name for implementing workspace data isolation in vector DB
         supports_asymmetric: Whether the underlying function supports context parameter so it can be injected
+        tokenizer: Optional tokenizer spec or thread-safe, copyable token counter.
+        document_prefix: Prefix applied by the binding to document inputs.
+        query_prefix: Prefix applied by the binding to query inputs.
+        usage_monitor: Set by ``LightRAG``, not by callers. Compares the counter
+            with the token usage the provider reports. The wrapped function
+            reports it by calling ``lightrag.embedding_usage.report_embedding_usage``
+            after a response.
     """
 
     embedding_dim: int
@@ -761,6 +841,112 @@ class EmbeddingFunc:
     supports_asymmetric: bool = (
         False  # Whether underlying function accepts context parameter
     )
+
+    tokenizer: str | TokenCounter | None = None
+    document_prefix: str | None = None
+    query_prefix: str | None = None
+    usage_monitor: Any = field(default=None, repr=False, compare=False)
+
+    def resolve_tokenizer(
+        self, content_tokenizer: Tokenizer | None = None
+    ) -> TokenCounter:
+        """Return the counter for the embedding limit; first match wins.
+
+        Order: the explicit ``tokenizer`` (a ``tiktoken:<encoding>``,
+        ``tiktoken-model:<model>``, or ``hf:<tokenizer.json or its directory>`` spec, or a
+        counter object), the tiktoken
+        encoding of ``model_name``, ``content_tokenizer``, then ``cl100k_base``.
+        An invalid spec raises ``ValueError``.
+
+        ``LightRAG`` calls this once at construction, with the tokenizer its
+        caller injected, and stores the result back in ``tokenizer``. Called
+        directly on an instance that still holds a spec or ``None``, it builds
+        a new counter on every call.
+        """
+        return self._resolve_tokenizer_with_source(content_tokenizer)[0]
+
+    def _resolve_tokenizer_with_source(
+        self, content_tokenizer: Tokenizer | None = None
+    ) -> tuple[TokenCounter, str]:
+        """``resolve_tokenizer`` plus which step of its order matched, for logs."""
+        if isinstance(self.tokenizer, str):
+            kind, _, value = self.tokenizer.partition(":")
+            if kind == "tiktoken" and value:
+                return TiktokenTokenizer(encoding_name=value), "explicit spec"
+            if kind == "tiktoken-model" and value:
+                return TiktokenTokenizer(value), "explicit spec"
+            if kind == "hf" and value:
+                return _HuggingFaceTokenCounter(value), "explicit spec"
+            raise ValueError(f"Invalid embedding tokenizer spec: {self.tokenizer!r}")
+        if self.tokenizer is not None:
+            return self.tokenizer, "explicit counter"
+        if self.model_name:
+            try:
+                return TiktokenTokenizer(self.model_name), "embedding model name"
+            except ValueError:
+                # Deployment names and non-OpenAI models need a fallback.
+                pass
+        if content_tokenizer is not None:
+            return content_tokenizer, "injected content tokenizer"
+        return TiktokenTokenizer(encoding_name="cl100k_base"), "fallback"
+
+    def check_limit_risk(self, token_count: int) -> None:
+        """Report a text of ``token_count`` embedding tokens that is about to be sent.
+
+        Enforcement sites call this with the count they already hold. It warns
+        (rate-limited) when the provider is known to count more than the local
+        counter and the text may therefore exceed the limit. A no-op on an
+        embedding function ``LightRAG`` has not attached a usage monitor to.
+        """
+        if self.usage_monitor is not None:
+            self.usage_monitor.check_limit_risk(token_count)
+
+    def _token_prefix(self, context: Literal["document", "query"]) -> str:
+        return (
+            self.document_prefix if context == "document" else self.query_prefix
+        ) or ""
+
+    def count_tokens(
+        self, text: str, context: Literal["document", "query"] = "document"
+    ) -> int:
+        """Count ``text`` as the binding sends it: the ``context`` prefix included.
+
+        On an instance ``LightRAG`` has not resolved, the content tokenizer is
+        not consulted (see ``resolve_tokenizer``).
+        """
+        return self.resolve_tokenizer().count(self._token_prefix(context) + text)
+
+    def split_by_token_limit(
+        self, text: str, limit: int, overlap_tokens: int = 0
+    ) -> list[TokenSpan]:
+        """Split ``text`` into spans that each fit ``limit`` as a document input.
+
+        The spans are character offsets into ``text`` and exclude the document
+        prefix; each ``token_count`` includes it.
+        """
+        tokenizer = self.resolve_tokenizer()
+        prefix = self._token_prefix("document")
+        if isinstance(tokenizer, Tokenizer) and not prefix:
+            return tokenizer.split_by_token_limit(text, limit, overlap_tokens)
+        return Tokenizer._split_by_token_count(
+            text, limit, overlap_tokens, lambda piece: tokenizer.count(prefix + piece)
+        )
+
+    def truncate_by_token_limit(
+        self, text: str, limit: int, context: Literal["document", "query"] = "document"
+    ) -> TokenSpan:
+        """Return the longest leading span of ``text`` that fits ``limit``.
+
+        The ``context`` prefix counts against ``limit`` and is not part of the
+        span. Raises ``TokenBudgetError`` when not even the first code point fits.
+        """
+        tokenizer = self.resolve_tokenizer()
+        prefix = self._token_prefix(context)
+        if isinstance(tokenizer, Tokenizer) and not prefix:
+            return tokenizer.truncate_by_token_limit(text, limit)
+        return Tokenizer._truncate_by_token_count(
+            text, limit, lambda piece: tokenizer.count(prefix + piece)
+        )
 
     def __post_init__(self):
         """Unwrap nested EmbeddingFunc to prevent double wrapping issues.
@@ -824,24 +1010,60 @@ class EmbeddingFunc:
             return None
         return None
 
+    def _positional_slot(self, name: str, args: tuple) -> int | None:
+        """Index in ``args`` that binds the wrapped function's ``name``.
+
+        None when the caller did not pass that parameter positionally, which
+        includes a signature that cannot be read: only then is it safe to
+        pass ``name`` as a keyword without binding it twice.
+        """
+        if not args:
+            return None
+        try:
+            params = inspect.signature(self.func).parameters.values()
+        except (TypeError, ValueError):
+            # Builtins and C-implemented callables expose no signature.
+            return None
+        for index, param in zip(range(len(args)), params):
+            if param.kind not in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            ):
+                # *args swallows every remaining positional argument.
+                return None
+            if param.name == name:
+                return index
+        return None
+
     async def __call__(self, *args, **kwargs) -> np.ndarray:
         # Only inject embedding_dim when send_dimensions is True
         if self.send_dimensions:
-            # Check if user provided embedding_dim parameter
-            if "embedding_dim" in kwargs:
-                user_provided_dim = kwargs["embedding_dim"]
-                # If user's value differs from class attribute, output warning
-                if (
-                    user_provided_dim is not None
-                    and user_provided_dim != self.embedding_dim
-                ):
-                    logger.warning(
-                        f"Ignoring user-provided embedding_dim={user_provided_dim}, "
-                        f"using declared embedding_dim={self.embedding_dim} from decorator"
-                    )
+            # The declared dimension always wins. A value the caller passed
+            # positionally is replaced in place: adding the keyword next to
+            # it would bind the parameter twice.
+            dim_slot = self._positional_slot("embedding_dim", args)
+            user_provided_dim = (
+                args[dim_slot] if dim_slot is not None else kwargs.get("embedding_dim")
+            )
+            # If user's value differs from class attribute, output warning
+            if (
+                user_provided_dim is not None
+                and user_provided_dim != self.embedding_dim
+            ):
+                logger.warning(
+                    f"Ignoring user-provided embedding_dim={user_provided_dim}, "
+                    f"using declared embedding_dim={self.embedding_dim} from decorator"
+                )
 
             # Inject embedding_dim from decorator
-            kwargs["embedding_dim"] = self.embedding_dim
+            if dim_slot is not None:
+                args = (
+                    *args[:dim_slot],
+                    self.embedding_dim,
+                    *args[dim_slot + 1 :],
+                )
+            else:
+                kwargs["embedding_dim"] = self.embedding_dim
 
         # Remove context parameter if underlying function does not support asymmetric embedding
         if "context" in kwargs and not self.supports_asymmetric:
@@ -851,14 +1073,43 @@ class EmbeddingFunc:
             )
             kwargs.pop("context")
 
-        # Check if underlying function supports max_token_size and inject if not provided
+        # Supply a default only when the caller did not bind the limit and
+        # the wrapped function accepts it as a keyword.
         if self.max_token_size is not None and "max_token_size" not in kwargs:
-            sig = inspect.signature(self.func)
-            if "max_token_size" in sig.parameters:
+            limit = inspect.signature(self.func).parameters.get("max_token_size")
+            if (
+                limit is not None
+                and limit.kind
+                in (
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.KEYWORD_ONLY,
+                )
+                and self._positional_slot("max_token_size", args) is None
+            ):
                 kwargs["max_token_size"] = self.max_token_size
 
-        # Call the actual embedding function
-        result = await self.func(*args, **kwargs)
+        # Collect the usage the provider reports for the counter check. The
+        # binding reports through ``lightrag.embedding_usage``; nothing is
+        # added to the call itself.
+        monitor = self.usage_monitor
+        if monitor is not None and monitor.wants_sample():
+            with monitor.collecting() as usage:
+                result = await self.func(*args, **kwargs)
+            input_texts = self._resolve_input_batch(args, kwargs)
+            if isinstance(input_texts, (list, tuple)) and usage.prompt_tokens > 0:
+                # The local count is CPU-bound: keep it off the event loop.
+                try:
+                    await run_in_tokenizer_executor(
+                        monitor.observe,
+                        self,
+                        input_texts,
+                        kwargs.get("context", "document"),
+                        usage.prompt_tokens,
+                    )
+                except Exception as exc:
+                    logger.debug(f"Embedding usage check skipped: {exc}")
+        else:
+            result = await self.func(*args, **kwargs)
 
         # Validate the result shape directly rather than inferring it from a
         # total-element count. A total-element check cannot tell a genuine
@@ -945,6 +1196,47 @@ class EmbeddingFunc:
             raise ValueError(
                 f"Embedding dimension mismatch: expected dimension "
                 f"{expected_dim} but got {result.shape[1]} (shape={result.shape})."
+            )
+
+        # A NaN or infinite component is rejected like a shape mismatch.
+        # NanoVectorDBStorage would store it and rank the row FIRST for every
+        # query (NaN sorts last in argsort and no threshold filters it), and
+        # a query vector carrying one scores every row NaN. PGVectorStorage
+        # refuses it at write time and Faiss drops it at search time; the
+        # check makes every backend fail the same way. A non-numeric
+        # dtype (e.g. object) is checked through the float conversion the
+        # backends apply, which turns a None component into NaN.
+        values = np.asarray(result)
+        if values.dtype.kind not in "biufc":
+            values = values.astype(np.float64)
+        finite = np.isfinite(values)
+        if not finite.all():
+            bad_indices = np.flatnonzero((~finite).any(axis=1)).tolist()
+            bad_rows = len(bad_indices)
+            # Name the inputs: storages embed several documents' texts in one
+            # batch, so the count alone does not say which document to fix.
+            shown = bad_indices[:3]
+            located = f"at batch position(s) {shown}"
+            if bad_rows > len(shown):
+                located += f" and {bad_rows - len(shown)} more"
+            if expected_vectors is not None:
+                # One short preview only: enough to recognize the document,
+                # without copying more of its text into the log.
+                first = bad_indices[0]
+                located += (
+                    f". Input text at position {first} starts with "
+                    f"{str(input_batch[first])[:40]!r}"
+                )
+            logger.error(
+                f"Embedding result contains NaN or infinite values in "
+                f"{bad_rows} of {result.shape[0]} vector(s), {located}. The "
+                f"model or endpoint produced an invalid embedding (a "
+                f"half-precision overflow is a common cause); the call fails "
+                f"rather than store or search with it."
+            )
+            raise ValueError(
+                f"Embedding result contains non-finite values in {bad_rows} "
+                f"of {result.shape[0]} vector(s)."
             )
 
         return result
@@ -1176,6 +1468,17 @@ def parse_cache_key(cache_key: str) -> tuple[str, str, str] | None:
     if len(parts) == 3:
         return parts[0], parts[1], parts[2]
     return None
+
+
+def cache_key_has_type(cache_key: str, cache_types: set[str]) -> bool:
+    """Whether ``cache_key`` parses as a cache key with a type in ``cache_types``.
+
+    The one selection rule for "rows of these cache types": a key that does not
+    parse never matches. Backends that filter server-side (PG, Mongo) must
+    reproduce exactly this.
+    """
+    parsed = parse_cache_key(cache_key)
+    return parsed is not None and parsed[1] in cache_types
 
 
 # Custom exception classes
@@ -2976,11 +3279,182 @@ def wrap_embedding_func_with_attrs(**kwargs):
     return final_dec
 
 
+_UTF8_BOM = b"\xef\xbb\xbf"
+# Bytes examined per numpy pass. It bounds the scratch arrays of a scan, not
+# the size of the file that can be read.
+_JSON_SCAN_WINDOW = 1 << 20
+# Below this size the plain read is kept: its transient is too small to matter.
+_JSON_NARROW_MIN_BYTES = 1 << 20
+# Leave the plain read only when the text shrinks to this share of it or less,
+# so a marginal gain never trades the unchanged path for the rewriting one.
+_JSON_NARROW_GAIN = 0.75
+# Every JSON token holds a printable ASCII byte. A file without one is blank or
+# invalid; it keeps the plain read, so ``load_json`` still sees whitespace it
+# can strip (an escaped U+3000 would not strip) and reports the file as before.
+_JSON_TOKEN_BYTE = re.compile(rb"[!-~]")
+
+
+def _count_json_char_classes(file_name: str) -> tuple[int, int, int, int]:
+    """Count a UTF-8 file's characters by the ``str`` width they force.
+
+    Returns ``(ascii, latin1, bmp, astral)``: U+0000..U+007F, U+0080..U+00FF,
+    U+0100..U+FFFF and U+10000 and above, read off the UTF-8 lead bytes one
+    window at a time so the file is never held whole. A leading BOM is not
+    counted. Invalid UTF-8 only skews the counts; the read that follows is the
+    one that rejects it.
+    """
+    total = continuation = latin1 = bmp = astral = 0
+    with open(file_name, "rb") as f:
+        if f.read(len(_UTF8_BOM)) != _UTF8_BOM:
+            f.seek(0)
+        while True:
+            chunk = f.read(_JSON_SCAN_WINDOW)
+            if not chunk:
+                break
+            total += len(chunk)
+            if chunk.isascii():
+                continue
+            window = np.frombuffer(chunk, dtype=np.uint8)
+            high = int(np.count_nonzero(window >= 0x80))
+            lead = int(np.count_nonzero(window >= 0xC0))
+            wide = int(np.count_nonzero(window >= 0xC4))
+            window_astral = int(np.count_nonzero(window >= 0xF0))
+            continuation += high - lead
+            latin1 += lead - wide
+            bmp += wide - window_astral
+            astral += window_astral
+    chars = total - continuation
+    return chars - latin1 - bmp - astral, latin1, bmp, astral
+
+
+def _narrowest_json_read(ascii_: int, latin1: int, bmp: int, astral: int) -> int:
+    """Pick the read that leaves the smallest ``str``; 0 means the plain one.
+
+    The answer is the first UTF-8 lead byte of the characters to escape: 0xF0
+    escapes U+10000 and above, 0xC4 escapes U+0100 and above. Each plan is
+    priced in bytes of the resulting ``str`` -- characters times the width the
+    widest remaining one forces, an escape costing 6 characters (12 for a
+    surrogate pair). Escaping U+0080..U+00FF never pays, since those already
+    fit a one-byte ``str``, and a text-dense file keeps the plain read because
+    escaping its characters costs more than widening the rest.
+    """
+    chars = ascii_ + latin1 + bmp + astral
+    plain = (4 if astral else 2 if bmp else 1) * chars
+    plan, best = 0, plain
+    if astral:
+        cost = (2 if bmp else 1) * (chars + 11 * astral)
+        if cost < best:
+            plan, best = 0xF0, cost
+    if bmp or astral:
+        cost = ascii_ + latin1 + 6 * bmp + 12 * astral
+        if cost < best:
+            plan, best = 0xC4, cost
+    return plan if best <= _JSON_NARROW_GAIN * plain else 0
+
+
+def _wide_char_runs(raw: bytes, lead_min: int, skip: int):
+    """Yield (start, end) for each run of adjacent characters led by >= lead_min.
+
+    ``skip`` bytes at the start (a BOM) are not scanned. One window is scanned
+    at a time, so the scratch arrays stay bounded however many such characters
+    the file holds. A run that crosses a window edge is yielded in two parts:
+    the edge never falls inside a character, since only lead bytes are
+    located, and the parts rewrite to the same bytes the whole run would.
+    """
+    scanned = np.frombuffer(raw, dtype=np.uint8)
+    for offset in range(skip, len(raw), _JSON_SCAN_WINDOW):
+        window = scanned[offset : offset + _JSON_SCAN_WINDOW]
+        positions = np.flatnonzero(window >= lead_min) + offset
+        if not positions.size:
+            continue
+        lead = scanned[positions]
+        ends = positions + 2 + (lead >= 0xE0) + (lead >= 0xF0)
+        breaks = np.flatnonzero(positions[1:] != ends[:-1]) + 1
+        starts = positions[np.concatenate(([0], breaks))]
+        stops = ends[np.concatenate((breaks - 1, [positions.size - 1]))]
+        yield from zip(starts.tolist(), stops.tolist())
+
+
+def _escape_wide_json(raw: bytes, lead_min: int) -> bytearray:
+    """Rewrite the characters led by >= ``lead_min`` as ``\\uXXXX`` escapes.
+
+    Non-ASCII bytes are legal in JSON only inside string literals, where the
+    escape is an exact equivalent, so the result parses to the same value.
+    Narrower non-ASCII characters stay as UTF-8 and a leading BOM is dropped.
+
+    Failure modes match a text-mode read of the same bytes. Invalid UTF-8 in a
+    rewritten run raises ``UnicodeDecodeError`` here and anywhere else in the
+    caller's strict decode. A backslash directly in front of a rewritten run is
+    an invalid escape that the rewrite would turn into a valid ``\\\\`` pair,
+    silently changing the value, so it raises ``json.JSONDecodeError`` -- after
+    the whole buffer has been decoded, because a text-mode read reports invalid
+    UTF-8 before ``json`` ever sees the text.
+    """
+    skip = len(_UTF8_BOM) if raw.startswith(_UTF8_BOM) else 0
+    view = memoryview(raw)
+    escaped = bytearray()
+    last = skip
+    bad_escape_at = None
+    for start, stop in _wide_char_runs(raw, lead_min, skip):
+        text = str(view[start:stop], "utf-8")
+        if bad_escape_at is None and start and raw[start - 1] == 0x5C:
+            first = start - 1
+            while first and raw[first - 1] == 0x5C:
+                first -= 1
+            if (start - first) % 2:
+                bad_escape_at = start - 1
+        escaped += view[last:start]
+        escaped += json.dumps(text)[1:-1].encode("ascii")
+        last = stop
+    escaped += view[last:]
+    view.release()
+    if bad_escape_at is not None:
+        escaped.decode("utf-8")
+        raise json.JSONDecodeError(
+            f"Invalid \\escape before non-ASCII text at byte {bad_escape_at}", "", 0
+        )
+    return escaped
+
+
+def read_json_text(file_name: str) -> str:
+    """Read a UTF-8 JSON file as the narrowest ``str`` holding the same JSON.
+
+    Use it, not a text-mode read, for a snapshot that is handed whole to
+    ``json.loads``. Parsing the result gives the value a ``utf-8-sig`` text-mode
+    read gives, and a file that read cannot load fails here with the same
+    exception (see ``_escape_wide_json``). A leading BOM is dropped.
+
+    The text itself is not always the file's: CPython stores a ``str`` at the
+    width of its widest character, so the characters that would widen a mostly
+    ASCII document come back as ``\\uXXXX`` escapes when that leaves a clearly
+    smaller string (``_narrowest_json_read``). Do not compare, hash or write
+    back the returned text as if it were the file's content. A small file, a
+    pure ASCII one and one too dense in text to gain take the plain read,
+    unchanged.
+
+    Mechanism, measurements and rejected alternatives: *Reading a snapshot
+    file* in ``docs/design/FileBackedSnapshotContract.md``.
+    """
+    if os.path.getsize(file_name) >= _JSON_NARROW_MIN_BYTES:
+        lead_min = _narrowest_json_read(*_count_json_char_classes(file_name))
+        if lead_min:
+            with open(file_name, "rb") as f:
+                raw = f.read()
+            if _JSON_TOKEN_BYTE.search(raw):
+                escaped = _escape_wide_json(raw, lead_min)
+                # Drop the raw bytes before the decode allocates the text: only
+                # one extra copy of the document is alive next to the one built.
+                del raw
+                return escaped.decode("utf-8")
+            del raw
+    with open(file_name, encoding="utf-8-sig") as f:
+        return f.read()
+
+
 def load_json(file_name):
     if not os.path.exists(file_name):
         return None
-    with open(file_name, encoding="utf-8-sig") as f:
-        content = f.read()
+    content = read_json_text(file_name)
     # Empty/whitespace existing file: same contract as missing (callers use or {}).
     if not content.strip():
         logger.warning("Empty JSON file treated as missing: %s", file_name)
@@ -3882,6 +4356,9 @@ class Tokenizer:
         """
         return self.tokenizer.decode(tokens)
 
+    def count(self, text: str) -> int:
+        return len(self.encode(text))
+
     # -----------------------------------------------------------------------
     # Safe split/truncate contract
     # -----------------------------------------------------------------------
@@ -3915,8 +4392,13 @@ class Tokenizer:
     # multiple threads and under ``copy.deepcopy`` (see the class docstring),
     # and any mutable "observed retreat" state would violate both.
 
+    @staticmethod
     def _bounded_prefix_span(
-        self, content: str, start: int, max_tokens: int, chars_per_token: float
+        content: str,
+        start: int,
+        max_tokens: int,
+        chars_per_token: float,
+        count_tokens: Callable[[str], int],
     ) -> TokenSpan:
         """Find a safe ``TokenSpan`` starting at character offset ``start``.
 
@@ -3944,7 +4426,7 @@ class Tokenizer:
         good, good_count = 0, 0
         bad = remaining_len + 1
 
-        count = len(self.encode(content[start : start + seed]))
+        count = count_tokens(content[start : start + seed])
         if count <= max_tokens:
             good, good_count = seed, count
             if seed == remaining_len:
@@ -3952,7 +4434,7 @@ class Tokenizer:
             candidate = seed
             while True:  # double until a candidate overflows
                 candidate = min(remaining_len, candidate * 2)
-                probe_count = len(self.encode(content[start : start + candidate]))
+                probe_count = count_tokens(content[start : start + candidate])
                 if probe_count > max_tokens:
                     bad = candidate
                     break
@@ -3964,7 +4446,7 @@ class Tokenizer:
             candidate = seed
             while candidate > 1:  # halve until a candidate fits
                 candidate //= 2
-                probe_count = len(self.encode(content[start : start + candidate]))
+                probe_count = count_tokens(content[start : start + candidate])
                 if probe_count <= max_tokens:
                     good, good_count = candidate, probe_count
                     break
@@ -3972,7 +4454,7 @@ class Tokenizer:
 
         while bad - good > 1:  # bisect the bracket
             midpoint = (good + bad) // 2
-            probe_count = len(self.encode(content[start : start + midpoint]))
+            probe_count = count_tokens(content[start : start + midpoint])
             if probe_count <= max_tokens:
                 good, good_count = midpoint, probe_count
             else:
@@ -3982,7 +4464,7 @@ class Tokenizer:
             return TokenSpan(start, start + good, good_count)
 
         first_cp = content[start : start + 1]
-        first_cp_tokens = len(self.encode(first_cp))
+        first_cp_tokens = count_tokens(first_cp)
         if first_cp_tokens > max_tokens:
             raise TokenBudgetError(
                 max_tokens, first_cp_tokens, content[start : start + 80]
@@ -4000,17 +4482,25 @@ class Tokenizer:
         ``TokenBudgetError`` if not even the first complete Unicode code point
         fits.
         """
+        return self._truncate_by_token_count(content, max_tokens, self.count)
+
+    @staticmethod
+    def _truncate_by_token_count(
+        content: str, max_tokens: int, count_tokens: Callable[[str], int]
+    ) -> TokenSpan:
         if max_tokens <= 0:
             raise ValueError(f"max_tokens must be positive, got {max_tokens}")
         if not content:
             return TokenSpan(0, 0, 0)
 
-        full_tokens = len(self.encode(content))
+        full_tokens = count_tokens(content)
         if full_tokens <= max_tokens:
             return TokenSpan(0, len(content), full_tokens)
 
         chars_per_token = len(content) / full_tokens
-        return self._bounded_prefix_span(content, 0, max_tokens, chars_per_token)
+        return Tokenizer._bounded_prefix_span(
+            content, 0, max_tokens, chars_per_token, count_tokens
+        )
 
     def split_by_token_limit(
         self, content: str, max_tokens: int, overlap_tokens: int = 0
@@ -4026,6 +4516,17 @@ class Tokenizer:
         the target, retreating the target itself (by the same exponential
         steps) whenever the estimated overlap would fail to make progress.
         """
+        return self._split_by_token_count(
+            content, max_tokens, overlap_tokens, self.count
+        )
+
+    @staticmethod
+    def _split_by_token_count(
+        content: str,
+        max_tokens: int,
+        overlap_tokens: int,
+        count_tokens: Callable[[str], int],
+    ) -> List[TokenSpan]:
         if max_tokens <= 0:
             raise ValueError(f"max_tokens must be positive, got {max_tokens}")
         if overlap_tokens < 0:
@@ -4035,7 +4536,7 @@ class Tokenizer:
         if not content:
             return []
 
-        total_tokens = len(self.encode(content))
+        total_tokens = count_tokens(content)
         if total_tokens <= max_tokens:
             return [TokenSpan(0, len(content), total_tokens)]
 
@@ -4068,8 +4569,8 @@ class Tokenizer:
                 )
                 start = max(0, covered_end - overlap_chars)
                 try:
-                    candidate_span = self._bounded_prefix_span(
-                        content, start, max_tokens, chars_per_token
+                    candidate_span = Tokenizer._bounded_prefix_span(
+                        content, start, max_tokens, chars_per_token, count_tokens
                     )
                 except TokenBudgetError:
                     if target_overlap == 0:
@@ -4093,7 +4594,9 @@ class TiktokenTokenizer(Tokenizer):
     A Tokenizer implementation using the tiktoken library.
     """
 
-    def __init__(self, model_name: str = "gpt-4o-mini"):
+    def __init__(
+        self, model_name: str = "gpt-4o-mini", *, encoding_name: str | None = None
+    ):
         """
         Initializes the TiktokenTokenizer with a specified model name.
 
@@ -4115,9 +4618,15 @@ class TiktokenTokenizer(Tokenizer):
 
         try:
             tokenizer = load_tiktoken_encoding(
-                lambda: tiktoken.encoding_for_model(model_name)
+                lambda: (
+                    tiktoken.get_encoding(encoding_name)
+                    if encoding_name is not None
+                    else tiktoken.encoding_for_model(model_name)
+                )
             )
-            super().__init__(model_name=model_name, tokenizer=tokenizer)
+            super().__init__(
+                model_name=encoding_name or model_name, tokenizer=tokenizer
+            )
         except KeyError:
             raise ValueError(f"Invalid model_name: {model_name}.")
 
@@ -4580,6 +5089,7 @@ def enforce_chunk_token_limit_before_embedding(
     max_tokens: int,
     overlap_tokens: int = 0,
     source_content: str | None = None,
+    embedding_func: EmbeddingFunc | None = None,
 ) -> list[dict[str, Any]]:
     """Hard fallback split before embedding while preserving heading hierarchy.
 
@@ -4589,6 +5099,10 @@ def enforce_chunk_token_limit_before_embedding(
     longer preserves sentence/paragraph boundaries — overlap is what now
     carries the "don't lose context at a cut" job that used to be the
     sentence-first packer's.
+
+    An explicit document counter measures the complete embedding input. Span
+    offsets still refer to the source text, and stored tokens still use the
+    content tokenizer for downstream context budgeting.
 
     ``source_content`` is the merged document text the chunker itself
     received (the same string :mod:`lightrag.sidecar.backfill` reconstructs
@@ -4651,13 +5165,26 @@ def enforce_chunk_token_limit_before_embedding(
         # here would mean silently re-emitting the original, still-oversized
         # chunk instead of failing the document — exactly the unsafe
         # fallback this contract exists to remove.
-        spans = tokenizer.split_by_token_limit(
-            content, max_tokens, overlap_tokens=overlap_tokens
-        )
+        if embedding_func is None:
+            spans = tokenizer.split_by_token_limit(
+                content, max_tokens, overlap_tokens=overlap_tokens
+            )
+        else:
+            spans = embedding_func.split_by_token_limit(
+                content, max_tokens, overlap_tokens
+            )
+
+        if embedding_func is not None:
+            for span in spans:
+                embedding_func.check_limit_risk(span.token_count)
 
         if len(spans) == 1:
             ndp = dict(dp)
-            ndp["tokens"] = spans[0].token_count
+            ndp["tokens"] = (
+                spans[0].token_count
+                if embedding_func is None
+                else len(tokenizer.encode(content))
+            )
             normalized.append(ndp)
             continue
 
@@ -4714,7 +5241,11 @@ def enforce_chunk_token_limit_before_embedding(
             piece = content[span.start : span.end]
             new_dp = dict(dp)
             new_dp["content"] = piece
-            new_dp["tokens"] = span.token_count
+            new_dp["tokens"] = (
+                span.token_count
+                if embedding_func is None
+                else len(tokenizer.encode(piece))
+            )
 
             # Shallow-copy preserves the nested heading dict and sidecar
             # block from the source chunk; only the payload (content/tokens
@@ -4853,22 +5384,85 @@ async def save_to_cache(hashing_kv, cache_data: CacheData):
     await hashing_kv.upsert({flattened_key: cache_entry})
 
 
+# Tokens ``safe_unicode_decode`` recognises, in scan order: an escaped
+# backslash (``\\``) passes through untouched, so a ``\uXXXX`` that follows
+# one is literal text rather than an escape; a run of ``\uXXXX`` escapes is
+# decoded together so valid UTF-16 surrogate pairs combine.
+_UNICODE_ESCAPE_TOKEN_PATTERN = re.compile(r"\\\\|(?:\\u[0-9a-fA-F]{4})+")
+_LONE_SURROGATE_PATTERN = re.compile("[\ud800-\udfff]")
+# The longest suffix the next streamed chunk could still extend into another
+# decoding: a high-surrogate escape awaiting its low half, and/or an escape
+# cut before its fourth hex digit (down to a bare backslash). The match may
+# begin inside a backslash run, on the second half of an escaped backslash:
+# ``StreamingUnicodeDecoder.feed`` widens it to the start of that run.
+_OPEN_ESCAPE_SUFFIX_PATTERN = re.compile(
+    r"(?:\\u[dD][89abAB][0-9a-fA-F]{2})?(?:\\(?:u[0-9a-fA-F]{0,3})?)?\Z"
+)
+
+
 def safe_unicode_decode(content: bytes) -> str:
     r"""Decode complete \uXXXX runs, combining valid UTF-16 surrogate pairs.
 
-    Other escape sequences and already-decoded UTF-8 text are preserved.
+    Other escape sequences and already-decoded UTF-8 text are preserved. An
+    escaped backslash (``\\``) stays an escaped backslash: the ``\uXXXX``
+    after it is literal text, not an escape. An escaped surrogate with no
+    partner in its run is dropped, as ``sanitize_text_for_encoding`` drops
+    surrogates: it cannot be encoded. A streamed response must go through
+    ``StreamingUnicodeDecoder`` instead, or a pair split across two chunks
+    is dropped as two lone halves.
     """
-    unicode_escape_pattern = re.compile(r"(?:\\u[0-9a-fA-F]{4})+")
 
     def replace_unicode_escape(match: re.Match[str]) -> str:
-        return json.loads(f'"{match.group(0)}"')
+        token = match.group(0)
+        if token == "\\\\":
+            return token
+        decoded = json.loads(f'"{token}"')
+        return _LONE_SURROGATE_PATTERN.sub("", decoded)
 
-    # Perform the substitution
-    decoded_content = unicode_escape_pattern.sub(
+    return _UNICODE_ESCAPE_TOKEN_PATTERN.sub(
         replace_unicode_escape, content.decode("utf-8")
     )
 
-    return decoded_content
+
+class StreamingUnicodeDecoder:
+    r"""Apply ``safe_unicode_decode`` to a text that arrives in chunks.
+
+    ``feed`` returns the decodable part of each chunk and holds back a suffix
+    the next chunk may complete (a high-surrogate escape, a ``\u`` escape cut
+    short), so the joined output of ``feed`` calls plus ``flush`` equals
+    ``safe_unicode_decode`` of the joined input. Call ``flush`` once the text
+    ends, before anything else is emitted after it (such as ``</think>``).
+    Use one decoder per text: a reasoning stream and the answer stream are
+    two texts. A chunk without a backslash passes through unchanged.
+    """
+
+    def __init__(self) -> None:
+        self._pending = ""
+
+    def feed(self, text: str) -> str:
+        if self._pending:
+            text = self._pending + text
+            self._pending = ""
+        if "\\" not in text:
+            return text
+        start = _OPEN_ESCAPE_SUFFIX_PATTERN.search(text).start()
+        # Hold the whole backslash run the suffix begins in. Cut inside it,
+        # an escaped backslash loses its second half to the held text, which
+        # then decodes as an escape the whole text does not contain.
+        while start and text[start - 1] == "\\":
+            start -= 1
+        if start < len(text):
+            self._pending = text[start:]
+            text = text[:start]
+        if r"\u" in text:
+            text = safe_unicode_decode(text.encode("utf-8"))
+        return text
+
+    def flush(self) -> str:
+        text, self._pending = self._pending, ""
+        if r"\u" in text:
+            text = safe_unicode_decode(text.encode("utf-8"))
+        return text
 
 
 def exists_func(obj, func_name: str) -> bool:
@@ -5269,7 +5863,13 @@ async def aexport_data(
             pd.DataFrame(relationships_data) if relationships_data else pd.DataFrame()
         )
 
-        with pd.ExcelWriter(output_path, engine="xlsxwriter") as writer:
+        # Entity names are text. xlsxwriter reads a string that starts with "="
+        # as a formula by default, so a name like "=> arrow" lost its text.
+        with pd.ExcelWriter(
+            output_path,
+            engine="xlsxwriter",
+            engine_kwargs={"options": {"strings_to_formulas": False}},
+        ) as writer:
             if not entities_df.empty:
                 entities_df.to_excel(writer, sheet_name="Entities", index=False)
             if not relations_df.empty:
@@ -5798,29 +6398,41 @@ def remove_think_tags(text: str) -> str:
     return TruncatedResponse(cleaned) if was_truncated else cleaned
 
 
+def _is_unclosed_think(cleaned: str) -> bool:
+    """Return True when ``remove_think_tags`` output is an unclosed think block.
+
+    Case-sensitive, like ``remove_think_tags``. Only a LEADING ``<think>``
+    counts: a ``<think>`` after answer text leaves that answer to salvage.
+    """
+    stripped = cleaned.strip()
+    return stripped.startswith("<think>") and "</think>" not in stripped
+
+
 def _reject_empty_truncated_response(
     cleaned: str, *, raw_len: int, cache_type: str, chunk_id: str | None
 ) -> None:
-    """Fail a truncated response that think-tag removal left with nothing.
+    """Fail a truncated response that think-tag removal left empty or unclosed.
 
     The provider bindings each escalate their own empty + token-limit response,
-    but they cannot see this one: ``<think>reasoning</think>`` with no answer
-    after it is a NON-empty payload, so it passes every binding's check and
-    only becomes visibly empty here. This function is the shared throat that
-    every KG-building LLM call passes through, so the rule lands once for all
-    four providers.
+    but they cannot see this one: ``<think>reasoning</think>`` with no answer,
+    or an unclosed ``<think>reasoning`` cut off mid-trace, is a NON-empty
+    payload, so it passes every binding's check and only shows here. This
+    function is the shared throat that every KG-building LLM call passes
+    through, so the rule lands once for all four providers.
 
     Parse-stage callers (``cache_type="smartheading"``) already treat an empty
     answer as an error — ``_parse_llm_json`` raises ``TitleBlockLLMError`` on
     it — so this only replaces "answer carries no JSON object" with the actual
     cause and its remedy.
     """
-    if not is_truncated_response(cleaned) or cleaned.strip():
+    if not is_truncated_response(cleaned):
+        return
+    if cleaned.strip() and not _is_unclosed_think(cleaned):
         return
     diagnostics = format_response_diagnostics(
         chunk_id=chunk_id,
-        # Everything the model produced was reasoning, by construction: the
-        # payload was non-empty before think-tag removal and empty after.
+        # Everything the model produced was reasoning, by construction: what
+        # think-tag removal left is empty or an unclosed <think> block.
         reasoning_content_len=raw_len,
     )
     hint = empty_length_truncated_hint(
@@ -5847,8 +6459,7 @@ def is_reasoning_only_answer(response: Any) -> bool:
     if not isinstance(response, str) or not response.strip():
         return False
     cleaned = remove_think_tags(response)
-    unclosed_think = cleaned.startswith("<think>") and "</think>" not in cleaned
-    return not cleaned or unclosed_think
+    return not cleaned or _is_unclosed_think(cleaned)
 
 
 def reject_reasoning_only_answer(response: Any) -> None:
@@ -5858,10 +6469,10 @@ def reject_reasoning_only_answer(response: Any) -> None:
     (``kg_query``, ``naive_query``, bypass mode). The query paths pass
     ``enable_cot=True``, and a ``<think>...</think>`` wrapper with no answer
     after it is a NON-empty string, so without this check it is returned and
-    cached as the answer. The bindings with a retry policy (OpenAI, OpenAI
-    Responses, Gemini) already raise on that shape in their non-streaming
-    path; this is the safety net for every other source of it: Zhipu, models
-    that put the trace inline in ``content``, and custom LLM functions.
+    cached as the answer. OpenAI, OpenAI Responses, Gemini, and Zhipu already
+    reject that shape in their non-streaming paths; this is the safety net
+    for models that put the trace inline in ``content`` and custom LLM
+    functions.
 
     Raises :class:`EmptyTruncatedResponseError` for a ``TruncatedResponse``
     and :class:`ReasoningOnlyResponseError` otherwise. Streaming responses and
@@ -6195,10 +6806,8 @@ async def use_llm_func_with_cache(
             safe_user_prompt, system_prompt=safe_system_prompt, **kwargs
         )
     except Exception as e:
-        # Add [LLM func] prefix to error message
-        error_msg = f"[LLM func] {str(e)}"
-        # Re-raise with the same exception type but modified message
-        raise type(e)(error_msg) from e
+        prefixed_exception = create_prefixed_exception(e, "[LLM func]")
+        raise prefixed_exception from e
 
     # Generate timestamp for non-cached LLM call
     current_timestamp = int(time.time())
@@ -6255,6 +6864,190 @@ def remove_spaces_next_to_chinese(text: str, *, multiline: bool = False) -> str:
     )
 
 
+def replace_araea_with_middle_dot(text: str) -> str:
+    """Write the Korean interpunct ``ㆍ`` (U+318D) as ``·`` (U+00B7).
+
+    Korean statutes and official documents separate the words of a name with
+    the letter ``ㆍ`` (HANGUL LETTER ARAEA) instead of the middle dot
+    (``남녀고용평등과 일ㆍ가정 양립 지원에 관한 법률``). An LLM copies it in
+    some chunks and writes ``·`` in others, which gave one entity two names.
+
+    This is a rule of :func:`normalize_extracted_info`, which runs it itself.
+    It makes a name shorter in bytes (3 to 2), so a caller that cuts a name to
+    a byte limit runs it on the cut name, after
+    :func:`remove_spaces_next_to_chinese`.
+    """
+    return text.replace("\u318d", "\u00b7")
+
+
+_OUTER_QUOTE_PAIRS = (('"', '"'), ("'", "'"), ("“", "”"), ("‘", "’"), ("《", "》"))
+
+# The pairs the final pass removes: the ones above, then the guillemets « »
+# that Arabic, French, Russian and many other languages quote with. They are
+# left out of the first pass on purpose: a final pass is a function of the
+# previous result, so a new pair there can only merge names.
+_EXPOSED_OUTER_QUOTE_PAIRS = (*_OUTER_QUOTE_PAIRS, ("«", "»"))
+
+
+def _remove_outer_quote_pairs(
+    text: str, pairs: tuple[tuple[str, str], ...] = _OUTER_QUOTE_PAIRS
+) -> str:
+    """Remove each outer quote or book title pair, in this order, once.
+
+    A pair goes only when the text between its marks holds neither mark. Only
+    the input's length is checked, so a lone quote that an earlier pair left
+    behind is removed as a pair of its own.
+    """
+    if len(text) < 2:
+        return text
+    for opening, closing in pairs:
+        if text.startswith(opening) and text.endswith(closing):
+            inner_content = text[1:-1]
+            if opening not in inner_content and closing not in inner_content:
+                text = inner_content
+    return text
+
+
+def _is_filtered_numeric_name(name: str) -> bool:
+    """Whether ``name`` is short numeric content that is not an identifier.
+
+    Fewer than 3 characters of digits only, or fewer than 6 of digits and dots
+    with at least one dot (``1.2.3``, ``12.3``, ``.123``, ``123.``).
+    """
+    if len(name) < 3 and re.match(r"^[0-9]+$", name):
+        return True
+    return len(name) < 6 and "." in name and all(c.isdigit() or c == "." for c in name)
+
+
+def remove_exposed_outer_quotes(text: str) -> str:
+    """Remove the outer quote pairs that the later rules left at the edges.
+
+    The outer quote rule of :func:`normalize_extracted_info` runs before the
+    inner quote removal and the strip, so a stray mark or space in front of a
+    pair hid it: ``《三体》”`` kept its book title marks while ``《三体》``
+    lost them, and ``'"Hamlet"'`` kept its double quotes while
+    ``"'Hamlet'"`` lost both pairs. One entity, two names.
+
+    It also removes the guillemets ``« »``, which the first run does not know:
+    an LLM keeps them in some chunks and drops them in others, so
+    ``«الأم»`` and ``الأم``, or ``« Le Monde »`` and ``Le Monde``, were two
+    names for one entity. Guillemets inside a name stay, as book title marks
+    do.
+
+    This is the last quote rule of :func:`normalize_extracted_info`, which
+    runs it itself on the final value, so it is a function of the previous
+    result and can only merge names; only :func:`remove_arabic_tatweel` and
+    :func:`compose_unicode`, which remove no mark, run after it. It makes a
+    name shorter, so a caller that cuts a name to a length limit runs it on
+    the cut name, after :func:`remove_quotes_next_to_hangul`. Do not move it
+    in front of the other quote passes: they remove marks too, and a pair
+    removed before them splits names they used to merge.
+
+    A pair stays when nothing would be left without it (``""``, ``《》``,
+    ``«»``), or only what the numeric filters reject (``"12"``): the caller's
+    empty-name check has already run, and the result must still be a name.
+    """
+    # The guillemets come in a second loop, on the first loop's result, so
+    # that adding them only merges: in one loop, ``"«»"`` would keep both
+    # pairs (removing them leaves nothing) while ``«»`` stays as it was.
+    text = _remove_exposed_pairs(text, _OUTER_QUOTE_PAIRS)
+    return _remove_exposed_pairs(text, _EXPOSED_OUTER_QUOTE_PAIRS)
+
+
+def _remove_exposed_pairs(text: str, pairs: tuple[tuple[str, str], ...]) -> str:
+    """Remove ``pairs`` at the edges until none is left (see the caller)."""
+    while True:
+        unwrapped = _remove_outer_quote_pairs(text, pairs)
+        if unwrapped == text:
+            return text
+        # Only the edges a removed pair exposed are stripped: a capped key
+        # may end in a space, and that key must stay as it is.
+        unwrapped = unwrapped.strip()
+        if not unwrapped or _is_filtered_numeric_name(unwrapped):
+            return text
+        text = unwrapped
+
+
+def remove_quotes_next_to_hangul(text: str) -> str:
+    """Remove the straight quotes ``"`` and ``'`` next to a Hangul syllable.
+
+    The quote rule of :func:`normalize_extracted_info` removes the straight
+    quotes next to a Chinese character only, so ``"삼성"전자`` kept its quotes
+    while ``삼성전자`` and ``“삼성”전자`` (curly quotes are always removed) did
+    not: one entity, two names. Korean separates words with spaces, so unlike
+    the Chinese rules no space is removed.
+
+    This is a rule of :func:`normalize_extracted_info`, which runs it itself,
+    last and on the final value, so it is a function of the previous result and
+    can only merge names. It makes a name shorter, so a caller that cuts a name
+    to a length limit runs it on the cut name, after
+    :func:`replace_araea_with_middle_dot`.
+    """
+    text = re.sub(r"['\"]+(?=[\uac00-\ud7a3])", "", text)
+    return re.sub(r"(?<=[\uac00-\ud7a3])['\"]+", "", text)
+
+
+# Arabic-script letters and the marks written on them (harakat, shadda,
+# superscript alef, Quranic marks), from the Arabic, Arabic Supplement and
+# Arabic Extended-A/B blocks, and the presentation forms that text extracted
+# from a PDF often carries instead (Arabic Presentation Forms-A and -B). U+0640
+# itself, the Arabic-Indic digits, punctuation, symbols and the BOM (U+FEFF)
+# are left out.
+_ARABIC_LETTER_OR_MARK = (
+    "\u0610-\u061a\u0620-\u063f\u0641-\u065f\u066e-\u06d3\u06d5-\u06dc"
+    "\u06df-\u06e8\u06ea-\u06ef\u06fa-\u06fc\u06ff\u0750-\u077f"
+    "\u0870-\u0887\u0889-\u088e\u0898-\u08e1\u08e3-\u08ff"
+    "\ufb50-\ufbb1\ufbd3-\ufd3d\ufd50-\ufd8f\ufd92-\ufdc7\ufdf0-\ufdfb"
+    "\ufe70-\ufe74\ufe76-\ufefc"
+)
+_TATWEEL_NEXT_TO_ARABIC = re.compile(
+    rf"(?<=[{_ARABIC_LETTER_OR_MARK}])\u0640+|\u0640+(?=[{_ARABIC_LETTER_OR_MARK}])"
+)
+
+
+def remove_arabic_tatweel(text: str) -> str:
+    """Remove the Arabic tatweel (U+0640) joined to an Arabic letter.
+
+    The tatweel (kashida) only stretches the joining stroke between two
+    letters; it carries no sound and no meaning. Justified Arabic text, and
+    many PDFs, use it to fill a line (``مـحـمـد``, ``الـكتاب``), and an LLM
+    copies it in some chunks and not in others, so ``الكتـاب`` and
+    ``الكتاب`` were two nodes for one entity.
+
+    Only a tatweel next to an Arabic letter or mark goes, so a name keeps at
+    least that letter and never becomes empty or a number; a tatweel standing
+    alone, or between spaces, stays.
+
+    This is a rule of :func:`normalize_extracted_info`, which runs it itself,
+    last and on the final value, so it is a function of the previous result
+    and can only merge names. It makes a name shorter, so a caller that cuts
+    a name to a length limit runs it on the cut name, after
+    :func:`remove_exposed_outer_quotes`. It never removes a quote or changes
+    which character a name starts or ends with, other than a tatweel, so it
+    leaves no pair for that pass to find.
+    """
+    return _TATWEEL_NEXT_TO_ARABIC.sub("", text)
+
+
+def compose_unicode(text: str) -> str:
+    """Write a name in Unicode Normalization Form C (NFC).
+
+    The same letter can be one code point or a base letter and a combining
+    mark: ``é`` as U+00E9 or ``e`` + U+0301, ``آ`` as U+0622 or ``ا`` + U+0653,
+    a Hangul syllable as one code point or its jamo. They look the same, but
+    text copied from macOS file names, some PDFs and some keyboards gives the
+    second spelling, so ``São Paulo`` and ``São Paulo`` were two names for one
+    entity.
+
+    This is the last rule of :func:`normalize_extracted_info`, on the final
+    value, so it is a function of the previous result and can only merge
+    names. For a few characters, such as ``क़`` (U+0958), NFC gives more code
+    points than it reads, so a caller that cuts a name to a length limit runs
+    it on the cut name and cuts again.
+    """
+    return unicodedata.normalize("NFC", text)
+
+
 def sanitize_and_normalize_extracted_text(
     input_text: str,
     remove_inner_quotes=False,
@@ -6302,9 +7095,13 @@ def normalize_entity_name(input_text: str, *, final_space_pass: bool = True) -> 
     """Normalize an entity identifier using the extraction naming contract.
 
     A caller that caps the identifier's length must pass
-    ``final_space_pass=False`` and run :func:`remove_spaces_next_to_chinese`
-    on the capped result, as the extraction parsers in ``lightrag.operate`` do
-    (see :func:`normalize_extracted_info`).
+    ``final_space_pass=False`` and run :func:`remove_spaces_next_to_chinese`,
+    then :func:`replace_araea_with_middle_dot`,
+    :func:`remove_quotes_next_to_hangul`,
+    :func:`remove_exposed_outer_quotes`, :func:`remove_arabic_tatweel` and
+    :func:`compose_unicode`, on the capped result, as the
+    extraction parsers in ``lightrag.operate`` do (see
+    :func:`normalize_extracted_info`).
     """
     return sanitize_and_normalize_extracted_text(
         input_text, remove_inner_quotes=True, final_space_pass=final_space_pass
@@ -6347,6 +7144,21 @@ def normalize_extracted_info(
         - Last, in a single-line value: remove the spaces this leaves between
           Chinese characters and between Chinese and Latin text
           (``Apple "苹果"`` gives ``Apple苹果``, as ``Apple 苹果`` does)
+        - After that, in a single-line value: write the Korean interpunct
+          ``ㆍ`` as ``·`` (``일ㆍ가정`` gives ``일·가정``); see
+          :func:`replace_araea_with_middle_dot`
+        - Then, in a single-line value: remove the English quotation marks
+          next to a Hangul syllable (``"삼성"전자`` gives ``삼성전자``); see
+          :func:`remove_quotes_next_to_hangul`
+        - Then, in a single-line value: remove the outer pairs the rules
+          above exposed at the edges (``《三体》”`` gives ``三体``); see
+          :func:`remove_exposed_outer_quotes`
+        - Then, in a single-line value: remove the Arabic tatweel joined
+          to a letter (``الكتـاب`` gives ``الكتاب``); see
+          :func:`remove_arabic_tatweel`
+        - Finally, in a single-line value: write the value in Unicode NFC, so
+          a letter written with a combining mark is the same name as the
+          precomposed letter; see :func:`compose_unicode`
 
     Args:
         name: Entity name to normalize
@@ -6356,12 +7168,19 @@ def normalize_extracted_info(
             contains no corresponding quote characters.
         multiline: whether the value is free text whose line breaks are
             kept (descriptions) or a single-line value (the default).
-        final_space_pass: ``False`` leaves out the last rule above (the
-            second run of the space rules). A caller that cuts the value to a
-            length limit passes ``False`` and runs
-            :func:`remove_spaces_next_to_chinese` on the cut value: the pass
-            shortens a value, so running it before the cut lets two spellings
-            that used to be cut to the same key be cut to different ones.
+        final_space_pass: ``False`` leaves out the last six rules above (the
+            second run of the space rules, the interpunct rule, the Hangul
+            quote rule, the second outer quote pass, the tatweel rule and
+            NFC). A caller that cuts the value to a length limit passes
+            ``False`` and runs :func:`remove_spaces_next_to_chinese`, then
+            :func:`replace_araea_with_middle_dot`, then
+            :func:`remove_quotes_next_to_hangul`, then
+            :func:`remove_exposed_outer_quotes`, then
+            :func:`remove_arabic_tatweel`, then :func:`compose_unicode`, on
+            the cut value: each can change a value's length (most make it
+            shorter, the interpunct rule in bytes; NFC can make it longer),
+            so running them before the cut lets two spellings that used to
+            be cut to the same key be cut to different ones.
 
     Returns:
         Normalized entity name
@@ -6425,35 +7244,8 @@ def normalize_extracted_info(
     # break between two Chinese characters is content and stays.
     name = remove_spaces_next_to_chinese(name, multiline=multiline)
 
-    # Remove outer quotes
-    if len(name) >= 2:
-        # Handle double quotes
-        if name.startswith('"') and name.endswith('"'):
-            inner_content = name[1:-1]
-            if '"' not in inner_content:  # No double quotes inside
-                name = inner_content
-
-        # Handle single quotes
-        if name.startswith("'") and name.endswith("'"):
-            inner_content = name[1:-1]
-            if "'" not in inner_content:  # No single quotes inside
-                name = inner_content
-
-        # Handle Chinese-style double quotes
-        if name.startswith("“") and name.endswith("”"):
-            inner_content = name[1:-1]
-            if "“" not in inner_content and "”" not in inner_content:
-                name = inner_content
-        if name.startswith("‘") and name.endswith("’"):
-            inner_content = name[1:-1]
-            if "‘" not in inner_content and "’" not in inner_content:
-                name = inner_content
-
-        # Handle Chinese-style book title mark
-        if name.startswith("《") and name.endswith("》"):
-            inner_content = name[1:-1]
-            if "《" not in inner_content and "》" not in inner_content:
-                name = inner_content
+    # Remove outer quotes and book title marks
+    name = _remove_outer_quote_pairs(name)
 
     removed_inner_quotes = False
     if remove_inner_quotes:
@@ -6481,19 +7273,9 @@ def normalize_extracted_info(
     # Remove spaces from the beginning and end of the text
     name = name.strip()
 
-    # Filter out pure numeric content with length < 3
-    if len(name) < 3 and re.match(r"^[0-9]+$", name):
-        return ""
-
-    def should_filter_by_dots(text):
-        """
-        Check if the string consists only of dots and digits, with at least one dot
-        Filter cases include: 1.2.3, 12.3, .123, 123., 12.3., .1.23 etc.
-        """
-        return all(c.isdigit() or c == "." for c in text) and "." in text
-
-    if len(name) < 6 and should_filter_by_dots(name):
-        # Filter out mixed numeric and dot content with length < 6, requiring at least one dot
+    # Filter out short numeric content: digits only with length < 3, or
+    # digits and dots (at least one dot) with length < 6
+    if _is_filtered_numeric_name(name):
         return ""
 
     # Removing the inner quotes can leave a space the rules above ran too early
@@ -6509,6 +7291,27 @@ def normalize_extracted_info(
     # (final_space_pass=False), so the merge-only rule holds for the cut key.
     if final_space_pass and removed_inner_quotes and not multiline:
         name = remove_spaces_next_to_chinese(name)
+
+    # The interpunct rule runs last for the same reason: it is a function of
+    # the previous result, so it only merges names. It makes a name shorter in
+    # bytes, so a caller that cuts the value to a byte limit runs it after the
+    # cut instead (final_space_pass=False). Unlike the pass above it does not
+    # wait for a removed quote: the letter comes from the source text, so every
+    # identifier (remove_inner_quotes) gets it.
+    if final_space_pass and remove_inner_quotes and not multiline:
+        name = replace_araea_with_middle_dot(name)
+        # Same reasoning: it only merges, and it shortens a name.
+        name = remove_quotes_next_to_hangul(name)
+        # The outer quote rule above ran before the inner quote removal and
+        # the strip, so a pair they exposed at the edges was left in place.
+        # Remove it now. Last of all: the passes above remove marks too, so
+        # only here is it a function of the previous result.
+        name = remove_exposed_outer_quotes(name)
+        # The tatweel rule removes no quote, so it can run after that pass
+        # and still leave nothing for it to find.
+        name = remove_arabic_tatweel(name)
+        # NFC changes no quote, space or tatweel. Last, so it only merges.
+        name = compose_unicode(name)
 
     return name
 
@@ -6979,23 +7782,51 @@ def repair_vlm_json_escape_damage_nested(obj: Any, *, context: str = "") -> Any:
     return obj
 
 
-_CODE_FENCE_PATTERN = re.compile(
-    r"^\s*```(?:json|JSON)?\s*\n?(.*?)\n?\s*```\s*$", re.DOTALL
+# Opening fence only: CommonMark backtick or tilde fence (3+), optional json
+# tag, or another info string (```jsonc, ~~~text) when the line ends after it.
+# Spaces between the fence and the info string are skipped, as in CommonMark,
+# so ``` json strips like ```json.
+# The info string stops at a JSON opener or quote, so a value glued to the tag
+# (```jsonc{"a":1}) stays in the body for tolerant_load_json_dict to recover.
+# Possessive quantifiers keep the match linear; the closing fence is found
+# with rstrip in strip_markdown_code_fence, never by a backtracking body group.
+_CODE_FENCE_OPEN_PATTERN = re.compile(
+    r"\s*+(?P<fence>`{3,}+|~{3,}+)[ \t]*+"
+    r'(?:[jJ][sS][oO][nN](?![A-Za-z0-9_])|[A-Za-z][^\s`~{\["]*+(?=[ \t]*+\r?\n))?'
+    r"[ \t]*+(?:\r?\n)?"
 )
 
 
 def strip_markdown_code_fence(text: str) -> str:
-    """Strip a surrounding markdown code fence (```json ... ``` or ``` ... ```).
+    """Strip a surrounding markdown code fence (``` / ```` / ~~~, optional info string).
 
     Why: LLM training priors strongly associate "JSON output" with fenced code
     blocks, so providers routinely wrap responses despite explicit instructions
-    to the contrary. Stripping here avoids relying on ``json_repair`` and the
-    noisy warning it emits. The ``\\n?`` make the interior newlines optional so
-    single-line fences (```` ```json {...}``` ````) are handled too.
+    to the contrary (including 4+ backtick fences when values embed triple
+    backticks, or CommonMark tilde fences). Stripping here avoids relying on
+    ``json_repair`` and the noisy warning it emits.
+
+    Rules: the closing fence must use the opening character and be at least as
+    long; single-line fences (```` ```json {...}``` ````) are handled. Anything
+    else -- no fence, a shorter or mismatched closer, trailing prose -- returns
+    ``text`` itself (callers test ``is``). Runs in linear time: this sees raw
+    LLM output on the event loop, including degenerate whitespace runs.
     """
 
-    match = _CODE_FENCE_PATTERN.match(text)
-    return match.group(1) if match else text
+    match = _CODE_FENCE_OPEN_PATTERN.match(text)
+    if not match:
+        return text
+    fence = match.group("fence")
+    rest = text[match.end() :].rstrip()
+    closer_len = len(rest) - len(rest.rstrip(fence[0]))
+    if closer_len < len(fence):
+        return text
+    body = rest[: len(rest) - closer_len].rstrip(" \t")
+    if body.endswith("\n"):
+        body = body[:-1]
+    if body.endswith("\r"):
+        body = body[:-1]
+    return body
 
 
 def _first_structural_opener(text: str) -> tuple[str | None, int]:
@@ -7264,6 +8095,80 @@ def pick_by_weighted_polling(
     return selected_chunks
 
 
+# A 768-dimensional embedding decoded to a list of Python floats takes about
+# 24 KiB. Limit live vectors to one ~24 MiB batch at that dimension.
+_CHUNK_VECTOR_BATCH_SIZE = 1024
+
+
+async def _rank_chunk_vectors(
+    chunk_ids: list[str],
+    chunks_vdb: "BaseVectorStorage",
+    query_embedding: np.ndarray,
+    limit: int,
+) -> list[str]:
+    """Rank ordered, unique candidates without retaining all their vectors."""
+    # The worst candidate is at the root. At equal scores evict the later
+    # occurrence first, regardless of the order returned by the store.
+    winners: list[tuple[float, int]] = []
+    missing_count = 0
+    missing_sample: list[str] = []
+    for start in range(0, len(chunk_ids), _CHUNK_VECTOR_BATCH_SIZE):
+        # In-memory stores can complete a read without yielding to the loop.
+        await _cooperative_yield(start, every=_CHUNK_VECTOR_BATCH_SIZE)
+        batch = chunk_ids[start : start + _CHUNK_VECTOR_BATCH_SIZE]
+        vectors = await chunks_vdb.get_vectors_by_ids(batch)
+        for position, chunk_id in enumerate(batch, start):
+            if chunk_id not in vectors:
+                missing_count += 1
+                if len(missing_sample) < 5:
+                    missing_sample.append(chunk_id)
+                continue
+            if missing_count:
+                # Finish counting for the diagnostic, but any missing vector
+                # already means callers must fall back to WEIGHT.
+                continue
+
+            try:
+                # Convert list-backed vectors only once for dot and norm.
+                score = cosine_similarity(
+                    query_embedding, np.asarray(vectors[chunk_id])
+                )
+            except Exception as e:
+                logger.warning(
+                    f"Vector similarity chunk selection: failed to calculate similarity for chunk {chunk_id}: {e}"
+                )
+                continue
+            entry = (score, -position)
+            if len(winners) < limit:
+                heapq.heappush(winners, entry)
+            else:
+                heapq.heappushpop(winners, entry)
+
+        # Rebinding on the next iteration would keep two batches live.
+        del vectors
+
+    if missing_count == len(chunk_ids):
+        logger.warning(
+            "Vector similarity chunk selection: no vectors retrieved from chunks_vdb"
+        )
+        return []
+
+    if missing_count:
+        logger.warning(
+            "Vector similarity chunk selection: data inconsistency detected "
+            "(expected %s, retrieved %s, missing %s). Falling back to WEIGHT method. "
+            "Missing chunk IDs (sample): %s. "
+            "Vector/text storages may be out of sync; consider re-embedding or repairing.",
+            len(chunk_ids),
+            len(chunk_ids) - missing_count,
+            missing_count,
+            missing_sample,
+        )
+        return []
+
+    return [chunk_ids[-neg_index] for _, neg_index in sorted(winners, reverse=True)]
+
+
 async def pick_by_vector_similarity(
     query: str,
     text_chunks_storage: "BaseKVStorage",
@@ -7277,7 +8182,15 @@ async def pick_by_vector_similarity(
     Vector similarity-based text chunk selection algorithm.
 
     This algorithm selects text chunks based on cosine similarity between
-    the query embedding and text chunk embeddings.
+    the query embedding and text chunk embeddings. Read vectors in batches
+    and keep a single top-k across all batches, breaking ties by first
+    occurrence in the candidate list.
+
+    Accepted residue: the batched reads share no snapshot, so a vector
+    re-embedded between two reads can rank one batch on the old vector and
+    another on the new. This only reorders candidates of the same query and
+    heals on the next query. Once a vector is missing, the remaining batches
+    are still read so the inconsistency warning reports the full count.
 
     Args:
         query: User's original query string
@@ -7331,65 +8244,9 @@ async def pick_by_vector_similarity(
                 "Using pre-computed query embedding for vector similarity chunk selection"
             )
 
-        # Get chunk embeddings from vector database
-        chunk_vectors = await chunks_vdb.get_vectors_by_ids(all_chunk_ids)
-        logger.debug(
-            f"Vector similarity chunk selection: {len(chunk_vectors)} chunk vectors Retrieved"
+        selected_chunks = await _rank_chunk_vectors(
+            all_chunk_ids, chunks_vdb, np.asarray(query_embedding), num_of_chunks
         )
-
-        if not chunk_vectors:
-            logger.warning(
-                "Vector similarity chunk selection: no vectors retrieved from chunks_vdb"
-            )
-            return []
-
-        if len(chunk_vectors) != len(all_chunk_ids):
-            # A referenced chunk with no stored vector signals an inconsistency
-            # between the graph/text stores and the vector store. Keep the
-            # existing safety behavior: abort vector ranking so callers can fall
-            # back to the WEIGHT method, but make the mismatch easier to observe
-            # and repair by logging counts and a bounded sample of missing IDs.
-            expected = len(all_chunk_ids)
-            retrieved = len(chunk_vectors)
-            missing_ids = [
-                chunk_id for chunk_id in all_chunk_ids if chunk_id not in chunk_vectors
-            ]
-            sample = missing_ids[:5]
-            logger.warning(
-                "Vector similarity chunk selection: data inconsistency detected "
-                "(expected %s, retrieved %s, missing %s). Falling back to WEIGHT method. "
-                "Missing chunk IDs (sample): %s. "
-                "Vector/text storages may be out of sync; consider re-embedding or repairing.",
-                expected,
-                retrieved,
-                expected - retrieved,
-                sample,
-            )
-            return []
-
-        # Calculate cosine similarities
-        similarities = []
-        valid_vectors = 0
-        for chunk_id in all_chunk_ids:
-            if chunk_id in chunk_vectors:
-                chunk_embedding = chunk_vectors[chunk_id]
-                try:
-                    # Calculate cosine similarity
-                    similarity = cosine_similarity(query_embedding, chunk_embedding)
-                    similarities.append((chunk_id, similarity))
-                    valid_vectors += 1
-                except Exception as e:
-                    logger.warning(
-                        f"Vector similarity chunk selection: failed to calculate similarity for chunk {chunk_id}: {e}"
-                    )
-            else:
-                logger.warning(
-                    f"Vector similarity chunk selection:  no vector found for chunk {chunk_id}"
-                )
-
-        # Sort by similarity (highest first) and select top num_of_chunks
-        similarities.sort(key=lambda x: x[1], reverse=True)
-        selected_chunks = [chunk_id for chunk_id, _ in similarities[:num_of_chunks]]
 
         logger.debug(
             f"Vector similarity chunk selection: {len(selected_chunks)} chunks from {len(all_chunk_ids)} candidates"
@@ -7423,6 +8280,7 @@ class TokenTracker:
     def reset(self):
         self.prompt_tokens = 0
         self.cached_prompt_tokens: int | None = None
+        self.cache_creation_tokens: int | None = None
         self.completion_tokens = 0
         self.total_tokens = 0
         self.call_count = 0
@@ -7433,6 +8291,9 @@ class TokenTracker:
         Args:
             token_counts: Prompt, completion, and total token counts. A missing
                 or None total is estimated from the available component counts.
+                Optional ``cached_prompt_tokens`` (prompt tokens read from the
+                provider's cache) and ``cache_creation_tokens`` (prompt tokens
+                written to it) are both already part of ``prompt_tokens``.
         """
         prompt_tokens = token_counts.get("prompt_tokens") or 0
         completion_tokens = token_counts.get("completion_tokens") or 0
@@ -7447,6 +8308,11 @@ class TokenTracker:
         cached_tokens = token_counts.get("cached_prompt_tokens")
         if cached_tokens is not None:
             self.cached_prompt_tokens = (self.cached_prompt_tokens or 0) + cached_tokens
+        cache_creation = token_counts.get("cache_creation_tokens")
+        if cache_creation is not None:
+            self.cache_creation_tokens = (
+                self.cache_creation_tokens or 0
+            ) + cache_creation
 
     def get_usage(self):
         """Get current usage statistics."""
@@ -7458,6 +8324,8 @@ class TokenTracker:
         }
         if self.cached_prompt_tokens is not None:
             usage["cached_prompt_tokens"] = self.cached_prompt_tokens
+        if self.cache_creation_tokens is not None:
+            usage["cache_creation_tokens"] = self.cache_creation_tokens
         return usage
 
     def __str__(self):
@@ -7470,6 +8338,8 @@ class TokenTracker:
         )
         if self.cached_prompt_tokens is not None:
             summary += f", Cached prompt tokens: {self.cached_prompt_tokens}"
+        if self.cache_creation_tokens is not None:
+            summary += f", Cache write tokens: {self.cache_creation_tokens}"
         return summary
 
 
@@ -7493,15 +8363,48 @@ async def apply_rerank_if_enabled(
     Returns:
         Reranked documents if rerank is enabled, otherwise original documents
     """
+    docs, _ = await _rerank_documents(
+        query, retrieved_docs, global_config, enable_rerank, top_n
+    )
+    return docs
+
+
+async def _rerank_documents(
+    query: str,
+    retrieved_docs: list[dict],
+    global_config: dict,
+    enable_rerank: bool,
+    top_n: int | None,
+) -> tuple[list[dict], bool]:
+    """``apply_rerank_if_enabled`` plus whether the reranker's order was used.
+
+    The flag is False on every path that returns ``retrieved_docs`` unchanged:
+    reranking disabled, no reranker configured, or a reranker that raised or
+    returned nothing usable. Those paths yield the same chunks as a deployment
+    without a reranker, which is what the answer cache keys on.
+
+    A reranker returns either indexed results (``{"index", "relevance_score"}``)
+    or legacy documents carrying ``content`` in rank order. A row holding both
+    ``index`` and ``relevance_score`` is always read as an indexed result, never
+    as a legacy document, wherever it appears: a legacy document whose own
+    metadata uses both keys is therefore dropped, and when every row looks like
+    that the original order is kept.
+
+    A reranker sees only the chunk texts, so a legacy document whose ``content``
+    equals exactly one of them takes that chunk's other fields (``chunk_id``,
+    ``file_path``, ...), with the reranker's own fields winning. A text shared
+    by several chunks, a rewritten text, or a ``chunk_id`` / ``file_path`` that
+    disagrees with the chunk leaves the document as the reranker returned it.
+    """
     if not enable_rerank or not retrieved_docs:
-        return retrieved_docs
+        return retrieved_docs, False
 
     rerank_func = global_config.get("rerank_model_func")
     if not rerank_func:
         logger.warning(
             "Rerank is enabled but no rerank model is configured. Please set up a rerank model or set enable_rerank=False in query parameters."
         )
-        return retrieved_docs
+        return retrieved_docs, False
 
     try:
         # Extract document content for reranking
@@ -7518,9 +8421,17 @@ async def apply_rerank_if_enabled(
             document_texts.append(content)
 
         # Custom rerank functions bypass generic_rerank_api's check, and the
-        # legacy-format slice below would treat a negative top_n as "drop N".
+        # slice below would treat a negative top_n as "drop N".
         if top_n is not None and top_n < 0:
             raise ValueError(f"top_n must be non-negative, got {top_n}")
+
+        # Which chunk each text came from, None when several share it. Built
+        # before the call: the reranker receives document_texts itself and may
+        # reorder it in place.
+        source_by_text: dict[str, dict | None] = {}
+        for text, source in zip(document_texts, retrieved_docs):
+            if isinstance(text, str):
+                source_by_text[text] = None if text in source_by_text else source
 
         # Call the new rerank function that returns index-based results
         rerank_results = await rerank_func(
@@ -7531,12 +8442,27 @@ async def apply_rerank_if_enabled(
 
         # Process rerank results based on return format
         if rerank_results and len(rerank_results) > 0:
-            first_object = next(
-                (result for result in rerank_results if isinstance(result, dict)),
-                None,
-            )
-            # Check if results are in the new index-based format
-            if first_object is not None and "index" in first_object:
+            # A legacy document may carry its own index metadata. Only a
+            # usable index/score pair identifies an indexed reranker result.
+            for result in rerank_results:
+                if not isinstance(result, dict):
+                    continue
+                if "index" in result and "relevance_score" in result:
+                    normalized, _ = normalize_rerank_result(result, len(retrieved_docs))
+                    if normalized is None:
+                        continue
+                    indexed = True
+                    break
+                if isinstance(result.get("content"), str):
+                    indexed = False
+                    break
+            else:
+                logger.warning(
+                    "Rerank returned no usable results, using original chunks"
+                )
+                return retrieved_docs, False
+
+            if indexed:
                 # New format: [{"index": 0, "relevance_score": 0.85}, ...]
                 # One entry per document: a repeated index would otherwise
                 # take several chunk_top_k slots. Keep its highest score,
@@ -7566,7 +8492,7 @@ async def apply_rerank_if_enabled(
                     logger.warning(
                         "Rerank returned no usable results, using original chunks"
                     )
-                    return retrieved_docs
+                    return retrieved_docs, False
 
                 # Sort by score instead of trusting the provider already
                 # returned results in relevance order: callers slice this
@@ -7578,18 +8504,39 @@ async def apply_rerank_if_enabled(
                 logger.info(
                     f"Successfully reranked: {len(reranked_docs)} chunks from {len(retrieved_docs)} original chunks"
                 )
-                return reranked_docs
             else:
-                # Legacy format: assume it's already reranked documents
-                logger.info(f"Using legacy rerank format: {len(rerank_results)} chunks")
-                return rerank_results[:top_n] if top_n else rerank_results
+                # Legacy results carry document text directly, in rank order.
+                reranked_docs = [
+                    result
+                    for result in rerank_results
+                    if isinstance(result, dict)
+                    and isinstance(result.get("content"), str)
+                    and not ("index" in result and "relevance_score" in result)
+                ]
+                # Text-only adapters only saw document_texts. Recover the
+                # original chunk when the echoed text identifies exactly one.
+                for pos, row in enumerate(reranked_docs):
+                    source = source_by_text.get(row["content"])
+                    if source is not None and all(
+                        key not in row or row[key] == source.get(key)
+                        for key in ("chunk_id", "file_path")
+                    ):
+                        reranked_docs[pos] = {**source, **row}
+
+                logger.info(f"Using legacy rerank format: {len(reranked_docs)} chunks")
+
+            # A custom reranker may return every document despite top_n.
+            # Limit only after deduplication and sorting for indexed results.
+            if top_n is not None and len(reranked_docs) > top_n:
+                reranked_docs = reranked_docs[:top_n]
+            return reranked_docs, True
         else:
             logger.warning("Rerank returned empty results, using original chunks")
-            return retrieved_docs
+            return retrieved_docs, False
 
     except Exception as e:
         logger.error(f"Error during reranking: {e}, using original chunks")
-        return retrieved_docs
+        return retrieved_docs, False
 
 
 def normalize_rerank_result(
@@ -7605,8 +8552,11 @@ def normalize_rerank_result(
         return None, "not an object"
 
     index = result.get("index")
-    if isinstance(index, bool) or not isinstance(index, int):
+    # numbers.Integral also covers NumPy integers (e.g. from np.argsort in a
+    # custom rerank function), which are not int subclasses.
+    if isinstance(index, bool) or not isinstance(index, numbers.Integral):
         return None, "invalid index"
+    index = int(index)
     if not 0 <= index < max_index:
         return None, "index out of range"
 
@@ -7624,6 +8574,17 @@ def normalize_rerank_result(
     return {"index": index, "relevance_score": score}, None
 
 
+def record_chunk_stage(
+    diagnostics: dict | None, stage: str, chunks: list[dict]
+) -> None:
+    """Append the chunk IDs surviving ``stage``; no-op when diagnostics is None."""
+    if diagnostics is None:
+        return
+    diagnostics.setdefault("stages", {})[stage] = [
+        c.get("chunk_id") or c.get("id") for c in chunks
+    ]
+
+
 async def process_chunks_unified(
     query: str,
     unique_chunks: list[dict],
@@ -7632,9 +8593,13 @@ async def process_chunks_unified(
     source_type: str = "mixed",
     chunk_token_limit: int = None,  # Add parameter for dynamic token limit
     progress_callback=None,
+    rerank_outcome: dict | None = None,
+    diagnostics: dict | None = None,
 ) -> list[dict]:
     """
     Unified processing for text chunks: deduplication, chunk_top_k limiting, reranking, and token truncation.
+
+    The rerank score cutoff applies only when reranking produced a usable result.
 
     Args:
         query: Search query for reranking
@@ -7643,30 +8608,48 @@ async def process_chunks_unified(
         global_config: Global configuration dictionary
         source_type: Source type for logging ("vector", "entity", "relationship", "mixed")
         chunk_token_limit: Dynamic token limit for chunks (if None, uses default)
+        rerank_outcome: When given, ``rerank_outcome["applied"]`` is set to
+            whether the reranker's order was used. It is False when no chunk
+            reached the reranker or the reranker fell back to the input order,
+            and the answer cache must key on it (see ``_rerank_cache_key``).
 
     Returns:
         Processed and filtered list of text chunks
     """
+    if rerank_outcome is not None:
+        rerank_outcome["applied"] = False
     if not unique_chunks:
         return []
 
     origin_count = len(unique_chunks)
+    record_chunk_stage(diagnostics, "merged", unique_chunks)
+    # ``QueryParam.chunk_top_k=None`` means "use ``top_k``", as in
+    # ``_get_vector_context``. In the graph modes the merged list also holds the
+    # entity and relation chunks, so treating None as "no limit" here would let
+    # far more than ``top_k`` chunks reach the reranker and the prompt.
+    chunk_limit = query_param.chunk_top_k or query_param.top_k
 
     # 1. Apply reranking if enabled and query is provided
+    reranked = False
     if query_param.enable_rerank and query and unique_chunks:
         if progress_callback:
             await progress_callback("reranking")
-        rerank_top_k = query_param.chunk_top_k or len(unique_chunks)
-        unique_chunks = await apply_rerank_if_enabled(
+        rerank_top_k = chunk_limit or len(unique_chunks)
+        unique_chunks, reranked = await _rerank_documents(
             query=query,
             retrieved_docs=unique_chunks,
             global_config=global_config,
             enable_rerank=query_param.enable_rerank,
             top_n=rerank_top_k,
         )
+        if rerank_outcome is not None:
+            rerank_outcome["applied"] = reranked
+        if reranked:
+            # _rerank_documents enforces top_n before the score filter below.
+            record_chunk_stage(diagnostics, "after_rerank_top_n", unique_chunks)
 
-    # 2. Filter by minimum rerank score if reranking is enabled
-    if query_param.enable_rerank and unique_chunks:
+    # 2. Filter by minimum rerank score after a successful rerank
+    if reranked and unique_chunks:
         min_rerank_score = global_config.get("min_rerank_score", 0.5)
         if min_rerank_score > 0.0:
             original_count = len(unique_chunks)
@@ -7688,15 +8671,20 @@ async def process_chunks_unified(
                     f"Rerank filtering: {len(unique_chunks)} chunks remained (min rerank score: {min_rerank_score})"
                 )
             if not unique_chunks:
+                record_chunk_stage(diagnostics, "after_rerank", [])
                 return []
 
-    # 3. Apply chunk_top_k limiting if specified
-    if query_param.chunk_top_k is not None and query_param.chunk_top_k > 0:
-        if len(unique_chunks) > query_param.chunk_top_k:
-            unique_chunks = unique_chunks[: query_param.chunk_top_k]
+    record_chunk_stage(diagnostics, "after_rerank", unique_chunks)
+
+    # 3. Apply the chunk_top_k limit (top_k when chunk_top_k is None)
+    if chunk_limit is not None and chunk_limit > 0:
+        if len(unique_chunks) > chunk_limit:
+            unique_chunks = unique_chunks[:chunk_limit]
         logger.debug(
             f"Kept chunk_top-k: {len(unique_chunks)} chunks (deduplicated original: {origin_count})"
         )
+
+    record_chunk_stage(diagnostics, "after_top_k", unique_chunks)
 
     # 4. Token-based final truncation
     tokenizer = global_config.get("tokenizer")
@@ -7737,6 +8725,8 @@ async def process_chunks_unified(
                 f"chunks (available for chunks: {chunk_token_limit} tokens, "
                 f"source: {source_type}); {hint}"
             )
+
+    record_chunk_stage(diagnostics, "after_token_truncation", unique_chunks)
 
     # 5. add id field to each chunk
     final_chunks = []
@@ -8075,9 +9065,19 @@ def fix_tuple_delimiter_corruption(
         record,
     )
 
-    # Fix: <#>, <#|>, <|#> -> <|#|> (missing one or both pipes)
+    # Fix: <#|>, <|#> -> <|#|> (missing one pipe)
     record = re.sub(
-        rf"<\|?{escaped_delimiter_core}\|?>",
+        rf"<\|{escaped_delimiter_core}>|<{escaped_delimiter_core}\|>",
+        tuple_delimiter,
+        record,
+    )
+
+    # Fix: <#> -> <|#|> (missing both pipes; glued on the left only, keep
+    # free-text "a <#> b" such as pgvector's inner-product operator). As for
+    # "<||" below, the left \S tells a separator (type<#> desc) from a spaced
+    # free-text mention; a right-hand anchor would also drop "type<#> desc".
+    record = re.sub(
+        rf"(?<=\S)<{escaped_delimiter_core}>",
         tuple_delimiter,
         record,
     )

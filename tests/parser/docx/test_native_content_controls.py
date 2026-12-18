@@ -20,6 +20,7 @@ from lightrag.parser.docx.smart_heading.features import (
     extract_paragraph_physical_features,
 )
 from lightrag.parser.docx.table_extractor import TableExtractor
+from tests.parser.docx._alternate_content import add_alternate_blocks, wrap_alternate
 
 pytestmark = pytest.mark.offline
 
@@ -74,6 +75,7 @@ def test_wrapped_body_blocks_are_read_in_order(tmp_path) -> None:
     table.cell(0, 0).text = "Cell of a wrapped table"
     _wrap(table._tbl)
     _wrap(document.add_paragraph("Cover title")._p, gallery="Cover Pages")
+    add_alternate_blocks(document)
     document.add_paragraph("After")
 
     text = _text(document, tmp_path)
@@ -84,8 +86,13 @@ def test_wrapped_body_blocks_are_read_in_order(tmp_path) -> None:
         "Tagged paragraph",
         "Cell of a wrapped table",
         "Cover title",
+        "Service every 500 hours",
+        "35 kg",
+        "Fallback only",
         "After",
     ]
+    assert "Obsolete" not in text
+    assert text.count("500 hours") == text.count("35 kg") == 1
     positions = [text.find(item) for item in order]
     assert -1 not in positions, text
     assert positions == sorted(positions)
@@ -290,10 +297,19 @@ def _table_with_bibliography_cell(document, other: str | None):
     bib_cell.text = "[1] Foo."
     paragraph = bib_cell.paragraphs[0]._p
     _wrap(paragraph)
-    paragraph.getparent().getparent().find(qn("w:sdtPr")).append(
-        OxmlElement("w:bibliography")
-    )
-    if other == "text":
+    control = paragraph.getparent().getparent()
+    control.find(qn("w:sdtPr")).append(OxmlElement("w:bibliography"))
+    if other == "alternate":
+        wrap_alternate(control, fallback=bib_cell.add_paragraph("[1] Foo.")._p)
+    elif other == "deleted_row":
+        row = table.add_row()
+        row.cells[0].text = "Old budget"
+        row._tr.get_or_add_trPr().append(OxmlElement("w:del"))
+    elif other == "deleted_cell":
+        cell = table.cell(0, 0)
+        cell.text = "Old budget"
+        cell._tc.get_or_add_tcPr().append(OxmlElement("w:cellDel"))
+    elif other == "text":
         table.cell(0, 0).text = "Budget: 100"
     elif other == "equation":
         from lxml import etree
@@ -303,19 +319,33 @@ def _table_with_bibliography_cell(document, other: str | None):
                 f'<m:oMath xmlns:m="{_M_NS}"><m:r><m:t>E=mc^2</m:t></m:r></m:oMath>'
             )
         )
+    elif other in ("placeholder", "toc"):
+        cell = table.cell(0, 0)
+        cell.text = "Click or tap here to enter text."
+        if other == "placeholder":
+            _wrap(cell.paragraphs[0]._p, placeholder=True)
+        else:
+            _wrap(cell.paragraphs[0]._p, gallery="Table of Contents")
 
 
-def test_table_holding_only_a_bibliography_is_a_references_block(tmp_path) -> None:
+@pytest.mark.parametrize(
+    "other", [None, "placeholder", "toc", "deleted_row", "deleted_cell", "alternate"]
+)
+def test_table_holding_only_a_bibliography_is_a_references_block(
+    tmp_path, other
+) -> None:
+    # Content left out of extraction must not keep the table in the body.
     document = Document()
     document.add_heading("Conclusion", level=1)
     document.add_paragraph("We conclude.")
-    _table_with_bibliography_cell(document, other=None)
+    _table_with_bibliography_cell(document, other=other)
 
     blocks = _blocks(document, tmp_path)
 
     refs = [b for b in blocks if b.get("session_type") == "references"]
     assert len(refs) == 1 and "[1] Foo." in refs[0]["content"]
     assert "We conclude." not in refs[0]["content"]
+    assert "Old budget" not in refs[0]["content"]
 
 
 @pytest.mark.parametrize(

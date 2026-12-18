@@ -20,7 +20,9 @@ from lightrag.tools.migrate_graph_storage import (
     MigrationPreconditionError,
     MigrationWriteError,
     VerificationReport,
+    _check_resolved_side_workspaces,
     _check_resolved_workspace,
+    _precheck_neo4j_workspace,
     _precheck_requested_workspace,
     canonicalize_edge,
     compensate_partial_migration,
@@ -429,6 +431,14 @@ class PGGraphStorage(_FakeAGESource):
     """Named to satisfy the class-name allowlist; behavior is the fake's."""
 
 
+class NetworkXStorage(_FakeAGESource):
+    """Named for the class-name workspace rules; behavior is the fake's."""
+
+
+class Neo4JStorage(_FakeAGESource):
+    """Named for the class-name workspace rules; behavior is the fake's."""
+
+
 class PGTableGraphStorage:
     """Fake target mirroring the pgtable contracts the tool relies on:
 
@@ -522,6 +532,11 @@ class PGTableGraphStorage:
         self.remove_nodes_args = list(nodes)
         for nid in nodes:
             self.nodes.pop(nid, None)  # absent: no-op
+
+    async def index_done_callback(self):
+        # Mirrors pgtable_impl: PostgreSQL writes are immediately durable, so
+        # the commit is a no-op returning None (only False means "declined").
+        return None
 
     async def drop(self):
         self.calls.append("drop")
@@ -755,19 +770,32 @@ class TestForceModeOrdering:
     """force_empty_target drops pre-existing data; that must be the LAST thing
     that can go wrong, not the first thing that happens."""
 
-    async def test_source_check_failure_does_not_destroy_the_target(self):
+    @pytest.mark.parametrize(
+        "source_nodes, error",
+        [
+            (
+                [
+                    {"id": "a", "entity_id": "a", "description": "one"},
+                    {"id": "a", "entity_id": "a", "description": "two"},
+                ],
+                MigrationDataError,
+            ),
+            # An empty source (a NetworkX file not under WORKING_DIR, a Neo4j
+            # on the wrong database) would otherwise drop the target, write
+            # nothing and still verify.
+            ([], MigrationPreconditionError),
+        ],
+        ids=["duplicate-ids", "empty-source"],
+    )
+    async def test_source_check_failure_does_not_destroy_the_target(
+        self, source_nodes, error
+    ):
         # Regression: drop() used to run before the source was validated, so a
         # source that fails a fail-closed check cost the operator their
         # existing target slice and produced nothing in return.
         target = PGTableGraphStorage(seed_nodes={"pre": {"entity_id": "pre"}})
-        source = PGGraphStorage(
-            [
-                {"id": "a", "entity_id": "a", "description": "one"},
-                {"id": "a", "entity_id": "a", "description": "two"},
-            ],
-            [],
-        )
-        with pytest.raises(MigrationDataError):
+        source = PGGraphStorage(source_nodes, [])
+        with pytest.raises(error):
             await migrate_graph(source, target, force_empty_target=True)
         assert "drop" not in target.calls, "the target was dropped before validation"
         assert target.nodes == {"pre": {"entity_id": "pre"}}
@@ -858,15 +886,106 @@ class TestResolvedWorkspace:
             _precheck_requested_workspace("staging")
         assert "fromfile" not in str(excinfo.value)
 
-    def test_precheck_allows_matching_or_unnamed_workspace(self, monkeypatch):
-        monkeypatch.setenv("POSTGRES_WORKSPACE", "production")
-        _precheck_requested_workspace("production")
-        _precheck_requested_workspace("")  # operator named nothing
-        monkeypatch.delenv("POSTGRES_WORKSPACE", raising=False)
-        _precheck_requested_workspace("staging")
+    @pytest.mark.parametrize(
+        "env_var, precheck",
+        [
+            ("POSTGRES_WORKSPACE", _precheck_requested_workspace),
+            ("NEO4J_WORKSPACE", _precheck_neo4j_workspace),
+        ],
+        ids=["postgres", "neo4j"],
+    )
+    def test_precheck_allows_matching_or_unnamed_workspace(
+        self, monkeypatch, env_var, precheck
+    ):
+        monkeypatch.setenv(env_var, "production")
+        precheck("production")
+        precheck("")  # operator named nothing
+        monkeypatch.delenv(env_var, raising=False)
+        precheck("staging")
 
+    @pytest.mark.parametrize(
+        "env_var, backend_args, side",
+        [
+            ("POSTGRES_WORKSPACE", ["--workspace", "staging"], "source"),
+            (
+                "NEO4J_WORKSPACE",
+                [
+                    "--workspace",
+                    "staging",
+                    "--source-backend",
+                    "NetworkXStorage",
+                    "--target-backend",
+                    "Neo4JStorage",
+                ],
+                "target",
+            ),
+            (
+                "NEO4J_WORKSPACE",
+                [
+                    "--workspace",
+                    "staging",
+                    "--source-backend",
+                    "Neo4JStorage",
+                    "--target-backend",
+                    "NetworkXStorage",
+                ],
+                "source",
+            ),
+            # Per-side: --workspace matches the env, but the target side is
+            # named separately and the env would replace it.
+            (
+                "NEO4J_WORKSPACE",
+                [
+                    "--workspace",
+                    "production",
+                    "--source-backend",
+                    "NetworkXStorage",
+                    "--target-backend",
+                    "Neo4JStorage",
+                    "--target-workspace",
+                    "staging",
+                ],
+                "target",
+            ),
+            # Both PostgreSQL sides share one check: it must still run for the
+            # target's own workspace, not be skipped after the source passed.
+            (
+                "POSTGRES_WORKSPACE",
+                [
+                    "--source-workspace",
+                    "production",
+                    "--target-workspace",
+                    "staging",
+                ],
+                "target",
+            ),
+            # Per-side run with the target unnamed: it must land on Neo4j's
+            # default, so the env override is refused before Neo4j's
+            # initialize() creates indexes in the overriding workspace.
+            (
+                "NEO4J_WORKSPACE",
+                [
+                    "--source-backend",
+                    "NetworkXStorage",
+                    "--target-backend",
+                    "Neo4JStorage",
+                    "--source-workspace",
+                    "test",
+                ],
+                "target",
+            ),
+        ],
+        ids=[
+            "postgres",
+            "neo4j-target",
+            "neo4j-source",
+            "neo4j-target-per-side",
+            "postgres-target-per-side",
+            "neo4j-unnamed-target-per-side",
+        ],
+    )
     def test_cli_refuses_env_override_before_touching_the_factory(
-        self, monkeypatch, capsys
+        self, monkeypatch, capsys, env_var, backend_args, side
     ):
         import lightrag.kg.factory as factory
 
@@ -876,11 +995,75 @@ class TestResolvedWorkspace:
             )
 
         monkeypatch.setattr(factory, "get_storage_class", exploding_get_storage_class)
-        monkeypatch.setenv("POSTGRES_WORKSPACE", "production")
+        monkeypatch.setenv(env_var, "production")
         with pytest.raises(SystemExit) as excinfo:
-            main(["--workspace", "staging"])
+            main(backend_args)
         assert excinfo.value.code == 1
-        assert "outranks it" in capsys.readouterr().out
+        out = capsys.readouterr().out
+        assert "outranks it" in out and env_var in out
+        assert f"{side} side:" in out
+
+    @pytest.mark.parametrize(
+        "source_ws, target_ws, accepted",
+        [
+            ("", "base", True),  # each backend's own default
+            ("base", "base", True),  # same name on both sides
+            ("", "staging", False),
+            ("staging", "base", False),  # NEO4J_WORKSPACE unset, NetworkX named
+        ],
+        ids=["both-defaults", "same-name", "default-vs-named", "named-vs-default"],
+    )
+    def test_backend_default_workspace_names_match(
+        self, source_ws, target_ws, accepted
+    ):
+        # NetworkX resolves an empty request to "" and Neo4j to "base"; a
+        # server left on the default workspace must be migratable, while any
+        # other difference stays a refusal. Considered extending
+        # test_divergent_workspaces_between_backends_are_refused: its PG fakes
+        # have no differing default names, and it pins one refusal only.
+        source = NetworkXStorage([], [], workspace=source_ws)
+        target = Neo4JStorage([], [], workspace=target_ws)
+        if accepted:
+            _check_resolved_workspace("", source, target)
+        else:
+            with pytest.raises(
+                MigrationPreconditionError, match="different workspaces"
+            ):
+                _check_resolved_workspace("", source, target)
+
+    @pytest.mark.parametrize(
+        "requested, resolved, error",
+        [
+            (("", "prod"), ("", "prod"), None),  # unnamed source on its default
+            (("test", "prod"), ("test", "production"), "requested target"),
+            (("test", "prod"), ("other", "prod"), "requested source"),
+            # Unnamed target moved by an env override: with the same-workspace
+            # rule off, --force-empty-target would drop a slice never named.
+            (("teamA", ""), ("teamA", "prod"), "no target workspace"),
+        ],
+        ids=[
+            "unnamed-source",
+            "target-overridden",
+            "source-overridden",
+            "unnamed-target-overridden",
+        ],
+    )
+    def test_per_side_workspaces_must_land_where_named(
+        self, requested, resolved, error
+    ):
+        # --source-workspace / --target-workspace: the sides may differ, but
+        # an env or config.ini override that moved a side is still refused.
+        # Considered test_backend_default_workspace_names_match: it pins the
+        # same-workspace rule, which this mode deliberately does not apply.
+        # Accepting two named sides that differ is pinned end to end by
+        # test_apply_performs_migration_and_exits_zero[per-side].
+        source = NetworkXStorage([], [], workspace=resolved[0])
+        target = Neo4JStorage([], [], workspace=resolved[1])
+        if error is None:
+            _check_resolved_side_workspaces(*requested, source, target)
+        else:
+            with pytest.raises(MigrationPreconditionError, match=error):
+                _check_resolved_side_workspaces(*requested, source, target)
 
     def test_divergent_workspaces_between_backends_are_refused(self):
         source = PGGraphStorage([], [])
@@ -1153,17 +1336,40 @@ class TestCli:
         # Empty target: no destructive consequence to disclose.
         assert "'target_non_empty': False" in out
         assert "'would_drop_target_slice': False" in out
+        # The preview names the source side's workspace too, not just the
+        # target's: a destructive run never leaves either side implicit.
+        assert "'source_workspace': ''" in out
         assert source.finalized and target.finalized
 
-    def test_apply_performs_migration_and_exits_zero(self, monkeypatch, capsys):
+    @pytest.mark.parametrize(
+        "workspace_args, source_ws, target_ws",
+        [
+            ([], "", ""),
+            # Sides named separately may differ; each backend is built with
+            # its own workspace and the report names both.
+            (
+                ["--source-workspace", "test", "--target-workspace", "prod"],
+                "test",
+                "prod",
+            ),
+        ],
+        ids=["shared", "per-side"],
+    )
+    def test_apply_performs_migration_and_exits_zero(
+        self, monkeypatch, capsys, workspace_args, source_ws, target_ws
+    ):
         source, target = self._fakes()
-        _patch_factory(monkeypatch, source, target)
-        main(["--apply"])  # no SystemExit: exit code zero
+        ctor_kwargs = _patch_factory(monkeypatch, source, target)
+        main(["--apply", *workspace_args])  # no SystemExit: exit code zero
         assert target.edges == {("a", "b"): {"weight": 1.0}}
+        assert ctor_kwargs["PGGraphStorage"]["workspace"] == source_ws
+        assert ctor_kwargs["PGTableGraphStorage"]["workspace"] == target_ws
         out = capsys.readouterr().out
         assert "'mode': 'apply'" in out
         assert "'verified': True" in out
         assert "'dropped_target_slice': False" in out
+        assert f"'workspace': {target_ws!r}" in out
+        assert f"'source_workspace': {source_ws!r}" in out
 
     def test_failing_migration_exits_nonzero_without_writes(self, monkeypatch, capsys):
         # Non-empty target: precondition failure must surface as a non-zero
@@ -1252,16 +1458,30 @@ class TestCli:
         source, target = self._fakes()
         ctor_kwargs = _patch_factory(monkeypatch, source, target)
         monkeypatch.setenv("WORKSPACE", "env-ws")
-        main(["--workspace", "cli-ws"])
-        assert ctor_kwargs["PGGraphStorage"]["workspace"] == "cli-ws"
-        assert ctor_kwargs["PGTableGraphStorage"]["workspace"] == "cli-ws"
+        # An explicit name keeps its exact spelling, even when it needs
+        # sanitization as a server WORKSPACE fallback.
+        main(["--workspace", "my-project"])
+        assert ctor_kwargs["PGGraphStorage"]["workspace"] == "my-project"
+        assert ctor_kwargs["PGTableGraphStorage"]["workspace"] == "my-project"
 
     def test_workspace_defaults_to_env(self, monkeypatch):
         source, target = self._fakes()
         ctor_kwargs = _patch_factory(monkeypatch, source, target)
-        monkeypatch.setenv("WORKSPACE", "env-ws")
+        # The server serves WORKSPACE=my-project under my_project; the CLI
+        # default must read the same namespace, not a raw empty slice.
+        monkeypatch.setenv("WORKSPACE", "my-project")
         main([])
-        assert ctor_kwargs["PGGraphStorage"]["workspace"] == "env-ws"
+        assert ctor_kwargs["PGGraphStorage"]["workspace"] == "my_project"
+        assert ctor_kwargs["PGTableGraphStorage"]["workspace"] == "my_project"
+
+    def test_reserved_env_workspace_reports_json(self, monkeypatch, capsys):
+        monkeypatch.setenv("WORKSPACE", "$meta")
+        with pytest.raises(SystemExit) as excinfo:
+            main([])
+        assert excinfo.value.code == 1
+        out = capsys.readouterr().out
+        assert "Invalid workspace name" in out
+        assert "'error':" in out
 
     def test_force_empty_target_defaults_false_and_dry_run_never_drops(
         self, monkeypatch, capsys

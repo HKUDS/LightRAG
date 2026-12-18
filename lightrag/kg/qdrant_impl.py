@@ -21,6 +21,7 @@ from ..exceptions import (
     VectorSpaceMismatchError,
 )
 from ..kg.shared_storage import get_data_init_lock, get_namespace_lock
+from ..namespace import NameSpace
 from ..utils import (
     _bounded_submit_impl,
     _cooperative_yield,
@@ -190,6 +191,36 @@ def _normalize_qdrant_point_id(point_id: Any) -> str:
         return str(point_id)
 
 
+def _ensure_payload_indexes(
+    client: QdrantClient, collection_name: str, namespace: str
+) -> None:
+    """Index ``workspace_id`` as the tenant and, on chunk collections,
+    ``full_doc_id`` for ``doc_ids`` searches.
+
+    Without the ``full_doc_id`` index a ``doc_ids`` search was measured to
+    lose recall and, for one selection, to return a full page of rows none of
+    which were the selection's nearest; with it, recall was 97-100%.
+    ``create_payload_index`` returns without error when the index exists, so
+    existing collections get it on their next start.
+    """
+    client.create_payload_index(
+        collection_name=collection_name,
+        field_name=WORKSPACE_ID_FIELD,
+        field_schema=models.KeywordIndexParams(
+            type=models.KeywordIndexType.KEYWORD,
+            is_tenant=True,
+        ),
+    )
+    if namespace == NameSpace.VECTOR_STORE_CHUNKS:
+        client.create_payload_index(
+            collection_name=collection_name,
+            field_name="full_doc_id",
+            field_schema=models.KeywordIndexParams(
+                type=models.KeywordIndexType.KEYWORD
+            ),
+        )
+
+
 def workspace_filter_condition(workspace: str) -> models.FieldCondition:
     """
     Create a workspace filter condition for Qdrant queries.
@@ -284,6 +315,74 @@ def _legacy_collection_has_workspace_field(
     )
 
 
+def _check_legacy_vector_dimension(
+    client: QdrantClient,
+    legacy_collection: str,
+    collection_name: str,
+    workspace: str,
+    workspace_count_filter: models.Filter,
+    vectors_config: models.VectorParams,
+    legacy_count: int | None = None,
+) -> int:
+    """Raise VectorSpaceMismatchError if migratable legacy rows differ in dimension."""
+    if legacy_count is None:
+        legacy_count = client.count(collection_name=legacy_collection, exact=True).count
+    if legacy_count > 0:
+        legacy_info = client.get_collection(legacy_collection)
+        legacy_dim = legacy_info.config.params.vectors.size
+
+        if vectors_config.size and legacy_dim != vectors_config.size:
+            # Scope the refusal to what THIS workspace would
+            # actually migrate. A workspace-tagged legacy collection
+            # is shared, and its other tenants' points are none of
+            # this workspace's business: counting them would refuse a
+            # workspace with nothing to migrate, and -- worse -- with
+            # a refusal its own drop() cannot clear, since drop()
+            # only ever removes this workspace's legacy points. The
+            # untagged case keeps the whole-collection count on
+            # purpose: the migration below reads ALL of it with no
+            # workspace filter, so all of it really is this
+            # workspace's migration source. ``None`` (tagging
+            # undetermined) keeps the whole count too, matching
+            # drop()'s own refusal to guess. Probed only here, on the
+            # mismatch path, so the ordinary migration pays nothing
+            # for it.
+            migratable_count = legacy_count
+            if _legacy_collection_has_workspace_field(client, legacy_collection):
+                migratable_count = client.count(
+                    collection_name=legacy_collection,
+                    count_filter=workspace_count_filter,
+                    exact=True,
+                ).count
+
+            if migratable_count > 0:
+                logger.error(
+                    f"Qdrant: Dimension mismatch detected! "
+                    f"Legacy collection '{legacy_collection}' has {legacy_dim}d vectors, "
+                    f"but new embedding model expects {vectors_config.size}d."
+                )
+
+                # Typed refusal, not DataMigrationError: nothing is
+                # being migrated, and `lightrag-rebuild-vdb` recovers
+                # from exactly this condition by dropping the
+                # container and rebuilding it from the graph. It can
+                # only do that if the refusal is distinguishable from
+                # a cluster outage. See
+                # docs/design/VectorSpaceProvenance.md.
+                raise VectorSpaceMismatchError(
+                    backend="QdrantVectorDBStorage",
+                    container=legacy_collection,
+                    expected_dim=vectors_config.size,
+                    stored_dim=legacy_dim,
+                    detail=(
+                        f"Its {migratable_count} record(s) for "
+                        f"workspace '{workspace}' would otherwise be "
+                        f"migrated into '{collection_name}'."
+                    ),
+                )
+    return legacy_count
+
+
 @final
 @dataclass
 class QdrantVectorDBStorage(BaseVectorStorage):
@@ -313,9 +412,10 @@ class QdrantVectorDBStorage(BaseVectorStorage):
         Setup Qdrant collection with migration support from legacy collections.
 
         Ensure final collection has workspace isolation index.
-        Check vector dimension compatibility before new collection creation.
+        Check vector dimension compatibility before migrating legacy rows, whether
+        the new collection is created here or already exists.
         Drop legacy collection if it exists and is empty.
-        Only migrate data from legacy collection to new collection when new collection first created and legacy collection is not empty.
+        Only migrate data from legacy collection to new collection when legacy collection is not empty and new collection holds nothing for this workspace.
 
         Args:
             client: QdrantClient instance
@@ -342,15 +442,7 @@ class QdrantVectorDBStorage(BaseVectorStorage):
         if (new_collection_exists and not legacy_collection) or (
             collection_name == legacy_collection
         ):
-            # create_payload_index return without error if index already exists
-            client.create_payload_index(
-                collection_name=collection_name,
-                field_name=WORKSPACE_ID_FIELD,
-                field_schema=models.KeywordIndexParams(
-                    type=models.KeywordIndexType.KEYWORD,
-                    is_tenant=True,
-                ),
-            )
+            _ensure_payload_indexes(client, collection_name, namespace)
             new_workspace_count = client.count(
                 collection_name=collection_name,
                 count_filter=workspace_count_filter,
@@ -370,64 +462,14 @@ class QdrantVectorDBStorage(BaseVectorStorage):
         if not new_collection_exists:
             # Check vector dimension compatibility before creating new collection
             if legacy_collection:
-                legacy_count = client.count(
-                    collection_name=legacy_collection, exact=True
-                ).count
-                if legacy_count > 0:
-                    legacy_info = client.get_collection(legacy_collection)
-                    legacy_dim = legacy_info.config.params.vectors.size
-
-                    if vectors_config.size and legacy_dim != vectors_config.size:
-                        # Scope the refusal to what THIS workspace would
-                        # actually migrate. A workspace-tagged legacy collection
-                        # is shared, and its other tenants' points are none of
-                        # this workspace's business: counting them would refuse a
-                        # workspace with nothing to migrate, and -- worse -- with
-                        # a refusal its own drop() cannot clear, since drop()
-                        # only ever removes this workspace's legacy points. The
-                        # untagged case keeps the whole-collection count on
-                        # purpose: the migration below reads ALL of it with no
-                        # workspace filter, so all of it really is this
-                        # workspace's migration source. ``None`` (tagging
-                        # undetermined) keeps the whole count too, matching
-                        # drop()'s own refusal to guess. Probed only here, on the
-                        # mismatch path, so the ordinary migration pays nothing
-                        # for it.
-                        migratable_count = legacy_count
-                        if _legacy_collection_has_workspace_field(
-                            client, legacy_collection
-                        ):
-                            migratable_count = client.count(
-                                collection_name=legacy_collection,
-                                count_filter=workspace_count_filter,
-                                exact=True,
-                            ).count
-
-                        if migratable_count > 0:
-                            logger.error(
-                                f"Qdrant: Dimension mismatch detected! "
-                                f"Legacy collection '{legacy_collection}' has {legacy_dim}d vectors, "
-                                f"but new embedding model expects {vectors_config.size}d."
-                            )
-
-                            # Typed refusal, not DataMigrationError: nothing is
-                            # being migrated, and `lightrag-rebuild-vdb` recovers
-                            # from exactly this condition by dropping the
-                            # container and rebuilding it from the graph. It can
-                            # only do that if the refusal is distinguishable from
-                            # a cluster outage. See
-                            # docs/design/VectorSpaceProvenance.md.
-                            raise VectorSpaceMismatchError(
-                                backend="QdrantVectorDBStorage",
-                                container=legacy_collection,
-                                expected_dim=vectors_config.size,
-                                stored_dim=legacy_dim,
-                                detail=(
-                                    f"Its {migratable_count} record(s) for "
-                                    f"workspace '{workspace}' would otherwise be "
-                                    f"migrated into '{collection_name}'."
-                                ),
-                            )
+                legacy_count = _check_legacy_vector_dimension(
+                    client,
+                    legacy_collection,
+                    collection_name,
+                    workspace,
+                    workspace_count_filter,
+                    vectors_config,
+                )
 
             client.create_collection(
                 collection_name, vectors_config=vectors_config, hnsw_config=hnsw_config
@@ -438,15 +480,7 @@ class QdrantVectorDBStorage(BaseVectorStorage):
                     "Qdrant: Ensure this new collection creation is caused by new workspace setup and not an unexpected embedding model change."
                 )
 
-        # create_payload_index return without error if index already exists
-        client.create_payload_index(
-            collection_name=collection_name,
-            field_name=WORKSPACE_ID_FIELD,
-            field_schema=models.KeywordIndexParams(
-                type=models.KeywordIndexType.KEYWORD,
-                is_tenant=True,
-            ),
-        )
+        _ensure_payload_indexes(client, collection_name, namespace)
 
         # Case 2: Legacy collection exist
         if legacy_collection:
@@ -475,6 +509,21 @@ class QdrantVectorDBStorage(BaseVectorStorage):
                     f"{legacy_count} records in {legacy_collection} require manual deletion after migration verification."
                 )
                 return
+
+            # A target that already existed was never dimension-checked above, but
+            # Case 3 below migrates the legacy rows into it all the same. Refuse
+            # only here, after the empty-legacy and already-migrated returns,
+            # which migrate nothing.
+            if new_collection_exists:
+                _check_legacy_vector_dimension(
+                    client,
+                    legacy_collection,
+                    collection_name,
+                    workspace,
+                    workspace_count_filter,
+                    vectors_config,
+                    legacy_count=legacy_count,
+                )
 
             # Case 3: Only legacy exists - migrate data from legacy collection to new collection
             # Check if legacy collection has workspace_id to determine migration strategy
@@ -908,8 +957,16 @@ class QdrantVectorDBStorage(BaseVectorStorage):
                 self._pending_vector_deletes.discard(doc_id)
                 self._pending_vector_docs[doc_id] = pdoc
 
+    def doc_filter_unavailable(self) -> str | None:
+        return self._chunk_doc_filter_unavailable()
+
     async def query(
-        self, query: str, top_k: int, query_embedding: list[float] = None
+        self,
+        query: str,
+        top_k: int,
+        query_embedding: list[float] = None,
+        *,
+        doc_ids: Collection[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Query the vector database via Qdrant ``query_points``.
 
@@ -920,6 +977,16 @@ class QdrantVectorDBStorage(BaseVectorStorage):
         or flush first. Matches the deferred-embedding contract used by the
         other lazy-embedding backends (Mongo / OpenSearch / FAISS / Nano).
         """
+        allowed = self._doc_filter_ids(doc_ids)
+        if allowed is not None and not allowed:
+            return []
+        conditions = [workspace_filter_condition(self.effective_workspace)]
+        if allowed is not None:
+            conditions.append(
+                models.FieldCondition(
+                    key="full_doc_id", match=models.MatchAny(any=allowed)
+                )
+            )
         if query_embedding is not None:
             embedding = query_embedding
         else:
@@ -935,9 +1002,7 @@ class QdrantVectorDBStorage(BaseVectorStorage):
             limit=top_k,
             with_payload=True,
             score_threshold=self.cosine_better_than_threshold,
-            query_filter=models.Filter(
-                must=[workspace_filter_condition(self.effective_workspace)]
-            ),
+            query_filter=models.Filter(must=conditions),
         )
         results = response.points
 
@@ -991,43 +1056,18 @@ class QdrantVectorDBStorage(BaseVectorStorage):
             ]
 
             if docs_to_embed:
-                contents = [pdoc.content for _, pdoc in docs_to_embed]
-                batches = [
-                    contents[i : i + self._max_batch_size]
-                    for i in range(0, len(contents), self._max_batch_size)
-                ]
-                logger.info(
-                    f"[{self.workspace}] {self.namespace} flush: embedding "
-                    f"{len(docs_to_embed)} vectors in {len(batches)} batch(es) "
-                    f"(batch_num={self._max_batch_size})"
-                )
-                try:
-                    embeddings_list = await asyncio.gather(
-                        *[
-                            self.embedding_func(batch, context="document")
-                            for batch in batches
-                        ]
-                    )
-                except Exception as e:
-                    logger.error(
-                        f"[{self.workspace}] Error embedding pending vector ops "
-                        f"(upserts={len(docs_to_embed)}): {e}"
-                    )
-                    raise
 
-                embeddings = np.concatenate(embeddings_list)
-                if len(embeddings) != len(docs_to_embed):
-                    raise RuntimeError(
-                        f"[{self.workspace}] Embedding count mismatch: expected "
-                        f"{len(docs_to_embed)}, got {len(embeddings)}"
-                    )
-                for i, ((_, pdoc), embedding) in enumerate(
-                    zip(docs_to_embed, embeddings), start=1
-                ):
-                    # Cache the raw numpy row so a second flush after a
-                    # server-side error doesn't re-embed.
-                    pdoc.vector = np.array(embedding, dtype=np.float32).tolist()
-                    await _cooperative_yield(i)
+                def _store(batch, vectors) -> None:
+                    for (_, pdoc), embedding in zip(batch, vectors):
+                        # Cache the raw numpy row so a second flush after a
+                        # server-side error doesn't re-embed.
+                        pdoc.vector = np.array(embedding, dtype=np.float32).tolist()
+
+                await self._embed_pending_batches(
+                    docs_to_embed,
+                    [pdoc.content for _, pdoc in docs_to_embed],
+                    _store,
+                )
 
             # Build PointStruct list, converting caller-supplied ids to
             # Qdrant UUIDs only now (the buffer keeps caller ids so
@@ -1464,6 +1504,7 @@ class QdrantVectorDBStorage(BaseVectorStorage):
         Pending docs whose vector hasn't been embedded yet are embedded
         lazily inside the lock; the resulting vector is cached on the
         buffered ``_PendingVectorDoc`` so the next flush won't re-embed.
+        Editing a returned list leaves the buffered vector unchanged.
 
         Visibility caveat for ids not in the buffer: the server-side
         ``retrieve`` fallback runs *outside* ``_flush_lock``. A concurrent
@@ -1490,7 +1531,7 @@ class QdrantVectorDBStorage(BaseVectorStorage):
                     if pending.vector is None:
                         docs_to_embed.append((doc_id, pending))
                     else:
-                        result[doc_id] = pending.vector
+                        result[doc_id] = pending.vector.copy()
                     continue
                 remaining.append(doc_id)
 
@@ -1523,7 +1564,7 @@ class QdrantVectorDBStorage(BaseVectorStorage):
                     zip(docs_to_embed, embeddings), start=1
                 ):
                     pdoc.vector = np.array(embedding, dtype=np.float32).tolist()
-                    result[doc_id] = pdoc.vector
+                    result[doc_id] = pdoc.vector.copy()
                     await _cooperative_yield(i)
 
         if not remaining:

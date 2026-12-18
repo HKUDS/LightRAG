@@ -77,20 +77,35 @@ def _all_content(chunks: list[dict]) -> str:
 # --------------------------------------------------------------------------- #
 
 
+_DEFAULTS = DEFAULT_P_REFERENCES_HEADINGS
+
+
 @pytest.mark.parametrize(
-    "heading,expected",
+    "heading,expected,prefixes",
     [
-        ("References", True),
-        ("references", True),  # case-insensitive
-        ("Bibliography", True),
-        ("References [1-50]", True),  # word boundary: next char is non-alnum
-        ("参考文献列表", True),  # CJK: plain prefix, no word boundary
-        ("Referenced work", False),  # ASCII word boundary excludes this
-        ("", False),
+        ("References", True, _DEFAULTS),
+        ("references", True, _DEFAULTS),  # case-insensitive
+        ("Bibliography", True, _DEFAULTS),
+        ("References [1-50]", True, _DEFAULTS),  # next char is non-alnum
+        ("参考文献列表", True, _DEFAULTS),  # CJK: a list word may follow
+        ("参考文献（续）", True, _DEFAULTS),  # CJK: punctuation/bracket may follow
+        ("参考文献格式", False, _DEFAULTS),  # a section ABOUT references is kept
+        ("참고문헌", True, _DEFAULTS),  # Korean
+        ("참 고 문 헌", True, _DEFAULTS),  # letter-spaced title, spaces ignored
+        ("참고 문헌 목록", True, _DEFAULTS),  # list word after a spaced prefix
+        ("참고자료", False, _DEFAULTS),  # reference material, not a bibliography
+        ("Ⅶ. 참고문헌", True, _DEFAULTS),  # leading numbering label ignored
+        ("Referenced work", False, _DEFAULTS),  # ASCII word boundary excludes this
+        ("", False, _DEFAULTS),
+        # Configured prefixes: a spaced CJK prefix is unspaced too; a
+        # non-ASCII, non-CJK prefix matches at a word boundary.
+        ("参考文献", True, ["参 考 文 献"]),
+        ("Références bibliographiques", True, ["Références"]),
+        ("Référencesxyz", False, ["Références"]),
     ],
 )
-def test_is_reference_heading(heading, expected):
-    assert _is_reference_heading(heading, DEFAULT_P_REFERENCES_HEADINGS) is expected
+def test_is_reference_heading(heading, expected, prefixes):
+    assert _is_reference_heading(heading, prefixes) is expected
 
 
 # --------------------------------------------------------------------------- #

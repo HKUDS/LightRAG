@@ -13,6 +13,7 @@ If you deploy LightRAG using Docker, there is no need to refer to this document,
 - [Layered Dependencies](#layered-dependencies)
 - [Tiktoken Cache Management](#tiktoken-cache-management)
 - [spaCy Models for Native docx smart_heading (Optional)](#spacy-models-for-native-docx-smart_heading-optional)
+- [Embedding Tokenizer Files (Optional)](#embedding-tokenizer-files-optional)
 - [Complete Offline Deployment Workflow](#complete-offline-deployment-workflow)
 - [Troubleshooting](#troubleshooting)
 
@@ -231,6 +232,20 @@ pip install --no-index --find-links=./packages spacy zh_core_web_sm en_core_web_
 # or, with only the model wheels from lightrag-download-cache --spacy:
 pip install --no-index --find-links=./spacy_models zh_core_web_sm en_core_web_sm
 ```
+
+## Embedding Tokenizer Files (Optional)
+
+Only needed when `EMBEDDING_TOKENIZER` names an `hf:` tokenizer (see
+[Embedding Tokenizer](./LightRAG-API-Server.md#embedding-tokenizer)). The
+`tokenizers` library comes with the `offline` extra and
+`requirements-offline.txt`. The server never downloads tokenizer files, so
+prepare them in the online environment and transfer them with the packages, to
+`$TOKENIZER_DIR/hf/<name>/tokenizer.json` (default `./tokenizers/hf/<name>/`).
+`lightrag-download-cache --hf-tokenizers` fetches the bundled `BAAI/bge-m3` file
+(pinned, hash-verified; `--tokenizer-dir` picks the target); download any other
+model's `tokenizer.json` yourself. The Docker images already ship `bge-m3`. Without `EMBEDDING_TOKENIZER`, the embedding limit is
+counted with a tiktoken encoding (`cl100k_base` for non-OpenAI models), which
+the tiktoken cache above already provides.
 
 ## Complete Offline Deployment Workflow
 

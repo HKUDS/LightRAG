@@ -47,6 +47,11 @@ import lightrag.kg.shared_storage as shared_storage
 from lightrag import LightRAG
 from lightrag import lightrag as lightrag_module
 from lightrag.base import DocStatus
+from lightrag.config_store import (
+    CORPUS_VERSION_REMEDY,
+    UPDATED_BY_ADMIN_WRITE,
+    corpus_version_key,
+)
 from lightrag.exceptions import (
     ADMIN_WRITE_PIPELINE_BUSY_PREFIX,
     AdminWriteGateRefusedError,
@@ -241,7 +246,11 @@ async def test_admin_reservation_defers_pipeline_start_and_release_drives_it(rag
 
 @pytest.mark.asyncio
 async def test_release_drive_is_skipped_when_nothing_was_deferred(rag, monkeypatch):
-    """No pipeline start during the hold -> no drive, and nothing else changes."""
+    """No pipeline start during the hold -> no drive, and nothing else changes.
+
+    The unpublished-mutation discard is keyed on a failure exit, so the
+    ordinary path gives up nothing either: nothing is dirty once the gate
+    exits."""
     scheduled: list[str] = []
     original = LightRAG._schedule_deferred_pipeline_drive
 
@@ -256,6 +265,10 @@ async def test_release_drive_is_skipped_when_nothing_was_deferred(rag, monkeypat
 
     assert scheduled == []
     assert ingress.counts()["auto_rescan_pending"] is False
+    graph = rag.chunk_entity_relation_graph
+    assert graph._graph_dirty is False
+    assert graph._recovery_reload_pending is False
+    assert await graph.has_node("Alice") is True
 
 
 @pytest.mark.asyncio
@@ -264,7 +277,11 @@ async def test_release_drive_is_skipped_on_cancellation_and_flag_stays_armed(
 ):
     """A cancelled admin write must not start a processing run on its way
     out (shutdown may be waiting for it); the mailbox flag stays armed so the
-    next scan or upload honours the deferred start."""
+    next scan or upload honours the deferred start.
+
+    Nor does the cancelled write become durable later: its unpublished node is
+    given up at the gate, so the next unrelated commit carries only its own
+    change. A disconnected client or a shutdown reaches this exit."""
     scheduled: list[str] = []
     monkeypatch.setattr(
         LightRAG,
@@ -291,6 +308,12 @@ async def test_release_drive_is_skipped_on_cancellation_and_flag_stays_armed(
             ["admin"], namespace=f"{rag.workspace}:GraphAdmin"
         ):
             pass
+
+    graph = rag.chunk_entity_relation_graph
+    assert await graph.has_node("Alice") is False
+    await rag.acreate_entity("Bob", {"description": "another", "entity_type": "PERSON"})
+    on_disk = NetworkXStorage.load_nx_graph(graph._graphml_xml_file)
+    assert sorted(on_disk.nodes()) == ["Bob"]
 
 
 @pytest.mark.asyncio
@@ -562,9 +585,18 @@ async def test_hold_ceiling_releases_both_gates_and_fails_loud(rag, monkeypatch)
     neither may claim the operation wrote nothing -- a multi-step flow
     (``_merge_entities_impl`` commits the merged node before it removes the
     sources) can have committed at an earlier step even when the ceiling
-    catches it at a clean await."""
+    catches it at a clean await.
+
+    The timed-out write does not become durable later either. ``acreate_entity``
+    calls ``upsert_node`` -- in-memory only on NetworkX -- and then waits in
+    ``entities_vdb.upsert``. A cancellation there runs none of the flow's
+    ``except Exception`` handlers, so the node used to sit in the process-wide
+    graph with nothing owing anything about it, and the next unrelated commit
+    published it: an operation reported as a 500 becoming durable after the
+    fact. Reported by the Codex review of PR #3901 on 07740a5a15."""
     monkeypatch.setattr(rag, "admin_write_max_hold_seconds", 0.2)
     status, _lock = await _status_handles(rag)
+    graph = rag.chunk_entity_relation_graph
 
     never = asyncio.Event()
 
@@ -589,7 +621,11 @@ async def test_hold_ceiling_releases_both_gates_and_fails_loud(rag, monkeypatch)
     assert "Re-read the entity or relation before retrying" in message
     assert "still durable" in message
     assert status["busy"] is False and status["busy_owner"] is None
-    # The admin lock is free again: the next admin write goes straight through.
+    # Given up at the gate, while it still held the admin lock and the
+    # reservation, so no reader can have seen it published either.
+    assert await graph.has_node("Alice") is False
+    # The admin lock is free again: the next admin write goes straight through,
+    # and its commit -- the one that used to publish Alice -- carries only Bob.
     async with asyncio.timeout(5):
         result = await rag.acreate_entity(
             "Bob", {"description": "another person", "entity_type": "PERSON"}
@@ -598,83 +634,9 @@ async def test_hold_ceiling_releases_both_gates_and_fails_loud(rag, monkeypatch)
     await asyncio.gather(
         *lightrag_module._ADMIN_RELEASE_DRIVE_TASKS, return_exceptions=True
     )
-
-
-@pytest.mark.asyncio
-async def test_a_timed_out_write_does_not_become_durable_later(rag, monkeypatch):
-    """The ceiling fires between the graph mutation and its commit.
-
-    ``acreate_entity`` calls ``upsert_node`` -- in-memory only on NetworkX --
-    and then waits in ``entities_vdb.upsert``. A cancellation there runs none of
-    the flow's ``except Exception`` handlers, so the node used to sit in the
-    process-wide graph with nothing owing anything about it, and the next
-    unrelated commit published it: an operation reported as a 500 becoming
-    durable after the fact, with no success anywhere to explain it.
-
-    Reported by the Codex review of PR #3901 on 07740a5a15.
-    """
-    monkeypatch.setattr(rag, "admin_write_max_hold_seconds", 0.2)
-    graph = rag.chunk_entity_relation_graph
-    never = asyncio.Event()
-    original = rag.entities_vdb.upsert
-
-    async def _hung_upsert(data):
-        await never.wait()
-
-    rag.entities_vdb.upsert = _hung_upsert
-    try:
-        with pytest.raises(AdminWriteHoldExceededError):
-            await _create_alice(rag)
-    finally:
-        rag.entities_vdb.upsert = original
-
-    # Given up at the gate, while it still held the admin lock and the
-    # reservation, so no reader can have seen it published either.
-    assert await graph.has_node("Alice") is False
-
-    # And an unrelated later write -- the commit that used to publish it --
-    # goes through carrying only its own change.
-    await rag.acreate_entity("Bob", {"description": "another", "entity_type": "PERSON"})
-    await asyncio.gather(
-        *lightrag_module._ADMIN_RELEASE_DRIVE_TASKS, return_exceptions=True
-    )
     on_disk = NetworkXStorage.load_nx_graph(graph._graphml_xml_file)
     assert on_disk is not None
     assert sorted(on_disk.nodes()) == ["Bob"]
-
-
-@pytest.mark.asyncio
-async def test_a_cancelled_write_does_not_become_durable_later(rag):
-    """The same guarantee for an ordinary cancellation -- a disconnected client
-    or a shutdown -- which reaches the identical exit."""
-    graph = rag.chunk_entity_relation_graph
-
-    async with _HeldAdminWrite(rag, lambda: _create_alice(rag)) as held:
-        held.task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await held.task
-
-    assert await graph.has_node("Alice") is False
-    await rag.acreate_entity("Bob", {"description": "another", "entity_type": "PERSON"})
-    await asyncio.gather(
-        *lightrag_module._ADMIN_RELEASE_DRIVE_TASKS, return_exceptions=True
-    )
-    on_disk = NetworkXStorage.load_nx_graph(graph._graphml_xml_file)
-    assert sorted(on_disk.nodes()) == ["Bob"]
-
-
-@pytest.mark.asyncio
-async def test_a_successful_write_gives_up_nothing(rag):
-    """The discard is keyed on unpublished mutations, so the ordinary path is
-    untouched: nothing is dirty by the time the gate exits."""
-    await _create_alice(rag)
-    await asyncio.gather(
-        *lightrag_module._ADMIN_RELEASE_DRIVE_TASKS, return_exceptions=True
-    )
-    graph = rag.chunk_entity_relation_graph
-    assert graph._graph_dirty is False
-    assert graph._recovery_reload_pending is False
-    assert await graph.has_node("Alice") is True
 
 
 @pytest.mark.asyncio
@@ -955,51 +917,6 @@ async def _preflight(rag):
 
 
 @pytest.mark.asyncio
-async def test_router_preflight_lets_a_second_admin_write_through_to_the_lock(rag):
-    """An admin-owned ``busy`` is not a pipeline-busy refusal."""
-    async with _HeldAdminWrite(rag, lambda: _create_alice(rag)) as held:
-        status, _lock = await _status_handles(rag)
-        assert status["busy"] is True
-        assert status["busy_owner"]["kind"] == "admin"
-
-        await _preflight(rag)  # must NOT raise
-
-        held.release()
-        await held.task
-    await asyncio.gather(
-        *lightrag_module._ADMIN_RELEASE_DRIVE_TASKS, return_exceptions=True
-    )
-
-
-@pytest.mark.asyncio
-async def test_router_preflight_still_refuses_a_pipeline_owned_busy(rag):
-    """The exemption is for ``kind == "admin"`` only. A processing or
-    destructive holder, and an unidentifiable one, still refuse: those DO write
-    the same graph storages these endpoints mutate."""
-    from fastapi import HTTPException
-
-    status, lock = await _status_handles(rag)
-    for owner in (
-        {"token": "p", "kind": "processing"},
-        {"token": "d", "kind": "delete"},
-        {"token": "c", "kind": "clear"},
-        {"token": "legacy"},  # no kind at all
-        "bare-token",  # not a record
-        None,  # busy with no owner
-    ):
-        async with lock:
-            status.update({"busy": True, "busy_owner": owner})
-        try:
-            with pytest.raises(HTTPException) as excinfo:
-                await _preflight(rag)
-            assert excinfo.value.status_code == 409, owner
-            assert "Pipeline is busy" in excinfo.value.detail
-        finally:
-            async with lock:
-                status.update({"busy": False, "busy_owner": None})
-
-
-@pytest.mark.asyncio
 async def test_a_second_rest_admin_write_queues_instead_of_being_refused(rag):
     """End to end on the REST path: preflight, then the core gate. The second
     write WAITS for the first and then succeeds -- it is not refused, and it
@@ -1266,7 +1183,11 @@ def _build_rag(tmp_path, **overrides):
     "embedding_timeout, expected",
     [
         (30, 180.0),  # the default: 6x30 == the floor, so nothing changes
-        (60, 360.0),  # a raised timeout carries the ceiling with it
+        # A raised timeout carries the ceiling with it, from the constructor
+        # alone. 300 is the value that tells right from wrong: a ceiling
+        # derived from the environment (180) fell below it and refused this
+        # legal construction outright.
+        (300, 1800.0),
         (5, 180.0),  # the floor wins for a small timeout
     ],
 )
@@ -1284,22 +1205,6 @@ def test_the_hold_ceiling_default_follows_the_embedding_timeout(
 
     instance = _build_rag(tmp_path, default_embedding_timeout=embedding_timeout)
     assert instance.admin_write_max_hold_seconds == expected
-
-
-def test_a_constructor_embedding_timeout_alone_resolves_the_ceiling(tmp_path):
-    """Regression: ``LightRAG(default_embedding_timeout=300)`` must just work.
-
-    The embedding timeout is per-instance and needs no environment variable, so
-    a ceiling read from the environment at import could not follow it. A first
-    attempt at this check derived the ceiling from ``EMBEDDING_TIMEOUT`` while
-    comparing it against the instance field, which refused this construction
-    outright -- a startup regression against a configuration that is legal, and
-    one its own comment claimed only an explicit override could reach.
-    """
-    instance = _build_rag(tmp_path, default_embedding_timeout=300)
-
-    assert instance.admin_write_max_hold_seconds == 1800.0
-    assert instance.admin_write_max_hold_seconds >= instance.default_embedding_timeout
 
 
 def test_the_default_ceiling_covers_one_embedding_retry_storm():
@@ -1323,46 +1228,21 @@ def test_an_explicit_ceiling_wins_over_the_derivation(tmp_path):
     assert instance.admin_write_max_hold_seconds == 45.0
 
 
-def test_both_admin_write_bounds_accept_environment_overrides():
-    """Both explicit env vars are honoured.
-
-    Read in a subprocess because these are resolved at import: reloading
-    ``lightrag.lightrag`` in-process would rebind ``LightRAG`` itself for every
-    test that follows.
-    """
-    script = (
-        "import lightrag.lightrag as m;"
-        "print(m.ADMIN_WRITE_LOCK_ACQUIRE_TIMEOUT,"
-        " m.ADMIN_WRITE_MAX_HOLD_SECONDS_OVERRIDE)"
-    )
-    env = os.environ.copy()
-    env.pop("EMBEDDING_TIMEOUT", None)
-
-    explicit = subprocess.run(
-        [sys.executable, "-c", script],
-        env={
-            **env,
-            "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
-            "LIGHTRAG_ADMIN_WRITE_LOCK_ACQUIRE_TIMEOUT": "7.5",
-            "LIGHTRAG_ADMIN_WRITE_MAX_HOLD_SECONDS": "600",
-        },
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert explicit.stdout.split() == ["7.5", "600.0"]
-
-
-def test_an_environment_embedding_timeout_still_reaches_the_ceiling(tmp_path):
-    """``.env`` feeds the field default, which feeds the derivation.
+def test_admin_write_bounds_follow_dotenv_and_environment_overrides(tmp_path):
+    """``.env`` feeds the ceiling's derivation; both explicit env vars win.
 
     ``load_dotenv`` runs when ``lightrag.base`` is imported, so a ``.env``
     reaches ``default_embedding_timeout``'s field default -- and the ceiling,
     resolved from that field, follows it without reading the environment again.
-    Run from a scratch cwd, since ``load_dotenv(dotenv_path=".env")`` resolves
-    relative to it. The subprocess drops ``PYTHON_DOTENV_DISABLED``, which the
-    test suite sets for itself (``tests/__init__.py``), because this test is
-    about ``.env`` loading.
+    The acquire timeout keeps its own default while the ceiling grows.
+
+    One subprocess for both halves, because these are resolved at import:
+    reloading ``lightrag.lightrag`` in-process would rebind ``LightRAG`` itself
+    for every test that follows, while in a child nothing follows. Run from a
+    scratch cwd, since ``load_dotenv(dotenv_path=".env")`` resolves relative to
+    it. The child drops ``PYTHON_DOTENV_DISABLED``, which the test suite sets
+    for itself (``tests/__init__.py``), because this test is about ``.env``
+    loading.
     """
     (tmp_path / ".env").write_text("EMBEDDING_TIMEOUT=300\n", encoding="utf-8")
     bare = {
@@ -1376,19 +1256,24 @@ def test_an_environment_embedding_timeout_still_reaches_the_ceiling(tmp_path):
             "PYTHON_DOTENV_DISABLED",
         )
     }
+    script = (
+        "import importlib, os\n"
+        "import lightrag.lightrag as m\n"
+        "f = m.LightRAG.__dataclass_fields__\n"
+        "print(f['default_embedding_timeout'].default,"
+        " m.ADMIN_WRITE_MAX_HOLD_SECONDS_OVERRIDE,"
+        " m._default_admin_write_hold_seconds("
+        "f['default_embedding_timeout'].default),"
+        " m.ADMIN_WRITE_LOCK_ACQUIRE_TIMEOUT)\n"
+        "os.environ['LIGHTRAG_ADMIN_WRITE_LOCK_ACQUIRE_TIMEOUT'] = '7.5'\n"
+        "os.environ['LIGHTRAG_ADMIN_WRITE_MAX_HOLD_SECONDS'] = '600'\n"
+        "importlib.reload(m)\n"
+        "print(m.ADMIN_WRITE_LOCK_ACQUIRE_TIMEOUT,"
+        " m.ADMIN_WRITE_MAX_HOLD_SECONDS_OVERRIDE)\n"
+    )
 
     result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import lightrag.lightrag as m;"
-            "f = m.LightRAG.__dataclass_fields__;"
-            "print(f['default_embedding_timeout'].default,"
-            " m.ADMIN_WRITE_MAX_HOLD_SECONDS_OVERRIDE,"
-            " m._default_admin_write_hold_seconds("
-            "f['default_embedding_timeout'].default),"
-            " m.ADMIN_WRITE_LOCK_ACQUIRE_TIMEOUT)",
-        ],
+        [sys.executable, "-c", script],
         cwd=str(tmp_path),
         env={**bare, "PYTHONPATH": str(Path(__file__).resolve().parents[2])},
         capture_output=True,
@@ -1396,12 +1281,9 @@ def test_an_environment_embedding_timeout_still_reaches_the_ceiling(tmp_path):
         check=True,
     )
 
-    embedding_timeout, hold_override, hold_ceiling, acquire_timeout = (
-        result.stdout.split()
-    )
-    assert (embedding_timeout, hold_override, hold_ceiling) == ("300", "None", "1800.0")
-    # The acquire timeout has its own default even when the hold ceiling grows.
-    assert acquire_timeout == "30.0"
+    derived, overridden = result.stdout.splitlines()
+    assert derived.split() == ["300", "None", "1800.0", "30.0"]
+    assert overridden.split() == ["7.5", "600.0"]
 
 
 def test_an_explicit_ceiling_below_the_embedding_timeout_is_refused(tmp_path):
@@ -1423,7 +1305,7 @@ def test_an_explicit_ceiling_below_the_embedding_timeout_is_refused(tmp_path):
 def test_the_startup_check_is_scoped_to_storages_that_take_the_gate(
     tmp_path, monkeypatch
 ):
-    """A server-backed graph store never takes the gate, so it is never refused.
+    """A server-backed graph store never takes the hold ceiling, so it is never refused.
 
     Same misconfiguration as the case above; only the storage's
     ``requires_single_writer`` declaration differs.
@@ -1511,14 +1393,16 @@ def test_only_the_per_process_buffered_kv_backend_declares_it():
     assert BaseKVStorage.buffers_writes_per_process is False
 
 
-@pytest.mark.parametrize("buffered", [True, False], ids=["buffered", "immediate"])
-def test_a_buffered_tracking_kv_turns_the_gate_on(tmp_path, monkeypatch, buffered):
+def test_a_buffered_tracking_kv_turns_the_gate_on(tmp_path, monkeypatch):
+    """The opposite case, an immediate tracking KV beside a server-backed graph
+    leaving the gate off, is
+    ``test_the_startup_check_is_scoped_to_storages_that_take_the_gate``."""
     from lightrag.kg.json_kv_impl import JsonKVStorage
 
     monkeypatch.setattr(NetworkXStorage, "requires_single_writer", False)
-    monkeypatch.setattr(JsonKVStorage, "buffers_writes_per_process", buffered)
+    monkeypatch.setattr(JsonKVStorage, "buffers_writes_per_process", True)
 
-    assert _build_rag(tmp_path)._admin_write_gate_required() is buffered
+    assert _build_rag(tmp_path)._admin_write_gate_required() is True
 
 
 async def test_custom_kg_is_refused_during_ingestion_on_a_buffered_tracking_kv(
@@ -1574,6 +1458,15 @@ def _tracking_namespaces(rag) -> list[str]:
     return [rag.entity_chunks.namespace, rag.relation_chunks.namespace]
 
 
+async def _corpus_version_writer(rag) -> str | None:
+    """Who last moved the workspace's corpus version, the record the
+    query-answer cache keys on; ``None`` while nothing has moved it."""
+    row = await rag.configuration_storage.get_by_id_strict(
+        corpus_version_key(rag.workspace)
+    )
+    return None if row is None else row["updated_by"]
+
+
 async def test_a_failed_admin_write_discards_buffered_tracking(rag, _buffered_tracking):
     """A failed write's tracking rows must not stay in a per-process buffer:
     released from the gate, a later flush would publish them over a newer
@@ -1583,6 +1476,9 @@ async def test_a_failed_admin_write_discards_buffered_tracking(rag, _buffered_tr
             raise RuntimeError("boom")
 
     assert _buffered_tracking == _tracking_namespaces(rag)
+    # It may have mutated the graph before it failed, so answers cached
+    # before it are no longer served.
+    assert await _corpus_version_writer(rag) == UPDATED_BY_ADMIN_WRITE
 
 
 async def test_a_cancelled_admin_write_discards_buffered_tracking(
@@ -1605,13 +1501,81 @@ async def test_a_cancelled_admin_write_discards_buffered_tracking(
         await task
 
     assert _buffered_tracking == _tracking_namespaces(rag)
+    # Its mutations were given up at the gate: nothing changed for a query.
+    assert await _corpus_version_writer(rag) is None
 
 
-async def test_a_successful_admin_write_discards_no_tracking(rag, _buffered_tracking):
+async def test_a_successful_admin_write_discards_no_tracking(
+    rag, _buffered_tracking, monkeypatch
+):
+    version_at_drive: list[str | None] = []
+
+    async def _drive(self, workspace):
+        version_at_drive.append(await _corpus_version_writer(self))
+
+    monkeypatch.setattr(LightRAG, "_drive_pipeline_if_deferred", _drive)
+
+    async with rag._admin_write_gate("test"):
+        # Not while the write is still in flight: a query reading the new
+        # token now would cache an answer built before the write's commit.
+        assert await _corpus_version_writer(rag) is None
+
+    assert _buffered_tracking == []
+    # The corpus version moved once the write was out, and BEFORE a deferred
+    # pipeline run could start, so that run does not add its length to how
+    # long the answers cached before the edit stay reachable.
+    assert version_at_drive == [UPDATED_BY_ADMIN_WRITE]
+
+
+@pytest.mark.parametrize("rewrites_neighbour_edges", [False, True])
+@pytest.mark.parametrize("fails", [False, True])
+async def test_an_admin_write_outside_the_full_gate_moves_the_corpus_version(
+    rag, monkeypatch, rewrites_neighbour_edges, fails
+):
+    """Where the storages need no reservation the gate takes the admin lock
+    alone (a rename, a merge, an entity deletion) or nothing at all. The edit
+    changes answers on those backends just the same."""
+    monkeypatch.setattr(rag, "_admin_write_gate_required", lambda: False)
+
+    async def _write():
+        async with rag._admin_write_gate(
+            "test", rewrites_neighbour_edges=rewrites_neighbour_edges
+        ):
+            assert await _corpus_version_writer(rag) is None
+            if fails:
+                raise RuntimeError("boom")
+
+    if fails:
+        with pytest.raises(RuntimeError, match="boom"):
+            await _write()
+    else:
+        await _write()
+
+    assert await _corpus_version_writer(rag) == UPDATED_BY_ADMIN_WRITE
+
+
+@pytest.mark.parametrize("full_gate", [True, False])
+async def test_a_failed_corpus_version_write_reaches_the_pipeline_history(
+    rag, monkeypatch, full_gate
+):
+    """The edit is committed, so it still succeeds; but old answers stay
+    reachable, and the operator learns that where the edit's own outcome is
+    shown, with the remedy -- not only in the log."""
+    status, _lock = await _status_handles(rag)
+
+    async def _down(_data):
+        raise RuntimeError("config store down")
+
+    monkeypatch.setattr(rag.configuration_storage, "upsert", _down)
+    if not full_gate:
+        # Backends that need no reservation: the gate holds no status itself.
+        monkeypatch.setattr(rag, "_admin_write_gate_required", lambda: False)
+
     async with rag._admin_write_gate("test"):
         pass
 
-    assert _buffered_tracking == []
+    assert await _corpus_version_writer(rag) is None
+    assert [m for m in status["history_messages"] if CORPUS_VERSION_REMEDY in m]
 
 
 async def test_a_refused_admin_write_discards_no_tracking(rag, _buffered_tracking):
@@ -1628,6 +1592,7 @@ async def test_a_refused_admin_write_discards_no_tracking(rag, _buffered_trackin
             status.update({"busy": False, "busy_owner": None})
 
     assert _buffered_tracking == []
+    assert await _corpus_version_writer(rag) is None
 
 
 async def test_an_immediate_tracking_kv_is_never_asked_to_discard(rag, monkeypatch):

@@ -536,8 +536,20 @@ class PGTableGraphStorage(BaseGraphStorage):
                     self.workspace = self.db.workspace
                 elif not getattr(self, "workspace", None):
                     self.workspace = "default"
-                await self._db.execute(_DDL)
-                await self._normalize_legacy_edges()
+                try:
+                    if getattr(self._db, "auto_migrate", True) is False:
+                        from .postgres_schema import validate_graph_tables
+
+                        await validate_graph_tables(
+                            self._db, self.workspace, self.namespace
+                        )
+                    else:
+                        await self._db.execute(_DDL)
+                        await self._normalize_legacy_edges()
+                except BaseException:
+                    await ClientManager.release_client(self.db)
+                    self.db = None
+                    raise
         logger.info(f"[{self.workspace}] PGTableGraphStorage initialized")
 
     async def finalize(self) -> None:
@@ -1516,6 +1528,72 @@ class PGTableGraphStorage(BaseGraphStorage):
         for edges in result.values():
             edges.sort(key=lambda edge: edge[1])
         return result
+
+    async def get_ranked_edges_batch(
+        self, node_ids: list[str], limit: int | None
+    ) -> tuple[list[tuple[str, str, int]], int]:
+        """Rank and cut in one statement; only the kept rows come back.
+
+        Client memory is bounded by ``limit``: the edge tuples and degrees of a
+        hub never leave PostgreSQL. ``rank`` counts like ``node_degrees_batch``
+        (a self-loop twice), and pairs and ties are ordered with COLLATE "C",
+        which is Python's code-point order, so the kept edges are the ones the
+        base default keeps.
+        """
+        if not node_ids:
+            return [], 0
+        # The total rides on the rows, so a zero limit still fetches one.
+        sql_limit = None if limit is None else max(limit, 1)
+        rows = await self._fetch(
+            """
+            WITH pairs AS (
+                SELECT DISTINCT
+                    CASE WHEN src_id COLLATE "C" <= tgt_id COLLATE "C"
+                         THEN src_id ELSE tgt_id END AS a,
+                    CASE WHEN src_id COLLATE "C" <= tgt_id COLLATE "C"
+                         THEN tgt_id ELSE src_id END AS b
+                FROM (
+                    SELECT src_id, tgt_id FROM lightrag_graph_edges
+                    WHERE workspace=$1 AND namespace=$2 AND src_id=ANY($3)
+                    UNION ALL
+                    SELECT src_id, tgt_id FROM lightrag_graph_edges
+                    WHERE workspace=$1 AND namespace=$2 AND tgt_id=ANY($3)
+                ) seed_edges
+            ),
+            ids AS (
+                SELECT a AS id FROM pairs UNION SELECT b FROM pairs
+            ),
+            degrees AS (
+                SELECT id, COUNT(*) AS degree
+                FROM (
+                    SELECT e.src_id AS id FROM lightrag_graph_edges e
+                    JOIN ids ON ids.id = e.src_id
+                    WHERE e.workspace=$1 AND e.namespace=$2
+                    UNION ALL
+                    SELECT e.tgt_id AS id FROM lightrag_graph_edges e
+                    JOIN ids ON ids.id = e.tgt_id
+                    WHERE e.workspace=$1 AND e.namespace=$2
+                ) endpoints
+                GROUP BY id
+            )
+            SELECT p.a AS src, p.b AS tgt,
+                   (da.degree + db.degree)::int AS edge_rank,
+                   COUNT(*) OVER () AS total
+            FROM pairs p
+            JOIN degrees da ON da.id = p.a
+            JOIN degrees db ON db.id = p.b
+            ORDER BY edge_rank DESC, p.a COLLATE "C" ASC, p.b COLLATE "C" ASC
+            LIMIT $4::bigint
+            """,
+            self.workspace,
+            self.namespace,
+            node_ids,
+            sql_limit,
+        )
+        if not rows:
+            return [], 0
+        edges = [(r["src"], r["tgt"], int(r["edge_rank"])) for r in rows]
+        return (edges if limit is None else edges[:limit]), int(rows[0]["total"])
 
     # ------------------------------------------------------------------
     # Write batch overrides — single-roundtrip bulk upserts via unnest

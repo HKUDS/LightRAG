@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+from json import JSONDecodeError
 from types import SimpleNamespace
 from typing import Any
 
@@ -124,11 +125,23 @@ THROTTLE_BODY = {
 # --------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("status_code", [408, 409])
-async def test_transient_status_is_retried(monkeypatch, status_code):
-    """The client is built with ``max_retries=0``, so 408 / 409 — which the
-    SDK loop used to retry — are retried only if tenacity covers them."""
-    responses, _ = _install(monkeypatch, [_status_error(status_code), _ok("done")])
+@pytest.mark.parametrize(
+    "transient_error",
+    [
+        pytest.param(lambda: _status_error(408), id="408"),
+        pytest.param(lambda: _status_error(409), id="409"),
+        # A gateway's HTTP 200 with a truncated application/json body makes the
+        # SDK raise a bare JSONDecodeError before any OpenAI error type exists.
+        pytest.param(
+            lambda: JSONDecodeError("Expecting value", "", 0), id="malformed-json"
+        ),
+    ],
+)
+async def test_transient_error_is_retried(monkeypatch, transient_error):
+    """The client is built with ``max_retries=0``, so these are retried only
+    if tenacity covers them: 408 / 409 (which the SDK loop used to retry) and
+    the truncated-JSON decode failure the Chat Completions driver retries."""
+    responses, _ = _install(monkeypatch, [transient_error(), _ok("done")])
 
     result = await openai_responses_complete_if_cache("gpt-5.6", "hi")
 
@@ -150,13 +163,15 @@ async def test_exhausted_retries_raise_the_provider_error_not_retry_error(
     monkeypatch,
 ):
     """``reraise=True``: the caller and the doc-status ``error_msg`` get the
-    provider's own exception, not a ``tenacity.RetryError`` hiding it."""
+    provider's own exception, not a ``tenacity.RetryError`` hiding it. Four
+    attempts: the 429 schedule shared with ``openai_complete_if_cache`` fits
+    4 + 8 + 16 s of backoff into a 30 s timeout."""
     responses, _ = _install(monkeypatch, [_rate_limit(THROTTLE_BODY)])
 
     with pytest.raises(RateLimitError) as excinfo:
-        await openai_responses_complete_if_cache("gpt-5.6", "hi")
+        await openai_responses_complete_if_cache("gpt-5.6", "hi", timeout=30)
 
-    assert len(responses.calls) == 3
+    assert len(responses.calls) == 4
     assert "rate_limit_exceeded" in str(excinfo.value)
 
 
@@ -191,15 +206,32 @@ _COMPLETED = SimpleNamespace(
 )
 
 
-async def test_cancellation_during_create_closes_the_client(monkeypatch):
-    """CancelledError is a BaseException and escapes ``except Exception``."""
+@pytest.mark.parametrize(
+    ("client_configs", "client_closed"),
+    [
+        pytest.param({}, True, id="sdk-owned"),
+        # ``http_client=None`` still lets the SDK build (and own) its client.
+        pytest.param({"http_client": None}, True, id="http-client-none"),
+        pytest.param({"http_client": object()}, False, id="caller-http-client"),
+    ],
+)
+async def test_cancellation_during_create_closes_only_an_owned_client(
+    monkeypatch, client_configs, client_closed
+):
+    """CancelledError is a BaseException and escapes ``except Exception``.
+
+    It must still close an SDK-owned client, and still leave a caller-supplied
+    ``http_client`` open for the other calls sharing it.
+    """
     _, clients = _install(monkeypatch, [asyncio.CancelledError()])
 
     with pytest.raises(asyncio.CancelledError):
-        await openai_responses_complete_if_cache("gpt-5.6", "hi")
+        await openai_responses_complete_if_cache(
+            "gpt-5.6", "hi", openai_client_configs=client_configs
+        )
 
     assert len(clients) == 1, "cancellation must not be retried"
-    assert clients[0].closed
+    assert clients[0].closed is client_closed
 
 
 class _FailingStream:

@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lightrag-cli"
+# Released in lockstep with lightrag-hku: scripts/release/set_version.py writes
+# the same version into lightrag_cli/_version.py and lightrag/_version.py.
+dynamic = ["version"]
+authors = [
+    {name = "Zirui Guo"}
+]
+description = "REST client and `lightrag` command-line tool for a running LightRAG server"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.11"
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Intended Audience :: Developers",
+    "Environment :: Console",
+]
+# Never add lightrag-hku or anything of the server stack here: this
+# distribution exists so the CLI installs without them.
+dependencies = [
+    "aiohttp",
+]
+
+[project.optional-dependencies]
+mcp = [
+    "mcp>=2.0,<3",
+]
+
+[project.scripts]
+lightrag = "lightrag_cli.cli:main"
+lightrag-mcp = "lightrag_cli.mcp_server:main"
+
+[project.urls]
+Homepage = "https://github.com/HKUDS/LightRAG"
+Documentation = "https://github.com/HKUDS/LightRAG/blob/main/docs/ClientCLI.md"
+Repository = "https://github.com/HKUDS/LightRAG"
+"Bug Tracker" = "https://github.com/HKUDS/LightRAG/issues"
+
+[tool.setuptools.packages.find]
+include = ["lightrag_cli", "lightrag_cli.*"]
+
+[tool.setuptools.dynamic]
+version = {attr = "lightrag_cli._version.__version__"}

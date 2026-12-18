@@ -13,6 +13,9 @@ on:
       - 'lightrag_webui/**'
       - '.github/workflows/webui-tests.yml'
 
+permissions:
+  contents: read
+
 # A new push to a pull request cancels that PR's runs still in progress, so
 # superseded commits stop holding runner slots. Push, dispatch and other events
 # group by run id and are never cancelled: every commit on main is still tested.
@@ -30,10 +33,12 @@ jobs:
         working-directory: lightrag_webui
 
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      with:
+        persist-credentials: false
 
     - name: Set up Bun
-      uses: oven-sh/setup-bun@v2
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2.2.0
       with:
         # Matches the frontend-builder stage in the Dockerfile.
         bun-version: latest

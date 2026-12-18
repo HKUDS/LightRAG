@@ -3,6 +3,8 @@ canonicalization, and the 30% length gate."""
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from lightrag.parser.docx.parse_document import ParagraphRecord
@@ -11,6 +13,7 @@ from lightrag.parser.docx.smart_heading.guardrails import (
     TocOutputPlan,
     canonicalize_paragraph_text,
     detect_toc_records,
+    is_toc_dot_leader_line,
     plan_toc_output,
     shadow_baseline_diff,
     smart_output_length_ok,
@@ -19,6 +22,7 @@ from lightrag.parser.docx.smart_heading.guardrails import (
     verify_baseline_heading_retention,
     verify_content_preservation,
 )
+from lightrag.parser.docx.smart_heading import guardrails
 from lightrag.parser.docx.smart_heading.heading_flow import HeadingDecision
 
 pytestmark = pytest.mark.offline
@@ -90,31 +94,6 @@ def test_ends_with_sentence_period_spares_abbreviation(monkeypatch) -> None:
     assert nlp.ends_with_sentence_period(text) is False
 
 
-# ---------------------------------------------------------------------------
-# strong-body: a numbering label must not read as a sentence break (I2 bug)
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "text,expected",
-    [
-        ("3.1.1 桌面及办公设备运维服务", "桌面及办公设备运维服务"),
-        ("3.1.1桌面及办公设备运维服务", "桌面及办公设备运维服务"),  # no space
-        ("2.4.5 系统安全与容灾", "系统安全与容灾"),
-        ("1. 概述", "概述"),
-        ("第3章 项目背景", "项目背景"),
-        ("（一）建设目标", "建设目标"),
-        ("没有编号的标题", "没有编号的标题"),  # no numbering → no-op
-        ("第二章 \xa0列入条件和管理措施", "列入条件和管理措施"),  # NBSP separator
-        ("第3章　项目背景", "项目背景"),  # full-width space separator
-    ],
-)
-def test_strip_leading_numbering(text: str, expected: str) -> None:
-    from lightrag.parser.docx.smart_heading.guardrails import _strip_leading_numbering
-
-    assert _strip_leading_numbering(text) == expected
-
-
 @pytest.mark.parametrize(
     "text,expected",
     [
@@ -126,6 +105,10 @@ def test_strip_leading_numbering(text: str, expected: str) -> None:
         ("第一阶段已经完成。” 下一阶段继续推进", True),
         ("Version 2.0 design overview", False),
         ("项目范围：", False),
+        # a typed Hangul letter label is a label, not a one-word sentence
+        ("나. 해외 주요 사례", False),
+        ("ㄴ. 해외 주요 사례", False),
+        ("나. 접수를 마쳤다. 다음 단계로 넘어간다", True),
     ],
 )
 def test_explicit_internal_sentence_boundary(text: str, expected: bool) -> None:
@@ -267,6 +250,66 @@ def test_toc_similar_body_not_whitelisted() -> None:
     assert 3 not in toc
 
 
+@pytest.mark.parametrize(
+    "line, expected",
+    [
+        pytest.param("第四章 结论·····31 ", True, id="middle-dots-trailing-space"),
+        # A mixed run counts from its last ellipsis: only two dots follow it.
+        pytest.param("附录 ..…·.5", True, id="mixed-run-ellipsis-inside"),
+        pytest.param("附录 A　..　 12", False, id="two-dots"),
+        pytest.param("第一章 绪论............", False, id="no-page-number"),
+        pytest.param("第一章 绪论....３", True, id="fullwidth-page-number"),
+        pytest.param("第一章 绪论...a 3", False, id="text-between-leader-and-number"),
+        pytest.param("a" * 507 + "...12", True, id="at-length-cap"),
+        pytest.param("a" * 508 + "...12", False, id="over-length-cap"),
+    ],
+)
+def test_toc_dot_leader_line_shape(line: str, expected: bool) -> None:
+    assert is_toc_dot_leader_line(line) is expected
+
+
+def _fastest_toc_scan(line: str) -> float:
+    records = [_para(line)]
+    best = float("inf")
+    for _ in range(5):
+        started = time.perf_counter()
+        detect_toc_records(records)
+        best = min(best, time.perf_counter() - started)
+    return best
+
+
+@pytest.mark.parametrize(
+    "unit, tail",
+    [
+        pytest.param(".", "", id="dots-without-page-number"),
+        pytest.param("…", "", id="ellipses-without-page-number"),
+        pytest.param(".", " a 1", id="dots-then-text-and-number"),
+    ],
+)
+def test_toc_leader_check_scales_linearly_on_long_runs(
+    monkeypatch, unit: str, tail: str
+) -> None:
+    """A long leader run must not cost quadratic time in detect_toc_records.
+
+    The leader regex this replaced restarted its search at every offset of
+    the run, so one paragraph of a few hundred thousand dots (about 1 KB in a
+    zipped .docx) held the GIL for minutes. The length cap is lifted so the
+    scan itself is measured. Timing noise only slows a scan down, so the
+    lowest ratio of three attempts is used: an eightfold input that scanned
+    quadratically gives about 64 every time.
+    """
+    monkeypatch.setattr(guardrails, "_TOC_LEADER_LINE_MAX_CHARS", 10**7)
+    small, large = unit * 500 + tail, unit * 4_000 + tail
+    ratio = float("inf")
+    for _ in range(3):
+        ratio = min(
+            ratio, _fastest_toc_scan(large) / max(_fastest_toc_scan(small), 1e-9)
+        )
+        if ratio < 16:
+            break
+    assert ratio < 16
+
+
 # ---------------------------------------------------------------------------
 # TOC third channel: plain (leaderless) numbered run under a 目次 title
 # ---------------------------------------------------------------------------
@@ -278,11 +321,13 @@ def _p(text: str, size: float = 10.5) -> ParagraphRecord:
     return ParagraphRecord(kind="para", text=text, font_size_pt=size)
 
 
-def test_toc_third_channel_detects_plain_numbered_run() -> None:
+@pytest.mark.parametrize("title", ["目  次", "목  차", "차  례"])
+def test_toc_third_channel_detects_plain_numbered_run(title: str) -> None:
     """Fix-proof (GB/T shape): a leaderless numbered run under 目次, every entry
-    duplicated later in the body, is removed; the 目次 title itself stays."""
+    duplicated later in the body, is removed; the 目次 title itself stays.
+    The Korean titles 목차 and 차례 anchor the run the same way."""
     records = [
-        _p("目  次", 16.0),
+        _p(title, 16.0),
         _p("1 范围"),
         _p("2 规范性引用文件"),
         _p("3 术语和定义"),

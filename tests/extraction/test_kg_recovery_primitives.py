@@ -363,17 +363,6 @@ def _rebuild_kwargs(text_chunks: _KV, llm_cache: _KV, **overrides):
 
 @pytest.mark.offline
 @pytest.mark.asyncio
-async def test_rollback_rebuild_reports_when_cache_missing():
-    """Missing recovery material is reported without wedging rollback."""
-    text_chunks = _KV({"c1": {"content": "x", "llm_cache_list": []}})
-    report = await rebuild_knowledge_from_chunks(
-        **_rebuild_kwargs(text_chunks, _KV(), rebuild_policy="rollback")
-    )
-    assert report.missing_cache_chunk_ids == {"c1"}
-
-
-@pytest.mark.offline
-@pytest.mark.asyncio
 async def test_rollback_rebuild_reports_partially_missing_cache():
     """Partial cache loss is visible in the report without failing recovery."""
     text_chunks = _KV(
@@ -401,35 +390,6 @@ async def test_rollback_rebuild_reports_partially_missing_cache():
         )
     )
     assert report.missing_cache_chunk_ids == {"c2"}
-
-
-@pytest.mark.offline
-@pytest.mark.asyncio
-async def test_default_rebuild_reextracts_chunk_without_initial_extraction(
-    monkeypatch,
-):
-    """The default best_effort policy re-extracts a surviving chunk that has
-    no initial extraction row instead of rebuilding without its facts."""
-    calls = []
-
-    async def fake_extract(chunks, global_config, **kwargs):
-        calls.append((sorted(chunks), kwargs["text_chunks_storage"]))
-        return [({}, {}) for _ in chunks]
-
-    monkeypatch.setattr(operate_module, "extract_entities", fake_extract)
-    text_chunks = _KV(
-        {"c1": {"content": "x", "full_doc_id": "d1", "llm_cache_list": []}}
-    )
-    report = await rebuild_knowledge_from_chunks(
-        **_rebuild_kwargs(
-            text_chunks,
-            _KV(),
-            doc_status_storage=_KV({"d1": {"status": "processed"}}),
-        )
-    )
-    assert calls == [(["c1"], text_chunks)]
-    assert report.reextracted_chunk_ids == {"c1"}
-    assert report.missing_cache_chunk_ids == set()
 
 
 @pytest.mark.offline

@@ -7,6 +7,27 @@ matched it: the quoted spelling became ``Apple 苹果`` and the unquoted one
 ``Apple苹果``, two names for one entity. The space rules now run once more on
 the final single-line result.
 
+The outer quote rule ran before the inner quote removal and the strip too, so
+``《三体》”`` kept its book title marks while ``《三体》`` lost them, and
+``'"Hamlet"'`` kept its double quotes while ``"'Hamlet'"`` lost both pairs. It
+now runs once more on the final single-line result as well, and that run also
+removes the guillemets ``« »``, which the first run does not know: ``«الأم»``
+and ``الأم`` were two names for one entity.
+
+Korean statutes write the interpunct as the letter ``ㆍ`` (U+318D), and an LLM
+writes ``·`` (U+00B7) in some chunks, so ``일ㆍ가정`` and ``일·가정`` were two
+names for one entity. A rule after the second pass now writes ``ㆍ`` as ``·``.
+
+Justified Arabic text and many PDFs stretch words with the tatweel ``ـ``
+(U+0640), and an LLM copies it in some chunks only, so ``الكتـاب`` and
+``الكتاب`` were two names for one entity. A last rule now removes a tatweel
+joined to an Arabic letter.
+
+A letter can also be written as a base letter and a combining mark, which
+looks the same as the precomposed letter: ``São Paulo`` and ``São Paulo``, or
+``آ`` as ``ا`` and U+0653, were two names. A last rule now writes the name in
+Unicode NFC.
+
 A change to what a name normalizes to may only merge names that used to
 differ, never split names that used to be equal (see "Entity name normalization
 changes" in docs/design/PurgeRecoveryContract.md).
@@ -40,6 +61,56 @@ pytestmark = pytest.mark.offline
         ('"苹果" 公司', "苹果公司"),
         ('苹果 "公司"', "苹果公司"),
         ("‘苹果’ 公司", "苹果公司"),
+        # The Korean interpunct ㆍ (U+318D) is written · (U+00B7), every one.
+        (
+            "장애인ㆍ노인ㆍ임산부 등의 편의증진 보장에 관한 법률",
+            "장애인·노인·임산부 등의 편의증진 보장에 관한 법률",
+        ),
+        # Straight quotes next to a Hangul syllable go, as next to Chinese,
+        # but the space stays: Korean separates words with spaces.
+        ('"삼성"전자', "삼성전자"),
+        ("'삼성'전자", "삼성전자"),
+        ('Apple "사과"', "Apple 사과"),
+        ('"사과" Apple', "사과 Apple"),
+        ('"카카오" 뱅크', "카카오 뱅크"),
+        # A pair the inner quote removal exposes at the edges is removed too,
+        # as when nothing hid it.
+        ("《三体》”", "三体"),
+        ("“《三体》", "三体"),
+        ("'\"Hamlet\"'", "Hamlet"),
+        ("“'Hamlet'", "Hamlet"),
+        # Guillemets around the whole name go in the same pass, and inside a
+        # name they stay, as book title marks do.
+        ("«الأم»", "الأم"),
+        ("« Le Monde »", "Le Monde"),
+        ('"«الأم»"', "الأم"),
+        ("كتاب «الأم» للشافعي", "كتاب «الأم» للشافعي"),
+        ("«الأم» و«الرسالة»", "«الأم» و«الرسالة»"),
+        ("«»", "«»"),
+        ("«12»", "«12»"),
+        # ...and they come in a loop of their own, behind the other pairs:
+        # one loop for all would keep both pairs here, since removing them
+        # leaves nothing, while the name was stored as «».
+        ('"«»"”', "«»"),
+        # ...but only behind the Hangul rule, which removes this closing quote
+        # first: the name was stored as '".삼', like the spelling without it.
+        ('".삼"‘', '".삼'),
+        # A tatweel joined to an Arabic letter or mark goes, wherever it is
+        # in the word and however many there are.
+        ("الكتـاب", "الكتاب"),
+        ("الــــكتاب", "الكتاب"),
+        ("مُـحَـمَّـد", "مُحَمَّد"),
+        # Presentation forms, as PDF text extraction gives them.
+        ("ﺍﻟﻜﺘـﺎﺏ", "ﺍﻟﻜﺘﺎﺏ"),
+        ('"الكتـاب"', "الكتاب"),
+        # A letter and a combining mark become the precomposed letter.
+        ("Sa\u0303o Paulo", "São Paulo"),
+        ("\u0627\u0653زاد کشمیر", "آزاد کشمیر"),
+        ("\u1109\u1165\u110b\u116e\u11af", "서울"),
+        ('"Vie\u0323\u0302t Nam"', "Việt Nam"),
+        # One standing alone, or between spaces, stays: nothing joins it.
+        ("ـ", "ـ"),
+        ("ابن ـ سينا", "ابن ـ سينا"),
     ],
 )
 def test_a_quoted_spelling_lands_on_the_unquoted_name(spelling, expected):
@@ -140,6 +211,20 @@ _PIECES = ["A", "1", "苹", " ", "(", ".", "<br>", "\n", *"\"'“”‘’《》
 # space, U+202F only after a non-digit, U+3000 before the first pass.
 _WHITESPACE_PIECES = ["A", "1", "苹", " ", "\t", "\u00a0", "\u202f", "\u3000", '"', "“"]
 
+# Hangul next to every quote the Hangul rule removes and every one it leaves.
+_HANGUL_PIECES = ["A", "가", "苹", " ", "ㆍ", *"\"'“”"]
+
+# Arabic letters and a harakah next to the tatweel, a space, digits and quotes.
+_ARABIC_PIECES = ["A", "ب", "\u0640", "\u064e", " ", "1", '"', "“"]
+
+# Precomposed letters next to the base letter and combining mark they
+# decompose to, Latin and Arabic, with a space and a quote.
+_COMBINING_PIECES = ["A", "e", "\u0301", "é", "\u0627", "\u0653", "\u0622", " ", '"']
+
+# The guillemets next to text, a digit and a dot (the numeric filters), a space
+# (the strip of the exposed edges) and the quotes of the first pass.
+_GUILLEMET_PIECES = ["A", "1", ".", " ", '"', "“", "《", "«", "»"]
+
 
 def _generated_names(pieces):
     for length in range(1, 5):
@@ -148,16 +233,28 @@ def _generated_names(pieces):
 
 
 @pytest.mark.parametrize(
-    "pieces", [_PIECES, _WHITESPACE_PIECES], ids=["quotes", "whitespace"]
+    "pieces",
+    [
+        _PIECES,
+        _WHITESPACE_PIECES,
+        _HANGUL_PIECES,
+        _ARABIC_PIECES,
+        _GUILLEMET_PIECES,
+        _COMBINING_PIECES,
+    ],
+    ids=["quotes", "whitespace", "hangul", "arabic", "guillemets", "combining"],
 )
 def test_the_second_pass_only_merges_names(pieces):
     new_name_by_old_name: dict[str, str] = {}
+    split: list[str] = []
     for raw in _generated_names(pieces):
         old_name = _name_before_the_second_pass(raw)
         new_name = normalize_entity_name(raw)
 
         # Two spellings that shared a name must still share one.
-        assert new_name_by_old_name.setdefault(old_name, new_name) == new_name, raw
+        if new_name_by_old_name.setdefault(old_name, new_name) != new_name:
+            split.append(raw)
 
+    assert split == []
     # ...and the pass did merge some: the check above is not vacuous.
     assert len(set(new_name_by_old_name.values())) < len(new_name_by_old_name)

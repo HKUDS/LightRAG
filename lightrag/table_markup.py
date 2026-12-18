@@ -39,7 +39,8 @@ TABLE_TAG_RE = re.compile(
 _CLOSING_TABLE_TAG_RE = re.compile(r"<(/table>)", re.IGNORECASE)
 
 # Format detection regex inside the attrs string, e.g. format="json".
-_TABLE_FORMAT_RE = re.compile(r"""format\s*=\s*["'](?P<fmt>[^"']+)["']""")
+# Reject lookalikes such as data-format="json" or gridformat="json" (mirror _TABLE_ID_RE).
+_TABLE_FORMAT_RE = re.compile(r"""(?<![\w-])format\s*=\s*["'](?P<fmt>[^"']+)["']""")
 
 # ``id`` attribute extractor inside the attrs string, e.g. id="tb-…". Used to
 # trace a (possibly row-split) ``<table>`` fragment back to its tables.json
@@ -60,6 +61,21 @@ HTML_TR_RE = re.compile(r"<tr\b[^>]*>.*?</tr>", re.DOTALL | re.IGNORECASE)
 HTML_ROW_PARTS_RE = re.compile(
     r"(?P<wrap></?(?:thead|tbody|tfoot)\b[^>]*>)" r"|(?P<tr><tr\b[^>]*>.*?</tr>)",
     re.DOTALL | re.IGNORECASE,
+)
+
+# A nested table breaks both non-greedy patterns: ``TABLE_TAG_RE`` ends the
+# outer body at the inner ``</table>`` (losing every row after it), and the
+# row pattern pairs an outer ``<tr>`` with an inner ``</tr>``.  A body cut by
+# ``TABLE_TAG_RE`` still holds the inner ``<table`` start tag, so
+# ``split_html_rows`` returns ``None`` on it and its callers fall back to
+# the whole original text instead of serializing truncated rows.
+_HTML_NESTED_TABLE_RE = re.compile(r"<table\b", re.IGNORECASE)
+
+# Where a tag may start in what follows the last complete row: a ``<tr>``
+# start tag, a row-group tag or a comment. Only the opening is matched here;
+# ``_tail_tags`` finds each closing ``>`` with ``str.find``.
+_HTML_TAIL_TAG_OPEN_RE = re.compile(
+    r"<(?:(?P<tr>tr)\b|/?(?:thead|tbody|tfoot)\b|(?P<comment>!--))", re.IGNORECASE
 )
 HTML_WRAPPER_TAG_RE = re.compile(
     r"<(?P<slash>/?)(?P<name>thead|tbody|tfoot)\b", re.IGNORECASE
@@ -165,6 +181,45 @@ def parse_table_tag(text: str) -> tuple[str, list[Any]] | None:
     return match.group("attrs"), rows
 
 
+def _wrapper_after(current: str, tag_text: str) -> str:
+    """Return the open row-group name once ``tag_text`` has been read."""
+    tag = HTML_WRAPPER_TAG_RE.match(tag_text)
+    if tag is None:
+        return current
+    name = tag.group("name").lower()
+    if tag.group("slash") != "/":
+        return name
+    return "" if current == name else current
+
+
+def _tail_tags(body: str, start: int):
+    """Yield ``(kind, start, end)`` for each tag of ``body[start:]``, in order.
+
+    ``kind`` is ``"tr"`` for a row start tag and ``"wrap"`` for a row-group
+    tag, each ending at the first ``>`` as in ``HTML_ROW_PARTS_RE``, or
+    ``"comment"`` for a whole ``<!-- ... -->``, inside which no tag is read.
+    A comment with no end is text.
+    Linear: a search that finds no closer is never repeated.
+    """
+    pos = start
+    comments_end = True
+    while (match := _HTML_TAIL_TAG_OPEN_RE.search(body, pos)) is not None:
+        if match.group("comment") is not None:
+            end = body.find("-->", match.end()) if comments_end else -1
+            if end < 0:
+                comments_end = False
+                pos = match.end()
+                continue
+            yield "comment", match.start(), end + 3
+            pos = end + 3
+            continue
+        end = body.find(">", match.end())
+        if end < 0:
+            return
+        yield ("tr" if match.group("tr") else "wrap"), match.start(), end + 1
+        pos = end + 1
+
+
 def split_html_rows(body: str) -> list[tuple[str, str]] | None:
     """Extract ``<tr>...</tr>`` rows tagged with their wrapper context.
 
@@ -174,29 +229,93 @@ def split_html_rows(body: str) -> list[tuple[str, str]] | None:
     for rows outside any of those wrappers.  ``None`` signals "no row
     found" so the caller falls through to character splitting.
 
+    A row normally ends at its ``</tr>``.  Rows after the last ``</tr>`` of
+    the body (a table whose final end tag is omitted, or whose markup was
+    cut short) are kept too, without a ``</tr>`` in ``tr_str``: each runs to
+    the next ``<tr>`` outside a comment or to the end of the body, less the
+    row-group tags and whitespace it ends with.  Nothing else is cut from
+    such a row, so a comment, or text after a row-group tag, stays in it;
+    row-group tags followed only by comments still open or close the group
+    for the rows after them.  An end
+    tag omitted *before* a later ``</tr>`` is not recovered: those rows
+    come back as one.
+
     Whitespace, captions, comments, ``<colgroup>`` and any other text
     outside the recognised row-wrappers is dropped — this is a regex
     extractor, not a full DOM parser.  Wrapper attributes (e.g.
     ``<thead class="…">``) are also dropped on re-emission; chunked
     output uses bare wrapper tags.
+
+    A body containing a nested ``<table>`` returns ``None``: rows cut at an
+    inner ``</tr>`` or ``</table>`` would silently drop the text after the
+    inner table.  Callers treat ``None`` as "no safe row boundary" and work
+    on the original table text instead (the paragraph-semantic chunker
+    character-splits it).  The check must run on whatever body
+    ``TABLE_TAG_RE`` returned, which for a nested table is already cut at
+    the inner ``</table>``.
     """
+    body = body or ""
+    if _HTML_NESTED_TABLE_RE.search(body):
+        return None
     rows: list[tuple[str, str]] = []
     current_wrapper = ""
-    for match in HTML_ROW_PARTS_RE.finditer(body or ""):
+    # Where the last complete row ended, and the row group open at that point.
+    tail_start = 0
+    tail_wrapper = ""
+    for match in HTML_ROW_PARTS_RE.finditer(body):
         wrap = match.group("wrap")
-        tr = match.group("tr")
         if wrap is not None:
-            tag = HTML_WRAPPER_TAG_RE.match(wrap)
-            if tag:
-                slash = tag.group("slash")
-                name = tag.group("name").lower()
-                if slash == "/":
-                    if current_wrapper == name:
-                        current_wrapper = ""
-                else:
-                    current_wrapper = name
-        elif tr is not None:
-            rows.append((current_wrapper, tr))
+            current_wrapper = _wrapper_after(current_wrapper, wrap)
+        else:
+            rows.append((current_wrapper, match.group("tr")))
+            tail_start = match.end()
+            tail_wrapper = current_wrapper
+
+    # No ``<tr>`` start tag in the tail is followed by a ``</tr>``, or the
+    # scan above would have taken it as a complete row.
+    current_wrapper = tail_wrapper
+    open_row: int | None = None
+    # Two runs the open row may end with, each put back inside the row by
+    # text after it. ``cut``: row-group tags and whitespace, removed from the
+    # row. Nothing else is ever removed, so no cut can take cell text, however
+    # a tag or a comment was misread. ``trail``: the same plus comments; its
+    # row-group tags set the wrapper of the rows that follow.
+    cut_start: int | None = None
+    cut_end = 0
+    trail_start: int | None = None
+    trail_end = 0
+    trail_wraps: list[str] = []
+
+    def close_row(end: int) -> None:
+        nonlocal current_wrapper
+        cut = cut_start is not None and not body[cut_end:end].strip()
+        row_end = cut_start if cut else end
+        rows.append((current_wrapper, body[open_row:row_end].rstrip()))
+        if trail_start is not None and not body[trail_end:end].strip():
+            for wrap in trail_wraps:
+                current_wrapper = _wrapper_after(current_wrapper, wrap)
+
+    for kind, start, end in _tail_tags(body, tail_start):
+        if kind == "tr":
+            if open_row is not None:
+                close_row(start)
+            open_row = start
+            cut_start = trail_start = None
+        elif open_row is None:
+            if kind == "wrap":
+                current_wrapper = _wrapper_after(current_wrapper, body[start:end])
+        else:
+            if trail_start is None or body[trail_end:start].strip():
+                trail_start = start
+                trail_wraps = []
+            trail_end = end
+            if kind == "wrap":
+                trail_wraps.append(body[start:end])
+                if cut_start is None or body[cut_end:start].strip():
+                    cut_start = start
+                cut_end = end
+    if open_row is not None:
+        close_row(len(body))
     if not rows:
         return None
     return rows

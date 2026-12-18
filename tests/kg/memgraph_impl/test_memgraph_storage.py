@@ -190,3 +190,7 @@ async def test_initialize_creates_index_on_quoted_label(workspace, monkeypatch):
     index_queries = [q for q, _ in calls if q.startswith("CREATE INDEX")]
     escaped = workspace.replace("`", "``")
     assert index_queries == [f"CREATE INDEX ON :`{escaped}`(entity_id)"]
+    # The index stays, and the uniqueness constraint is created beside it.
+    assert [q for q, _ in calls if q.startswith("CREATE CONSTRAINT")] == [
+        f"CREATE CONSTRAINT ON (n:`{escaped}`) ASSERT n.entity_id IS UNIQUE"
+    ]

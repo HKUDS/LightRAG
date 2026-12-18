@@ -68,6 +68,7 @@ def failing_rag(monkeypatch):
         chunk_entity_relation_graph=None,
         entities_vdb=None,
         relationships_vdb=None,
+        chunk_kg_refs=None,
         text_chunks=SimpleNamespace(global_config=config),
         full_docs=None,
         chunks_vdb=SimpleNamespace(

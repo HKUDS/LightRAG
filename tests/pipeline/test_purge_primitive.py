@@ -174,6 +174,7 @@ def _make_rag(
     full_relations: _KV | None = None,
     entity_chunks: _KV | None = None,
     relation_chunks: _KV | None = None,
+    chunk_kg_refs: _KV | None = None,
     text_chunks: _KV | None = None,
     llm_cache: _KV | None = None,
     doc_status: _DocStatus | None = None,
@@ -189,6 +190,7 @@ def _make_rag(
     rag.full_relations = full_relations if full_relations is not None else _KV()
     rag.entity_chunks = entity_chunks if entity_chunks is not None else _KV()
     rag.relation_chunks = relation_chunks if relation_chunks is not None else _KV()
+    rag.chunk_kg_refs = chunk_kg_refs if chunk_kg_refs is not None else _KV()
     rag.chunks_vdb = _Vdb()
     rag.entities_vdb = _Vdb()
     rag.relationships_vdb = _Vdb()
@@ -219,15 +221,40 @@ def _status():
 async def test_whole_doc_purge_from_recovery_rows():
     """Wrapper path (regression): candidates come from the per-doc rows;
     fully-owned entity/relation are removed from graph, vector, and tracking,
-    and the recovery rows are deleted at the end."""
+    and the recovery rows are deleted at the end. A source-less candidate
+    (hand-made under a key the stale anchors still name) is kept and named in
+    the history, unless its endpoint is deleted (the edge goes with it)."""
     graph = _Graph(
-        nodes={"ALICE": _node("ALICE", ["c1"]), "ACME": _node("ACME", ["c1"])},
-        edges={("ACME", "ALICE"): _edge(["c1"])},
+        nodes={
+            "ALICE": _node("ALICE", ["c1"]),
+            "ACME": _node("ACME", ["c1"]),
+            # Hand-made under keys the stale anchors still name: no source.
+            "CURATED": _node("CURATED", []),
+            "BOB": _node("BOB", ["c2"]),
+        },
+        edges={
+            ("ACME", "ALICE"): _edge(["c1"]),
+            ("BOB", "CURATED"): _edge([]),
+            ("ALICE", "CURATED"): _edge([]),
+        },
     )
     rag = _make_rag(
         graph=graph,
-        full_entities=_KV({"d1": {"entity_names": ["ALICE", "ACME"], "count": 2}}),
-        full_relations=_KV({"d1": {"relation_pairs": [["ACME", "ALICE"]], "count": 1}}),
+        full_entities=_KV(
+            {"d1": {"entity_names": ["ALICE", "ACME", "CURATED"], "count": 3}}
+        ),
+        full_relations=_KV(
+            {
+                "d1": {
+                    "relation_pairs": [
+                        ["ACME", "ALICE"],
+                        ["BOB", "CURATED"],
+                        ["ALICE", "CURATED"],
+                    ],
+                    "count": 3,
+                }
+            }
+        ),
         entity_chunks=_KV(
             {
                 "ALICE": {"chunk_ids": ["c1"]},
@@ -246,6 +273,10 @@ async def test_whole_doc_purge_from_recovery_rows():
 
     assert set(graph.removed_nodes) == {"ALICE", "ACME"}
     assert graph.removed_edges == [("ACME", "ALICE")]
+    assert (
+        "[purge] d1: kept 2 candidate(s) with no source: CURATED, BOB~CURATED"
+        in status["history_messages"]
+    )
     assert rag.chunks_vdb.deleted == ["c1"]
     assert rag.text_chunks.deleted == ["c1"]
     assert set(rag.entities_vdb.deleted) == {
@@ -351,7 +382,7 @@ async def test_purge_deletes_chunks_only_after_graph_repair(monkeypatch):
     """Safe destructive ordering (Phase 2): graph/vector/tracking cleanup is
     flushed BEFORE the source chunks are deleted, and the recovery rows go
     last — so a crash at any point leaves either the chunks or the anchors
-    (or both) for a retry."""
+    (or both) for a retry. The chunks' forward-index rows go with the chunks."""
     graph = _Graph(
         nodes={"ALICE": _node("ALICE", ["c1"])},
     )
@@ -360,6 +391,9 @@ async def test_purge_deletes_chunks_only_after_graph_repair(monkeypatch):
         full_entities=_KV({"d1": {"entity_names": ["ALICE"], "count": 1}}),
         full_relations=_KV({"d1": {"relation_pairs": [], "count": 0}}),
         entity_chunks=_KV({"ALICE": {"chunk_ids": ["c1"]}}),
+        chunk_kg_refs=_KV(
+            {"c1": {"entity_names": ["ALICE"], "relation_pairs": []}, "c9": {}}
+        ),
     )
     order: list[str] = []
 
@@ -392,6 +426,19 @@ async def test_purge_deletes_chunks_only_after_graph_repair(monkeypatch):
 
     monkeypatch.setattr(rag.full_entities, "delete", spy_fe_delete)
 
+    orig_refs_delete = rag.chunk_kg_refs.delete
+
+    async def spy_refs_delete(ids):
+        order.append("refs.delete")
+        await orig_refs_delete(ids)
+
+    monkeypatch.setattr(rag.chunk_kg_refs, "delete", spy_refs_delete)
+
+    async def spy_refs_flush():
+        order.append("refs.flush")
+
+    monkeypatch.setattr(rag.chunk_kg_refs, "index_done_callback", spy_refs_flush)
+
     status, lock = _status()
     await rag._purge_doc_chunks_and_kg(
         "d1", ["c1"], pipeline_status=status, pipeline_status_lock=lock
@@ -400,6 +447,10 @@ async def test_purge_deletes_chunks_only_after_graph_repair(monkeypatch):
     assert order.index("graph.remove_nodes") < order.index("flush")
     assert order.index("flush") < order.index("chunks.delete")
     assert order.index("chunks.delete") < order.index("anchors.delete")
+    assert order.index("flush") < order.index("refs.delete")
+    assert order.index("refs.delete") < order.index("refs.flush")
+    assert order.index("refs.flush") < order.index("anchors.delete")
+    assert list(rag.chunk_kg_refs.data) == ["c9"], "only the purged chunk's row"
 
 
 @pytest.mark.offline
@@ -753,7 +804,7 @@ async def test_best_effort_rebuild_reextracts_surviving_chunk(monkeypatch):
     )
     status, lock = _status()
 
-    await rag._purge_kg_contributions(
+    report = await rag._purge_kg_contributions(
         "d1",
         ["c1"],
         candidate_entities=["ALICE"],
@@ -764,6 +815,8 @@ async def test_best_effort_rebuild_reextracts_surviving_chunk(monkeypatch):
     # Tracking narrowed to the surviving source.
     assert rag.entity_chunks.data["ALICE"]["chunk_ids"] == ["c2"]
     assert calls == [["c2"]]
+    assert report.reextracted_chunk_ids == {"c2"}
+    assert report.missing_cache_chunk_ids == set()
     assert graph.nodes["ALICE"]["description"] == "Alice re-extracted"
     assert graph.nodes["ALICE"]["source_id"] == "c2"
 

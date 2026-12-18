@@ -9,10 +9,14 @@ The raw-dict response shape mirrors ollama<0.4; ollama>=0.4 returns a
 ChatResponse whose .get behaves identically (SubscriptableBaseModel).
 """
 
+import json
 import logging
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import httpx
+import ollama
 import pytest
 
 from lightrag.llm.ollama import InvalidResponseError, _ollama_model_if_cache
@@ -49,6 +53,31 @@ async def test_ollama_length_done_reason_marks_partial_content_truncated():
 
     assert result == raw_json
     assert is_truncated_response(result) is True
+
+
+@pytest.mark.parametrize("reason, truncated", [("length", True), ("stop", False)])
+async def test_ollama_stream_empty_terminal_chunk(monkeypatch, reason, truncated):
+    def handle(request):
+        message = {"role": "assistant", "content": "Steps one and"}
+        first = {"done": False, "message": message}
+        end = {
+            "done": True,
+            "done_reason": reason,
+            "message": {**message, "content": ""},
+        }
+        return httpx.Response(200, content=f"{json.dumps(first)}\n{json.dumps(end)}\n")
+
+    monkeypatch.setattr(
+        ollama,
+        "AsyncClient",
+        partial(ollama.AsyncClient, transport=httpx.MockTransport(handle)),
+    )
+    stream = await _ollama_model_if_cache("test-model", "List steps", stream=True)
+    text, end = [chunk async for chunk in stream]
+    assert text == "Steps one and"
+    assert not is_truncated_response(text)
+    assert end == ""
+    assert is_truncated_response(end) is truncated
 
 
 @pytest.mark.parametrize(

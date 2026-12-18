@@ -139,15 +139,24 @@ class TestJinaRerankResponseFormat:
 
         assert result == []
 
+    @pytest.mark.parametrize(
+        "response_json",
+        [
+            pytest.param({"unexpected": "shape"}, id="missing-results"),
+            pytest.param(None, id="null-response"),
+            pytest.param([{"index": 0, "relevance_score": 0.9}], id="list-response"),
+        ],
+    )
     @pytest.mark.asyncio
-    async def test_missing_results_key_returns_empty_without_raising(self):
-        session, _ = mock_rerank_session({"unexpected": "shape"})
+    async def test_missing_or_malformed_response_returns_empty(self, response_json):
+        session, _ = mock_rerank_session(response_json)
 
         with patch("lightrag.rerank.aiohttp.ClientSession", return_value=session):
             result = await jina_rerank(
                 query="q", documents=["doc0"], api_key="test-key"
             )
 
+        session.post.assert_called_once()
         assert result == []
 
     @pytest.mark.asyncio

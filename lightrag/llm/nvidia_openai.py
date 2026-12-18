@@ -1,5 +1,6 @@
 import base64
 import sys
+from typing import Any
 
 if sys.version_info < (3, 9):
     pass
@@ -15,14 +16,20 @@ if not pm.is_installed("openai"):
 from openai import (
     AsyncOpenAI,
     APIConnectionError,
-    RateLimitError,
     APITimeoutError,
+    InternalServerError,
 )
 from tenacity import (
     retry,
-    stop_after_attempt,
-    wait_exponential,
+    retry_if_exception,
     retry_if_exception_type,
+)
+
+from lightrag.embedding_usage import report_embedding_usage
+from lightrag.llm.openai import (
+    _EMBED_RETRY,
+    _is_retryable_rate_limit_error,
+    _is_transient_status_error,
 )
 
 from lightrag.utils import (
@@ -38,11 +45,22 @@ import numpy as np
     embedding_dim=2048, max_token_size=8192, model_name="nvidia_embedding_model"
 )
 @retry(
-    stop=stop_after_attempt(3),
-    wait=wait_exponential(multiplier=1, min=4, max=60),
-    retry=retry_if_exception_type(
-        (RateLimitError, APIConnectionError, APITimeoutError)
-    ),
+    # Same schedule as openai_embed: a throughput 429 is waited out within the
+    # call's embedding timeout, every other error gets three attempts.
+    stop=_EMBED_RETRY.stop,
+    wait=_EMBED_RETRY.wait,
+    # The client runs with max_retries=0, so this predicate must cover
+    # everything the SDK's own loop retried: 429, >= 500, 408 and 409. The 429
+    # branch goes through the shared predicate, not a bare
+    # retry_if_exception_type(RateLimitError), so a permanent spend stop (a
+    # LiteLLM budget_exceeded or an OpenAI insufficient_quota) fails on the
+    # first attempt instead of paying the full backoff window -- see
+    # ``_is_retryable_rate_limit_error`` in lightrag.llm.openai.
+    retry=retry_if_exception(_is_retryable_rate_limit_error)
+    | retry_if_exception_type(
+        (APIConnectionError, APITimeoutError, InternalServerError)
+    )
+    | retry_if_exception(_is_transient_status_error),
     reraise=True,
 )
 async def nvidia_openai_embed(
@@ -56,6 +74,7 @@ async def nvidia_openai_embed(
     encode: str = "float",  # float or base64
     context: str | None = None,
     timeout: float | None = None,
+    token_tracker: Any | None = None,
 ) -> np.ndarray:
     """Generate embeddings with an NVIDIA NIM embedding model.
 
@@ -69,11 +88,19 @@ async def nvidia_openai_embed(
     ``timeout`` (seconds) defaults to LightRAG's ``default_embedding_timeout``
     inside a LightRAG embedding call; 0 or a negative value, or None outside
     one, keeps the OpenAI SDK default.
+
+    ``token_tracker`` matches the OpenAI binding's contract: ``prompt_tokens``
+    and ``total_tokens`` are recorded from the response's ``usage``, mirroring
+    ``openai_embed``. An embed call has no generation, so ``completion_tokens``
+    stays at the tracker's default of 0.
     """
     if input_type is None:
         input_type = "query" if context == "query" else "passage"
 
-    client_kwargs = {}
+    # @retry above owns retries. The SDK defaults to max_retries=2, which
+    # would turn each of its attempts into up to three requests. Retry-After
+    # is read by the @retry above instead, as in ``openai.py``.
+    client_kwargs = {"max_retries": 0}
     if base_url is not None:
         client_kwargs["base_url"] = base_url
     if api_key:
@@ -94,6 +121,16 @@ async def nvidia_openai_embed(
             encoding_format=encode,
             extra_body={"input_type": input_type, "truncate": trunc},
         )
+        usage = getattr(response, "usage", None)
+        if token_tracker and usage is not None:
+            token_tracker.add_usage(
+                {
+                    "prompt_tokens": getattr(usage, "prompt_tokens", 0),
+                    "total_tokens": getattr(usage, "total_tokens", 0),
+                }
+            )
+        # For the embedding token counter check; a no-op unless one is running.
+        report_embedding_usage(getattr(usage, "prompt_tokens", None))
         rows = response.data
         # NIM labels every row with its input position; vector stores consume
         # rows positionally. An endpoint that omits indices entirely keeps its

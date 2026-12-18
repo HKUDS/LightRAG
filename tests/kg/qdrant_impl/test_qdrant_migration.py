@@ -1,5 +1,5 @@
 import pytest
-from unittest.mock import MagicMock, patch, AsyncMock
+from unittest.mock import MagicMock, patch, AsyncMock, call
 import numpy as np
 
 pytest.importorskip(
@@ -9,7 +9,7 @@ pytest.importorskip(
 
 from qdrant_client import models  # noqa: E402
 from lightrag.utils import EmbeddingFunc  # noqa: E402
-from lightrag.kg.qdrant_impl import QdrantVectorDBStorage  # noqa: E402
+from lightrag.kg.qdrant_impl import QdrantVectorDBStorage, _ensure_payload_indexes  # noqa: E402
 
 
 pytestmark = pytest.mark.offline
@@ -48,6 +48,39 @@ def mock_embedding_func():
 
     func = EmbeddingFunc(embedding_dim=768, func=embed_func, model_name="test-model")
     return func
+
+
+def _assert_chunk_payload_indexes(client, collection_name):
+    """A chunk collection gets the tenant index and the full_doc_id index
+    that doc_ids searches need, on every setup path."""
+    assert client.create_payload_index.call_args_list == [
+        call(
+            collection_name=collection_name,
+            field_name="workspace_id",
+            field_schema=models.KeywordIndexParams(
+                type=models.KeywordIndexType.KEYWORD,
+                is_tenant=True,
+            ),
+        ),
+        call(
+            collection_name=collection_name,
+            field_name="full_doc_id",
+            field_schema=models.KeywordIndexParams(
+                type=models.KeywordIndexType.KEYWORD
+            ),
+        ),
+    ]
+
+
+def test_only_chunk_collections_index_full_doc_id():
+    # Chunk collections are pinned through setup by _assert_chunk_payload_indexes.
+    client = MagicMock()
+
+    _ensure_payload_indexes(client, "coll", "entities")
+
+    assert [
+        c.kwargs["field_name"] for c in client.create_payload_index.call_args_list
+    ] == ["workspace_id"]
 
 
 async def test_qdrant_migration_trigger(mock_qdrant_client, mock_embedding_func):
@@ -169,15 +202,8 @@ async def test_qdrant_no_migration_needed(mock_qdrant_client, mock_embedding_fun
     # Initialize
     await storage.initialize()
 
-    # Should create payload index on the new collection (ensure index)
-    mock_qdrant_client.create_payload_index.assert_called_with(
-        collection_name=storage.final_namespace,
-        field_name="workspace_id",
-        field_schema=models.KeywordIndexParams(
-            type=models.KeywordIndexType.KEYWORD,
-            is_tenant=True,
-        ),
-    )
+    # An existing chunk collection gains the doc_ids index on upgrade.
+    _assert_chunk_payload_indexes(mock_qdrant_client, storage.final_namespace)
     # Should NOT migrate (no scroll calls since no legacy collection exists)
     mock_qdrant_client.scroll.assert_not_called()
 
@@ -235,6 +261,7 @@ async def test_scenario_1_new_workspace_creation(
 
     # Verify no migration was attempted
     mock_qdrant_client.scroll.assert_not_called()
+    _assert_chunk_payload_indexes(mock_qdrant_client, expected_collection)
 
     print(
         f"✅ Scenario 1: New workspace created with collection '{expected_collection}'"

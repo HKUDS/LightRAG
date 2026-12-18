@@ -303,8 +303,10 @@ async def test_list_and_repair_source_conflict(tmp_path):
     storage = await _storage(
         tmp_path,
         {
-            "doc-1": _doc("pending", file_path="a.pdf"),
-            "doc-2": _doc("failed", file_path="a.pdf"),
+            "doc-1": _doc(
+                "processed", content_hash="loser-hash", chunks_list=["chunk-1"]
+            ),
+            "doc-2": _doc("processed", content_hash="primary-hash"),
             "doc-3": _doc("pending", file_path="a.pdf"),
             "solo": _doc("pending", file_path="b.pdf"),
         },
@@ -348,6 +350,11 @@ async def test_list_and_repair_source_conflict(tmp_path):
     assert result.committed is True
     resolved = await storage.resolve_doc_source_strict("a.pdf")
     assert isinstance(resolved, SourceUnique) and resolved.doc_id == "doc-2"
+    holder = await storage.get_doc_by_content_hash(
+        "loser-hash", exclude_doc_id="new-id"
+    )
+    assert holder is not None and holder[0] == "doc-1"
+    assert holder[1]["chunks_list"] == ["chunk-1"]
     # losers demoted to duplicates, content intact.
     for loser in ("doc-1", "doc-3"):
         row = await storage.get_by_id(loser)

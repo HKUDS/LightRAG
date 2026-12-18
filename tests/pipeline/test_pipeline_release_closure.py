@@ -485,6 +485,12 @@ def test_carry_over_keys_grouped_by_stage():
         # purge into a permanent fail-closed refusal.
         "kg_write_state",
         "kg_purge",
+        # Source digest of the enqueued file — NOT stage fields either:
+        # /documents/source_check compares against them for the record's life.
+        "source_sha256",
+        "source_size",
+        # Where that source is now: the one exact locator of the file.
+        "source_location",
         # Duplicate demotion — NOT stage fields, so they sit after the stage
         # groups and do not disturb the dialog's timeline. ``is_duplicate`` is
         # the predicate every backend uses to exclude a row from its canonical
@@ -1995,32 +2001,66 @@ def test_enqueue_dedupes_by_filename_and_content_hash(tmp_path):
             assert second_doc.get("content_hash")
             assert first_doc["content_hash"] != second_doc["content_hash"]
 
-            # Same filename basename with new content is rejected (filename dedup).
+            # A rejected name cannot claim the revised body. Only the admitted
+            # handbook owns it when the training copy arrives in the same batch.
             await rag.apipeline_enqueue_documents(
-                "changed content",
-                file_paths="/tmp/first.txt",
+                ["changed content"] * 3,
+                file_paths=["/tmp/first.txt", "handbook.txt", "training.txt"],
                 track_id="track-b",
             )
-            first_doc = await rag.full_docs.get_by_id(first_id)
-            assert first_doc["content"] == "alpha body"
+            rows = await rag.aget_docs_by_track_id("track-b")
+            by_name = {row.file_path: (doc_id, row) for doc_id, row in rows.items()}
+            handbook_id, handbook = by_name["handbook.txt"]
+            assert handbook.status == DocStatus.PENDING
+            assert (await rag.full_docs.get_by_id(handbook_id))[
+                "content"
+            ] == "changed content"
+            assert (await rag.full_docs.get_by_id(first_id))["content"] == "alpha body"
+            _, first = by_name["first.txt"]
+            assert first.status == DocStatus.FAILED
+            assert first.metadata["duplicate_kind"] == "filename"
+            assert first.metadata["original_doc_id"] == first_id
+            _, training = by_name["training.txt"]
+            assert training.status == DocStatus.FAILED
+            assert training.metadata["duplicate_kind"] == "content_hash"
+            assert training.metadata["original_doc_id"] == handbook_id
 
-            # New filename but same content as an existing doc is rejected
-            # (content_hash dedup).
+            # A stored content match leaves the filename free for its next revision.
             await rag.apipeline_enqueue_documents(
-                "alpha body",
-                file_paths="third.txt",
+                ["alpha body", "fresh body"],
+                file_paths=["revision.txt"] * 2,
+                track_id="revisions",
+            )
+            revisions = await rag.aget_docs_by_track_id("revisions")
+            revision_id = compute_mdhash_id("revision.txt", prefix="doc-")
+            assert revisions.pop(revision_id).status == DocStatus.PENDING
+            (rejected_revision,) = revisions.values()
+            assert rejected_revision.status == DocStatus.FAILED
+            assert rejected_revision.metadata["duplicate_kind"] == "content_hash"
+            assert rejected_revision.metadata["original_doc_id"] == first_id
+            assert (await rag.full_docs.get_by_id(revision_id))[
+                "content"
+            ] == "fresh body"
+
+            # Each rejected copy of a stored body gets its own tracking row.
+            await rag.apipeline_enqueue_documents(
+                ["alpha body"] * 3,
                 track_id="track-c",
             )
-            third_id = compute_mdhash_id("third.txt", prefix="doc-")
-            assert await rag.full_docs.get_by_id(third_id) is None
-
-            failed_docs = await rag.doc_status.get_docs_by_statuses([DocStatus.FAILED])
-            kinds = {
-                getattr(doc, "metadata", {}).get("duplicate_kind")
-                for doc in failed_docs.values()
-                if getattr(doc, "metadata", {}).get("is_duplicate")
-            }
-            assert {"filename", "content_hash"}.issubset(kinds)
+            rejected = await rag.aget_docs_by_track_id("track-c")
+            assert len(rejected) == 3
+            assert all(
+                row.status == DocStatus.FAILED
+                and row.metadata["duplicate_kind"] == "content_hash"
+                and row.metadata["original_doc_id"] == first_id
+                for row in rejected.values()
+            )
+            assert (
+                await rag.full_docs.get_by_id(
+                    compute_mdhash_id("alpha body", prefix="doc-")
+                )
+                is None
+            )
         finally:
             await rag.finalize_storages()
 
@@ -2028,38 +2068,53 @@ def test_enqueue_dedupes_by_filename_and_content_hash(tmp_path):
 
 
 @pytest.mark.offline
-def test_enqueue_dedupes_parser_hinted_filename_variants(tmp_path):
+@pytest.mark.parametrize(
+    ("original", "retry", "canonical", "retry_ids"),
+    [
+        ("abc.docx", "/tmp/abc.[native].docx", "abc.docx", None),
+        # Explicit IDs bypass the path-derived ID, so only the filename check
+        # can catch the twice-hinted name.
+        (
+            "name.[native].[mineru].pdf",
+            "name.[native].[mineru].pdf",
+            "name.[native].pdf",
+            ["new-id"],
+        ),
+    ],
+)
+def test_enqueue_dedupes_parser_hinted_filename_variants(
+    tmp_path, original, retry, canonical, retry_ids
+):
     async def _run():
         rag = _new_rag(tmp_path)
         await rag.initialize_storages()
         try:
             await rag.apipeline_enqueue_documents(
                 "alpha body",
-                file_paths="abc.docx",
+                file_paths=original,
                 track_id="track-a",
             )
-            first_id = compute_mdhash_id("abc.docx", prefix="doc-")
+            first_id = compute_mdhash_id(canonical, prefix="doc-")
             first_doc = await rag.full_docs.get_by_id(first_id)
             assert first_doc is not None
             # ``file_path`` is the canonical (hint-stripped) basename and
             # serves as the dedup key — no separate ``canonical_basename``
             # field is written.
-            assert first_doc["file_path"] == "abc.docx"
+            assert first_doc["file_path"] == canonical
             assert "canonical_basename" not in first_doc
 
             await rag.apipeline_enqueue_documents(
                 "changed body",
-                file_paths="/tmp/abc.[native].docx",
+                ids=retry_ids,
+                file_paths=retry,
                 track_id="track-b",
             )
             assert (await rag.full_docs.get_by_id(first_id))["content"] == "alpha body"
 
             failed_docs = await rag.doc_status.get_docs_by_statuses([DocStatus.FAILED])
-            # The duplicate record stores the canonical basename — hint is
-            # not preserved anywhere in the new schema.
             assert any(
                 getattr(doc, "metadata", {}).get("duplicate_kind") == "filename"
-                and getattr(doc, "file_path", "") == "abc.docx"
+                and getattr(doc, "file_path", "") == canonical
                 for doc in failed_docs.values()
             )
         finally:
@@ -2126,6 +2181,42 @@ def test_enqueue_without_file_paths_uses_content_ids(tmp_path):
                 and getattr(doc, "metadata", {}).get("is_duplicate")
             ]
             assert duplicate_failures == []
+
+            # The anonymous body and the named document's path seed the same ID.
+            await rag.apipeline_enqueue_documents(
+                ["instructions", "guide.txt"],
+                file_paths=["guide.txt", ""],
+                track_id="mixed",
+            )
+            named_id = compute_mdhash_id("guide.txt", prefix="doc-")
+            mixed = await rag.aget_docs_by_track_id("mixed")
+            assert mixed.pop(named_id).status == DocStatus.PENDING
+            (collision,) = mixed.values()
+            assert collision.status == DocStatus.FAILED
+            assert collision.metadata["duplicate_kind"] == "id_conflict"
+            assert collision.metadata["original_doc_id"] == named_id
+            assert "explicit IDs" in collision.error_msg
+            assert (await rag.full_docs.get_by_id(named_id))[
+                "content"
+            ] == "instructions"
+
+            await rag.apipeline_enqueue_documents(
+                ["revised instructions", "guide.txt"],
+                file_paths=["guide.txt", ""],
+                track_id="retry",
+            )
+            retried = await rag.aget_docs_by_track_id("retry")
+            assert {
+                row.file_path: row.metadata["duplicate_kind"]
+                for row in retried.values()
+            } == {
+                "guide.txt": "filename",
+                "unknown_source": "id_conflict",
+            }
+            await rag.apipeline_enqueue_documents("guide.txt", ids=["manual-id"])
+            assert (await rag.full_docs.get_by_id("manual-id"))[
+                "content"
+            ] == "guide.txt"
         finally:
             await rag.finalize_storages()
 
@@ -2473,12 +2564,15 @@ def test_pending_parse_duplicate_hash_fails_and_archives_source(tmp_path, monkey
             # First original docx: enqueue, parse, mark PROCESSED.
             original_path = input_dir / "original.docx"
             original_path.write_bytes(b"original docx bytes")
+            # Enqueued as the API does it, with the source digest: a managed
+            # source, so its location is tracked through the archive move.
             await rag.apipeline_enqueue_documents(
                 "",
                 file_paths=str(original_path),
                 docs_format=FULL_DOCS_FORMAT_PENDING_PARSE,
                 parse_engine=PARSER_ENGINE_NATIVE,
                 track_id="track-original",
+                source_digests=[{"sha256": "e" * 64, "size": 19}],
             )
             await rag.apipeline_process_enqueue_documents()
             original_id = compute_mdhash_id("original.docx", prefix="doc-")
@@ -2504,15 +2598,27 @@ def test_pending_parse_duplicate_hash_fails_and_archives_source(tmp_path, monkey
                 docs_format=FULL_DOCS_FORMAT_PENDING_PARSE,
                 parse_engine=PARSER_ENGINE_NATIVE,
                 track_id="track-dup",
+                source_digests=[{"sha256": "f" * 64, "size": 10}],
             )
+            duplicate_id = compute_mdhash_id("duplicate.docx", prefix="doc-")
+            # Managed, so it starts out tracking its location: the marker
+            # must actively drop it.
+            enqueued = await rag.doc_status.get_by_id(duplicate_id)
+            assert enqueued["metadata"]["source_location"] == "duplicate.docx"
             await rag.apipeline_process_enqueue_documents()
 
-            duplicate_id = compute_mdhash_id("duplicate.docx", prefix="doc-")
             duplicate_status = await rag.doc_status.get_by_id(duplicate_id)
             assert duplicate_status["status"] == DocStatus.FAILED
             assert duplicate_status["metadata"]["is_duplicate"] is True
             assert duplicate_status["metadata"]["duplicate_kind"] == "content_hash"
             assert duplicate_status["metadata"]["original_doc_id"] == original_id
+            # A marker is no document with artifacts: no source locator.
+            assert "source_location" not in duplicate_status["metadata"]
+            # The original's location is the path its real archive move chose.
+            original_status = await rag.doc_status.get_by_id(original_id)
+            assert original_status["metadata"]["source_location"] == (
+                f"{PARSED_DIR_NAME}/original.docx"
+            )
             assert not source_path.exists()
             assert (input_dir / PARSED_DIR_NAME / source_path.name).exists()
         finally:
@@ -3193,6 +3299,10 @@ def test_parse_mineru_uses_hint_source_and_canonical_upload_name(tmp_path, monke
         assert status is not None
         assert status["file_path"] == canonical_name
         assert status["metadata"]["source_file"] == hinted_name
+        # Enqueued without a source digest (not an API upload or scan): the
+        # directory it came from is not known to be the input directory, so
+        # no location is recorded.
+        assert "source_location" not in status["metadata"]
 
         content_data = await rag.full_docs.get_by_id(doc_id)
         assert content_data is not None
@@ -3397,6 +3507,65 @@ def test_mm_chunks_sanitize_vlm_control_characters(tmp_path):
 
 
 @pytest.mark.offline
+@pytest.mark.parametrize(
+    "room,minimum,footnote,fits",
+    [
+        (13, 10, "°C", True),
+        (13, 11, "°C", False),
+        (0, 1, "°C", False),
+        (13, 10, "", False),
+    ],
+)
+def test_mm_chunk_description_budget_preserves_source_text(
+    tmp_path, monkeypatch, room, minimum, footnote, fits
+):
+    from types import SimpleNamespace
+
+    from lightrag import constants
+    from lightrag.exceptions import MultimodalAnalysisError
+    from lightrag.pipeline import _PipelineMixin
+
+    # A byte tokenizer makes the boundary deterministic without downloading a vocabulary.
+    tokenizer = Tokenizer(
+        model_name="utf8",
+        tokenizer=SimpleNamespace(
+            encode=lambda text: list(text.encode("utf-8")),
+            decode=lambda ids: bytes(ids).decode("utf-8", errors="replace"),
+        ),
+    )
+    prefix = "路标� "  # ten bytes, including a genuine replacement character
+    item = {
+        "footnotes": [footnote],
+        "llm_analyze_result": {
+            "status": "success",
+            "name": "T",
+            "description": prefix + "🧭 readings",
+        },
+    }
+    blocks = tmp_path / "demo.blocks.jsonl"
+    blocks.touch()
+    (tmp_path / "demo.tables.json").write_text(json.dumps({"tables": {"t1": item}}))
+    before = "[Table Name]T\n\n"
+    after = f"\n\n[Table Footnotes]{footnote}" if footnote else ""
+    limit = len(tokenizer.encode(before + after)) + room
+    monkeypatch.setattr(constants, "DEFAULT_MAX_EXTRACT_INPUT_TOKENS", limit)
+    monkeypatch.setattr(constants, "DEFAULT_MM_CHUNK_DESCRIPTION_MIN_TOKENS", minimum)
+
+    def build():
+        return _PipelineMixin._build_mm_chunks_from_sidecars(
+            SimpleNamespace(tokenizer=tokenizer), "doc", "demo.pdf", str(blocks), 0
+        )
+
+    if not fits:
+        with pytest.raises(MultimodalAnalysisError, match="tables/t1"):
+            build()
+    else:
+        (chunk,) = build()
+        assert chunk["content"] == before + prefix + after
+        assert chunk["tokens"] == len(tokenizer.encode(chunk["content"])) <= limit
+
+
+@pytest.mark.offline
 def test_parse_mm_display_name_matches_chunk_format():
     """Pin the builder/consumer contract: the chunk content emitted by
     ``_build_mm_chunks_from_sidecars`` must parse cleanly via
@@ -3586,13 +3755,21 @@ def test_parse_mineru_empty_service_result_raises_without_fallback(
 
 
 @pytest.mark.offline
-def test_build_chunks_dict_preserves_existing_llm_cache_list():
+@pytest.mark.parametrize("reserve_suffix", [False, True], ids=["free", "occupied"])
+def test_build_chunks_dict_keeps_cache_lists_and_colliding_chunks(reserve_suffix):
     """Regression: build_chunks_dict_from_chunking_result must not overwrite
     a chunk's pre-existing llm_cache_list — multimodal chunks arrive with
     analysis cache ids already attached so document deletion can clean
-    them up via the per-chunk llm_cache_list."""
+    them up via the per-chunk llm_cache_list.
+
+    It must not drop a chunk either: three entries sharing order index and
+    text each keep their own key and cache list, also when an explicit
+    chunk ID already holds the first suffixed key."""
     from lightrag.utils_pipeline import build_chunks_dict_from_chunking_result
 
+    # With doc_id="chunk" an explicit chunk ID can occupy a hash-based key.
+    fallback_key = compute_mdhash_id("chunk:0:first chunk", prefix="chunk-")
+    mm_key = f"{fallback_key}-3" if reserve_suffix else "chunk-mm-drawing-000"
     chunking_result = [
         {
             "chunk_order_index": 0,
@@ -3600,7 +3777,7 @@ def test_build_chunks_dict_preserves_existing_llm_cache_list():
             "tokens": 4,
         },
         {
-            "chunk_id": "doc-1-mm-drawing-000",
+            "chunk_id": mm_key,
             "chunk_order_index": 1,
             "content": "second chunk",
             "tokens": 6,
@@ -3611,23 +3788,26 @@ def test_build_chunks_dict_preserves_existing_llm_cache_list():
             ],
         },
     ]
+    chunking_result.extend(
+        {**chunking_result[0], "llm_cache_list": [cache_id]}
+        for cache_id in ("second", "third")
+    )
 
     chunks = build_chunks_dict_from_chunking_result(
-        chunking_result, doc_id="doc-1", file_path="demo.pdf"
+        chunking_result, doc_id="chunk", file_path="demo.pdf"
     )
-    # Order is chunking_result order; locate by chunk_id.
-    mm_chunk = next(
-        v for v in chunks.values() if v.get("chunk_id") == "doc-1-mm-drawing-000"
-    )
-    text_chunk = next(
-        v for v in chunks.values() if v.get("chunk_id") != "doc-1-mm-drawing-000"
-    )
-    assert mm_chunk["llm_cache_list"] == [
-        "default:analysis:abc",
-        "default:analysis:def",
+    assert chunks[mm_key]["chunk_id"] == mm_key
+    last_key = f"{fallback_key}-4" if reserve_suffix else f"{fallback_key}-3"
+    assert [(key, row["llm_cache_list"]) for key, row in chunks.items()] == [
+        ("chunk-chunk-000", []),
+        (mm_key, ["default:analysis:abc", "default:analysis:def"]),
+        (fallback_key, ["second"]),
+        (last_key, ["third"]),
     ]
-    # Plain text chunks still start with an empty list (no pre-existing ids).
-    assert text_chunk["llm_cache_list"] == []
+    replay = build_chunks_dict_from_chunking_result(
+        chunking_result, doc_id="chunk", file_path="demo.pdf"
+    )
+    assert list(replay.items()) == list(chunks.items())
 
 
 @pytest.mark.offline

@@ -286,6 +286,7 @@ def _make_client():
                 "status_counts": {"buckets": []},
                 "src": {"buckets": []},
                 "tgt": {"buckets": []},
+                "degrees": {"buckets": []},
                 "source_degrees": {"ids": {"buckets": []}},
                 "target_degrees": {"ids": {"buckets": []}},
             },
@@ -295,6 +296,20 @@ def _make_client():
     client.create_pit = AsyncMock(return_value={"pit_id": "mock_pit_id_123"})
     client.delete_pit = AsyncMock()
     return client
+
+
+def _degree_buckets(src_buckets, tgt_buckets):
+    """The `endpoints` aggregation's answer for the graph a stub describes as
+    separate source/target buckets: one bucket per entity holding undirected
+    degree, count descending. Lets a stub state the edges once and answer
+    either aggregation shape."""
+    merged: dict[str, int] = {}
+    for bucket in [*src_buckets, *tgt_buckets]:
+        merged[bucket["key"]] = merged.get(bucket["key"], 0) + bucket["doc_count"]
+    return [
+        {"key": key, "doc_count": count}
+        for key, count in sorted(merged.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
 
 
 def _mget_by_ids_side_effect(node_sources: dict[str, dict]):
@@ -668,14 +683,38 @@ class TestKVStorage:
             mock_client.count.assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("reported", ["request", "item", "item_shard_error"])
     async def test_read_missing_index_demotes_readiness(
-        self, global_config, embed_func, mock_client
+        self, global_config, embed_func, mock_client, reported
     ):
-        mock_client.mget = AsyncMock(side_effect=_missing_index_error())
+        """``item``: an index another worker dropped is reported per mget item
+        (HTTP 200), not as a request error; it must take the same branch, or
+        every read on this worker raises until it restarts.
+        ``item_shard_error``: only the structured type counts; a shard error
+        whose reason merely mentions the string still raises."""
+        if reported == "request":
+            mock_client.mget = AsyncMock(side_effect=_missing_index_error())
+        else:
+            error = (
+                {"type": "index_not_found_exception", "reason": "no such index [kv]"}
+                if reported == "item"
+                else {
+                    "type": "no_shard_available_action_exception",
+                    "reason": "[kv_index_not_found_exception_archive][0] no shard",
+                }
+            )
+            mock_client.mget = AsyncMock(
+                return_value={"docs": [{"_index": "kv", "_id": "doc1", "error": error}]}
+            )
         with patch.object(ClientManager, "get_client", return_value=mock_client):
             s = self._make(global_config, embed_func)
             await s.initialize()
 
+            if reported == "item_shard_error":
+                with pytest.raises(RuntimeError, match="mget item error"):
+                    await s.get_by_id("doc1")
+                assert s._index_ready is True
+                return
             assert await s.get_by_id("doc1") is None
             assert await s.get_by_id("doc1") is None
             assert s._index_ready is False
@@ -834,6 +873,118 @@ class TestKVStorageBatching:
             assert await s.drop_pending_upserts() == 3
             assert not s._pending_upserts
             assert s._pending_kv_deletes == {"gone-1"}
+
+    @pytest.mark.asyncio
+    async def test_delete_by_cache_types_buffers_and_never_flushes(
+        self, global_config, embed_func, mock_client
+    ):
+        """The delete must land with the caller's ORDERED commit, not its own.
+
+        A flush here would publish this process's whole buffer -- extract rows
+        whose chunk references are not committed yet included -- outside the
+        ``text_chunks`` -> ``llm_response_cache`` pair. So matching rows on the
+        server and in the upsert buffer become tombstones, the buffered
+        extract row stays exactly as it was, and nothing reaches the client.
+
+        The fake scan also lands a concurrent flush of the buffered query row:
+        that row is then on neither side of a scan-then-buffer read, so it is
+        still deleted only because the buffer is read first.
+        """
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            s = self._make(global_config, embed_func)
+            await s.initialize()
+            await s.upsert(
+                {
+                    "default:extract:buffered": {"return": "e"},
+                    "mix:query:buffered": {"return": "stale answer"},
+                }
+            )
+            await s.delete(["earlier-tombstone"])
+
+            async def _scan_that_races_a_flush(batch_size=1000, *, with_source=True):
+                assert with_source is False, "the scan must ask for ids only"
+                # The concurrent flush lands now: the row leaves the buffer,
+                # and the scan's frozen view predates it on the server.
+                s._pending_upserts.pop("mix:query:buffered", None)
+                yield [
+                    {"_id": "local:query:a"},
+                    {"_id": "hybrid:keywords:b"},
+                    {"_id": "default:extract:c"},
+                    {"_id": "not-a-cache-key"},
+                ]
+
+            s._iter_raw_docs = _scan_that_races_a_flush
+            mock_client.bulk.reset_mock()
+
+            deleted = await s.delete_by_cache_types({"query", "keywords"})
+
+            assert deleted == 3
+            assert set(s._pending_upserts) == {"default:extract:buffered"}
+            assert s._pending_kv_deletes == {
+                "earlier-tombstone",
+                "local:query:a",
+                "hybrid:keywords:b",
+                "mix:query:buffered",
+            }
+            mock_client.bulk.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_aclear_query_cache_fails_while_a_tombstone_is_retained(
+        self, global_config, embed_func, mock_client
+    ):
+        """A retryable bulk failure keeps the tombstone buffered behind a
+        commit that returns normally. The row is then still on the server, and
+        the buffer dies with the process, so the clear must not report success
+        -- and a re-run, once the server accepts the delete, finishes the job.
+        """
+        from lightrag import LightRAG
+
+        class _CommittedChunks:
+            async def index_done_callback(self):
+                return None
+
+        class _Rag:
+            aclear_query_cache = LightRAG.aclear_query_cache
+            _query_done = LightRAG._query_done
+            _chunk_reference_commit_failed = False
+            text_chunks = _CommittedChunks()
+
+        server = {"mix:query:stale", "default:extract:kept"}
+        rate_limited = True
+
+        async def _bulk(client, actions, **_):
+            actions = list(actions)
+            if rate_limited:
+                return 0, [
+                    {a["_op_type"]: {"_id": a["_id"], "status": 429}} for a in actions
+                ]
+            server.difference_update(
+                a["_id"] for a in actions if a["_op_type"] == "delete"
+            )
+            return len(actions), []
+
+        async def _scan(batch_size=1000, *, with_source=True):
+            yield [{"_id": doc_id} for doc_id in sorted(server)]
+
+        with (
+            patch.object(ClientManager, "get_client", return_value=mock_client),
+            patch("lightrag.kg.opensearch_impl.helpers.async_bulk", side_effect=_bulk),
+        ):
+            s = self._make(global_config, embed_func)
+            await s.initialize()
+            s._iter_raw_docs = _scan
+            rag = _Rag()
+            rag.llm_response_cache = s
+
+            with pytest.raises(RuntimeError, match="landed only in part"):
+                await rag.aclear_query_cache()
+            assert server == {"mix:query:stale", "default:extract:kept"}
+            assert s._pending_kv_deletes == {"mix:query:stale"}
+
+            rate_limited = False
+            assert await rag.aclear_query_cache() == 1
+            assert server == {"default:extract:kept"}
+            assert not s._pending_kv_deletes
 
     @pytest.mark.asyncio
     async def test_has_pending_index_ops_reports_retained_upserts_only(
@@ -2044,7 +2195,18 @@ class TestDocStatusStorage:
             assert body["query"] == {"terms": {"status": ["processed", "failed"]}}
 
     @pytest.mark.asyncio
-    async def test_get_docs_paginated(self, global_config, embed_func, mock_client):
+    @pytest.mark.parametrize(
+        "sort_field, primary_sort",
+        [
+            ("updated_at", "updated_at"),
+            # ``_id`` is not sortable once ``indices.id_field_data.enabled``
+            # is off; the id column must sort on the mirrored keyword.
+            ("id", "__mirrored_id"),
+        ],
+    )
+    async def test_get_docs_paginated(
+        self, global_config, embed_func, mock_client, sort_field, primary_sort
+    ):
         """Page 1 returns results directly without search_after."""
         mock_client.count = AsyncMock(return_value={"count": 50})
         mock_client.search = AsyncMock(
@@ -2072,7 +2234,9 @@ class TestDocStatusStorage:
         with patch.object(ClientManager, "get_client", return_value=mock_client):
             s = self._make(global_config, embed_func)
             await s.initialize()
-            docs, total = await s.get_docs_paginated(page=1, page_size=10)
+            docs, total = await s.get_docs_paginated(
+                page=1, page_size=10, sort_field=sort_field
+            )
             assert total == 50
             assert len(docs) == 1
             assert docs[0][0] == "d1"
@@ -2082,6 +2246,7 @@ class TestDocStatusStorage:
                 "body"
             ) or mock_client.search.call_args[1].get("body", {})
             assert "search_after" not in body
+            assert body["sort"][0] == {primary_sort: {"order": "desc"}}
 
     @pytest.mark.asyncio
     async def test_get_docs_paginated_page2_uses_search_after(
@@ -2491,6 +2656,25 @@ class TestDocStatusStorage:
             assert s._index_ready is False
             assert mock_client.search.await_count == 1
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["get_status_counts", "get_all_status_counts"])
+    async def test_status_counts_raise_on_search_failure(
+        self, global_config, embed_func, mock_client, method
+    ):
+        # Only a missing index means "no documents". Any other failure must
+        # raise: ``{}`` reads as zero documents to /documents/status_counts
+        # and /metrics, which then report no failed documents and no error.
+        mock_client.search = AsyncMock(
+            side_effect=OpenSearchException("search_phase_execution_exception")
+        )
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            s = self._make(global_config, embed_func)
+            await s.initialize()
+
+            with pytest.raises(OpenSearchException, match="search_phase"):
+                await getattr(s, method)()
+            assert s._index_ready is True
+
 
 # ---------------------------------------------------------------------------
 # Graph Storage
@@ -2642,6 +2826,7 @@ class TestGraphStorage:
                     "status_counts": {"buckets": []},
                     "src": {"buckets": []},
                     "tgt": {"buckets": []},
+                    "degrees": {"buckets": []},
                 },
             }
         )
@@ -2694,6 +2879,13 @@ class TestGraphStorage:
             ]
             assert edge_ids[0] == edge_ids[1] == _canonical_edge_id("A", "B")
             mock_client.delete.assert_not_awaited()
+            # Every edge write carries both ids in `endpoints`, the field the
+            # degree ranking aggregates on.
+            assert [
+                c.kwargs["body"]["endpoints"]
+                for c in mock_client.index.await_args_list
+                if c.kwargs["index"] == s._edges_index
+            ] == [["A", "B"], ["B", "A"]]
 
     @pytest.mark.asyncio
     async def test_upsert_edges_batch_collapses_reciprocal_edges(
@@ -2734,6 +2926,7 @@ class TestGraphStorage:
             assert index_actions[0]["_id"] == _canonical_edge_id("A", "B")
             # last-write-wins within the batch
             assert index_actions[0]["_source"]["weight"] == "2.0"
+            assert index_actions[0]["_source"]["endpoints"] == ["B", "A"]
 
             # BOTH endpoints get a placeholder node, not just the sources: a
             # target-only endpoint would carry edges with no node document.
@@ -3481,6 +3674,15 @@ class TestGraphStorage:
                         ]
                     },
                     "tgt": {"buckets": [{"key": "A", "doc_count": 2}]},
+                    "degrees": {
+                        "buckets": _degree_buckets(
+                            [
+                                {"key": "B", "doc_count": 3},
+                                {"key": "A", "doc_count": 2},
+                            ],
+                            [{"key": "A", "doc_count": 2}],
+                        )
+                    },
                     "status_counts": {"buckets": []},
                 },
             }
@@ -3504,6 +3706,12 @@ class TestGraphStorage:
                     "aggregations": {
                         "src": {"buckets": [{"key": "A", "doc_count": 1}]},
                         "tgt": {"buckets": [{"key": "B", "doc_count": 1}]},
+                        "degrees": {
+                            "buckets": _degree_buckets(
+                                [{"key": "A", "doc_count": 1}],
+                                [{"key": "B", "doc_count": 1}],
+                            )
+                        },
                         "status_counts": {"buckets": []},
                     },
                 },
@@ -3704,14 +3912,17 @@ class TestGraphStorage:
             {
                 "source_node_id": "A",
                 "target_node_id": "B",
+                "endpoints": ["A", "B"],
                 "relationship": "knows",
                 "weight": 1.0,
+                "source_ids": ["c1"],
             },
         )
         assert edge.source == "A"
         assert edge.target == "B"
         assert edge.type == "knows"
-        assert "source_node_id" not in edge.properties
+        # Storage-internal fields stay out of the API and the WebUI edge panel.
+        assert edge.properties == {"weight": 1.0}
 
     @pytest.mark.asyncio
     async def test_bfs_subgraph_start_not_found(
@@ -3880,6 +4091,7 @@ class TestGraphPPLDetection:
                     "status_counts": {"buckets": []},
                     "src": {"buckets": []},
                     "tgt": {"buckets": []},
+                    "degrees": {"buckets": []},
                 },
             }
         )
@@ -4309,6 +4521,7 @@ class TestVectorStorage:
                     "status_counts": {"buckets": []},
                     "src": {"buckets": []},
                     "tgt": {"buckets": []},
+                    "degrees": {"buckets": []},
                 },
             }
         )
@@ -4346,6 +4559,7 @@ class TestVectorStorage:
                     "status_counts": {"buckets": []},
                     "src": {"buckets": []},
                     "tgt": {"buckets": []},
+                    "degrees": {"buckets": []},
                 },
             }
         )
@@ -4371,6 +4585,7 @@ class TestVectorStorage:
                     "status_counts": {"buckets": []},
                     "src": {"buckets": []},
                     "tgt": {"buckets": []},
+                    "degrees": {"buckets": []},
                 },
             }
         )
@@ -5048,10 +5263,16 @@ class TestVectorStorageBatching:
                 assert len(vecs["v1"]) == 128
                 assert embed_func.call_count == 1
                 mock_client.mget.assert_not_awaited()
+                # Neither the first read nor a cache hit may edit the upsert.
+                expected = vecs["v1"].copy()
+                vecs["v1"][0] = -1.0
+                cached = await s.get_vectors_by_ids(["v1"])
+                assert cached["v1"] == expected
+                cached["v1"][1] = -2.0
                 await s.index_done_callback()
                 assert embed_func.call_count == 1
                 actions = mock_bulk.call_args[0][1]
-                assert actions[0]["_source"]["vector"] == vecs["v1"]
+                assert actions[0]["_source"]["vector"] == expected
 
     @pytest.mark.asyncio
     async def test_finalize_flushes_pending_ops(
@@ -5766,6 +5987,7 @@ class TestGraphReadContract:
             "aggregations": {
                 "src": {"buckets": src_buckets},
                 "tgt": {"buckets": tgt_buckets},
+                "degrees": {"buckets": _degree_buckets(src_buckets, tgt_buckets)},
                 "status_counts": {"buckets": []},
             },
         }

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import os
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -27,6 +28,15 @@ from lightrag.utils import (
 
 def _optional_env_int(env_key: str) -> int | None:
     return get_env_value(env_key, None, int, special_none=True)
+
+
+def _optional_env_bool(env_key: str) -> bool | None:
+    """``get_env_value(env_key, None, bool)``, except that a blank value reads
+    as unset (``None``) instead of the shared parser's ``False``."""
+    raw = os.getenv(env_key)
+    if raw is not None and raw.strip() == "":
+        return None
+    return get_env_value(env_key, None, bool)
 
 
 @dataclass(frozen=True)
@@ -95,7 +105,9 @@ def apply_llm_timeout(
         global_config = getattr(kwargs.get("hashing_kv"), "global_config", None)
         if not isinstance(global_config, Mapping):
             return
-        timeout = global_config.get("default_llm_timeout")
+        if "default_llm_timeout" not in global_config:
+            return
+        timeout = global_config["default_llm_timeout"]
     kwargs["timeout"] = timeout
 
 
@@ -135,6 +147,10 @@ class _RoleLLMState:
     timeout: int | None
     metadata: dict[str, Any] = field(default_factory=dict)
     wrapped: Callable[..., object] | None = None
+    cache_system_prompt_seed: bool | None = None
+    """``{ROLE}_LLM_CACHE_SYSTEM_PROMPT`` as read at construction; ``None``
+    when unset. Never written into ``kwargs``: see
+    ``_RoleLLMMixin._apply_cache_system_prompt_seed``."""
 
 
 def _role_max_async_seed(
@@ -165,6 +181,35 @@ def _role_max_async_seed(
     return _optional_env_int(env_key), env_key
 
 
+def _cache_system_prompt_env_key(spec: RoleSpec) -> str:
+    return f"{spec.env_prefix}_LLM_CACHE_SYSTEM_PROMPT"
+
+
+def _role_cache_system_prompt_seed(spec: RoleSpec) -> bool | None:
+    """Construction-time ``cache_system_prompt`` seed for one role, read from
+    ``{ROLE}_LLM_CACHE_SYSTEM_PROMPT`` alone; ``None`` when unset or blank.
+
+    Turn it on for the ``extract`` role only: the query roles put the
+    retrieved context into the system prompt, so there every call would pay
+    for a cache write that is almost never read.
+    """
+    return _optional_env_bool(_cache_system_prompt_env_key(spec))
+
+
+def _supports_cache_system_prompt(func: Callable[..., object]) -> bool:
+    """Whether ``func`` names a ``cache_system_prompt`` parameter itself.
+
+    The gate for the env seed: a function that only takes ``**kwargs`` may
+    forward an unknown keyword into its provider SDK call (the OpenAI
+    functions do), so the seed is applied only where the parameter is
+    declared. A signature that cannot be inspected counts as unsupported.
+    """
+    try:
+        return "cache_system_prompt" in inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 class _RoleLLMMixin:
     """Mixin that owns the role LLM runtime on :class:`LightRAG`.
 
@@ -193,7 +238,12 @@ class _RoleLLMMixin:
     # (e.g. "thinking_token_budget" contains "token"). Matched globally at
     # every nesting level during metadata scrubbing, not only inside
     # ``provider_options``.
-    _SAFE_OPTION_KEYS = {"thinking_token_budget"}
+    _SAFE_OPTION_KEYS = {
+        "thinking_token_budget",
+        "max_tokens",
+        "max_completion_tokens",
+        "max_output_tokens",
+    }
 
     @staticmethod
     def _normalize_llm_role(role: str) -> str:
@@ -234,13 +284,60 @@ class _RoleLLMMixin:
         """Read-only mapping of role name → effective LLM kwargs (None means inherit base)."""
         return {name: state.kwargs for name, state in self._role_llm_states.items()}
 
-    def _get_effective_role_llm_kwargs(self, role: str) -> dict[str, Any]:
-        state = self._role_llm_states[self._normalize_llm_role(role)]
+    def _get_role_llm_kwargs_before_seed(self, state: _RoleLLMState) -> dict[str, Any]:
         if state.kwargs is not None:
             return state.kwargs
         if state.metadata.get("is_cross_provider"):
             return {}
         return self.llm_model_kwargs
+
+    def _get_effective_role_llm_kwargs(self, role: str) -> dict[str, Any]:
+        state = self._role_llm_states[self._normalize_llm_role(role)]
+        return self._apply_cache_system_prompt_seed(
+            state, self._get_role_llm_kwargs_before_seed(state)
+        )
+
+    @staticmethod
+    def _apply_cache_system_prompt_seed(
+        state: _RoleLLMState, kwargs: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Return ``kwargs`` with the role's env seed added, without mutating it.
+
+        An explicit ``cache_system_prompt`` already in ``kwargs`` wins, and a
+        role function that does not declare the parameter never receives the
+        seed (:func:`_supports_cache_system_prompt`).
+        """
+        seed = state.cache_system_prompt_seed
+        if seed is None or "cache_system_prompt" in kwargs:
+            return kwargs
+        if not _supports_cache_system_prompt(state.raw_func):
+            return kwargs
+        return {**kwargs, "cache_system_prompt": seed}
+
+    def _report_cache_system_prompt_seed(self, role: str) -> None:
+        """Log whether a truthy env seed took effect for ``role``.
+
+        Called on every rebuild, so a runtime update that moves the role to
+        a function without the parameter is reported as well.
+        """
+        state = self._role_llm_states[role]
+        if not state.cache_system_prompt_seed:
+            return
+        if "cache_system_prompt" in self._get_role_llm_kwargs_before_seed(state):
+            return
+        env_key = _cache_system_prompt_env_key(ROLES_BY_NAME[role])
+        if _supports_cache_system_prompt(state.raw_func):
+            logger.info(
+                f"{env_key} is set: the {role!r} role calls its LLM function "
+                "with cache_system_prompt=True"
+            )
+        else:
+            logger.warning(
+                f"{env_key} is set but has no effect: the {role!r} role's LLM "
+                "function does not declare a cache_system_prompt parameter. "
+                "Use anthropic_complete / bedrock_complete, or a function "
+                "that names the parameter, as this role's function."
+            )
 
     def _get_effective_role_llm_timeout(self, role: str) -> int:
         state = self._role_llm_states[self._normalize_llm_role(role)]
@@ -310,6 +407,7 @@ class _RoleLLMMixin:
             self._get_effective_role_llm_timeout(role),
             self._get_effective_role_llm_kwargs(role),
         )
+        self._report_cache_system_prompt_seed(role)
 
     async def _shutdown_llm_wrapper(self, wrapped_func: Callable[..., object]) -> None:
         shutdown = getattr(wrapped_func, "shutdown", None)
@@ -476,17 +574,16 @@ class _RoleLLMMixin:
                     state.metadata["binding"] != state.metadata["base_binding"]
                 )
 
-            if metadata_updated:
+            if metadata_updated and model_func is None:
                 builder = getattr(self, "_llm_role_builder", None)
-                if builder is None and model_func is None:
+                if builder is None:
                     raise ValueError(
                         "Runtime role builder is not configured; provide model_func or register_role_llm_builder() first"
                     )
-                if builder is not None:
-                    built_func, built_kwargs = builder(role, state.metadata)
-                    state.raw_func = built_func
-                    if model_kwargs is None and built_kwargs is not None:
-                        state.kwargs = built_kwargs
+                built_func, built_kwargs = builder(role, state.metadata)
+                state.raw_func = built_func
+                if model_kwargs is None and built_kwargs is not None:
+                    state.kwargs = built_kwargs
 
             self._rebuild_single_role_llm_func(role)
         except Exception:
@@ -519,8 +616,10 @@ class _RoleLLMMixin:
         Update a role-specific LLM configuration at runtime.
 
         Supports lightweight updates (kwargs/max_async/timeout/model_func) directly.
-        For binding/model/host/api_key/provider_options updates, a role builder must
-        be registered via register_role_llm_builder().
+        For binding/model/host/api_key/provider_options updates, pass model_func or
+        register a builder via register_role_llm_builder(). An explicit model_func
+        takes precedence over the builder and keeps existing model_kwargs unless
+        model_kwargs is also passed.
         """
         old_wrapped = self._apply_llm_role_config_update(
             role,

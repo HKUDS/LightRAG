@@ -2,15 +2,19 @@
 Utility functions for the LightRAG API.
 """
 
-import os
 import argparse
+import asyncio
 import hmac
-from collections import OrderedDict
-from typing import Any, Mapping, Optional, List, Tuple
+import logging
+import os
 import sys
 import time
 import uuid
-import logging
+from collections import OrderedDict
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from typing import Any, Mapping, Optional, List, Tuple
+
+import anyio
 from ascii_colors import ASCIIColors
 from .._version import __api_version__ as api_version
 from .._version import __version__ as core_version
@@ -19,8 +23,10 @@ from lightrag.constants import (
 )
 from lightrag.api.runtime_validation import validate_runtime_target_from_env_file
 from fastapi import HTTPException, Security, Request, Response, status
+from fastapi.responses import StreamingResponse
 from fastapi.security import APIKeyHeader, OAuth2PasswordBearer
 from starlette.status import HTTP_403_FORBIDDEN
+from starlette.types import Receive, Scope, Send
 from ..utils import safe_log_value
 from lightrag.kg import deprecated_storage_message
 from lightrag.config_store import default_configuration_storage
@@ -108,6 +114,181 @@ def stream_error_message(exc: BaseException, context: str) -> str:
         exc_info=exc,
     )
     return f"{_INTERNAL_SERVER_ERROR_MESSAGE} (error_id: {error_id})"
+
+
+class UpstreamStreamCancelled(Exception):
+    """Wraps an asyncio.CancelledError raised by an upstream stream itself."""
+
+
+async def close_async_stream(stream: Any) -> None:
+    """Close an async iterator/generator safely under task cancellation."""
+    aclose = getattr(stream, "aclose", None)
+    if not callable(aclose):
+        return
+    try:
+        with anyio.CancelScope(shield=True):
+            await aclose()
+    except Exception as close_error:
+        logger.warning(f"Failed to close upstream stream: {close_error}")
+
+
+def make_once_stream_closer(stream: Any) -> Callable[[], Awaitable[None]]:
+    """Return an idempotent async closer that closes ``stream`` at most once."""
+    started = False
+    done = asyncio.Event()
+
+    async def _close() -> None:
+        nonlocal started
+        if started:
+            with anyio.CancelScope(shield=True):
+                await done.wait()
+            return
+        started = True
+        try:
+            await close_async_stream(stream)
+        finally:
+            done.set()
+
+    return _close
+
+
+async def iter_async_stream(
+    stream: Any,
+    *,
+    close_stream: Callable[[], Awaitable[None]] | None = None,
+    wrap_upstream_cancel: bool = False,
+) -> AsyncGenerator[Any, None]:
+    """Iterate ``stream`` in an isolated task so disconnect cancellation cannot
+    abort unshielded async cleanup inside the upstream generator's ``finally``.
+
+    Close it explicitly (``aclose()`` in a ``finally``, or
+    ``contextlib.aclosing``): a bare ``async for`` does not close this generator
+    when the consumer is closed at a ``yield``, leaving the producer task and the
+    upstream close to the garbage collector. An upstream
+    ``CancelledError`` (not one aimed at the consumer) is re-raised as is, or as
+    ``UpstreamStreamCancelled`` when ``wrap_upstream_cancel`` is set. See
+    docs/design/StreamingTeardown.md.
+    """
+    closer = close_stream or make_once_stream_closer(stream)
+    try:
+        ait = stream.__aiter__()
+    except BaseException:
+        await closer()
+        raise
+
+    ait_closer = make_once_stream_closer(ait) if ait is not stream else None
+
+    async def _close_all() -> None:
+        if ait_closer is not None:
+            await ait_closer()
+        await closer()
+
+    loop = asyncio.get_running_loop()
+    want_next = asyncio.Event()
+    ready_future: asyncio.Future[tuple[str, Any]] | None = None
+    stop_requested = False
+    in_producer_cleanup = False
+
+    async def _producer() -> None:
+        nonlocal in_producer_cleanup
+        try:
+            while True:
+                await want_next.wait()
+                want_next.clear()
+                fut = ready_future
+                assert fut is not None
+                try:
+                    item = await ait.__anext__()
+                except StopAsyncIteration:
+                    if not fut.done():
+                        fut.set_result(("stop", None))
+                    return
+                except asyncio.CancelledError as exc:
+                    if stop_requested:
+                        raise
+                    if not fut.done():
+                        fut.set_result(("upstream_cancel", exc))
+                    return
+                except BaseException as exc:
+                    if not fut.done():
+                        fut.set_result(("error", exc))
+                    return
+                else:
+                    if not fut.done():
+                        fut.set_result(("item", item))
+        finally:
+            in_producer_cleanup = True
+            await _close_all()
+
+    producer_task = asyncio.create_task(_producer())
+    try:
+        while True:
+            ready_future = loop.create_future()
+            want_next.set()
+            kind, payload = await ready_future
+            if kind == "stop":
+                break
+            if kind == "upstream_cancel":
+                if wrap_upstream_cancel:
+                    raise UpstreamStreamCancelled() from payload
+                raise payload
+            if kind == "error":
+                raise payload
+            yield payload
+    finally:
+        stop_requested = True
+        if not producer_task.done() and not in_producer_cleanup:
+            producer_task.cancel()
+        # asyncio.wait neither forwards the consumer's cancellation to the
+        # producer nor raises the producer's own shutdown cancellation, so a
+        # CancelledError caught here is always aimed at the consumer: a native
+        # Task.cancel() that anyio's shield does not hold off. Let the producer
+        # finish its cleanup, then re-raise it.
+        consumer_cancelled: asyncio.CancelledError | None = None
+        while not producer_task.done():
+            try:
+                with anyio.CancelScope(shield=True):
+                    await asyncio.wait((producer_task,))
+            except asyncio.CancelledError as exc:
+                consumer_cancelled = exc
+        if not producer_task.cancelled():
+            producer_task.exception()  # mark retrieved
+        await _close_all()
+        if consumer_cancelled is not None:
+            raise consumer_cancelled
+
+
+class ManagedStreamingResponse(StreamingResponse):
+    """StreamingResponse that runs ``on_close`` once, however the response ends.
+
+    Starlette neither closes ``body_iterator`` nor runs ``background`` when the
+    client disconnects, on any ASGI spec version, so ``on_close`` must close the
+    body iterator and every upstream resource it holds, and must also cope with
+    a body iterator that never started. See docs/design/StreamingTeardown.md.
+    """
+
+    def __init__(
+        self,
+        *args: Any,
+        on_close: Callable[[], Awaitable[None]] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._on_close = on_close
+        self._closed = False
+
+    async def _run_on_close(self) -> None:
+        if self._closed or self._on_close is None:
+            return
+        self._closed = True
+        with anyio.CancelScope(shield=True):
+            await self._on_close()
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self._run_on_close()
 
 
 # ========== Token Renewal Rate Limiting ==========
@@ -454,12 +635,14 @@ def get_combined_auth_dependency(
             into an unconditional 200 while the protected routes still reject.
         accept_bearer_api_key: When True, ``Authorization: Bearer <api_key>``
             authenticates exactly like ``X-API-Key: <api_key>``. Only for the
-            Ollama-compatible routes: Ollama clients can carry nothing but a
-            static key, and they send it as a bearer token, never as
-            ``X-API-Key``. A bearer value that is not the key is still validated
-            as a JWT, so a logged-in caller keeps working there too. Leave it
-            False everywhere else, so the rest of the API keeps one way to
-            present the key.
+            Ollama- and OpenAI-compatible routes: their clients can carry
+            nothing but a static key, and they send it as a bearer token, never
+            as ``X-API-Key``. A bearer value that is not the key is still
+            validated as a JWT, so a logged-in caller keeps working there too,
+            except on a fully open server (no key, no ``AUTH_ACCOUNTS``), where
+            the bearer is not checked at all: OpenAI SDKs always send one, a
+            placeholder included. Leave it False everywhere else, so the rest of
+            the API keeps one way to present the key.
 
     Returns:
         Callable: A dependency function that implements the authentication logic
@@ -502,6 +685,13 @@ def get_combined_auth_dependency(
         # can send. Checked before step 2, which would reject it as a malformed
         # JWT. Nothing to renew: no token was issued for it.
         if accept_bearer_api_key and api_key_matches(token, api_key):
+            return
+
+        # 1c. Nothing is protected, and these clients always send a bearer
+        # value (an OpenAI SDK requires a non-empty api_key, so a placeholder
+        # arrives even when the server has none). Step 2 would reject it as a
+        # malformed JWT although step 3 lets a credential-less request through.
+        if accept_bearer_api_key and not auth_configured and not api_key_configured:
             return
 
         # 2. Validate token first if provided in the request (Ensure 401 error if token is invalid)
@@ -697,6 +887,20 @@ def whitelist_exposes_api_routes(whitelist_paths: str) -> bool:
     return False
 
 
+def format_host_for_url(host: str) -> str:
+    """Return ``host`` ready to be followed by ``:port``.
+
+    An IPv6 literal (``::1``, ``::``) is bracketed as RFC 3986 requires; a
+    hostname, an IPv4 address or an already bracketed literal is returned
+    unchanged. Use it wherever a host and a port are joined into one string:
+    an access URL, or a Gunicorn ``bind`` value, which cannot parse a bare
+    IPv6 literal.
+    """
+    if ":" in host and not host.startswith("["):
+        return f"[{host}]"
+    return host
+
+
 def display_splash_screen(args: argparse.Namespace) -> None:
     """
     Display a colorful splash screen showing LightRAG server configuration
@@ -735,7 +939,7 @@ def display_splash_screen(args: argparse.Namespace) -> None:
     ASCIIColors.white("    ├─ Timeout: ", end="")
     ASCIIColors.yellow(f"{args.timeout}")
     ASCIIColors.white("    ├─ CORS Origins: ", end="")
-    ASCIIColors.yellow(f"{args.cors_origins}")
+    ASCIIColors.yellow(f"{args.cors_origins or '(same-origin only)'}")
     ASCIIColors.white("    ├─ SSL Enabled: ", end="")
     ASCIIColors.yellow(f"{args.ssl}")
     if args.ssl:
@@ -833,7 +1037,7 @@ def display_splash_screen(args: argparse.Namespace) -> None:
     # Server Access Information
     protocol = "https" if args.ssl else "http"
     api_docs_enabled = bool(getattr(args, "enable_api_docs", True))
-    if args.host == "0.0.0.0":
+    if args.host in ("0.0.0.0", "::"):
         ASCIIColors.magenta("\n🌐 Server Access Information:")
         ASCIIColors.white("    ├─ WebUI (local): ", end="")
         ASCIIColors.yellow(f"{protocol}://localhost:{args.port}")
@@ -848,16 +1052,19 @@ def display_splash_screen(args: argparse.Namespace) -> None:
             ASCIIColors.white("    └─ API Documentation: ", end="")
             ASCIIColors.yellow("disabled (ENABLE_API_DOCS=false)")
 
+        # asyncio opens an IPv6 listener with IPV6_V6ONLY set, so a "::" bind
+        # refuses 127.0.0.1: name only the loopback address it accepts.
+        loopback_hint = "[::1]" if args.host == "::" else "127.0.0.1"
         ASCIIColors.magenta("\n📝 Note:")
-        ASCIIColors.cyan("""    Since the server is running on 0.0.0.0:
-    - Use 'localhost' or '127.0.0.1' for local access
+        ASCIIColors.cyan(f"""    Since the server is running on {args.host}:
+    - Use 'localhost' or '{loopback_hint}' for local access
     - Use your machine's IP address for remote access
     - To find your IP address:
       • Windows: Run 'ipconfig' in terminal
       • Linux/Mac: Run 'ifconfig' or 'ip addr' in terminal
     """)
     else:
-        base_url = f"{protocol}://{args.host}:{args.port}"
+        base_url = f"{protocol}://{format_host_for_url(args.host)}:{args.port}"
         ASCIIColors.magenta("\n🌐 Server Access Information:")
         ASCIIColors.white("    ├─ WebUI (local): ", end="")
         ASCIIColors.yellow(f"{base_url}")
@@ -890,9 +1097,11 @@ def display_splash_screen(args: argparse.Namespace) -> None:
         if args.host in loopback_hosts:
             ASCIIColors.yellow("\n⚠️  Security Warning:")
             ASCIIColors.white(f"""    No authentication is configured (no API Key, no login accounts).
-    The server is bound to a loopback address ('{args.host}'), so it is only
-    reachable from this machine. Set LIGHTRAG_API_KEY, or AUTH_ACCOUNTS together
-    with TOKEN_SECRET, before binding to a non-loopback address (e.g. HOST=0.0.0.0).
+    The server is bound to a loopback address ('{args.host}'), so other hosts
+    cannot connect, but a web page opened in a browser on this machine still can
+    (DNS rebinding, form posts). Set LIGHTRAG_API_KEY, or AUTH_ACCOUNTS together
+    with TOKEN_SECRET, if this machine browses untrusted sites, and always before
+    binding to a non-loopback address (e.g. HOST=0.0.0.0).
     """)
         else:
             ASCIIColors.red("\n🔴 SECURITY ALERT:")

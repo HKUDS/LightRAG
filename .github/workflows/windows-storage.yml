@@ -41,6 +41,9 @@ on:
       - 'uv.lock'
       - '.github/workflows/windows-storage.yml'
 
+permissions:
+  contents: read
+
 # A new push to a pull request cancels that PR's runs still in progress, so
 # superseded commits stop holding runner slots. Push, dispatch and other events
 # group by run id and are never cancelled: every commit on main is still tested.
@@ -53,8 +56,10 @@ jobs:
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           enable-cache: true
       - name: Install locked test dependencies
@@ -99,7 +104,7 @@ jobs:
               throw "Native test did not pass: $name"
             }
           }
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: always()
         with:
           name: windows-storage-report

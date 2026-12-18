@@ -317,11 +317,20 @@ async def test_every_row_of_an_orphaned_chunk_is_deleted():
 
 
 @pytest.mark.parametrize(
-    ("workspace", "expected_workspace"),
-    [("", ""), ("acme", "acme"), ("team-a.prod", "team_a_prod")],
+    ("workspace", "expected_workspace", "embedding_dim", "expected_embedding_dim"),
+    [
+        ("", "", "", 1024),
+        ("acme", "acme", "1536", 1536),
+        ("team-a.prod", "team_a_prod", None, 1024),
+    ],
 )
 async def test_the_cli_opens_the_backends_the_environment_names(
-    monkeypatch, capsys, workspace, expected_workspace
+    monkeypatch,
+    capsys,
+    workspace,
+    expected_workspace,
+    embedding_dim,
+    expected_embedding_dim,
 ):
     """LightRAG's constructor defaults are file-backed, so a CLI that named no
     storage classes would open a fresh local directory against a
@@ -353,6 +362,10 @@ async def test_the_cli_opens_the_backends_the_environment_names(
     monkeypatch.setenv("LIGHTRAG_DOC_STATUS_STORAGE", "PGDocStatusStorage")
     monkeypatch.setenv("WORKSPACE", workspace)
     monkeypatch.setenv("WORKING_DIR", "/tmp/gc-cli-ws")
+    if embedding_dim is None:
+        monkeypatch.delenv("EMBEDDING_DIM", raising=False)
+    else:
+        monkeypatch.setenv("EMBEDDING_DIM", embedding_dim)
 
     assert (
         await gc_llm_cache._async_main(apply=False, batch_size=10, verbose=False)
@@ -364,6 +377,7 @@ async def test_the_cli_opens_the_backends_the_environment_names(
     assert opened["doc_status_storage"] == "PGDocStatusStorage"
     assert opened["workspace"] == expected_workspace
     assert opened["working_dir"] == "/tmp/gc-cli-ws"
+    assert opened["embedding_func"].embedding_dim == expected_embedding_dim
     # The sweep never reads vectors, so the CLI must not build a real store.
     assert opened["vector_storage"] == "NoopVectorDBStorage"
     assert storage_calls == ["initialize", "finalize"]

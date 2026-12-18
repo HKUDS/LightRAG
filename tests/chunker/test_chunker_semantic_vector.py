@@ -508,33 +508,49 @@ def test_v_batching_does_not_change_the_chunking():
 
 
 @pytest.mark.offline
-def test_v_truncates_oversized_sentence_windows_and_warns_once():
+@pytest.mark.parametrize(
+    ("budget", "prefix"),
+    [
+        pytest.param(32, "", id="content-tokenizer"),
+        pytest.param(225, "passage: ", id="embedding-counter-with-prefix"),
+    ],
+)
+def test_v_truncates_oversized_sentence_windows_and_warns_once(budget, prefix):
     """An over-budget window is truncated, loudly but harmlessly.
 
     ``_CharTokenizer`` makes 1 char == 1 token, so the budget is directly
     observable in the texts handed to the provider. The point of the last
     assertion: truncation must not cost chunk content — the emitted chunks
     are original source spans, so the 200-character sentence survives whole.
+
+    The body's sentence windows are 219, 239 and 221 characters. In the prefix
+    case the first one fits the 225 budget on its own and only overflows once
+    the 9-character document prefix is counted, so a count that ignored the
+    prefix would send it whole.
     """
     body = _body_with_long_sentence(200)
-    rec = _RecordingEmbedding(max_token_size=32)
+    rec = _RecordingEmbedding(max_token_size=budget)
+    embedding = rec.as_func()
+    if prefix:
+        embedding.tokenizer = _tok()
+        embedding.document_prefix = prefix
 
     async def _run():
         return await chunking_by_semantic_vector(
-            _tok(), body, 4000, embedding_func=rec.as_func()
+            _tok(), body, 4000, embedding_func=embedding
         )
 
     with _lightrag_warnings() as records:
         chunks = asyncio.run(_run())
 
     assert rec.calls, "the adapter was never reached"
-    assert all(len(text) <= 32 for text in rec.all_texts)
+    assert {len(prefix + text) for text in rec.all_texts} == {budget}
 
     truncation_warnings = [m for m in _warning_messages(records) if "truncated" in m]
     assert len(truncation_warnings) == 1
     message = truncation_warnings[0]
     assert "truncated 3/3 sentence windows" in message
-    assert "budget=32" in message
+    assert f"budget={budget}" in message
     assert "source=embedding_func.max_token_size" in message
     assert "longest_original=" in message
     assert "NOT affected" in message
@@ -726,14 +742,17 @@ def test_v_cancellation_reaches_the_in_flight_provider_call():
 
 
 @pytest.mark.offline
-def test_v_degrades_instead_of_failing_when_no_code_point_fits():
+@pytest.mark.parametrize("resolved", [False, True], ids=["content", "embedding"])
+def test_v_degrades_instead_of_failing_when_no_code_point_fits(resolved):
     """The one case where the adapter's own budget cannot be met.
 
     A budget smaller than a single code point makes
     ``truncate_by_token_limit`` raise ``TokenBudgetError``. Failing the whole
     document over a boundary-quality nicety is the wrong trade, so the
     window degrades to its first code point and the aggregated warning says
-    so.
+    so. That holds whichever counter measured the window: the content
+    tokenizer, or the embedding counter ``LightRAG`` resolves onto the
+    function whenever a limit is set.
     """
 
     class _TwoTokensPerCharImpl(TokenizerInterface):
@@ -751,10 +770,13 @@ def test_v_degrades_instead_of_failing_when_no_code_point_fits():
     body = _body_with_long_sentence(60)
     rec = _RecordingEmbedding(max_token_size=1)
     tokenizer = Tokenizer("two-tokens-per-char", _TwoTokensPerCharImpl())
+    embedding = rec.as_func()
+    if resolved:
+        embedding.tokenizer = tokenizer
 
     async def _run():
         return await chunking_by_semantic_vector(
-            tokenizer, body, 4000, embedding_func=rec.as_func()
+            tokenizer, body, 4000, embedding_func=embedding
         )
 
     with _lightrag_warnings() as records:
@@ -896,3 +918,61 @@ def test_v_cancellation_before_the_bridge_future_exists_blocks_every_batch():
     asyncio.run(_run())
 
     assert rec.calls == [], "batches were dispatched after the task was cancelled"
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("text", "sentences"),
+    [
+        ("他说：“好。”然后走了。", ["他说：“好。”", "然后走了。"]),
+        ("「行こう。」と彼は言った。", ["「行こう。」", "と彼は言った。"]),
+        ("（見よ。）次の文。", ["（見よ。）", "次の文。"]),
+        ("她问：“真的吗？”我说：‘是的！’", ["她问：“真的吗？”", "我说：‘是的！’"]),
+        ("第一句。第二句！第三句？", ["第一句。", "第二句！", "第三句？"]),
+        # Two closing marks stay with the sentence; three keep it joined to
+        # the next one (a lookbehind is fixed-width).
+        ("（他说：“好。”）然后走了。", ["（他说：“好。”）", "然后走了。"]),
+        ("（“「好。」”）然后。", ["（“「好。」”）然后。"]),
+        # A straight quote also opens quotes, so it is not a closing mark.
+        ('他说："好。"然后走了。', ['他说："好。', '"然后走了。']),
+        (
+            "One sentence. Two 0.95 three! Four",
+            ["One sentence.", "Two 0.95 three!", "Four"],
+        ),
+        # English: the whitespace split moves past one or two closing marks,
+        # straight quotes included, instead of not splitting at all.
+        ('He said, "Stop." Then he left.', ['He said, "Stop."', "Then he left."]),
+        ("“Is it?” she asked. Yes.", ["“Is it?”", "she asked.", "Yes."]),
+        ("(See above.) Next one.", ["(See above.)", "Next one."]),
+        ("He wrote: ‘(sic.)’ Then stopped.", ["He wrote: ‘(sic.)’", "Then stopped."]),
+        ("'Done.' [Ok.] Next.", ["'Done.'", "[Ok.]", "Next."]),
+        # Arabic and Urdu end a sentence with their own question mark and full
+        # stop, which are not ASCII ``?`` and ``.``; a closing mark after them
+        # moves the split as it does after ``?``.
+        (
+            "ما اسمك؟ اسمي علي. (أين تسكن؟) في بغداد!",
+            ["ما اسمك؟", "اسمي علي.", "(أين تسكن؟)", "في بغداد!"],
+        ),
+        (
+            "یہ پہلا جملہ ہے۔ یہ دوسرا ہے۔ تیسرا؟",
+            ["یہ پہلا جملہ ہے۔", "یہ دوسرا ہے۔", "تیسرا؟"],
+        ),
+    ],
+)
+def test_default_sentence_split_keeps_a_closing_mark_with_its_sentence(text, sentences):
+    """One or two closing quotes or brackets after ``。？！`` or ``.?!`` end the
+    sentence, they do not start the next one.
+
+    Arabic ``؟`` and Urdu ``۔`` end a sentence like ``?`` and ``.``.
+
+    The default split matched right after the terminator, so ``好。”然后``
+    became ``好。`` and ``”然后``: when a semantic breakpoint fell there, a V
+    chunk started with the stray ``”``. The English branch never split
+    ``"Stop." Then``, since the whitespace follows the quote, not the period,
+    so the two sentences were embedded as one. Considered extending
+    ``test_v_chunker_spans_repeated_sentences_and_number_of_chunks``, but it
+    checks span bookkeeping on English text, and no existing test pins what
+    the default regex splits, so this is a new one.
+    """
+    pieces = [p for p in re.split(DEFAULT_SENTENCE_SPLIT_REGEX, text) if p]
+    assert pieces == sentences

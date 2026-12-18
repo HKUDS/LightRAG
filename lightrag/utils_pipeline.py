@@ -13,8 +13,10 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
 import time
+import unicodedata
 from contextlib import asynccontextmanager
 from datetime import date
 from pathlib import Path
@@ -27,14 +29,18 @@ from lightrag.base import (
     DocStatus,
     DocStatusStorage,
     SourceAbsent,
+    SourceConflict,
     SourceResolution,
+    SourceUnique,
 )
 from lightrag.constants import (
     CUSTOM_CHUNK_PATCH_METADATA_KEY,
+    CUSTOM_CHUNK_SEPARATOR,
     DEFAULT_INPUT_DIR,
     DOC_STATUS_CONTENT_SUMMARY_MAX_LENGTH,
     DUPLICATE_DEMOTION_METADATA_KEYS,
     FILE_EXTRACTION_SUMMARY_PREFIX,
+    FULL_DOCS_FORMAT_CUSTOM_CHUNKS,
     FULL_DOCS_FORMAT_LIGHTRAG,
     KG_PURGE_METADATA_KEY,
     KG_WRITE_STATE_METADATA_KEY,
@@ -42,9 +48,15 @@ from lightrag.constants import (
     PARSED_DIR_NAME,
     PARSER_ENGINE_LEGACY,
     PARSER_ENGINE_NATIVE,
+    PROCESS_OPTION_CHUNK_FIXED,
 )
 from lightrag import pipeline_metrics
-from lightrag.exceptions import StorageCapabilityError, StorageRecordNotFoundError
+from lightrag.exceptions import (
+    PendingEmbeddingError,
+    StorageCapabilityError,
+    StorageRecordNotFoundError,
+)
+from lightrag.llm._error_utils import is_permanent_rate_limit_error
 from lightrag.parser.routing import (
     canonicalize_parser_hinted_basename,
     default_chunker_config,
@@ -184,6 +196,21 @@ def apply_trusted_sentence_split_regex(
     return sanitized
 
 
+def document_text_bytes_over_limit(text: str, limit: int) -> int | None:
+    """Return the UTF-8 size of ``text`` when it exceeds ``limit``, else ``None``.
+
+    A non-positive ``limit`` disables the check. The character count brackets
+    the byte count (one to four bytes per character), so most texts are decided
+    without encoding them.
+    """
+    if limit <= 0 or len(text) * 4 <= limit:
+        return None
+    if len(text) > limit:
+        return len(text.encode("utf-8", "surrogatepass"))
+    size = len(text.encode("utf-8", "surrogatepass"))
+    return size if size > limit else None
+
+
 def build_chunks_dict_from_chunking_result(
     chunking_result: list[dict[str, Any]],
     *,
@@ -195,11 +222,11 @@ def build_chunks_dict_from_chunking_result(
     Resolves a stable ``chunk_key`` for each entry — preferring an explicit
     ``chunk_id`` (auto-prefixed with ``doc_id-`` if not already), falling back
     to a positional ``chunk-NNN`` derived from ``chunk_order_index``, and
-    finally hashing on collision so two entries inside one document never
-    overwrite each other.
+    hashing on collision. If the hash is occupied too, try numeric suffixes
+    starting at the input index until the key is free.
     """
     chunks: dict[str, dict[str, Any]] = {}
-    for dp in chunking_result:
+    for input_index, dp in enumerate(chunking_result):
         chunk_content = dp.get("content", "")
         if not chunk_content:
             continue
@@ -216,12 +243,18 @@ def build_chunks_dict_from_chunking_result(
         else:
             chunk_key = compute_mdhash_id(f"{doc_id}:{chunk_content}", prefix="chunk-")
 
-        # Hard collision guard (same chunk_id inside one document).
+        # Collision guard: two entries of one document must never share a
+        # key, or the later one silently overwrites the earlier.
         if chunk_key in chunks:
-            chunk_key = compute_mdhash_id(
+            fallback_key = compute_mdhash_id(
                 f"{doc_id}:{order}:{chunk_content}",
                 prefix="chunk-",
             )
+            chunk_key = fallback_key
+            suffix = input_index
+            while chunk_key in chunks:
+                chunk_key = f"{fallback_key}-{suffix}"
+                suffix += 1
         # Preserve any pre-populated cache ids on dp (multimodal chunks
         # arrive with analysis cache ids already attached so document
         # deletion can find them via the per-chunk llm_cache_list).
@@ -302,6 +335,18 @@ def normalize_document_file_path(file_path: Any) -> str:
     if canonical in PLACEHOLDER_DOCUMENT_SOURCES:
         return "unknown_source"
     return canonical or "unknown_source"
+
+
+def document_source_spellings(source_key: str) -> tuple[str, ...]:
+    """``source_key`` followed by its other Unicode spellings, without repeats.
+
+    The other spellings are the NFC and NFD forms. Names are stored in the
+    spelling the client sent, so ``école.txt`` from a macOS client (NFD) and
+    from most other clients (NFC) are two strings for one name. Lookups try the
+    key as received first (see docs/FileProcessingPipeline.md, section 7.1).
+    """
+    nfc = unicodedata.normalize("NFC", source_key)
+    return tuple(dict.fromkeys((source_key, nfc, unicodedata.normalize("NFD", nfc))))
 
 
 # Back-compat alias retained until call sites that import the old name are
@@ -413,6 +458,87 @@ def resolve_doc_status_parse_engine(
 # document with recovery warnings from an ordinary informational metadata row.
 KG_RECOVERY_WARNINGS_METADATA_KEY = "kg_recovery_warnings"
 
+# SHA-256 (lowercase hex) and byte size of the exact source file a record was
+# enqueued from, written at enqueue time and never inferred afterwards. Public:
+# ``POST /documents/source_check`` compares a client's local file against them
+# to tell a changed file from an unchanged one. Not the parsed-text
+# ``content_hash``, which serves content-duplicate detection.
+SOURCE_SHA256_METADATA_KEY = "source_sha256"
+SOURCE_SIZE_METADATA_KEY = "source_size"
+SOURCE_DIGEST_METADATA_KEYS: tuple[str, ...] = (
+    SOURCE_SHA256_METADATA_KEY,
+    SOURCE_SIZE_METADATA_KEY,
+)
+_SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
+
+# Exact current location of a managed source file (an API upload or scan, the
+# callers that supply a source digest), as a POSIX path relative to the
+# workspace input directory: the source's own name at enqueue, then
+# ``__parsed__/<archived name>`` once the parse stage has archived it. Written
+# from facts only (the enqueued name, the path the archive move returned), never
+# reconstructed from a directory listing. Internal (never returned by the
+# document APIs): the "Document Artifact Downloads" RFC reads it as the
+# authoritative locator of the source for download and exact deletion.
+# Rules and residues: docs/design/SourceLocationMetadata.md.
+SOURCE_LOCATION_METADATA_KEY = "source_location"
+_SOURCE_HASH_READ_SIZE = 1024 * 1024
+
+
+def normalize_source_digest(value: Any) -> dict[str, Any] | None:
+    """Validate one ``{"sha256": hex, "size": int}`` source digest.
+
+    Returns the metadata payload (``source_sha256`` / ``source_size``), or
+    ``None`` for ``None``. Raises ``ValueError`` on anything else malformed:
+    a digest is a claim about the bytes processed, so a bad one is refused
+    rather than stored.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError(f"source digest must be a dict, got {type(value).__name__}")
+    sha256 = value.get("sha256")
+    size = value.get("size")
+    if not isinstance(sha256, str) or not _SHA256_HEX_RE.fullmatch(sha256):
+        raise ValueError("source digest sha256 must be 64 lowercase hex characters")
+    if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+        raise ValueError("source digest size must be a non-negative integer")
+    return {SOURCE_SHA256_METADATA_KEY: sha256, SOURCE_SIZE_METADATA_KEY: size}
+
+
+def archived_source_location(archived_path: str | Path | None) -> str | None:
+    """``source_location`` for a source the archive move put at ``archived_path``.
+
+    The move always lands in the ``__parsed__`` directory beside the source's
+    enqueue directory, so the location is ``__parsed__/<name>``. Returns
+    ``None`` for ``None`` or for any other path: the caller then drops the key
+    rather than record a location it cannot express.
+    """
+    if not archived_path:
+        return None
+    path = Path(archived_path)
+    if path.parent.name != PARSED_DIR_NAME or not path.name:
+        return None
+    return f"{PARSED_DIR_NAME}/{path.name}"
+
+
+def hash_source_file(path: Path) -> dict[str, Any]:
+    """SHA-256 and size of a regular file, never following a symlink.
+
+    Blocking: call it through ``asyncio.to_thread``. Raises ``OSError`` when
+    the path is missing, is a symlink, or is not a regular file.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags)
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise OSError(f"not a regular file: {path}")
+        digest = hashlib.sha256()
+        size = 0
+        while chunk := handle.read(_SOURCE_HASH_READ_SIZE):
+            digest.update(chunk)
+            size += len(chunk)
+    return {"sha256": digest.hexdigest(), "size": size}
+
 
 _DOC_STATUS_METADATA_CARRY_OVER_KEYS: tuple[str, ...] = (
     "process_options",
@@ -447,6 +573,12 @@ _DOC_STATUS_METADATA_CARRY_OVER_KEYS: tuple[str, ...] = (
     # resumable purge into a permanent fail-closed refusal.
     KG_WRITE_STATE_METADATA_KEY,
     KG_PURGE_METADATA_KEY,
+    # What the record was enqueued from: answers ``/documents/source_check``
+    # for the record's whole life, so every transition must keep it.
+    *SOURCE_DIGEST_METADATA_KEYS,
+    # Where that source is now. Only the parse stage's archive move changes
+    # it; a transition that dropped it would lose the one exact locator.
+    SOURCE_LOCATION_METADATA_KEY,
     # Duplicate demotion. ``metadata.is_duplicate`` is not a display field: it is
     # the ONLY thing that makes a row ineligible as a primary candidate for its
     # canonical source (``_basename_of`` returns None for it), so an operator's
@@ -482,6 +614,92 @@ def make_custom_chunk_operation_id(doc_key: str, chunk_ids: list[str]) -> str:
     """
     joined = "|".join(chunk_ids)
     return compute_mdhash_id(f"{len(doc_key)}:{doc_key}:{joined}", prefix="op-")
+
+
+def is_custom_chunk_full_doc(full_doc: Any) -> bool:
+    """Whether a ``full_docs`` row was created by ``ainsert_custom_chunks``.
+
+    Only an explicit ``parse_format == "custom_chunks"`` counts. Rows without
+    the marker (legacy custom-chunk rows, or rows whose backend filled in the
+    column default) are treated as NOT custom-chunk documents: refusing one
+    patch is the safe direction, and provenance is never backfilled.
+    """
+    return (
+        isinstance(full_doc, dict)
+        and full_doc.get("parse_format") == FULL_DOCS_FORMAT_CUSTOM_CHUNKS
+    )
+
+
+def join_custom_chunks(chunk_texts: list[str]) -> str:
+    """Join caller chunks into a custom-chunk document's ``full_docs`` content."""
+    return CUSTOM_CHUNK_SEPARATOR.join(chunk_texts)
+
+
+def custom_chunk_token_size(
+    tokenizer: Any, chunk_texts: list[str], workspace_chunk_token_size: int
+) -> int:
+    """``chunk_token_size`` to store on a custom-chunk ``full_docs`` row.
+
+    The larger of the workspace ``chunk_token_size`` and the longest chunk's
+    token count, as the fixed-token chunker counts it. Replaying the row with
+    ``split_by_character_only=True`` then never raises
+    ``ChunkTokenLimitExceededError`` (caller chunks are bounded by the
+    embedding limit only and may exceed the workspace size), and the stored
+    value never falls below the floor configuration enforces
+    (``MIN_CHUNK_TOKEN_SIZE``). Encodes every chunk, so async callers run it
+    in the chunking executor.
+    """
+    return max(
+        [len(tokenizer.encode(text)) for text in chunk_texts]
+        + [workspace_chunk_token_size]
+    )
+
+
+def build_custom_chunk_full_doc(
+    chunk_texts: list[str],
+    file_path: str,
+    base: dict[str, Any] | None = None,
+    *,
+    chunk_token_size: int,
+) -> dict[str, Any]:
+    """Build the self-describing ``full_docs`` row of a custom-chunk document.
+
+    ``content`` is the caller's chunks joined by the reserved separator, and
+    ``process_options`` / ``chunk_options`` name the built-in fixed-token
+    chunker with ``split_by_character_only=True``, which splits on the
+    separator and applies no token windowing, so the stored row carries what
+    is needed to reproduce the caller's segmentation. ``chunk_token_size``
+    must be at least the longest chunk's token count (see
+    :func:`custom_chunk_token_size`); without it the chunker would fall back
+    to the workspace size and reject longer caller chunks on replay.
+
+    ``base`` is the existing row on a patch: ``full_docs`` upserts replace the
+    whole row, so its other fields are carried over (storage-managed stamps
+    excepted) and only the custom-chunk fields are rewritten.
+    """
+    content = join_custom_chunks(chunk_texts)
+    record: dict[str, Any] = {
+        key: value
+        for key, value in (base or {}).items()
+        if key not in ("_id", "create_time", "update_time")
+    }
+    record.update(
+        {
+            "content": content,
+            "file_path": record.get("file_path") or file_path,
+            "parse_format": FULL_DOCS_FORMAT_CUSTOM_CHUNKS,
+            "content_hash": compute_text_content_hash(content),
+            "process_options": PROCESS_OPTION_CHUNK_FIXED,
+            "chunk_options": {
+                "fixed_token": {
+                    "split_by_character": CUSTOM_CHUNK_SEPARATOR,
+                    "split_by_character_only": True,
+                    "chunk_token_size": chunk_token_size,
+                }
+            },
+        }
+    )
+    return record
 
 
 def doc_status_custom_chunk_patch(status_doc: Any) -> dict[str, Any] | None:
@@ -546,6 +764,46 @@ def doc_status_kg_purge_journal(status_doc: Any) -> dict[str, Any] | None:
         return None
     journal = raw_metadata.get(KG_PURGE_METADATA_KEY)
     return journal if isinstance(journal, dict) else None
+
+
+async def record_scan_archived_source(
+    doc_status: Any,
+    doc_id: str,
+    moved_name: str,
+    archived_path: str | Path | None,
+) -> bool:
+    """Point ``source_location`` at a tracked source that a scan archived.
+
+    A scan archives a same-name input file of a PROCESSED document. That file
+    is the document's own tracked source only when the row still records
+    exactly ``moved_name`` as its location (the parse-time archive move was
+    skipped). Any other spelling, an already archived location or a row
+    without one names a different file, and the row is left alone. Returns
+    whether the row was rewritten. A read or write failure raises: the row
+    then still names the old location, which the caller must report.
+    """
+    record = await require_doc_status_record(
+        doc_status, doc_id, purpose="record the scan-archived source location"
+    )
+    status = doc_status_field(record, "status", None)
+    if getattr(status, "value", status) != DocStatus.PROCESSED.value:
+        return False
+    raw_metadata = doc_status_field(record, "metadata", {})
+    if not isinstance(raw_metadata, dict):
+        return False
+    if raw_metadata.get(SOURCE_LOCATION_METADATA_KEY) != moved_name:
+        return False
+    metadata = dict(raw_metadata)
+    location = archived_source_location(archived_path)
+    if location:
+        metadata[SOURCE_LOCATION_METADATA_KEY] = location
+    else:
+        metadata.pop(SOURCE_LOCATION_METADATA_KEY, None)
+    await doc_status.update_doc_status_fields(
+        doc_id, {"metadata": metadata}, missing_ok=True
+    )
+    await doc_status.index_done_callback()
+    return True
 
 
 async def require_doc_status_record(
@@ -655,6 +913,10 @@ _DOC_STATUS_METADATA_DIRECTIVE_KEYS: tuple[str, ...] = (
     # document PENDING, i.e. still pre-graph.
     KG_WRITE_STATE_METADATA_KEY,
     KG_PURGE_METADATA_KEY,
+    # A reset retries the same enqueued source, so its digest still applies.
+    *SOURCE_DIGEST_METADATA_KEYS,
+    # ... and it is still where the last archive move left it.
+    SOURCE_LOCATION_METADATA_KEY,
     # A demotion is an operator decision, not a per-attempt result: the manual
     # FAILED→PENDING retry must not undo it. A demoted row keeps its content and
     # its FAILED status, so it is reset like any other failed document — and
@@ -1019,6 +1281,36 @@ def compute_text_content_hash(content: str) -> str:
     return compute_mdhash_id(normalize_merged_text_for_hash(content), prefix="")
 
 
+# ``content_hash`` value of a parse that dropped an embedded image: unique per
+# document, so it never matches another row and content dedup is skipped.
+INCOMPLETE_CONTENT_HASH_PREFIX = "incomplete:"
+
+
+def compute_parsed_content_hash(content: str, drawing_paths: list[str]) -> str:
+    """Fingerprint a sidecar body together with its local drawing assets.
+
+    ``drawing_paths`` must come from the sidecar writer, in drawing-id order,
+    never from paths found in the text. Without drawings the result equals
+    :func:`compute_text_content_hash`, so text-only documents keep their
+    fingerprint. Blocking file I/O: call it off the event loop.
+    """
+    if not drawing_paths:
+        return compute_text_content_hash(content)
+    digest = hashlib.sha256(b"lightrag-drawings-v1\0")
+    # Fixed-width digests keep the fields unambiguous; position binds each
+    # image to its placeholder, so swapped images give another fingerprint.
+    digest.update(
+        hashlib.sha256(normalize_merged_text_for_hash(content).encode("utf-8")).digest()
+    )
+    asset_digests: dict[str, bytes] = {}
+    for path in drawing_paths:
+        if path not in asset_digests:
+            with open(path, "rb") as image:
+                asset_digests[path] = hashlib.file_digest(image, "sha256").digest()
+        digest.update(asset_digests[path])
+    return digest.hexdigest()
+
+
 def compute_file_content_hash(path_str: str) -> str | None:
     """Stream-compute MD5 of a file's bytes; returns None if unreadable.
 
@@ -1057,30 +1349,56 @@ def configured_input_dir() -> Path:
     return Path(input_dir) if input_dir else Path.cwd() / DEFAULT_INPUT_DIR
 
 
-async def resolve_existing_doc_source(
-    doc_status: DocStatusStorage, file_path: Any
+async def resolve_source_key_spellings(
+    doc_status: DocStatusStorage,
+    source_key: str,
+    *,
+    prefetched: dict[str, SourceResolution] | None = None,
 ) -> SourceResolution:
-    """Resolve a file path to a typed, fail-closed source resolution.
+    """Strictly resolve a canonical key, falling back to its other spellings.
 
-    Inputs are normalized via :func:`normalize_document_file_path` so callers
-    may pass either the bare canonical name (``abc.docx``) or a hint-bearing
-    variant (``abc.[native-iet].docx``); both resolve to the same logical
-    document. A name with no usable identity (``unknown_source``) collides with
-    nothing and is reported :class:`SourceAbsent` without querying.
-
-    Replaces ``get_doc_by_file_basename`` for the enqueue duplicate check. That
-    method is best-effort by contract — several backends swallow transport
-    errors and return ``None`` — and enqueue reads "no match" as "not a
-    duplicate", so a storage blip admitted a second row for a filename that
-    already existed. It also returns SOME primary on a historical basename
-    collision, hiding the collision instead of surfacing it. The strict
-    resolver raises instead of guessing, and distinguishes Absent / Unique /
-    Conflict so the caller can refuse the ambiguous case explicitly.
+    The key is queried as given (it is NOT canonicalized again: that strips one
+    more parser hint), and its answer is returned whenever it finds a row. Only
+    when it finds none are the other spellings from
+    :func:`document_source_spellings` queried; rows found under them are
+    distinct candidates, so one is :class:`SourceUnique` and several are a
+    :class:`SourceConflict`.
     """
-    basename = normalize_document_file_path(file_path)
-    if basename == "unknown_source":
-        return SourceAbsent()
-    return await doc_status.resolve_doc_source_strict(basename)
+
+    # A missing batch entry is a backend error, never confirmed absence.
+    async def resolve(key: str) -> SourceResolution:
+        if prefetched is not None:
+            return prefetched[key]
+        return await doc_status.resolve_doc_source_strict(key)
+
+    resolution = await resolve(source_key)
+    if not isinstance(resolution, SourceAbsent):
+        return resolution
+    uniques: list[SourceUnique] = []
+    conflicts: list[SourceConflict] = []
+    for spelling in document_source_spellings(source_key)[1:]:
+        other = await resolve(spelling)
+        if isinstance(other, SourceUnique):
+            uniques.append(other)
+        elif isinstance(other, SourceConflict):
+            conflicts.append(other)
+    if not conflicts:
+        if not uniques:
+            return resolution
+        if len(uniques) == 1:
+            return uniques[0]
+    counts = [conflict.candidate_count for conflict in conflicts]
+    return SourceConflict(
+        candidate_count=(
+            None if None in counts else sum(cast(list[int], counts)) + len(uniques)
+        ),
+        sample_doc_ids=tuple(
+            sorted(
+                {doc_id for c in conflicts for doc_id in c.sample_doc_ids}
+                | {unique.doc_id for unique in uniques}
+            )
+        ),
+    )
 
 
 @asynccontextmanager
@@ -1139,15 +1457,9 @@ async def get_existing_doc_by_content_hash(
 ) -> tuple[str, Any] | None:
     """Find an existing doc_status record by content hash.
 
-    ``candidate_doc_id`` is the id the caller is about to create — the enqueue
-    dedup check runs before that row exists, so excluding it removes nothing by
-    id; what it buys is the other half of ``exclude_doc_id`` (see the base
-    contract): a row that merely POINTS at that id is not a holder of the
-    content, it is a record that the content belongs to the document being
-    created. Without it, a document whose primary row was deleted can never be
-    re-ingested — its doc id is derived from the file name, so a re-upload asks
-    about the very id the leftover pointer names, and the pointer keeps
-    answering for it.
+    Pass the candidate id at enqueue to apply the content-hash dedup exclusions.
+    With no candidate id the lookup includes historical duplicate markers.
+    See ``docs/design/ContentHashHolderSelection.md``.
     """
     if not content_hash:
         return None
@@ -1165,15 +1477,12 @@ async def get_duplicate_doc_by_content_hash(
     post-parse duplicate check runs, the current doc's own content_hash is
     already persisted to its doc_status row, so an ``exclude_doc_id``-less
     lookup would return the doc itself. Passing ``exclude_doc_id`` gets the
-    earliest OTHER holder of the hash in one bounded/indexed query — replacing
+    earliest OTHER holder of the hash through the storage lookup — replacing
     the previous ``get_docs_by_statuses(list(DocStatus))`` full-store scan
     fallback, which materialized the entire doc_status store (every status,
     including the whole PROCESSED corpus with chunks_list) once per document.
 
-    The same exclusion also drops a row that points at ``current_doc_id`` as its
-    own original while the search continues past it, so this can neither close an
-    ``is_duplicate`` cycle nor hide a genuine third holder behind one (see the
-    base contract for both halves).
+    Content-hash duplicate markers are skipped even after their original is deleted.
     """
     if not content_hash:
         return None
@@ -1550,3 +1859,95 @@ def normalize_parser_result_to_content_list(
 # multimodal chunk injects its own entity/relation records while still under
 # its concurrency slot.  The chunk's ``sidecar.type`` (drawing/table/equation)
 # is the dispatch key; see operate.py for the new logic.
+
+
+# Exception class names, matched anywhere in an error's MRO, of requests that
+# got no answer or timed out: OpenAI / Anthropic SDKs, httpx, aiohttp, and
+# LightRAG's own worker queue. Matched by name so this module imports none of
+# those packages.
+_TRANSIENT_ERROR_CLASS_NAMES = frozenset(
+    {
+        "APIConnectionError",
+        "APITimeoutError",
+        "TransportError",
+        "TimeoutException",
+        "ClientConnectionError",
+        "ServerTimeoutError",
+        "WorkerTimeoutError",
+        "HealthCheckTimeoutError",
+    }
+)
+# Statuses a later attempt can succeed at; 429 only when it is a throttle.
+# Together with 5xx this is the OpenAI SDK's own retry set (409 there is a
+# server-side lock timeout). Only embedding-call errors are checked against it:
+# a storage write's 409 (a version conflict) never reaches this classifier.
+_TRANSIENT_STATUS_CODES = frozenset({408, 409, 429})
+_MAX_CAUSE_DEPTH = 8
+
+
+def _error_status_code(error: BaseException) -> int | None:
+    for status in (
+        getattr(error, "status_code", None),
+        getattr(error, "status", None),
+        getattr(getattr(error, "response", None), "status_code", None),
+    ):
+        if isinstance(status, int) and not isinstance(status, bool):
+            return status
+    return None
+
+
+def is_transient_flush_failure(error: BaseException | None) -> bool:
+    """Would re-running this failed index flush plausibly succeed?
+
+    True for a timeout, a connection failure, a throttling 429 (not a spent
+    budget or quota) and a 408 / 409 / 5xx answer, found on ``error`` or on
+    its explicit ``raise ... from`` chain, which is how ``IndexFlushError``
+    carries the backend's error. Anything unrecognized is False, so the caller
+    fails as it would without the retry: never widen this to a provider error
+    an operator has to fix (a bad key, a rejected input, a full disk).
+    """
+    seen = 0
+    while error is not None and seen < _MAX_CAUSE_DEPTH:
+        if isinstance(error, (TimeoutError, ConnectionError)):
+            return True
+        if any(
+            cls.__name__ in _TRANSIENT_ERROR_CLASS_NAMES for cls in type(error).__mro__
+        ):
+            return True
+        status = _error_status_code(error)
+        if status is not None:
+            if status == 429:
+                return not is_permanent_rate_limit_error(error)
+            return status in _TRANSIENT_STATUS_CODES or 500 <= status <= 599
+        error = error.__cause__
+        seen += 1
+    return False
+
+
+def is_replayable_flush_failure(error: BaseException) -> bool:
+    """May a failed flush barrier be re-run without losing a write?
+
+    True only when every failure of the barrier (``error`` and its
+    ``additional_failures``, which ``LightRAG._flush_storages`` attaches) has
+    a ``PendingEmbeddingError`` on its cause chain, every one of whose batch
+    failures ``is_transient_flush_failure`` accepts. That type is the storage's promise
+    that its buffer is intact; a transient-looking error without it (a graph
+    save timeout after which the store reloaded and dropped its mutations) is
+    not replayable, and neither is a barrier where any one storage failed for
+    good, since that storage may already have dropped what it rejected.
+    """
+    failures = (error, *getattr(error, "additional_failures", ()))
+    for failure in failures:
+        pending, seen = failure, 0
+        while pending is not None and not isinstance(pending, PendingEmbeddingError):
+            if seen >= _MAX_CAUSE_DEPTH:
+                return False
+            pending, seen = pending.__cause__, seen + 1
+        if pending is None:
+            return False
+        # Every failed batch, not only the first: one batch rejected for good
+        # makes three re-runs of the flush pointless.
+        causes = pending.batch_failures or (pending.__cause__,)
+        if not all(is_transient_flush_failure(cause) for cause in causes):
+            return False
+    return True

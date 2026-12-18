@@ -34,9 +34,10 @@ Streaming unit       ``choices[].delta``             typed events
                                                      (``response.output_text.delta``)
 ===================  ==============================  ================================
 
-Client construction *is* shared: ``create_openai_async_client`` is imported from
-the Chat Completions module so the two bindings cannot drift on base-URL
-resolution, default headers or the DashScope workspace header.
+Client construction and cleanup *are* shared: ``create_openai_async_client`` and
+the close helpers are imported from the Chat Completions module so the two
+bindings cannot drift on base-URL resolution, default headers, the DashScope
+workspace header, or leaving a caller-supplied ``http_client`` open.
 """
 
 from __future__ import annotations
@@ -44,6 +45,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import AsyncIterator
+from json import JSONDecodeError
 from typing import Any, Union
 
 import pipmaster as pm
@@ -64,11 +66,10 @@ from tenacity import (
     retry,
     retry_if_exception,
     retry_if_exception_type,
-    stop_after_attempt,
-    wait_exponential,
 )
 
-from lightrag.exceptions import EmptyTruncatedResponseError
+from lightrag.exceptions import ContentPolicyViolationError, EmptyTruncatedResponseError
+from lightrag.llm._error_utils import is_content_policy_error
 from lightrag.llm_roles import apply_llm_timeout
 from lightrag.utils import (
     provider_timeout,
@@ -77,6 +78,7 @@ from lightrag.utils import (
     empty_length_truncated_hint,
     logger,
     safe_unicode_decode,
+    StreamingUnicodeDecoder,
     verbose_debug,
 )
 
@@ -85,8 +87,12 @@ from lightrag.utils import (
 # disables the SDK's own retry loop, so the tenacity predicates are the only
 # retry policy either binding has and must not drift apart.
 from .openai import (
+    _COMPLETE_RETRY,
     InvalidResponseError,
     TransientBadRequestError,
+    _caller_supplied_http_client,
+    _close_openai_client_if_unowned,
+    _close_openai_stream_response,
     _is_retryable_rate_limit_error,
     _is_transient_status_error,
     create_openai_async_client,
@@ -352,12 +358,26 @@ def _extract_refusal(response: Any) -> str:
 
 
 def _usage_counts(usage: Any) -> dict[str, int]:
-    """Map Responses usage onto the TokenTracker's Chat Completions key names."""
-    return {
+    """Map Responses usage onto the TokenTracker's Chat Completions key names.
+
+    ``cached_prompt_tokens`` (``input_tokens_details.cached_tokens``, a subset
+    of ``prompt_tokens``) is sent only when the provider reports it; a reported
+    zero is kept, as on the Chat Completions binding.
+
+    An omitted total is left out so the tracker can sum the input and output.
+    """
+    counts = {
         "prompt_tokens": getattr(usage, "input_tokens", 0) or 0,
         "completion_tokens": getattr(usage, "output_tokens", 0) or 0,
-        "total_tokens": getattr(usage, "total_tokens", 0) or 0,
     }
+    total_tokens = getattr(usage, "total_tokens", None)
+    if total_tokens is not None:
+        counts["total_tokens"] = total_tokens
+    details = getattr(usage, "input_tokens_details", None)
+    cached_tokens = getattr(details, "cached_tokens", None)
+    if cached_tokens is not None:
+        counts["cached_prompt_tokens"] = cached_tokens
+    return counts
 
 
 def _failure_reason(terminal: Any) -> str:
@@ -381,21 +401,11 @@ def _account_stream_usage(token_tracker: Any, usage: Any) -> None:
     logger.debug(f"Streaming token usage (from API): {counts}")
 
 
-async def _close_quietly(client: Any) -> None:
-    """Close the client, downgrading any close failure to a warning.
-
-    A failure to close must never mask the exception that is already
-    propagating, nor turn a successful call into a failed one.
-    """
-    try:
-        await client.close()
-    except Exception as close_error:  # noqa: BLE001 - cleanup must not raise
-        logger.warning(f"Failed to close OpenAI Responses client: {close_error}")
-
-
 @retry(
-    stop=stop_after_attempt(3),
-    wait=wait_exponential(multiplier=1, min=4, max=10),
+    # Same schedule as openai_complete_if_cache: a throughput 429 is waited out
+    # within the call's LLM timeout, every other error gets three attempts.
+    stop=_COMPLETE_RETRY.stop,
+    wait=_COMPLETE_RETRY.wait,
     retry=(
         # A permanent spend stop (insufficient_quota / budget_exceeded) fails
         # fast; an ordinary throttle is retried.
@@ -405,6 +415,8 @@ async def _close_quietly(client: Any) -> None:
         | retry_if_exception_type(APIConnectionError)
         | retry_if_exception_type(APITimeoutError)
         | retry_if_exception_type(InvalidResponseError)
+        # Truncated application/json fails in the SDK before shape validation.
+        | retry_if_exception_type(JSONDecodeError)
         | retry_if_exception_type(InternalServerError)
         | retry_if_exception_type(TransientBadRequestError)
     ),
@@ -459,14 +471,17 @@ async def openai_responses_complete_if_cache(
         The completion text, or an async iterator of text chunks when
         streaming. Token-limit-truncated non-streaming output is wrapped in
         ``TruncatedResponse`` so the cache layer skips persisting it; a
-        truncated stream logs a warning instead, since chunks already yielded
-        cannot be re-wrapped.
+        truncated stream logs a warning and emits a trailing empty
+        ``TruncatedResponse`` marker so streaming consumers can distinguish a
+        token-limit stop from a normal completion.
 
     Raises:
         InvalidResponseError: The response carried no usable text, the
             generation failed after the request was accepted, or it was
             stopped for a reason other than the output budget. Retried.
         ResponseRefusedError: The model refused. Not retried.
+        ContentPolicyViolationError: Provider moderation rejected the request
+            or stopped generation (``content_filter``). Not retried.
         EmptyTruncatedResponseError: Empty output caused by budget exhaustion.
             Not retried.
         RateLimitError: Retried, except a permanent spend stop
@@ -488,6 +503,9 @@ async def openai_responses_complete_if_cache(
         logging.getLogger("openai").setLevel(logging.INFO)
 
     client_configs = kwargs.pop("openai_client_configs", {})
+    # A live caller-supplied http_client must outlive this call so concurrent
+    # or later calls (and tenacity retries) can keep reusing it.
+    caller_supplied_http_client = _caller_supplied_http_client(client_configs)
     kwargs.pop("hashing_kv", None)
     # <= 0 means the SDK default: None is not passed on below.
     timeout = provider_timeout(timeout)
@@ -562,14 +580,25 @@ async def openai_responses_complete_if_cache(
     except asyncio.CancelledError:
         # CancelledError is a BaseException, so the generic handler below never
         # sees it; without this the client would be abandoned unclosed.
-        await _close_quietly(client)
+        await _close_openai_client_if_unowned(client, caller_supplied_http_client)
         raise
     except (APITimeoutError, APIConnectionError, RateLimitError) as e:
         logger.error(f"OpenAI Responses API error: {e}")
-        await _close_quietly(client)
+        await _close_openai_client_if_unowned(client, caller_supplied_http_client)
         raise
     except BadRequestError as e:
-        await _close_quietly(client)
+        await _close_openai_client_if_unowned(client, caller_supplied_http_client)
+        # Provider moderation verdicts (DashScope data_inspection_failed,
+        # Azure content_filter) are deterministic: fail fast with the typed
+        # non-retryable error, keeping the provider's reason in the message.
+        if is_content_policy_error(e):
+            logger.error(
+                f"OpenAI Responses content policy violation (not retrying): {e}"
+            )
+            raise ContentPolicyViolationError(
+                "Content policy violation (provider moderation rejected the "
+                f"request): {e}"
+            ) from e
         # Same transient-400 recovery as the Chat Completions driver: a
         # corrupted request body in transit surfaces as an unparseable-JSON
         # 400 and succeeds on retry. Genuine 400s still fail fast.
@@ -592,13 +621,24 @@ async def openai_responses_complete_if_cache(
             f"OpenAI Responses API Call Failed,\nModel: {model},\n"
             f"Params: {_loggable_kwargs(api_kwargs)}, Got: {e}{extra}"
         )
-        await _close_quietly(client)
+        await _close_openai_client_if_unowned(client, caller_supplied_http_client)
+        # Verdicts some providers send as HTTP 403 (Baidu Qianfan
+        # ``system_unsafe``, OpenRouter moderation flags) reach this branch.
+        if is_content_policy_error(e):
+            raise ContentPolicyViolationError(
+                "Content policy violation (provider moderation rejected the "
+                f"request): {e}"
+            ) from e
         raise
 
     if hasattr(response, "__aiter__"):
-        return _stream_response(response, client, enable_cot, token_tracker)
+        return _stream_response(
+            response, client, enable_cot, token_tracker, caller_supplied_http_client
+        )
 
-    return await _handle_non_streaming(response, client, enable_cot, token_tracker)
+    return await _handle_non_streaming(
+        response, client, enable_cot, token_tracker, caller_supplied_http_client
+    )
 
 
 async def _stream_response(
@@ -606,6 +646,7 @@ async def _stream_response(
     client: Any,
     enable_cot: bool,
     token_tracker: Any | None,
+    caller_supplied_http_client: bool,
 ) -> AsyncIterator[str]:
     """Yield text chunks from a Responses event stream.
 
@@ -615,9 +656,11 @@ async def _stream_response(
 
     Truncation: a stream that exhausts ``max_output_tokens`` terminates with
     ``response.incomplete`` rather than ``response.completed``. Partial output
-    is kept and a warning logged; a truncated stream that yielded nothing
-    raises ``EmptyTruncatedResponseError``, matching the non-streaming path's
-    rule that budget exhaustion with no usable text is non-retryable.
+    is kept, a warning is logged, and an empty ``TruncatedResponse`` marker is
+    yielded at the end so streaming consumers can report a token-limit stop; a
+    truncated stream that yielded nothing raises ``EmptyTruncatedResponseError``,
+    matching the non-streaming path's rule that budget exhaustion with no usable
+    text is non-retryable.
 
     Failure: a generation that fails after the request was accepted terminates
     with ``response.failed``, which is neither of those terminals nor the
@@ -636,12 +679,21 @@ async def _stream_response(
     Stopped generations: ``response.incomplete`` also carries reasons other
     than the output budget, ``content_filter`` chief among them. Those are not
     truncation, so they raise rather than ending the iterator on whatever text
-    had been yielded.
+    had been yielded. ``content_filter`` is a provider moderation verdict and
+    raises the non-retryable ``ContentPolicyViolationError``; any other reason
+    raises the retryable ``InvalidResponseError``.
 
     Refusal: a refused turn streams ``response.refusal.*`` events and can still
     end with ``response.completed``. The refusal text is collected and raised
     after the terminal, rather than being dropped for want of an
     ``output_text`` delta.
+
+    Body text sources: ``response.output_text.delta`` is the primary source.
+    A ``response.output_text.done`` is yielded only for a content part that
+    received no deltas, and the terminal payload's text only when no body
+    text was yielded at all, so a standard stream (which carries the text in
+    all three) emits it once. The terminal fallback runs after every raise
+    below, so a refused, failed or stopped generation never yields it.
 
     Usable output: a clean ``response.completed`` with no body text and no
     reasoning text at all (a forwarded ``tools`` request that only produced a
@@ -651,6 +703,8 @@ async def _stream_response(
     """
     cot_active = False
     body_text_seen = False
+    output_text_delta_keys: set[tuple[Any, Any]] = set()
+    unindexed_delta_seen = False
     reasoning_text_seen = False
     truncated = False
     incomplete_reason: str | None = None
@@ -659,6 +713,8 @@ async def _stream_response(
     final_terminal = None
     terminal_seen = False
     final_usage = None
+    body_decoder = StreamingUnicodeDecoder()
+    reasoning_decoder = StreamingUnicodeDecoder()
     # Set on GeneratorExit and CancelledError: the finally block must not
     # yield on either, or cleanup is suspended before stream/client close.
     closing_without_yield = False
@@ -698,10 +754,9 @@ async def _stream_response(
                 if not cot_active:
                     yield "<think>"
                     cot_active = True
-                if r"\u" in delta:
-                    delta = safe_unicode_decode(delta.encode("utf-8"))
                 reasoning_text_seen = True
-                yield delta
+                if text := reasoning_decoder.feed(delta):
+                    yield text
                 continue
 
             if event_type == "response.output_text.delta":
@@ -711,12 +766,57 @@ async def _stream_response(
                 # First body text closes any open reasoning block, matching the
                 # Chat Completions rule that COT stops once content arrives.
                 if cot_active:
+                    if tail := reasoning_decoder.flush():
+                        yield tail
                     yield "</think>"
                     cot_active = False
                 body_text_seen = True
-                if r"\u" in delta:
-                    delta = safe_unicode_decode(delta.encode("utf-8"))
-                yield delta
+                part_key = (
+                    getattr(event, "output_index", None),
+                    getattr(event, "content_index", None),
+                )
+                output_text_delta_keys.add(part_key)
+                if None in part_key:
+                    unindexed_delta_seen = True
+                if text := body_decoder.feed(delta):
+                    yield text
+                continue
+
+            if event_type == "response.output_text.done":
+                # Carries the whole output_text part. Only used when that part
+                # received no deltas, since otherwise it would duplicate them.
+                # A proxy that omits indices on either event cannot be matched
+                # to a part, so once any delta has streamed it is treated as
+                # already delivered. Keyed on deltas, not on body text: an
+                # earlier `.done` fallback must not suppress the next part.
+                part_key = (
+                    getattr(event, "output_index", None),
+                    getattr(event, "content_index", None),
+                )
+                if not (
+                    part_key in output_text_delta_keys
+                    or (
+                        bool(output_text_delta_keys)
+                        and (unindexed_delta_seen or None in part_key)
+                    )
+                ):
+                    done_text = getattr(event, "text", "") or ""
+                    if done_text:
+                        if cot_active:
+                            if tail := reasoning_decoder.flush():
+                                yield tail
+                            yield "</think>"
+                            cot_active = False
+                        if tail := body_decoder.flush():
+                            yield tail
+                        if r"\u" in done_text:
+                            done_text = safe_unicode_decode(done_text.encode("utf-8"))
+                        body_text_seen = True
+                        logger.debug(
+                            "OpenAI Responses stream: output_text part without "
+                            "deltas, using response.output_text.done"
+                        )
+                        yield done_text
                 continue
 
             if event_type == "response.refusal.delta":
@@ -761,7 +861,11 @@ async def _stream_response(
                 message = getattr(event, "message", "") or "unknown streaming error"
                 raise InvalidResponseError(f"OpenAI Responses stream error: {message}")
 
+        if tail := body_decoder.flush():
+            yield tail
         if cot_active:
+            if tail := reasoning_decoder.flush():
+                yield tail
             yield "</think>"
             cot_active = False
 
@@ -805,19 +909,41 @@ async def _stream_response(
                 f"(incomplete_reason={incomplete_reason})"
             )
             logger.error(error_message)
+            # content_filter is a provider moderation verdict, deterministic
+            # for the prompt: the non-retryable typed error. Any other reason
+            # keeps the retryable InvalidResponseError.
+            if incomplete_reason == "content_filter":
+                raise ContentPolicyViolationError(error_message)
             raise InvalidResponseError(error_message)
+
+        if not body_text_seen and final_terminal is not None:
+            # Same fallback as `_extract_text`: a server that populates the
+            # terminal payload but streams no output_text events. It runs after
+            # every raise above, so a refused, failed or filtered generation
+            # never leaks text first.
+            terminal_text = _extract_text(final_terminal)
+            if terminal_text and terminal_text.strip():
+                if r"\u" in terminal_text:
+                    terminal_text = safe_unicode_decode(terminal_text.encode("utf-8"))
+                body_text_seen = True
+                logger.debug(
+                    "OpenAI Responses stream carried no output_text events, "
+                    "using the terminal payload's text"
+                )
+                yield terminal_text
 
         if truncated:
             if body_text_seen or reasoning_text_seen:
                 # Partial output already reached the consumer, so raising here
-                # would discard text it can still salvage. Mirrors the
-                # non-streaming path, which returns partial content wrapped in
-                # TruncatedResponse - a wrapper a generator cannot apply to
-                # chunks it has already yielded.
+                # would discard text it can still salvage. Emit an empty
+                # TruncatedResponse marker so streaming consumers (such as the
+                # Ollama-compatible routes) can distinguish a token-limit stop
+                # from a normal completion without repeating text.
                 logger.warning(
                     "OpenAI Responses stream truncated by token limit, "
                     "returning partial content"
                 )
+                yield TruncatedResponse("")
             else:
                 output_tokens = getattr(final_usage, "output_tokens", None)
                 usage_details = getattr(final_usage, "output_tokens_details", None)
@@ -880,6 +1006,14 @@ async def _stream_response(
             except Exception as close_error:  # noqa: BLE001 - cleanup only
                 logger.warning(f"Failed to close COT tag on error: {close_error}")
         logger.error(f"Error in Responses stream: {e}")
+        # A mid-stream moderation error (DashScope SSE verdict raised as
+        # APIError) is classified here too; the finally block still closes
+        # the stream and client.
+        if is_content_policy_error(e):
+            raise ContentPolicyViolationError(
+                "Content policy violation (provider moderation rejected "
+                f"the stream): {e}"
+            ) from e
         raise
     finally:
         if cot_active and not closing_without_yield:
@@ -887,13 +1021,11 @@ async def _stream_response(
                 yield "</think>"
             except Exception as final_error:  # noqa: BLE001 - cleanup only
                 logger.warning(f"Failed to close COT tag in finally: {final_error}")
-        aclose = getattr(response, "aclose", None)
-        if callable(aclose):
-            try:
-                await response.aclose()
-            except Exception as close_error:  # noqa: BLE001 - cleanup only
-                logger.debug(f"Stream close not supported by wrapper: {close_error}")
-        await _close_quietly(client)
+        # openai 2.x AsyncStream has close() only. A caller-supplied
+        # http_client is left open below, so an unreleased stream would hold
+        # its pooled connection.
+        await _close_openai_stream_response(response)
+        await _close_openai_client_if_unowned(client, caller_supplied_http_client)
 
 
 async def _handle_non_streaming(
@@ -901,6 +1033,7 @@ async def _handle_non_streaming(
     client: Any,
     enable_cot: bool,
     token_tracker: Any | None,
+    caller_supplied_http_client: bool,
 ) -> str:
     """Turn a non-streaming Responses payload into the driver's ``str`` result."""
     try:
@@ -944,11 +1077,17 @@ async def _handle_non_streaming(
         # any other incomplete reason is a generation that was stopped, and
         # returning its tail would present it as a complete answer.
         if getattr(response, "status", None) == "incomplete" and not truncated:
+            incomplete_reason = _incomplete_reason(response)
             error_message = (
                 "OpenAI Responses request stopped before completion "
-                f"(incomplete_reason={_incomplete_reason(response)})"
+                f"(incomplete_reason={incomplete_reason})"
             )
             logger.error(error_message)
+            # content_filter is a provider moderation verdict, deterministic
+            # for the prompt: the non-retryable typed error. Any other reason
+            # keeps the retryable InvalidResponseError.
+            if incomplete_reason == "content_filter":
+                raise ContentPolicyViolationError(error_message)
             raise InvalidResponseError(error_message)
 
         content = _extract_text(response)
@@ -1013,7 +1152,7 @@ async def _handle_non_streaming(
         verbose_debug(f"Response: {response}")
         return final_content
     finally:
-        await _close_quietly(client)
+        await _close_openai_client_if_unowned(client, caller_supplied_http_client)
 
 
 async def openai_responses_complete(

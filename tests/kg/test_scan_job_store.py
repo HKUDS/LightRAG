@@ -419,11 +419,27 @@ def test_cancel_on_lease_expired_job_reports_abandoned_not_cancelled():
     assert store.get("t1")["status"] == ScanJobStatus.ABANDONED.value
 
 
-def test_remove_terminal_never_removes_running():
-    store = _store()
-    store.create("t1", "owner")
-    assert store.remove_terminal("t1") is False  # RUNNING is protected
+def _finish_by_cancel(store, clock):
     store.set_status("t1", "owner", ScanJobStatus.CANCELLED, expected_version=1)
+
+
+def _finish_by_lease_expiry(store, clock):
+    # Nothing reaps the job before remove_terminal(): no get()/snapshot() here,
+    # so remove_terminal() itself must reap it to ABANDONED.
+    clock.t = 1011.0  # lease (1000+10) expired
+
+
+@pytest.mark.parametrize(
+    "finish",
+    [_finish_by_cancel, _finish_by_lease_expiry],
+    ids=["cancelled", "lease_expired"],
+)
+def test_remove_terminal_never_removes_running(finish):
+    clock = _Clock(1000.0)
+    store = _store(clock=clock, lease_seconds=10.0)
+    store.create("t1", "owner")
+    assert store.remove_terminal("t1") is False  # valid RUNNING is protected
+    finish(store, clock)
     assert store.remove_terminal("t1") is True
     assert store.get("t1") is None
 

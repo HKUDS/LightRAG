@@ -8,17 +8,19 @@ policy.
 
 from __future__ import annotations
 
+import base64
 import codecs
+import http.client
 import io
 import sys
 import zipfile
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
 from lightrag.parser.markdown import parser as md_parser
+from lightrag.parser.markdown import svg_budget
 from lightrag.parser.markdown.parser import (
     NativeMarkdownParser,
     _host_is_public,
@@ -36,6 +38,7 @@ from tests.parser.markdown.conftest import PNG_BYTES as _PNG_BYTES
 pytestmark = pytest.mark.offline
 
 _PNG_B64 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+_SECOND_PNG_BYTES = base64.b64decode(_PNG_B64.partition(",")[2])
 
 
 def _make_parser() -> NativeMarkdownParser:
@@ -47,6 +50,20 @@ _SVG_BYTES = (
     b'<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4">'
     b'<rect width="4" height="4" fill="red"/></svg>'
 )
+
+
+@pytest.fixture
+def svg_children(monkeypatch) -> list:
+    """Every SVG rendering process the test starts, in order."""
+    children: list = []
+    real_popen = svg_budget.subprocess.Popen
+
+    def popen(*args, **kwargs):
+        children.append(real_popen(*args, **kwargs))
+        return children[-1]
+
+    monkeypatch.setattr(svg_budget.subprocess, "Popen", popen)
+    return children
 
 
 @pytest.fixture(scope="module")
@@ -70,10 +87,14 @@ def test_looks_like_svg():
     assert _looks_like_svg(b"<html><body>no svg</body></html>") is False
 
 
-def test_svg_rasterized_to_png_via_coerce(require_svg_rasterizer):
+def test_svg_rasterized_to_png_via_coerce(require_svg_rasterizer, svg_children):
     coerced = _image_bytes_and_ext(
         _SVG_BYTES, max_bytes=25 * 1024 * 1024, max_svg_pixels=16_000_000
     )
+    # Without a document's renderer the image is still rendered in a bounded
+    # child, which is stopped once the image is done.
+    assert len(svg_children) == 1
+    assert svg_children[0].poll() is not None
     assert coerced is not None
     data, ext = coerced
     assert ext == "png"
@@ -96,42 +117,80 @@ def test_svg_coerce_skips_when_rasterized_png_too_large(monkeypatch):
     )
 
 
-def test_svg_dimensions_parsed_from_width_height_and_viewbox():
-    assert md_parser._svg_pixel_dimensions(_SVG_BYTES) == (4, 4)
-    # Unit conversion: 1in = 96px, 2in = 192px.
-    svg_in = b'<svg xmlns="http://www.w3.org/2000/svg" width="1in" height="2in"/>'
-    assert md_parser._svg_pixel_dimensions(svg_in) == (96, 192)
-    # width/height missing or relative (%) -> fall back to viewBox w/h.
-    svg_vb = (
-        b'<svg xmlns="http://www.w3.org/2000/svg" width="100%" viewBox="0 0 30 20"/>'
-    )
-    assert md_parser._svg_pixel_dimensions(svg_vb) == (30, 20)
-    # Neither resolvable -> None (skipped by the rasterizer).
-    svg_none = b'<svg xmlns="http://www.w3.org/2000/svg"/>'
-    assert md_parser._svg_pixel_dimensions(svg_none) is None
+def _svg(attrs: str) -> bytes:
+    return f'<svg xmlns="http://www.w3.org/2000/svg" {attrs}/>'.encode()
+
+
+@pytest.mark.parametrize(
+    ("svg", "expected"),
+    [
+        pytest.param(_SVG_BYTES, (4, 4), id="unitless-width-height"),
+        pytest.param(_svg('width="1in" height="2in"'), (96, 192), id="absolute-units"),
+        pytest.param(_svg('width="1.5in" height=".5in"'), (144, 48), id="decimals"),
+        pytest.param(_svg('width="1.e2" height="5E1px"'), (100, 50), id="exponent"),
+        pytest.param(_svg('width="2em" height="3ex"'), (32, 24), id="font-relative"),
+        # width/height missing or relative (%) -> the viewBox's width/height.
+        pytest.param(
+            _svg('width="100%" viewBox="-10 -5 30 20"'), (30, 20), id="percentage"
+        ),
+        # Each axis on its own: a resolved one is not replaced by the viewBox.
+        pytest.param(
+            _svg('width="100" viewBox="0 0 30 20"'), (100, 20), id="width-only"
+        ),
+        pytest.param(
+            _svg('height="80" viewBox="0 0 30 20"'), (30, 80), id="height-only"
+        ),
+        # What CairoSVG cannot resolve it takes from the viewBox, so the image
+        # still renders: a keyword, an upper-case unit, a zero, a space before
+        # the unit. After a resolved length it ignores the rest.
+        pytest.param(
+            _svg('width="auto" height="50PX" viewBox="0 0 30 20"'),
+            (30, 20),
+            id="keyword-and-uppercase-unit",
+        ),
+        pytest.param(
+            _svg('width="0" height="10 px" viewBox="0 0 30 20"'),
+            (30, 20),
+            id="zero-and-space-before-unit",
+        ),
+        pytest.param(_svg('width="9px 5" height="7"'), (9, 7), id="trailing-text"),
+        # Neither resolvable -> None (skipped by the rasterizer).
+        pytest.param(_svg(""), None, id="missing-dimensions"),
+        pytest.param(_svg('width="-5" height="4"'), None, id="negative"),
+        # Non-finite sizes used to escape as OverflowError / ValueError from
+        # ceil() and fail the whole document.
+        pytest.param(_svg('viewBox="0 0 inf 100"'), None, id="viewbox-inf"),
+        pytest.param(_svg('viewBox="0 0 100 nan"'), None, id="viewbox-nan"),
+        pytest.param(
+            _svg(f'width="{"9" * 310}" viewBox="0 0 10 10"'), None, id="overflow"
+        ),
+    ],
+)
+def test_svg_dimensions_parsed_from_width_height_and_viewbox(svg, expected):
+    assert md_parser._svg_pixel_dimensions(svg) == expected
 
 
 def test_svg_oversized_canvas_rejected_before_render(monkeypatch):
     # A tiny SVG declaring a huge canvas is rejected on the pre-render pixel
-    # budget — cairosvg.svg2png must never be reached.
-    render = Mock(
-        side_effect=AssertionError(
-            "cairosvg.svg2png should not run for oversized canvas"
-        )
-    )
-    monkeypatch.setitem(sys.modules, "cairosvg", SimpleNamespace(svg2png=render))
-    big = b'<svg xmlns="http://www.w3.org/2000/svg" width="100000" height="100000"/>'
+    # budget, in the server: no rendering process may be started for it. One
+    # huge axis is enough, the other coming from a small viewBox.
+    spawn = Mock(side_effect=AssertionError("SVG rendering process started"))
+    monkeypatch.setattr(svg_budget.subprocess, "Popen", spawn)
+    big = _svg('width="10000000" viewBox="0 0 10 10"')
     assert md_parser._rasterize_svg(big, max_pixels=16_000_000) is None
-    render.assert_not_called()
+    spawn.assert_not_called()
 
 
-def test_base64_svg_decoded_and_rasterized(require_svg_rasterizer):
+def test_base64_svg_decoded_and_rasterized(require_svg_rasterizer, svg_children):
     import base64 as _b64
 
     p = _make_parser()
     b64 = _b64.b64encode(_SVG_BYTES).decode()
     md = f"# H\n\n![x](data:image/svg+xml;base64,{b64})\n"
     _, warnings, meta = p._extract_text(md, bundle_root=None)
+    # The document's rendering process must not outlive its parse.
+    assert len(svg_children) == 1
+    assert svg_children[0].poll() is not None
     (asset,) = meta["md_assets"].values()
     assert asset["fmt"] == "png"
     assert asset["data"].startswith(b"\x89PNG")
@@ -395,21 +454,96 @@ def _write_textpack(path: Path, *, text: str, assets: dict[str, bytes]) -> None:
             zf.writestr(f"assets/{name}", data)
 
 
-def test_textpack_file_reference_resolved(tmp_path: Path):
+@pytest.mark.parametrize(
+    ("destination", "expected_src", "expected_name", "expected_data"),
+    [
+        pytest.param(
+            "assets/pic.png", "assets/pic.png", "pic.png", _PNG_BYTES, id="plain"
+        ),
+        # CommonMark decodes character references in a destination, so these
+        # name R&D.png; reading the literal R&amp;D.png decoy is the old bug.
+        pytest.param(
+            "assets/R&amp;D.png",
+            "assets/R&D.png",
+            "R&D.png",
+            _PNG_BYTES,
+            id="named-entity",
+        ),
+        pytest.param(
+            "assets/R&#x26;D.png",
+            "assets/R&D.png",
+            "R&D.png",
+            _PNG_BYTES,
+            id="numeric-entity",
+        ),
+        pytest.param(
+            "assets/R%26D.png",
+            "assets/R%26D.png",
+            "R&D.png",
+            _PNG_BYTES,
+            id="percent-encoded",
+        ),
+        # Without a semicolon it is no reference: it must stay literal.
+        pytest.param(
+            "assets/R&ampD.png",
+            "assets/R&ampD.png",
+            "R&ampD.png",
+            _SECOND_PNG_BYTES,
+            id="semicolonless-literal",
+        ),
+        # One pass, as CommonMark: ``\&`` is an escaped ``&``, so ``amp;``
+        # after it is no reference. Two passes would read the R&D.png decoy.
+        pytest.param(
+            r"assets/R\&amp;D.png",
+            "assets/R&amp;D.png",
+            "R&amp;D.png",
+            _SECOND_PNG_BYTES,
+            id="backslash-before-entity",
+        ),
+        pytest.param(
+            r"assets/plot\(1\).png",
+            "assets/plot(1).png",
+            "plot(1).png",
+            _PNG_BYTES,
+            id="backslash-escaped-parentheses",
+        ),
+        pytest.param(
+            r"<assets/plot\(1\).png>",
+            "assets/plot(1).png",
+            "plot(1).png",
+            _PNG_BYTES,
+            id="angle-bracket-escaped-parentheses",
+        ),
+    ],
+)
+def test_textpack_file_reference_resolved(
+    tmp_path: Path,
+    destination: str,
+    expected_src: str,
+    expected_name: str,
+    expected_data: bytes,
+):
     pack = tmp_path / "note.textpack"
     _write_textpack(
         pack,
-        text="# Note\n\n![pic](assets/pic.png)\n",
-        assets={"pic.png": _PNG_BYTES},
+        text=f"# Note\n\n![pic]({destination})\n",
+        assets={
+            "pic.png": _PNG_BYTES,
+            "R&D.png": _PNG_BYTES,
+            "R&amp;D.png": _SECOND_PNG_BYTES,
+            "R&ampD.png": _SECOND_PNG_BYTES,
+            "plot(1).png": _PNG_BYTES,
+        },
     )
     p = _make_parser()
-    blocks, warnings, meta = p.extract(
+    _, warnings, meta = p.extract(
         pack, parsed_dir=tmp_path, asset_dir=tmp_path, base_name="note"
     )
-    assert len(meta["md_assets"]) == 1
+    (drawing,) = meta["md_drawings"].values()
     (asset,) = meta["md_assets"].values()
-    assert asset["data"] == _PNG_BYTES
-    assert asset["suggested_name"] == "pic.png"
+    assert drawing["src"] == expected_src
+    assert asset["data"] == expected_data
+    assert asset["suggested_name"] == expected_name
     assert not warnings
 
 
@@ -480,18 +614,48 @@ def test_textpack_oversized_image_is_skipped(tmp_path: Path, monkeypatch):
     assert warnings.get("images_skipped") == 1
 
 
-def test_textpack_traversal_reference_is_skipped(tmp_path: Path):
+@pytest.mark.parametrize(
+    "reference",
+    [
+        pytest.param("../../../etc/passwd", id="parent-traversal"),
+        pytest.param(
+            "assets/&#46;&#46;/secret.png", id="entity-encoded-parent-traversal"
+        ),
+        pytest.param(
+            r"assets\/..\/secret.png", id="backslash-escaped-parent-traversal"
+        ),
+        # A backslash that is no Markdown escape stays literal and must hit
+        # the unsafe-path guard; dropping it or reading it as ``/`` would
+        # read assets/file.png, assets/(1).png or C:/Users/plot.png.
+        pytest.param(r"assets/\file.png", id="backslash-before-letter"),
+        pytest.param(r"C:\Users\plot.png", id="windows-absolute-path"),
+        pytest.param(r"assets/\\(1).png", id="escaped-backslash-before-paren"),
+        # A bare-source fallback that ends in ``>`` is no angle destination:
+        # it must not be stripped and decoded into assets/a>b>c.png.
+        pytest.param(r"<assets/a\>b>c.png>", id="malformed-angle-fallback"),
+    ],
+)
+def test_textpack_unsafe_reference_is_skipped(tmp_path: Path, reference: str):
     pack = tmp_path / "evil.textpack"
-    _write_textpack(
-        pack,
-        text="# Evil\n\n![x](../../../etc/passwd)\n",
-        assets={"pic.png": _PNG_BYTES},
-    )
+    # Every file below is a target some wrong decoding of a reference reads,
+    # e.g. secret.png for an entity-encoded ``assets/../secret.png``: each
+    # reference must be rejected by the path checks, not read.
+    with zipfile.ZipFile(pack, "w") as zf:
+        zf.writestr("text.markdown", f"# Evil\n\n![x]({reference})\n")
+        zf.writestr("secret.png", _PNG_BYTES)
+        zf.writestr("assets/pic.png", _PNG_BYTES)
+        zf.writestr("assets/file.png", _PNG_BYTES)
+        zf.writestr("assets/(1).png", _PNG_BYTES)
+        zf.writestr("assets/a>b>c.png", _PNG_BYTES)
+        if sys.platform != "win32":
+            # Windows' zip guard refuses a drive-qualified member outright.
+            zf.writestr("C:/Users/plot.png", _PNG_BYTES)
     p = _make_parser()
     _, warnings, meta = p.extract(
         pack, parsed_dir=tmp_path, asset_dir=tmp_path, base_name="evil"
     )
     assert meta["md_drawings"] == {}
+    assert meta["md_assets"] == {}
     assert warnings.get("images_skipped") == 1
 
 
@@ -510,18 +674,20 @@ def test_textpack_zip_bomb_entry_count_rejected(tmp_path: Path, monkeypatch):
 # --- remote download (monkeypatched urllib) --------------------------------
 
 
-class _FakeHeaders:
-    def __init__(self, content_type: str) -> None:
-        self._ct = content_type
-
-    def get_content_type(self) -> str:
-        return self._ct
+def _headers(content_type: str | None) -> http.client.HTTPMessage:
+    # A real HTTPMessage, so get_content_type() applies the RFC 2045
+    # "text/plain" default exactly as urllib's responses do; None omits the
+    # header.
+    headers = http.client.HTTPMessage()
+    if content_type is not None:
+        headers["Content-Type"] = content_type
+    return headers
 
 
 class _FakeResponse(io.BytesIO):
-    def __init__(self, data: bytes, content_type: str) -> None:
+    def __init__(self, data: bytes, content_type: str | None) -> None:
         super().__init__(data)
-        self.headers = _FakeHeaders(content_type)
+        self.headers = _headers(content_type)
 
     def __enter__(self):
         return self
@@ -559,9 +725,19 @@ def test_remote_image_dropped_when_download_disabled(monkeypatch):
     assert warnings.get("images_external_dropped") == 1
 
 
-def test_remote_image_downloaded_when_enabled(monkeypatch):
+@pytest.mark.parametrize(
+    "content_type",
+    [
+        pytest.param("image/png", id="image"),
+        # Absent or blank header: get_content_type() says "text/plain", which
+        # must not reject the image before its magic bytes are checked.
+        pytest.param(None, id="absent"),
+        pytest.param("", id="blank"),
+    ],
+)
+def test_remote_image_downloaded_when_enabled(monkeypatch, content_type):
     monkeypatch.setenv("NATIVE_MD_IMAGE_DOWNLOAD_ENABLED", "true")
-    _patch_download(monkeypatch)
+    _patch_download(monkeypatch, content_type=content_type)
     p = _make_parser()
     _, warnings, meta = p._extract_text(
         "# H\n\n![x](http://host/y.png)\n", bundle_root=None
@@ -572,10 +748,42 @@ def test_remote_image_downloaded_when_enabled(monkeypatch):
     assert asset["data"] == _PNG_BYTES
 
 
+@pytest.mark.parametrize(
+    ("env_value", "expected_kinds", "warn_keys"),
+    [
+        pytest.param("ture", ["local"], {"NATIVE_MD_IMAGE_DOWNLOAD_ENABLED"}),
+        pytest.param("n", [], set()),
+        pytest.param("", [], set()),
+    ],
+)
+def test_remote_image_download_env_bool(
+    env_value, expected_kinds, warn_keys, monkeypatch, lightrag_log_records
+):
+    monkeypatch.setenv("NATIVE_MD_IMAGE_DOWNLOAD_ENABLED", env_value)
+    _patch_download(monkeypatch)
+
+    _, _, meta = _make_parser()._extract_text(
+        "# H\n\n![x](http://host/y.png)\n", bundle_root=None
+    )
+
+    assert [
+        drawing["kind"] for drawing in meta["md_drawings"].values()
+    ] == expected_kinds
+    bool_warnings = [
+        record
+        for record in lightrag_log_records
+        if "is not a recognized boolean" in record.msg
+    ]
+    assert {record.args[0] for record in bool_warnings} == warn_keys
+    assert len(bool_warnings) == len(warn_keys)
+
+
 def test_remote_image_failure_kept_external_by_default(monkeypatch):
     monkeypatch.setenv("NATIVE_MD_IMAGE_DOWNLOAD_ENABLED", "true")
     monkeypatch.delenv("NATIVE_MD_IMAGE_DOWNLOAD_REQUIRED", raising=False)
-    _patch_download(monkeypatch, content_type="text/html")  # explicit non-image
+    # An explicit text/plain is rejected, though it equals the RFC 2045 default
+    # an absent header reports.
+    _patch_download(monkeypatch, content_type="text/plain; charset=utf-8")
     p = _make_parser()
     _, warnings, meta = p._extract_text(
         "# H\n\n![x](http://host/y.png)\n", bundle_root=None

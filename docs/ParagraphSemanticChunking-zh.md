@@ -214,6 +214,8 @@ P chunker 直接读取 `.blocks.jsonl`，每个 content 行作为后续 TableRow
 
 **规则**：当一个块是 heading-only（只有标题、没有自己的正文）且紧邻的下一块层级**严格更深**时，把它**向前并入**那个更深的子块，并保留较浅的**父标题**身份；其余情况原样留给 LevelMerge。
 
+如果下一块的 `parent_headings` 非空，其开头必须与当前标题的完整路径一致。这样，某节被过滤后，留下的子块不会错挂到其他标题下。整个 sidecar 都没有记录父路径时（旧解析器），仍只按层级判断；AnchorSplit 给切分片段补的局部路径不算记录的路径。
+
 **达到的效果**：像 `## 2.4`（无正文）这样的父标题，绝不会被单独切成孤块、再被 LevelMerge 向后吞进上一个同级块 `## 2.3` 而与它真正的子内容 `### 2.4.1` 失散——标题始终随其子内容走，标题路径层级无损。
 
 某些章节只有标题、没有自己的正文（heading-only），例如：
@@ -250,7 +252,7 @@ P chunker 直接读取 `.blocks.jsonl`，每个 content 行作为后续 TableRow
 3. **层级约束**：同级合并在相同 `level` 之间发生；跨级吸收只允许浅层吸收深层，**禁止深层反向吸收浅层**。
 4. **父标题路径一致性约束**：避免跨主题污染的关键，按合并方向取严格语义——
    - **同级合并（Phase A / 尾部吸收）**：两块 `parent_headings` 必须**完全相等**（真·兄弟）。仅 `level` 相同但父链不同（如 `2.4.1` 与 `2.5.1`）不允许合并。
-   - **跨级吸收（Phase B，浅吸深）**：深块必须是浅块的**后代**——浅块的完整标题路径（`parent_headings` + 自身 `heading`，已剥离 `[part n]`）是深块 `parent_headings` 的前缀。浅块吞并不同分支的深块被禁止。
+   - **跨级吸收（Phase B，浅吸深）**：深块必须是浅块的**后代**——浅块的完整标题路径（`parent_headings` + 分片编号前的自身标题，保留原文中的 `[part n]`）是深块 `parent_headings` 的前缀。浅块吞并不同分支的深块被禁止。
    - `parent_headings` 为空（preamble / 无层级输入）的块视为路径相容，放行（无层级可污染）。
 
 #### 3.6.2 Phase A：同级合并
@@ -330,7 +332,7 @@ P chunker 直接读取 `.blocks.jsonl`，每个 content 行作为后续 TableRow
 | `chunk_overlap_token_size` | `CHUNK_P_OVERLAP_SIZE` / `chunk_overlap_token_size` | 同一内容行内长正文 fallback 与表格桥接预算的上限，默认 `100` |
 | `drop_references` | hint `drop_references`（别名 `drop_rf`）/ `CHUNK_P_DROP_REFERENCES` | 是否在分块前丢弃匹配的参考文献块，默认 `False`；**入队冻结进 `chunk_options`，并记录到 `doc_status.metadata['chunk_opts']`**（开启时记为 `drop_rf=True`） |
 | `references_tail_n` | `CHUNK_P_REFERENCES_TAIL_N` | `0` 表示扫描全部内容块（默认）；正数表示只扫描文末最后 N 个内容块；**运行时实时读 env，不快照、不进 metadata** |
-| `references_headings` | `CHUNK_P_REFERENCES_HEADINGS`（竖线分隔） | 参考文献标题前缀，默认 `References\|Bibliography\|参考文献`；英文按单词边界、大小写不敏感匹配，`参考文献` 按前缀匹配；**运行时实时读 env，不快照、不进 metadata** |
+| `references_headings` | `CHUNK_P_REFERENCES_HEADINGS`（竖线分隔） | 参考文献标题前缀，默认 `References\|Bibliography\|参考文献\|참고문헌`；先忽略 `7.`、`第七章` 等前导编号；英文按单词边界、大小写不敏感匹配；`参考文献` / `참고문헌` 忽略空格匹配，其后只能是标点或 `列表` / `目录` / `목록` 等列表词（`参考文献格式` 不匹配）；**运行时实时读 env，不快照、不进 metadata** |
 | `tokenizer` | LightRAG 已解析好的 tokenizer | 所有 token 计数与文本 overlap 截取的基准 |
 
 P 策略**不接收** `split_by_character` / `split_by_character_only`，因为正常路径由标题和段落结构驱动。

@@ -6,13 +6,16 @@ import asyncio
 import base64
 import binascii
 import errno
+import hashlib
 import math
 import os
 import re
 import shutil
 import sqlite3
+from stat import S_ISREG
 import tempfile
 import time
+import unicodedata
 from dataclasses import dataclass
 from enum import Enum
 from uuid import uuid4
@@ -32,6 +35,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import (
     Annotated,
+    Awaitable,
+    Callable,
     Collection,
     Dict,
     Iterator,
@@ -72,9 +77,16 @@ from lightrag.base import (
     DocStatus,
     SourceAbsent,
     SourceConflict,
+    SourceResolution,
     SourceUnique,
 )
-from lightrag.config_store import delete_workspace_configuration
+from lightrag.config_store import (
+    CORPUS_VERSION_WRITE_OWNED_BY_BATCH,
+    DELETED_BY_CLEAR_ENDPOINT,
+    UPDATED_BY_DELETE,
+    advance_corpus_version,
+    delete_workspace_configuration,
+)
 from lightrag.exceptions import (
     PipelineBackpressureError,
     SourceConflictPrimaryUnusableError,
@@ -84,6 +96,7 @@ from lightrag.exceptions import (
     StorageNotInitializedError,
 )
 from lightrag.constants import (
+    DEFAULT_MAX_DOCUMENT_TEXT_BYTES,
     DEFAULT_SCAN_ENQUEUE_BATCH_SIZE,
     FILE_EXTRACTION_SUMMARY_PREFIX,
     FULL_DOCS_FORMAT_PENDING_PARSE,
@@ -130,8 +143,16 @@ from lightrag.utils import (
 from lightrag.kg.shared_storage import append_pipeline_history
 from lightrag.utils_pipeline import (
     count_active_documents,
+    document_source_spellings,
+    document_text_bytes_over_limit,
+    hash_source_file,
     normalize_document_date,
     read_source_file_basename,
+    resolve_source_key_spellings,
+    SOURCE_SHA256_METADATA_KEY,
+    SOURCE_SIZE_METADATA_KEY,
+    SOURCE_LOCATION_METADATA_KEY,
+    record_scan_archived_source,
 )
 from lightrag.api.admission import adopt_admission_ticket
 from lightrag.api.utils_api import get_combined_auth_dependency
@@ -600,6 +621,35 @@ class ReprocessResponse(BaseModel):
     )
 
 
+class ClearQueryCacheResponse(BaseModel):
+    """Response model for clearing the query-answer cache
+
+    Attributes:
+        status: Always "success"; a failure is an HTTP error instead
+        deleted: Number of cache rows deleted
+        cache_types: The cache types that were cleared
+        message: Message describing the operation result
+    """
+
+    status: Literal["success"] = Field(description="Status of the clear operation")
+    deleted: int = Field(description="Number of cache rows deleted")
+    cache_types: list[Literal["query", "keywords"]] = Field(
+        description="The cache types that were cleared"
+    )
+    message: str = Field(description="Message describing the operation result")
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "status": "success",
+                "deleted": 42,
+                "cache_types": ["keywords", "query"],
+                "message": "Deleted 42 query cache rows (keywords, query).",
+            }
+        }
+    )
+
+
 class CancelPipelineResponse(BaseModel):
     """Response model for pipeline cancellation operation
 
@@ -856,9 +906,9 @@ class InsertTextRequest(BaseModel):
             raise ValueError("text cannot be empty or whitespace-only")
         return stripped
 
-    @field_validator("file_source", mode="before")
+    @field_validator("file_source", mode="after")
     @classmethod
-    def normalize_source_before(cls, file_source: Optional[str]) -> str:
+    def normalize_source_after(cls, file_source: Optional[str]) -> str:
         # Reject before normalizing: `normalize_file_path` is also used on read
         # paths (building document listings from stored values), so it must stay
         # non-raising -- a document already holding a bad source has to remain
@@ -929,15 +979,15 @@ class InsertTextsRequest(BaseModel):
             raise ValueError("texts cannot contain empty or whitespace-only entries")
         return stripped
 
-    @field_validator("file_sources", mode="before")
+    @field_validator("file_sources", mode="after")
     @classmethod
-    def normalize_sources_before(
+    def normalize_sources_after(
         cls, file_sources: Optional[list[str]]
     ) -> Optional[list[str]]:
         if file_sources is None:
             return None
 
-        # See TextRequest.normalize_source_before for why the rejection is here
+        # See InsertTextRequest.normalize_source_after for why the rejection is here
         # and not inside normalize_file_path.
         for file_source in file_sources:
             reject_unsafe_document_source(file_source)
@@ -1125,7 +1175,12 @@ class DeleteDocRequest(BaseModel):
     )
     delete_llm_cache: bool = Field(
         default=False,
-        description="Whether to delete cached LLM extraction results for the documents.",
+        description=(
+            "Whether to delete cached LLM extraction results for the documents. "
+            "Cached query answers are not covered: they are no longer served "
+            "after the deletion, but the rows, which may quote a deleted "
+            "document, stay until DELETE /documents/query_cache removes them."
+        ),
     )
 
     @field_validator("doc_ids", mode="after")
@@ -1134,24 +1189,23 @@ class DeleteDocRequest(BaseModel):
         if not doc_ids:
             raise ValueError("Document IDs list cannot be empty")
 
-        validated_ids = []
-        for doc_id in doc_ids:
-            if not doc_id or not doc_id.strip():
-                raise ValueError("Document ID cannot be empty")
-            validated_ids.append(doc_id.strip())
+        if any(not doc_id.strip() for doc_id in doc_ids):
+            raise ValueError("Document ID cannot be empty")
 
-        # Check for duplicates
-        if len(validated_ids) != len(set(validated_ids)):
+        if len(doc_ids) != len(set(doc_ids)):
             raise ValueError("Document IDs must be unique")
 
-        return validated_ids
+        return doc_ids
 
 
 # doc_status.metadata keys that are internal pipeline bookkeeping and must
 # never reach the frontend. smartheading_llm_cache_ids is a deletion-time
-# LLM-cache purge list (written by the parse pipeline at pipeline.py:1748,
-# consumed only by adelete_by_doc_id).
-_INTERNAL_METADATA_KEYS = frozenset({"smartheading_llm_cache_ids"})
+# LLM-cache purge list (written by the parse pipeline, consumed only by
+# adelete_by_doc_id); source_location is the exact on-disk locator of the
+# source, which only an artifact API may turn into a public name.
+_INTERNAL_METADATA_KEYS = frozenset(
+    {"smartheading_llm_cache_ids", SOURCE_LOCATION_METADATA_KEY}
+)
 
 
 class DocStatusResponse(BaseModel):
@@ -1235,7 +1289,7 @@ class TrackStatusResponse(BaseModel):
                         "id": "doc_123456",
                         "content_summary": "Research paper on machine learning",
                         "content_length": 15240,
-                        "status": "PROCESSED",
+                        "status": "processed",
                         "created_at": "2025-03-31T12:34:56",
                         "updated_at": "2025-03-31T12:35:30",
                         "track_id": "upload_20250729_170612_abc123",
@@ -1246,7 +1300,7 @@ class TrackStatusResponse(BaseModel):
                     }
                 ],
                 "total_count": 1,
-                "status_summary": {"PROCESSED": 1},
+                "status_summary": {"processed": 1},
             }
         }
     )
@@ -1353,7 +1407,7 @@ class PaginatedDocsResponse(BaseModel):
                         "id": "doc_123456",
                         "content_summary": "Research paper on machine learning",
                         "content_length": 15240,
-                        "status": "PROCESSED",
+                        "status": "processed",
                         "created_at": "2025-03-31T12:34:56",
                         "updated_at": "2025-03-31T12:35:30",
                         "track_id": "upload_20250729_170612_abc123",
@@ -1372,11 +1426,11 @@ class PaginatedDocsResponse(BaseModel):
                     "has_prev": False,
                 },
                 "status_counts": {
-                    "PENDING": 10,
-                    "PROCESSING": 5,
-                    "PREPROCESSED": 5,
-                    "PROCESSED": 130,
-                    "FAILED": 5,
+                    "pending": 10,
+                    "processing": 5,
+                    "preprocessed": 5,
+                    "processed": 130,
+                    "failed": 5,
                 },
             }
         }
@@ -1396,14 +1450,111 @@ class StatusCountsResponse(BaseModel):
         json_schema_extra={
             "example": {
                 "status_counts": {
-                    "PENDING": 10,
-                    "PROCESSING": 5,
-                    "PREPROCESSED": 5,
-                    "PROCESSED": 130,
-                    "FAILED": 5,
+                    "pending": 10,
+                    "processing": 5,
+                    "preprocessed": 5,
+                    "processed": 130,
+                    "failed": 5,
                 }
             }
         }
+    )
+
+
+# Most files one ``/documents/source_check`` request may name.
+SOURCE_CHECK_MAX_FILES = 1000
+
+SourceCheckState = Literal[
+    "new",
+    "unchanged",
+    "changed",
+    "failed",
+    "in_progress",
+    "pending_file",
+    "source_conflict",
+]
+
+
+class SourceCheckFile(BaseModel):
+    name: str = Field(
+        description=(
+            "File basename as it would be uploaded, parser hint included. "
+            "A path or an unsafe name is refused with 400, as on upload."
+        )
+    )
+    sha256: str = Field(
+        pattern=r"^[0-9a-fA-F]{64}$",
+        description="SHA-256 of the local file's bytes, hex",
+    )
+    size: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description="Byte size of the local file; optional, only short-circuits",
+    )
+
+
+class SourceCheckRequest(BaseModel):
+    files: List[SourceCheckFile] = Field(
+        min_length=1,
+        max_length=SOURCE_CHECK_MAX_FILES,
+        description=(
+            f"Files to check, at most {SOURCE_CHECK_MAX_FILES}. Names that "
+            "share a canonical name are each answered; telling them apart is "
+            "the caller's job (see canonical_name)."
+        ),
+    )
+
+
+class SourceCheckResult(BaseModel):
+    name: str = Field(description="The name as sent")
+    canonical_name: str = Field(
+        description=(
+            "The document name the server stores for it: parser hint "
+            "stripped, in Unicode NFC. Local files sharing one can never all "
+            "be uploaded."
+        )
+    )
+    state: SourceCheckState = Field(
+        description=(
+            "new: an upload would be accepted. unchanged / changed: a processed "
+            "document holds the name and its source bytes are / are not the "
+            "sent ones. failed: a failed document holds the name. in_progress: "
+            "a document holds the name and is queued, being processed or being "
+            "deleted. pending_file: no document, but a same-name file waits in "
+            "the input directory for a scan. source_conflict: several primary "
+            "documents share the name; repair them through "
+            "/documents/source_conflicts before syncing it."
+        )
+    )
+    doc_id: Optional[str] = Field(default=None)
+    conflict_doc_ids: Optional[List[str]] = Field(
+        default=None,
+        description="source_conflict only: a bounded sample of the documents",
+    )
+    doc_status: Optional[str] = Field(default=None)
+    track_id: Optional[str] = Field(default=None)
+    warning: Optional[str] = Field(
+        default=None,
+        description=(
+            "Why an archived source could not be trusted, e.g. several files "
+            "that may be its archive. The state is then changed."
+        ),
+    )
+    basis: Optional[Literal["recorded", "stored_file", "none"]] = Field(
+        default=None,
+        description=(
+            "Set for unchanged / changed: where the stored digest came from. "
+            "recorded: doc_status.metadata.source_sha256; stored_file: hashed "
+            "now from the lone archived copy of a record that predates "
+            "recording; "
+            "none: nothing to compare, reported as changed."
+        ),
+    )
+
+
+class SourceCheckResponse(BaseModel):
+    files: List[SourceCheckResult] = Field(
+        description="One entry per request entry, in request order"
     )
 
 
@@ -1666,15 +1817,27 @@ def get_doc_track_id(doc_status: Any) -> str:
 async def get_existing_doc_by_file_path_candidates(
     doc_status: Any, file_path: Path | str
 ) -> dict[str, Any] | None:
-    """Find an existing document by canonical basename."""
+    """Find an existing document by canonical basename, in any Unicode spelling.
+
+    The spelling received is tried first (see
+    :func:`lightrag.utils_pipeline.document_source_spellings`).
+    """
     basename = normalize_file_path(str(file_path))
     if basename == UNKNOWN_FILE_SOURCE:
         return None
-    match = await doc_status.get_doc_by_file_basename(basename)
-    if not match:
-        return None
-    _, existing_doc_data = match
-    return existing_doc_data
+    for spelling in document_source_spellings(basename):
+        match = await doc_status.get_doc_by_file_basename(spelling)
+        if match:
+            _, existing_doc_data = match
+            return existing_doc_data
+    return None
+
+
+def has_repeated_file_source(file_sources: list[str]) -> bool:
+    """Whether two canonical sources name one file, in any Unicode spelling."""
+    return len({unicodedata.normalize("NFC", s) for s in file_sources}) != len(
+        file_sources
+    )
 
 
 def _admission_capacity(rag: LightRAG) -> int:
@@ -1889,11 +2052,11 @@ async def check_pipeline_busy_or_raise(rag: LightRAG) -> None:
     takes the pipeline ``busy`` reservation (``kind="admin"``) for the
     duration of every admin write, deferring a pipeline start until the
     write commits, and refuses with its own 409 when the pipeline is
-    already busy or scanning. That gate runs only where the graph storage
-    declares ``requires_single_writer`` (``NetworkXStorage``, the one
+    already busy or scanning. That reservation is taken only where the graph
+    storage declares ``requires_single_writer`` (``NetworkXStorage``, the one
     backend whose reload discards uncommitted mutations) or chunk tracking
     sits on a KV storage that buffers per process (``OpenSearchKVStorage``);
-    other server-backed stores never take it, so the cost once cited against holding
+    other server-backed stores take only its admin lock, for renames, merges and entity deletions, so the cost once cited against holding
     ``busy`` across a UI edit -- serialising every edit against ingestion --
     does not apply to them, and on the file backend it amounts to deferring
     a pipeline start by one short, LLM-free request. This router check is
@@ -2246,6 +2409,179 @@ def find_existing_file_by_file_path(input_dir: Path, file_path: str) -> Path | N
     return None
 
 
+def _archive_index(parsed_dir: Path) -> dict[str, list[str]]:
+    """Group the ``__parsed__`` files of one source_check request (blocking).
+
+    Maps a source name to every file that may be an archive of it: the plain
+    name and the numbered / timestamp copies ``get_unique_filename_in_parsed``
+    makes when the name is taken. ``report_001.pdf`` is listed under both
+    ``report_001.pdf`` and ``report.pdf``: the name alone cannot tell which it
+    is (see :func:`_archived_file_readings`).
+    """
+    groups: dict[str, list[str]] = {}
+    try:
+        entries = [entry.name for entry in os.scandir(parsed_dir)]
+    except OSError:
+        return groups
+    for name in entries:
+        groups.setdefault(name, []).append(name)
+        entry = Path(name)
+        match = ARCHIVED_FILE_SUFFIX_RE.search(entry.stem)
+        if match is not None:
+            source = f"{entry.stem[: match.start()]}{entry.suffix}"
+            groups.setdefault(source, []).append(name)
+    return groups
+
+
+def _hash_archive_copy(path: Path) -> tuple[dict[str, Any] | None, str | None]:
+    """Hash one archived copy (blocking): ``(digest, warning)``."""
+    try:
+        if not S_ISREG(path.lstat().st_mode):
+            return None, f"{path.name} in {PARSED_DIR_NAME} is not a regular file"
+        return hash_source_file(path), None
+    except OSError as error:
+        return None, f"cannot read {path.name} in {PARSED_DIR_NAME}: {error}"
+
+
+def _input_dir_name_index(input_dir: Path) -> dict[str, Path]:
+    """Canonical name -> input-dir file, for one source_check request (blocking).
+
+    Built once per request instead of one directory listing per name; matches
+    what :func:`find_existing_file_by_file_path` would find.
+    """
+    index: dict[str, Path] = {}
+    try:
+        entries = sorted(input_dir.iterdir(), key=lambda entry: entry.name)
+    except FileNotFoundError:
+        return index
+    for entry in entries:
+        if entry.is_file():
+            index.setdefault(normalize_file_path(entry.name), entry)
+    return index
+
+
+@dataclass(frozen=True)
+class ExistingUploadName:
+    """What already holds an upload name (see :func:`find_existing_upload_name`)."""
+
+    canonical_name: str
+    doc_id: str | None = None
+    doc: Any = None
+    input_file: Path | None = None
+    # Set only by a strict lookup: several primaries share the name.
+    conflict: SourceConflict | None = None
+
+    @property
+    def exists(self) -> bool:
+        return (
+            self.doc is not None
+            or self.input_file is not None
+            or self.conflict is not None
+        )
+
+
+async def _prefetch_source_resolutions(
+    doc_status: Any, names: list[str]
+) -> dict[str, SourceResolution] | None:
+    """Batch exact lookups where supported, then only the necessary fallbacks.
+
+    ``resolve_doc_sources_strict`` is an optional capability outside the
+    ``DocStatusStorage`` contract (only ``JsonDocStatusStorage`` offers it):
+    a backend that adds it must return an entry for every requested key with
+    the same rules as ``resolve_doc_source_strict``. An exact spelling wins. Looking up every possible spelling up front
+    could fail on an unrelated, malformed row that a single lookup skips.
+    """
+    batch = getattr(doc_status, "resolve_doc_sources_strict", None)
+    if batch is None or len(names) < 2:
+        return None
+    keys = {normalize_file_path(name) for name in names}
+    keys.discard(UNKNOWN_FILE_SOURCE)
+    if not keys:
+        return {}
+    resolved = await batch(sorted(keys))
+    missing = {
+        spelling
+        for key in keys
+        if isinstance(resolved[key], SourceAbsent)
+        for spelling in document_source_spellings(key)[1:]
+        if spelling not in keys
+    }
+    if missing:
+        resolved.update(await batch(sorted(missing)))
+    return resolved
+
+
+async def find_existing_upload_name(
+    doc_status: Any,
+    filename: str,
+    find_input_file: Callable[[str, str], Awaitable[Path | None]],
+    *,
+    strict: bool = False,
+    prefetched: dict[str, SourceResolution] | None = None,
+) -> ExistingUploadName:
+    """Find what makes an upload of ``filename`` a same-name 409, if anything.
+
+    ``/documents/upload`` and ``/documents/source_check`` both decide through
+    this function, so "source_check says new" and "upload is not refused for
+    its name" cannot drift apart. A primary doc_status row under the canonical
+    name, in any Unicode spelling, is checked first; only when there is none
+    is ``find_input_file(filename, canonical_name)`` asked for a same-name file
+    in the input directory.
+
+    ``strict=True`` resolves the row with the conflict-aware resolver, which
+    raises on a storage error instead of reading it as absent and reports
+    several primaries as ``conflict`` instead of picking one. Use it whenever
+    the answer names a document someone may delete.
+    """
+    canonical_name = normalize_file_path(filename)
+    if canonical_name != UNKNOWN_FILE_SOURCE and strict:
+        resolution = await resolve_source_key_spellings(
+            doc_status, canonical_name, prefetched=prefetched
+        )
+        if isinstance(resolution, SourceConflict):
+            return ExistingUploadName(canonical_name, conflict=resolution)
+        if isinstance(resolution, SourceUnique):
+            # The resolver may return a scheduling projection; read the row,
+            # failing loud where the backend can tell an error from absence.
+            if getattr(doc_status, "supports_strict_point_reads", False):
+                row = await doc_status.get_by_id_strict(resolution.doc_id)
+            else:
+                row = await doc_status.get_by_id(resolution.doc_id)
+            if prefetched is not None and (
+                not row
+                or row.get("file_path") != resolution.doc.file_path
+                or (
+                    isinstance(row.get("metadata"), dict)
+                    and row["metadata"].get("is_duplicate")
+                )
+            ):
+                # A delete or conflict repair can run while we check earlier
+                # files. Never recommend replacing a row that changed owners.
+                return await find_existing_upload_name(
+                    doc_status, filename, find_input_file, strict=True
+                )
+            doc = row or resolution.doc
+            return ExistingUploadName(canonical_name, doc_id=resolution.doc_id, doc=doc)
+    elif canonical_name != UNKNOWN_FILE_SOURCE:
+        for spelling in document_source_spellings(canonical_name):
+            match = await doc_status.get_doc_by_file_basename(spelling)
+            if match:
+                doc_id, doc = match
+                return ExistingUploadName(canonical_name, doc_id=doc_id, doc=doc)
+    input_file = await find_input_file(filename, canonical_name)
+    return ExistingUploadName(canonical_name, input_file=input_file)
+
+
+def _same_name_input_file(input_dir: Path, filename: str, canonical_name: str):
+    """Upload's input-directory check: exact name first, then canonical scan."""
+    exact = input_dir / filename
+    # lexists: the upload's O_EXCL|O_NOFOLLOW opener also refuses a dangling
+    # symlink under the exact name.
+    if os.path.lexists(exact):
+        return exact
+    return find_existing_file_by_file_path(input_dir, canonical_name)
+
+
 def canonicalize_archived_file_variant_basename(
     file_path: Path | str, *, strip_archive_suffix: bool = False
 ) -> str:
@@ -2514,6 +2850,7 @@ async def pipeline_enqueue_file(
     from_scan: bool = False,
     admission_token: str | None = None,
     known_file_size: int | None = None,
+    source_digest: dict[str, Any] | None = None,
     document_date: str | None = None,
 ) -> tuple[bool, str]:
     """Add a file to the queue for processing
@@ -2536,6 +2873,12 @@ async def pipeline_enqueue_file(
             candidate spool recorded at discovery time; it feeds error reports
             only, so a size that went stale between discovery and enqueue costs
             nothing.
+        source_digest: ``{"sha256", "size"}`` of the bytes the caller wrote to
+            ``file_path`` (the upload hashes while streaming). When omitted
+            (scan) the file is read once here, so the record always describes
+            the bytes it was enqueued from; an unreadable file is enqueued
+            without a digest and ``/documents/source_check`` reports it as
+            changed.
     Returns:
         tuple: (success: bool, track_id: str)
     """
@@ -2640,6 +2983,14 @@ async def pipeline_enqueue_file(
         parse_engine_field = encode_parse_engine(
             extraction_engine, directives.engine_params
         )
+        if source_digest is None:
+            try:
+                source_digest = await asyncio.to_thread(hash_source_file, file_path)
+            except OSError as hash_error:
+                logger.warning(
+                    f"[File Extraction]Cannot hash {file_path.name}; enqueuing "
+                    f"it without a source digest: {hash_error}"
+                )
         try:
             enqueue_kwargs = {
                 "file_paths": str(file_path),
@@ -2649,6 +3000,8 @@ async def pipeline_enqueue_file(
                 "process_options": api_process_options,
                 "from_scan": from_scan,
             }
+            if source_digest is not None:
+                enqueue_kwargs["source_digests"] = [source_digest]
             if document_date is not None:
                 enqueue_kwargs["document_dates"] = [document_date]
             if admission_token is not None:
@@ -2712,6 +3065,7 @@ async def pipeline_index_file(
     file_path: Path,
     track_id: str = None,
     admission_token: str | None = None,
+    source_digest: dict[str, Any] | None = None,
     document_date: str | None = None,
 ):
     """Index a file with track_id
@@ -2725,6 +3079,7 @@ async def pipeline_index_file(
             instead of counting this request twice (LR2 §9.2). Released here,
             between enqueue and processing — see
             :func:`_release_admission_after_enqueue`.
+        source_digest: forwarded to :func:`pipeline_enqueue_file`.
         document_date: optional fact date for the uploaded document, in YYYY,
             YYYY-MM, or YYYY-MM-DD format
     """
@@ -2733,7 +3088,7 @@ async def pipeline_index_file(
         if document_date is not None:
             enqueue_kwargs["document_date"] = document_date
         success, _ = await pipeline_enqueue_file(
-            rag, file_path, track_id, **enqueue_kwargs
+            rag, file_path, track_id, source_digest=source_digest, **enqueue_kwargs
         )
         # The enqueue is over (its writes and, on failure, its error-document
         # writes are all behind us), so the reservation has nothing left to
@@ -2994,7 +3349,7 @@ async def pipeline_index_texts(
     normalized_file_sources = [normalize_file_path(source) for source in file_sources]
     if any(source == UNKNOWN_FILE_SOURCE for source in normalized_file_sources):
         raise ValueError("A valid file source is required for each text")
-    if len(set(normalized_file_sources)) != len(normalized_file_sources):
+    if has_repeated_file_source(normalized_file_sources):
         raise ValueError("File sources must be unique by filename")
 
     if resolved_chunking is None:
@@ -3308,7 +3663,8 @@ async def classify_scan_file(
     settled before any code path formats the raw name (see
     ``describe_rejected_document_source``).
 
-    Identity is resolved with ``resolve_doc_source_strict``: the doc ID is the
+    Identity is resolved with ``resolve_source_key_spellings`` (the strict
+    resolver, falling back to other Unicode spellings): the doc ID is the
     identity every later operation uses, and the canonical basename only LOCATES
     candidates — it is not assumed unique (custom-ID inserts, legacy ids and
     historical collisions can share one), which is why two primary candidates
@@ -3334,7 +3690,9 @@ async def classify_scan_file(
         # name turns out to be unusable.
         return _ScanFileDecision(_ScanFileClass.CLAIMED_NEW)
 
-    resolution = await rag.doc_status.resolve_doc_source_strict(canonical_source_key)
+    resolution = await resolve_source_key_spellings(
+        rag.doc_status, canonical_source_key
+    )
 
     if isinstance(resolution, SourceAbsent):
         return _ScanFileDecision(_ScanFileClass.CLAIMED_NEW)
@@ -3727,6 +4085,33 @@ class _ScanCandidateSpool:
         self.close()
 
 
+def _document_text_limit(rag: Any) -> int:
+    """``rag.max_document_text_bytes``, read per request so a change applies."""
+    limit = getattr(rag, "max_document_text_bytes", DEFAULT_MAX_DOCUMENT_TEXT_BYTES)
+    return limit if isinstance(limit, int) and not isinstance(limit, bool) else 0
+
+
+def _enforce_document_text_bytes(texts: list[str], limit: int) -> None:
+    """Refuse with 413 a text the pipeline would fail for its size.
+
+    The pipeline enforces ``max_document_text_bytes`` on every ingestion path
+    (``DocumentTextTooLargeError``); this preflight only lets the text routes
+    say so up front instead of answering 200 and failing the document later.
+    """
+    for index, text in enumerate(texts):
+        size = document_text_bytes_over_limit(text, limit)
+        if size is not None:
+            where = f"Text {index}" if len(texts) > 1 else "Text"
+            raise HTTPException(
+                status_code=413,
+                detail=(
+                    f"{where} is {size} bytes (UTF-8), over the {limit}-byte "
+                    "per-document limit (MAX_DOCUMENT_TEXT_BYTES). Split it "
+                    "into smaller documents."
+                ),
+            )
+
+
 def _enforce_texts_per_request(count: int) -> None:
     """Refuse an oversized ``/documents/texts`` batch with 413 (LR2 §11).
 
@@ -4009,13 +4394,24 @@ async def run_scanning_process(
         resumed_count = 0
         processed_count = 0
 
-        async def _archive(file_path: Path, warning: str, counter_key: str) -> None:
-            """Archive an input file (never delete it) and record the reason."""
+        async def _archive(
+            file_path: Path,
+            warning: str,
+            counter_key: str,
+            *,
+            tracked_by: str | None = None,
+        ) -> None:
+            """Archive an input file (never delete it) and record the reason.
+
+            ``tracked_by`` names the PROCESSED document that may still track
+            this very file as its ``source_location``; the move is recorded on
+            that row when it does.
+            """
             await record_scan_warning(rag, warning)
             reporter.count(counter_key)
             reporter.sample("warning", warning)
             try:
-                await move_file_to_parsed_dir(file_path)
+                archived = await move_file_to_parsed_dir(file_path)
             except Exception as move_error:
                 archive_error = (
                     f"Failed to move scan file {file_path.name} "
@@ -4024,6 +4420,22 @@ async def run_scanning_process(
                 logger.error(archive_error)
                 reporter.count("errors")
                 reporter.sample("error", archive_error)
+                return
+            if tracked_by is None or archived is None:
+                return
+            try:
+                await record_scan_archived_source(
+                    rag.doc_status, tracked_by, file_path.name, archived
+                )
+            except Exception as record_error:
+                location_error = (
+                    f"Archived {file_path.name} to {archived}, but could not "
+                    f"record it as the source location of {tracked_by}: "
+                    f"{record_error}"
+                )
+                logger.error(location_error)
+                reporter.count("errors")
+                reporter.sample("error", location_error)
 
         async def _claim_new_file(
             spool: _ScanCandidateSpool,
@@ -4116,6 +4528,7 @@ async def run_scanning_process(
                         file_path,
                         f"Skipping already processed file: {filename}",
                         _ScanFileClass.PROCESSED.value,
+                        tracked_by=decision.doc_id,
                     )
                     reporter.sample("processed", filename)
                     continue
@@ -4342,6 +4755,9 @@ async def background_delete_documents(
     total_docs = len(doc_ids)
     successful_deletions = []
     failed_deletions = []
+    # Whether any deletion may have changed the workspace's data: a success,
+    # or a failure that got past the checks that delete nothing.
+    corpus_may_have_changed = False
     pipeline_status = None
     pipeline_status_lock = None
 
@@ -4369,7 +4785,7 @@ async def background_delete_documents(
                 {
                     # Job name can not be changed, it's verified in adelete_by_doc_id()
                     "job_name": f"Deleting {total_docs} Documents",
-                    "job_start": datetime.now().isoformat(),
+                    "job_start": datetime.now(timezone.utc).isoformat(),
                     "docs": total_docs,
                     "batchs": total_docs,
                     "cur_batch": 0,
@@ -4410,13 +4826,19 @@ async def background_delete_documents(
                 delete_physical_file = delete_file
                 file_preservation_reason = None
 
-                result = await rag.adelete_by_doc_id(
-                    doc_id, delete_llm_cache=delete_llm_cache
-                )
+                # This batch moves the corpus version once, at its exit.
+                batch_owns_version = CORPUS_VERSION_WRITE_OWNED_BY_BATCH.set(True)
+                try:
+                    result = await rag.adelete_by_doc_id(
+                        doc_id, delete_llm_cache=delete_llm_cache
+                    )
+                finally:
+                    CORPUS_VERSION_WRITE_OWNED_BY_BATCH.reset(batch_owns_version)
                 file_path = (
                     getattr(result, "file_path", "-") if "result" in locals() else "-"
                 )
                 if result.status == "success":
+                    corpus_may_have_changed = True
                     if (
                         delete_file
                         and result.file_path
@@ -4586,6 +5008,10 @@ async def background_delete_documents(
                             pipeline_status["latest_message"] = no_file_msg
                             append_pipeline_history(pipeline_status, no_file_msg)
                 else:
+                    # 404 / 403 / the 409 recovery-anchor refusal delete
+                    # nothing; only the generic failure can follow a mutation.
+                    if getattr(result, "status_code", None) == 500:
+                        corpus_may_have_changed = True
                     failed_deletions.append(doc_id)
                     error_msg = f"Failed to delete {i}/{total_docs}: {doc_id}[{file_path}] - {result.message}"
                     logger.error(error_msg)
@@ -4594,6 +5020,7 @@ async def background_delete_documents(
                         append_pipeline_history(pipeline_status, error_msg)
 
             except Exception as e:
+                corpus_may_have_changed = True
                 failed_deletions.append(doc_id)
                 error_msg = f"Error deleting document {i}/{total_docs}: {doc_id}[{file_path}] - {str(e)}"
                 logger.error(error_msg)
@@ -4601,6 +5028,21 @@ async def background_delete_documents(
                 async with pipeline_status_lock:
                     pipeline_status["latest_message"] = error_msg
                     append_pipeline_history(pipeline_status, error_msg)
+
+        # One corpus-version write per batch, after the last deletion it
+        # handed to processing (a cancelled batch that still deleted some
+        # documents included). The per-document calls skip their own write
+        # when they joined this batch. A FAILED deletion counts: it may have
+        # removed chunks or rewritten the graph before it failed.
+        configuration_storage = getattr(rag, "configuration_storage", None)
+        if corpus_may_have_changed and configuration_storage is not None:
+            await advance_corpus_version(
+                configuration_storage,
+                rag.workspace,
+                source=UPDATED_BY_DELETE,
+                pipeline_status=pipeline_status,
+                pipeline_status_lock=pipeline_status_lock,
+            )
 
     except Exception as e:
         error_msg = f"Critical error during batch deletion: {str(e)}"
@@ -5597,11 +6039,17 @@ def create_document_routes(
             # accept the upload.  Replacing an existing document requires an
             # explicit DELETE first; we no longer write a "duplicated" 200
             # response that silently no-ops.
-            existing_doc_data = await get_existing_doc_by_file_path_candidates(
-                rag.doc_status, file_path
+            # INPUT directory check, using canonical parser-hint names.
+            # Fast path: exact filename match avoids iterdir on large input
+            # directories. Shared with /documents/source_check.
+            async def upload_input_file(filename: str, canonical: str):
+                return _same_name_input_file(doc_manager.input_dir, filename, canonical)
+
+            existing_name = await find_existing_upload_name(
+                rag.doc_status, safe_filename, upload_input_file
             )
-            if existing_doc_data:
-                status = get_doc_status_value(existing_doc_data) or "unknown"
+            if existing_name.doc is not None:
+                status = get_doc_status_value(existing_name.doc) or "unknown"
                 raise HTTPException(
                     status_code=409,
                     detail=(
@@ -5609,16 +6057,7 @@ def create_document_routes(
                         f"(Status: {status}). Delete the existing record before re-uploading."
                     ),
                 )
-
-            # INPUT directory check, using canonical parser-hint names.
-            # Fast path: exact filename match avoids iterdir on large input directories.
-            canonical_filename = normalize_file_path(safe_filename)
-            if file_path.exists():
-                existing_input_file: Path | None = file_path
-            else:
-                existing_input_file = find_existing_file_by_file_path(
-                    doc_manager.input_dir, canonical_filename
-                )
+            existing_input_file = existing_name.input_file
             if existing_input_file:
                 raise HTTPException(
                     status_code=409,
@@ -5633,6 +6072,9 @@ def create_document_routes(
             bytes_written = 0
             chunk_size = 1024 * 1024  # 1MB chunks
             needs_cleanup = False
+            # The source digest is taken from the chunks being written, so the
+            # record describes exactly these bytes without a second read.
+            source_hasher = hashlib.sha256()
 
             upload_opener = upload_file_opener(doc_manager.input_dir)
             out_file_context = aiofiles.open(file_path, "xb", opener=upload_opener)
@@ -5686,17 +6128,18 @@ def create_document_routes(
                             break
 
                         # Check size limit during streaming (if not checked before)
+                        bytes_written += len(chunk)
                         if (
                             global_args.max_upload_size is not None
                             and global_args.max_upload_size > 0
+                            and bytes_written > global_args.max_upload_size
                         ):
-                            bytes_written += len(chunk)
-                            if bytes_written > global_args.max_upload_size:
-                                needs_cleanup = True
-                                break
+                            needs_cleanup = True
+                            break
 
                         # Write chunk to file
                         await settle_file_io(out_file.write(chunk))
+                        source_hasher.update(chunk)
                 except asyncio.CancelledError as exc:
                     pending_cancel = pending_cancel or exc
                     raise
@@ -5752,6 +6195,10 @@ def create_document_routes(
                 )
 
             track_id = generate_track_id("upload")
+            source_digest = {
+                "sha256": source_hasher.hexdigest(),
+                "size": bytes_written,
+            }
 
             # Bg task: enqueue -> release the admission slot -> drive
             # processing, in that order. ``pipeline_index_file`` calls
@@ -5772,7 +6219,10 @@ def create_document_routes(
                 # cancellation therefore cannot strand the enqueue slot.
                 started.set()
                 try:
-                    index_kwargs = {"admission_token": enqueue_token}
+                    index_kwargs = {
+                        "admission_token": enqueue_token,
+                        "source_digest": source_digest,
+                    }
                     if document_date is not None:
                         index_kwargs["document_date"] = document_date
                     await pipeline_index_file(rag, file_path, track_id, **index_kwargs)
@@ -5846,13 +6296,16 @@ def create_document_routes(
 
         Raises:
             HTTPException: 400 invalid file_source, 409 same-name conflict
-                or scan/destructive job in flight, 500 other errors.
+                or scan/destructive job in flight, 413 text over
+                ``MAX_DOCUMENT_TEXT_BYTES``, 500 other errors.
         """
         from lightrag.kg.shared_storage import start_reserved_background_task
 
         enqueue_token, admission_adopted = _adopt_or_new_enqueue_token(http_request)
         handed_off = False
         try:
+            _enforce_document_text_bytes([request.text], _document_text_limit(rag))
+
             # Reject text insertion while a scan is in progress AND reserve
             # a pending-enqueue slot — see /upload for the rationale.
             if not admission_adopted:
@@ -5984,7 +6437,8 @@ def create_document_routes(
         Raises:
             HTTPException: 400 invalid file_sources, 409 same-name
                 conflict or scan/destructive job in flight, 413 more texts
-                than ``MAX_TEXTS_PER_REQUEST`` allows, 500 other errors.
+                than ``MAX_TEXTS_PER_REQUEST`` allows or a text over
+                ``MAX_DOCUMENT_TEXT_BYTES``, 500 other errors.
         """
         from lightrag.kg.shared_storage import start_reserved_background_task
 
@@ -5995,6 +6449,7 @@ def create_document_routes(
             # a batch over the per-request ceiling is refused on its shape alone,
             # independent of pipeline state.
             _enforce_texts_per_request(len(request.texts))
+            _enforce_document_text_bytes(request.texts, _document_text_limit(rag))
 
             # Reject batch text insertion while a scan is in progress AND
             # reserve a pending-enqueue slot — see /upload for the rationale.
@@ -6021,7 +6476,7 @@ def create_document_routes(
                     status_code=400,
                     detail="A valid file_source is required for each text",
                 )
-            if len(set(normalized_file_sources)) != len(normalized_file_sources):
+            if has_repeated_file_source(normalized_file_sources):
                 raise HTTPException(
                     status_code=400,
                     detail="file_sources must be unique by filename",
@@ -6154,8 +6609,8 @@ def create_document_routes(
         unless clear_llm_cache=True is passed AND every storage drop succeeded
         (a partial drop preserves it either way -- see below).
 
-        **Clearing the LLM cache is only available here**, folded into this
-        endpoint rather than exposed as its own route, because
+        **Clearing the whole LLM cache is only available here**, folded into
+        this endpoint rather than exposed as its own route, because
         ``llm_response_cache.drop()`` states a caller contract it cannot enforce
         itself: the caller must hold the pipeline ``busy`` reservation. A
         standalone endpoint held nothing, so clearing mid-ingestion wiped the
@@ -6164,6 +6619,8 @@ def create_document_routes(
         ``llm_cache_list`` naming rows that no longer exist. Running it here
         puts it inside the destructive reservation that already refuses while
         the pipeline is busy, and leaves one destructive path to reason about.
+        The query-answer cache alone, which no chunk references, is cleared
+        without a reservation by ``DELETE /documents/query_cache``.
 
         For the same reason the cache drop is skipped whenever ANY storage
         drop failed, not only when they all did: a surviving ``text_chunks``
@@ -6253,7 +6710,7 @@ def create_document_routes(
                 pipeline_status.update(
                     {
                         "job_name": "Clearing Documents",
-                        "job_start": datetime.now().isoformat(),
+                        "job_start": datetime.now(timezone.utc).isoformat(),
                         "docs": 0,
                         "batchs": 0,
                         "cur_batch": 0,
@@ -6320,6 +6777,7 @@ def create_document_routes(
                 rag.full_relations,
                 rag.entity_chunks,
                 rag.relation_chunks,
+                rag.chunk_kg_refs,
                 rag.entities_vdb,
                 rag.relationships_vdb,
                 rag.chunks_vdb,
@@ -6440,6 +6898,18 @@ def create_document_routes(
                 error_message = "All storage drop operations failed. Aborting document clearing process."
                 logger.error(error_message)
                 append_pipeline_history(pipeline_status, error_message)
+                # A drop that reported an error may still have removed part
+                # of its data (a graph backend drops nodes and edges
+                # separately), and what survives can still reach the answer
+                # cache. The baselines stay; the version moves.
+                failed_clear_config = getattr(rag, "configuration_storage", None)
+                if failed_clear_config is not None:
+                    await advance_corpus_version(
+                        failed_clear_config,
+                        rag.workspace,
+                        source=DELETED_BY_CLEAR_ENDPOINT,
+                        pipeline_status=pipeline_status,
+                    )
                 return ClearDocumentsResponse(status="fail", message=error_message)
 
             # Opt-in LLM cache drop, run here rather than from its own
@@ -6546,6 +7016,20 @@ def create_document_routes(
                     error_summaries.append(summary)
                     logger.error(error_msg)
                     append_pipeline_history(pipeline_status, f"Error: {summary}")
+
+            # The corpus itself moved, whether or not the cache was dropped
+            # with it (and whether or not every drop landed): answers computed
+            # before this clear must not be served afterwards. The record is
+            # REWRITTEN, never deleted with the others above. A failure here
+            # is reported in the log and the history and does not change the
+            # clear's own outcome.
+            if configuration_storage is not None:
+                await advance_corpus_version(
+                    configuration_storage,
+                    rag.workspace,
+                    source=DELETED_BY_CLEAR_ENDPOINT,
+                    pipeline_status=pipeline_status,
+                )
 
             # Log file deletion start
             append_pipeline_history(
@@ -6706,6 +7190,62 @@ def create_document_routes(
                 action=_clear_release,
             )
 
+    @router.delete(
+        "/query_cache",
+        response_model=ClearQueryCacheResponse,
+        dependencies=[Depends(combined_auth)],
+    )
+    async def clear_query_cache(
+        cache_type: Annotated[
+            list[Literal["query", "keywords"]] | None,
+            Query(
+                description=(
+                    "Cache types to clear; repeat the parameter for both. "
+                    "Omitted means both. 'query' holds generated answers and "
+                    "is what goes stale after ingestion; 'keywords' holds the "
+                    "keywords extracted from each query."
+                )
+            ),
+        ] = None,
+    ):
+        """
+        Clear the query-answer cache without touching documents.
+
+        Deletes the cached query answers (``query``) and query keyword
+        extractions (``keywords``) in every query mode. Use it after ingesting
+        documents when the query cache is enabled: a cached answer is keyed on
+        the query, not the corpus, so it is not refreshed by new documents.
+
+        Extraction cache rows are never touched, so documents can still reuse
+        the extraction results already paid for. No pipeline reservation is
+        taken: the call is safe, and accepted, while documents are being
+        ingested. A query already in flight may still cache its answer after
+        the call returns. To drop the whole LLM cache, use
+        ``DELETE /documents?clear_llm_cache=true``.
+
+        Returns:
+            ClearQueryCacheResponse: The number of rows deleted, once the
+            deletion is committed.
+
+        Raises:
+            HTTPException: 500 if the deletion or its commit failed, or the
+                commit landed only in part. The cache may be partly cleared;
+                re-run to finish it.
+        """
+        types = sorted(set(cache_type or ("query", "keywords")))
+        try:
+            deleted = await rag.aclear_query_cache(types)
+        except Exception as e:
+            logger.error(f"Error clearing the query cache: {e}")
+            logger.error(traceback.format_exc())
+            raise internal_server_error(e)
+        return ClearQueryCacheResponse(
+            status="success",
+            deleted=deleted,
+            cache_types=types,
+            message=f"Deleted {deleted} query cache rows ({', '.join(types)}).",
+        )
+
     @router.get(
         "/pipeline_status",
         dependencies=[Depends(combined_auth)],
@@ -6853,7 +7393,9 @@ def create_document_routes(
         deletion can call the LLM and fails, retryably, without it; the pipeline
         history lists the surviving documents re-extracted this way.
         ``delete_llm_cache=true`` can remove a cache row another document's
-        chunk shares, which costs that re-extraction later.
+        chunk shares, which costs that re-extraction later. It covers
+        extraction rows only: query answers cached before the deletion are no
+        longer served, and ``DELETE /documents/query_cache`` erases them.
 
         **Concurrency Constraint:**
         - Atomically reserves the destructive slot (sets ``busy=True``
@@ -7017,9 +7559,8 @@ def create_document_routes(
                     )
                 )
 
-                # Build status summary
-                # Handle both DocStatus enum and string cases for robust deserialization
-                status_key = str(doc_status.status)
+                # Enum- and string-safe: str(DocStatus.X) renders "DocStatus.X".
+                status_key = get_doc_status_value(doc_status)
                 status_summary[status_key] = status_summary.get(status_key, 0) + 1
 
             return TrackStatusResponse(
@@ -7275,6 +7816,186 @@ def create_document_routes(
             supported_extensions=list(doc_manager.supported_extensions),
             engines=doc_manager.engine_capabilities,
         )
+
+    @router.post(
+        "/source_check",
+        response_model=SourceCheckResponse,
+        dependencies=[Depends(combined_auth)],
+    )
+    async def check_document_sources(
+        request: SourceCheckRequest,
+    ) -> SourceCheckResponse:
+        """
+        Tell, per file name and SHA-256, whether the workspace holds that file.
+
+        Read-only and allowed in every pipeline state; no file bytes are sent.
+        A client syncing a folder uploads ``new`` files, and replaces
+        ``changed`` / ``failed`` ones by deleting the document and uploading
+        the file again (there is no server-side replace).
+
+        ``new`` is answered exactly when ``/documents/upload`` would not refuse
+        the name with a same-name 409 at this moment: both routes decide
+        through one helper. A processed document is compared through its
+        recorded ``metadata.source_sha256``; a record that predates recording
+        is compared by hashing the archive of its source in ``__parsed__`` when
+        that archive is the only file of its name (never written back). When
+        no archive can be trusted the answer is ``changed`` with
+        ``basis: "none"`` and, where a file was seen, a ``warning``. The rules and their accepted residue are in
+        docs/LightRAG-API-Server.md, "Detecting Changed Source Files".
+
+        Raises:
+            HTTPException: 400 for a path or unsafe name (as on upload), 422
+                for a malformed request, 500 on a storage error.
+        """
+        input_dir = doc_manager.input_dir
+        parsed_dir = input_dir / PARSED_DIR_NAME
+        names = [sanitize_filename(entry.name, input_dir) for entry in request.files]
+        try:
+            input_index: dict[str, Path] | None = None
+            archive_index: dict[str, list[str]] | None = None
+            archive_digests: dict[str, tuple[dict[str, Any] | None, str | None]] = {}
+
+            async def indexed_input_file(filename: str, canonical: str):
+                nonlocal input_index
+                if os.path.lexists(input_dir / filename):
+                    return input_dir / filename
+                if input_index is None:
+                    input_index = await asyncio.to_thread(
+                        _input_dir_name_index, input_dir
+                    )
+                return input_index.get(canonical)
+
+            async def archived_digest(
+                source_file: str,
+            ) -> tuple[dict[str, Any] | None, str | None]:
+                """Digest of a legacy record's archived source, or a warning.
+
+                The rules and the accepted residue are in
+                docs/LightRAG-API-Server.md, "Detecting Changed Source Files".
+                """
+                nonlocal archive_index
+                if not source_file:
+                    # No provenance (e.g. a text insert reusing the name):
+                    # no archive provably belongs to this record.
+                    return None, None
+                if os.path.lexists(input_dir / source_file):
+                    # Archiving this record's source failed, so an archive
+                    # under its name is an earlier document's.
+                    return None, (
+                        f"'{source_file}' is still in the input directory, so "
+                        "its archived copy cannot be trusted; treated as changed"
+                    )
+                if archive_index is None:
+                    archive_index = await asyncio.to_thread(_archive_index, parsed_dir)
+                copies = archive_index.get(source_file, [])
+                if not copies:
+                    return None, None
+                if copies != [source_file]:
+                    # Copies are also written without processing: a scan
+                    # archives a same-name file of a processed document, a
+                    # duplicate upload is archived, a deleted document's copy
+                    # stays. Only a lone copy is provably the processed one.
+                    return None, (
+                        f"{PARSED_DIR_NAME} holds {len(copies)} files that may be "
+                        f"archives of '{source_file}' ({', '.join(sorted(copies)[:5])}), "
+                        "so the processed one cannot be told; treated as changed"
+                    )
+                # Parser hints and repeated names can target the same archive.
+                # Share the digest, never the comparison with a client's bytes.
+                if source_file not in archive_digests:
+                    archive_digests[source_file] = await asyncio.to_thread(
+                        _hash_archive_copy, parsed_dir / source_file
+                    )
+                return archive_digests[source_file]
+
+            prefetched = await _prefetch_source_resolutions(rag.doc_status, names)
+            results: list[SourceCheckResult] = []
+            for entry, name in zip(request.files, names):
+                existing = await find_existing_upload_name(
+                    rag.doc_status,
+                    name,
+                    indexed_input_file,
+                    strict=True,
+                    prefetched=prefetched,
+                )
+                result = {
+                    "name": name,
+                    # One key for every Unicode spelling of one source.
+                    "canonical_name": unicodedata.normalize(
+                        "NFC", existing.canonical_name
+                    ),
+                }
+                if existing.conflict is not None:
+                    # Several primaries own the name: none may be offered for
+                    # deletion; the operator repairs the conflict first.
+                    results.append(
+                        SourceCheckResult(
+                            **result,
+                            state="source_conflict",
+                            conflict_doc_ids=list(existing.conflict.sample_doc_ids),
+                        )
+                    )
+                    continue
+                if existing.doc is None:
+                    state = "pending_file" if existing.input_file else "new"
+                    results.append(SourceCheckResult(**result, state=state))
+                    continue
+                doc = existing.doc
+                status = get_doc_status_value(doc) or "unknown"
+                result.update(
+                    doc_id=existing.doc_id,
+                    doc_status=status,
+                    track_id=get_doc_track_id(doc) or None,
+                )
+                if status == DocStatus.FAILED.value:
+                    results.append(SourceCheckResult(**result, state="failed"))
+                    continue
+                if status != DocStatus.PROCESSED.value:
+                    # Active, deleting or unknown: nothing a sync may touch now.
+                    results.append(SourceCheckResult(**result, state="in_progress"))
+                    continue
+                metadata = (
+                    doc.get("metadata")
+                    if isinstance(doc, dict)
+                    else getattr(doc, "metadata", None)
+                )
+                if not isinstance(metadata, dict):
+                    metadata = {}
+                recorded = metadata.get(SOURCE_SHA256_METADATA_KEY)
+                warning = None
+                if isinstance(recorded, str) and recorded:
+                    basis = "recorded"
+                    stored = {
+                        "sha256": recorded,
+                        "size": metadata.get(SOURCE_SIZE_METADATA_KEY),
+                    }
+                else:
+                    stored, warning = await archived_digest(
+                        read_source_file_basename(metadata) or ""
+                    )
+                    basis = "stored_file" if stored else "none"
+                    if warning:
+                        logger.warning(f"source_check: {warning}")
+                unchanged = (
+                    stored is not None
+                    and stored["sha256"] == entry.sha256.lower()
+                    and (entry.size is None or stored.get("size") in (None, entry.size))
+                )
+                results.append(
+                    SourceCheckResult(
+                        **result,
+                        state="unchanged" if unchanged else "changed",
+                        basis=basis,
+                        warning=warning,
+                    )
+                )
+            return SourceCheckResponse(files=results)
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.error(f"Error /documents/source_check: {e}")
+            logger.error(traceback.format_exc())
+            raise internal_server_error(e)
 
     @router.post(
         "/reprocess_failed",

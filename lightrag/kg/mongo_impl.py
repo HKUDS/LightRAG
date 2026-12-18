@@ -10,7 +10,7 @@ import numpy as np
 import configparser
 import asyncio
 
-from typing import Any, AsyncIterator, ClassVar, Sequence, Union, final
+from typing import Any, AsyncIterator, ClassVar, Collection, Sequence, Union, final
 
 from ..base import (
     CURSOR_END,
@@ -51,6 +51,7 @@ from ..constants import (
     DEFAULT_QUERY_PRIORITY,
 )
 from ..exceptions import (
+    QueryDocFilterError,
     SourceConflictRepairCASError,
     StorageCapabilityError,
     StorageControlPlaneError,
@@ -137,12 +138,19 @@ _EDGE_MIGRATION_PROGRESS_INTERVAL = 50_000
 # Atlas Vector Search rejects a $vectorSearch stage whose limit exceeds
 # numCandidates ("limit should be less than or equal to numCandidates") and
 # one whose numCandidates is outside [1..10000]; the query fails rather than
-# returning fewer rows. numCandidates therefore only widens to top_k: a top_k
+# returning fewer rows. An unfiltered search's numCandidates therefore only
+# widens to top_k (a doc_ids search widens further, see below): a top_k
 # at or below the floor keeps the previous fixed pool of 100, so the default
 # query is unchanged. top_k above the ceiling (core API only; the REST
 # endpoints cap it at MAX_QUERY_TOP_K) is clamped to the ceiling too.
 _VECTOR_SEARCH_MIN_NUM_CANDIDATES = 100
 _VECTOR_SEARCH_MAX_NUM_CANDIDATES = 10_000
+# A doc_ids search (a pre-filter) gathers this many candidates per result,
+# within the same ceiling and never fewer than an unfiltered search: a
+# selection holding a large share of the store otherwise loses some of its
+# true top rows. Unfiltered searches are unchanged. Measurements and what
+# remains approximate: docs/design/DocIdsGraphQueries.md.
+_FILTERED_NUM_CANDIDATES_FACTOR = 10
 
 # Ceiling on how many same-depth candidates get a degree lookup before the
 # max_nodes cap in the bidirectional BFS. node_degrees_batch itself chunks
@@ -658,6 +666,34 @@ class MongoKVStorage(BaseKVStorage):
                 f"[{self.workspace}] Error deleting documents from {self.namespace}: {e}"
             )
             raise
+
+    async def delete_by_cache_types(self, cache_types: set[str]) -> int:
+        """Delete the matching cache rows (base contract), durable on return.
+
+        One ``delete_many`` whose anchored regex reproduces
+        ``parse_cache_key``: the mode runs up to the first colon, and the type
+        must be followed by a second one. Types are ``re.escape``d.
+        """
+        if self._data is None:
+            raise StorageNotInitializedError("MongoKVStorage")
+        if not cache_types:
+            # An empty alternation would match keys whose type is empty.
+            return 0
+        types = sorted(cache_types)
+        pattern = "^[^:]*:(?:" + "|".join(re.escape(t) for t in types) + "):"
+        try:
+            result = await self._data.delete_many({"_id": {"$regex": pattern}})
+        except PyMongoError as e:
+            logger.error(
+                f"[{self.workspace}] Error deleting {types} cache rows from "
+                f"{self.namespace}: {e}"
+            )
+            raise
+        logger.info(
+            f"[{self.workspace}] Deleted {result.deleted_count} {types} cache rows "
+            f"from {self.namespace}"
+        )
+        return result.deleted_count
 
     async def drop(self) -> dict[str, str]:
         """Drop the storage by removing all documents in the collection.
@@ -1229,7 +1265,11 @@ class MongoDocStatusStorage(DocStatusStorage):
 
                 doc_status = DocProcessingStatus.from_stored(data)
                 documents.append((doc_id, doc_status))
-            except KeyError as e:
+            except (KeyError, TypeError) as e:
+                # Accepted residue: total_count comes from count_documents and
+                # still counts a skipped row, so the listing can report one
+                # more document than its pages hold. The count only errs high,
+                # and it is correct again once the row is repaired or deleted.
                 logger.error(
                     f"[{self.workspace}] Missing required field for document {doc['_id']}: {e}"
                 )
@@ -1347,13 +1387,8 @@ class MongoDocStatusStorage(DocStatusStorage):
         Uses the partial ``content_hash`` index. Empty strings are treated as a
         miss to align with the partial-index predicate; legacy rows missing the
         field cannot match a non-empty query because the query requires an
-        exact value. ``exclude_doc_id`` adds ``_id: {$ne: ...}`` plus a ``$nor``
-        clause dropping any row that merely POINTS at that id (``is_duplicate``
-        naming it as ``original_doc_id``), so the duplicate check excludes both
-        the doc being processed and a record of it in-query (see base contract),
-        still served by the content_hash index. Both are query predicates, so
-        skipping a pointer row cannot truncate the search — the sort + ``limit``
-        still yield the earliest row that survives them.
+        exact value. For deduplication, apply the base exclusions before
+        applying the limit.
 
         Fail-closed: a query error PROPAGATES. ``None`` means "confirmed no
         other holder", which the dedup callers act on destructively — they
@@ -1375,7 +1410,10 @@ class MongoDocStatusStorage(DocStatusStorage):
             query["$nor"] = [
                 {
                     "metadata.is_duplicate": True,
-                    "metadata.original_doc_id": exclude_doc_id,
+                    "$or": [
+                        {"metadata.duplicate_kind": "content_hash"},
+                        {"metadata.original_doc_id": exclude_doc_id},
+                    ],
                 }
             ]
         cursor = self._data.find(query).sort([("created_at", 1), ("_id", 1)]).limit(1)
@@ -1869,6 +1907,36 @@ class MongoDocStatusStorage(DocStatusStorage):
             demoted_sample_doc_ids=tuple(demoted[: self._CONFLICT_SAMPLE_CAP]),
             committed=True,
         )
+
+
+# Atlas Search index over the node labels (``_id``), used by ``search_labels``.
+_LABEL_SEARCH_INDEX_NAME = "entity_id_search_idx"
+# Sub-field of ``_id`` holding the whole label as one case-folded term. ICU
+# folding rather than a lowercase filter: lowercasing keeps apart characters
+# the regex fallback's case-insensitive match treats as one (a final sigma and
+# a medial one), which would make an Atlas answer miss labels the scan finds.
+# It also folds diacritics, so Atlas Search matches a little more, never less.
+_LABEL_KEYWORD_MULTI = "keyword"
+_LABEL_KEYWORD_ANALYZER = "lightrag_folded_keyword"
+
+
+def _escape_search_wildcard(text: str) -> str:
+    """Escape the characters the Atlas Search ``wildcard`` operator interprets."""
+    return re.sub(r"([\\*?])", r"\\\1", text)
+
+
+def _label_wildcard_clause(pattern: str, score: float) -> dict[str, Any]:
+    """A ``wildcard`` clause over the whole case-folded label, with a fixed score."""
+    return {
+        "wildcard": {
+            "query": pattern,
+            "path": {"value": "_id", "multi": _LABEL_KEYWORD_MULTI},
+            # A custom analyzer counts as analyzed even with the keyword
+            # tokenizer, and the operator refuses an analyzed field otherwise.
+            "allowAnalyzedField": True,
+            "score": {"constant": {"value": score}},
+        }
+    }
 
 
 @final
@@ -3879,115 +3947,61 @@ class MongoGraphStorage(BaseGraphStorage):
             logger.error(f"[{self.workspace}] Error getting popular labels: {str(e)}")
             raise
 
-    async def _try_atlas_text_search(self, query_strip: str, limit: int) -> list[str]:
-        """Try Atlas Search using simple text search."""
-        try:
-            pipeline = [
-                {
-                    "$search": {
-                        "index": "entity_id_search_idx",
-                        "text": {"query": query_strip, "path": "_id"},
-                    }
-                },
-                {"$project": {"_id": 1, "score": {"$meta": "searchScore"}}},
-                {"$limit": limit},
-            ]
-            cursor = await self.collection.aggregate(pipeline)
-            labels = [doc["_id"] async for doc in cursor if doc.get("_id")]
-            if labels:
-                logger.debug(
-                    f"[{self.workspace}] Atlas text search returned {len(labels)} results"
-                )
-                return labels
-            return []
-        except PyMongoError as e:
-            logger.debug(f"[{self.workspace}] Atlas text search failed: {e}")
-            return []
+    async def _atlas_label_search(self, query_strip: str, limit: int) -> list[str]:
+        """Find every label containing the query through Atlas Search.
 
-    async def _try_atlas_autocomplete_search(
-        self, query_strip: str, limit: int
-    ) -> list[str]:
-        """Try Atlas Search using autocomplete for prefix matching."""
-        try:
-            pipeline = [
-                {
-                    "$search": {
-                        "index": "entity_id_search_idx",
-                        "autocomplete": {
-                            "query": query_strip,
-                            "path": "_id",
-                            "fuzzy": {"maxEdits": 1, "prefixLength": 1},
-                        },
-                    }
-                },
-                {"$project": {"_id": 1, "score": {"$meta": "searchScore"}}},
-                {"$limit": limit},
-            ]
-            cursor = await self.collection.aggregate(pipeline)
-            labels = [doc["_id"] async for doc in cursor if doc.get("_id")]
-            if labels:
-                logger.debug(
-                    f"[{self.workspace}] Atlas autocomplete search returned {len(labels)} results"
-                )
-                return labels
-            return []
-        except PyMongoError as e:
-            logger.debug(f"[{self.workspace}] Atlas autocomplete search failed: {e}")
-            return []
-
-    async def _try_atlas_compound_search(
-        self, query_strip: str, limit: int
-    ) -> list[str]:
-        """Try Atlas Search using compound query for comprehensive matching."""
-        try:
-            pipeline = [
-                {
-                    "$search": {
-                        "index": "entity_id_search_idx",
-                        "compound": {
-                            "should": [
-                                {
-                                    "text": {
-                                        "query": query_strip,
-                                        "path": "_id",
-                                        "score": {"boost": {"value": 10}},
-                                    }
-                                },
-                                {
-                                    "autocomplete": {
-                                        "query": query_strip,
-                                        "path": "_id",
-                                        "score": {"boost": {"value": 5}},
-                                        "fuzzy": {"maxEdits": 1, "prefixLength": 1},
-                                    }
-                                },
-                                {
-                                    "wildcard": {
-                                        "query": f"*{query_strip}*",
-                                        "path": "_id",
-                                        "score": {"boost": {"value": 2}},
-                                    }
-                                },
-                            ],
-                            "minimumShouldMatch": 1,
-                        },
-                    }
-                },
-                {"$project": {"_id": 1, "score": {"$meta": "searchScore"}}},
-                {"$sort": {"score": {"$meta": "searchScore"}}},
-                {"$limit": limit},
-            ]
-            cursor = await self.collection.aggregate(pipeline)
-            labels = [doc["_id"] async for doc in cursor if doc.get("_id")]
-            if labels:
-                logger.debug(
-                    f"[{self.workspace}] Atlas compound search returned {len(labels)} results"
-                )
-                return labels
-            return []
-        except PyMongoError as e:
-            logger.debug(f"[{self.workspace}] Atlas compound search failed: {e}")
-            return []
+        The wildcard clauses run on the case-folded keyword sub-field, so they
+        match everything the regex fallback matches (a case-insensitive
+        substring of the whole label); the text and autocomplete clauses add
+        word and typo-tolerant hits below them. Raises on a failed query: the
+        caller must be able to tell that from an empty result.
+        """
+        escaped = _escape_search_wildcard(query_strip)
+        pipeline = [
+            {
+                "$search": {
+                    "index": _LABEL_SEARCH_INDEX_NAME,
+                    "compound": {
+                        "should": [
+                            {
+                                "text": {
+                                    "query": query_strip,
+                                    "path": "_id",
+                                    "score": {"boost": {"value": 10}},
+                                }
+                            },
+                            {
+                                "autocomplete": {
+                                    "query": query_strip,
+                                    "path": "_id",
+                                    "score": {"boost": {"value": 5}},
+                                    "fuzzy": {"maxEdits": 1, "prefixLength": 1},
+                                }
+                            },
+                            # The same three ranks as the regex fallback. The
+                            # scores are far enough apart that the relevance
+                            # scores above only order labels within a rank,
+                            # and put word-only hits below every substring hit.
+                            _label_wildcard_clause(escaped, 1e8),  # Exact
+                            _label_wildcard_clause(f"{escaped}*", 1e6),  # Prefix
+                            _label_wildcard_clause(f"*{escaped}*", 1e4),  # Contains
+                        ],
+                        "minimumShouldMatch": 1,
+                    },
+                }
+            },
+            # No $sort: $search already returns hits in score order, and a
+            # $sort stage makes mongod fetch every hit before the limit.
+            {"$project": {"_id": 1, "score": {"$meta": "searchScore"}}},
+            {"$limit": limit},
+        ]
+        cursor = await self.collection.aggregate(pipeline)
+        labels = [doc["_id"] async for doc in cursor if doc.get("_id")]
+        if labels:
+            logger.debug(
+                f"[{self.workspace}] Atlas Search returned {len(labels)} results"
+            )
+        return labels
 
     async def _fallback_regex_search(self, query_strip: str, limit: int) -> list[str]:
         """Fallback to regex-based search when Atlas Search fails."""
@@ -3997,31 +4011,50 @@ class MongoGraphStorage(BaseGraphStorage):
             )
 
             escaped_query = re.escape(query_strip)
-            regex_condition = {"_id": {"$regex": escaped_query, "$options": "i"}}
-            cursor = self.collection.find(regex_condition, {"_id": 1}).limit(limit * 2)
-            docs = await cursor.to_list(length=limit * 2)
-
-            # Extract labels
-            labels = []
-            for doc in docs:
-                doc_id = doc.get("_id")
-                if doc_id:
-                    labels.append(doc_id)
-
-            # Sort results to prioritize exact matches and starts-with matches
-            def sort_key(label):
-                label_lower = label.lower()
-                query_lower_strip = query_strip.lower()
-
-                if label_lower == query_lower_strip:
-                    return (0, label_lower)  # Exact match - highest priority
-                elif label_lower.startswith(query_lower_strip):
-                    return (1, label_lower)  # Starts with - medium priority
-                else:
-                    return (2, label_lower)  # Contains - lowest priority
-
-            labels.sort(key=sort_key)
-            labels = labels[:limit]  # Apply final limit after sorting
+            # Rank every match on the server before the limit: cutting the
+            # unranked matches first returned whichever labels the scan met
+            # first, so an exact or prefix match could be missing whenever
+            # more labels merely contained the query.
+            pipeline = [
+                {"$match": {"_id": {"$regex": escaped_query, "$options": "i"}}},
+                {
+                    "$project": {
+                        "_id": 1,
+                        "rank": {
+                            "$switch": {
+                                "branches": [
+                                    {
+                                        "case": {
+                                            "$regexMatch": {
+                                                "input": "$_id",
+                                                "regex": f"^{escaped_query}\\z",
+                                                "options": "i",
+                                            }
+                                        },
+                                        "then": 0,  # Exact match
+                                    },
+                                    {
+                                        "case": {
+                                            "$regexMatch": {
+                                                "input": "$_id",
+                                                "regex": f"^{escaped_query}",
+                                                "options": "i",
+                                            }
+                                        },
+                                        "then": 1,  # Starts with
+                                    },
+                                ],
+                                "default": 2,  # Contains
+                            }
+                        },
+                        "label_lower": {"$toLower": "$_id"},
+                    }
+                },
+                {"$sort": {"rank": 1, "label_lower": 1, "_id": 1}},
+                {"$limit": limit},
+            ]
+            cursor = await self.collection.aggregate(pipeline)
+            labels = [doc["_id"] async for doc in cursor if doc.get("_id")]
 
             logger.debug(
                 f"[{self.workspace}] Regex fallback search returned {len(labels)} results (limit: {limit})"
@@ -4040,12 +4073,18 @@ class MongoGraphStorage(BaseGraphStorage):
             raise
 
     async def search_labels(self, query: str, limit: int = 50) -> list[str]:
-        """
-        Search labels(entity names) with progressive fallback strategy:
-        1. Atlas text search (simple and fast)
-        2. Atlas autocomplete search (prefix matching with fuzzy)
-        3. Atlas compound search (comprehensive matching)
-        4. Regex fallback (when Atlas Search is unavailable)
+        """Search labels (entity names) containing ``query``, case-insensitively.
+
+        Ranked exact match first, then labels starting with the query, then
+        the rest. Atlas Search answers when its index is queryable; otherwise
+        (no Atlas Search, or the index is still being built) a regex scan of
+        the whole ``_id`` index does.
+
+        The regex scan is not used to confirm an empty Atlas result: once the
+        search has run without error on a queryable index, "no hit" is the
+        answer. Accepted residue: Atlas Search follows the collection
+        asynchronously, so a label written moments ago can be missing from
+        the result until the index catches up.
         """
         query_strip = query.strip()
         if not query_strip:
@@ -4065,37 +4104,36 @@ class MongoGraphStorage(BaseGraphStorage):
             logger.error(f"[{self.workspace}] Error counting nodes: {e}")
             raise
 
-        # Progressive search strategy
-        search_methods = [
-            ("text", self._try_atlas_text_search),
-            ("autocomplete", self._try_atlas_autocomplete_search),
-            ("compound", self._try_atlas_compound_search),
-        ]
+        try:
+            labels = await self._atlas_label_search(query_strip, limit)
+        except PyMongoError as e:
+            # No Atlas Search on this deployment, or the index is being
+            # (re)built or predates the keyword sub-field.
+            logger.debug(f"[{self.workspace}] Atlas Search unavailable: {e}")
+        else:
+            # A missing index makes $search return nothing without an error,
+            # so an empty answer counts only if the index is queryable.
+            if labels or await self._label_search_index_is_queryable():
+                return labels
 
-        # Try Atlas Search methods in order
-        for method_name, search_method in search_methods:
-            try:
-                labels = await search_method(query_strip, limit)
-                if labels:
-                    logger.debug(
-                        f"[{self.workspace}] Search successful using {method_name} method: {len(labels)} results"
-                    )
-                    return labels
-                else:
-                    logger.debug(
-                        f"[{self.workspace}] {method_name} search returned no results, trying next method"
-                    )
-            except Exception as e:
-                logger.debug(
-                    f"[{self.workspace}] {method_name} search failed: {e}, trying next method"
-                )
-                continue
-
-        # If all Atlas Search methods fail, use regex fallback
         logger.info(
-            f"[{self.workspace}] All Atlas Search methods failed, using regex fallback search for: '{query_strip}'"
+            f"[{self.workspace}] Atlas Search unavailable, using regex fallback search for: '{query_strip}'"
         )
         return await self._fallback_regex_search(query_strip, limit)
+
+    async def _label_search_index_is_queryable(self) -> bool:
+        """Whether the label search index exists and serves queries.
+
+        A failed lookup reads as "not queryable": the caller then falls back
+        to the regex scan, which needs no search index.
+        """
+        try:
+            cursor = await self.collection.list_search_indexes(_LABEL_SEARCH_INDEX_NAME)
+            indexes = [index async for index in cursor]
+        except PyMongoError as e:
+            logger.debug(f"[{self.workspace}] Could not read search index state: {e}")
+            return False
+        return any(index.get("queryable") is True for index in indexes)
 
     async def _check_if_index_needs_rebuild(
         self, indexes: list, index_name: str
@@ -4123,6 +4161,22 @@ class MongoGraphStorage(BaseGraphStorage):
                 if not isinstance(id_field, list):
                     logger.info(
                         f"[{self.workspace}] Index '{index_name}' needs upgrade to multi-type configuration"
+                    )
+                    return True
+
+                # The compound search stage needs the case-folded keyword
+                # sub-field; an index built before it existed is rebuilt.
+                if not any(
+                    isinstance(mapping, dict)
+                    and mapping.get("type") == "string"
+                    and (mapping.get("multi") or {})
+                    .get(_LABEL_KEYWORD_MULTI, {})
+                    .get("analyzer")
+                    == _LABEL_KEYWORD_ANALYZER
+                    for mapping in id_field
+                ):
+                    logger.info(
+                        f"[{self.workspace}] Index '{index_name}' lacks the keyword sub-field, will rebuild"
                     )
                     return True
 
@@ -4154,6 +4208,14 @@ class MongoGraphStorage(BaseGraphStorage):
                         "_id": [
                             {
                                 "type": "string",
+                                # The whole label as one case-folded term, for
+                                # the compound stage's substring wildcard.
+                                "multi": {
+                                    _LABEL_KEYWORD_MULTI: {
+                                        "type": "string",
+                                        "analyzer": _LABEL_KEYWORD_ANALYZER,
+                                    }
+                                },
                             },
                             {
                                 "type": "token",
@@ -4167,6 +4229,13 @@ class MongoGraphStorage(BaseGraphStorage):
                     },
                 },
                 "analyzer": "lucene.standard",  # Index-level analyzer for text processing
+                "analyzers": [
+                    {
+                        "name": _LABEL_KEYWORD_ANALYZER,
+                        "tokenizer": {"type": "keyword"},
+                        "tokenFilters": [{"type": "icuFolding"}],
+                    }
+                ],
             },
             name=index_name,
             type="search",
@@ -4182,7 +4251,7 @@ class MongoGraphStorage(BaseGraphStorage):
 
     async def create_search_index_if_not_exists(self):
         """Creates an improved Atlas Search index for entity search, rebuilding if necessary."""
-        index_name = "entity_id_search_idx"
+        index_name = _LABEL_SEARCH_INDEX_NAME
 
         try:
             # Check if we're using MongoDB Atlas (has search index capabilities)
@@ -4319,6 +4388,93 @@ async def _read_collection_validator(db: AsyncDatabase, name: str) -> Any:
     return None
 
 
+def resolve_vector_index_names(workspace: str, namespace: str) -> tuple[str, str, str]:
+    """``(workspace, collection, index)`` names of a vector storage.
+
+    ``MONGODB_WORKSPACE`` overrides ``workspace``. Shared by
+    ``MongoVectorDBStorage`` and the tools that reach its index without
+    building one (``lightrag-migrate-mongo-doc-filter``), so both always name
+    the same objects.
+    """
+    mongodb_workspace = os.environ.get("MONGODB_WORKSPACE")
+    if mongodb_workspace and mongodb_workspace.strip():
+        effective = validate_workspace_override("MONGODB_WORKSPACE", mongodb_workspace)
+        logger.info(
+            f"Using MONGODB_WORKSPACE environment variable: '{effective}' "
+            f"(overriding '{workspace}/{namespace}')"
+        )
+    else:
+        effective = workspace or ""
+    if effective:
+        # Collection-specific index name for workspaced collections, so two
+        # workspaces never contend for one index name.
+        collection = f"{effective}_{namespace}"
+        return effective, collection, f"vector_knn_index_{collection}"
+    # The original index name, kept for existing deployments.
+    return "", namespace, "vector_knn_index"
+
+
+def vector_index_definition(embedding_dim: int, *, doc_filter: bool) -> dict:
+    """The Atlas Vector Search definition LightRAG creates.
+
+    ``doc_filter`` declares ``full_doc_id`` as a filter field, which
+    ``$vectorSearch`` needs before it accepts a filter on it (only the chunk
+    storage sets it).
+    """
+    fields: list[dict[str, Any]] = [
+        {
+            "type": "vector",
+            "numDimensions": embedding_dim,
+            "path": "vector",
+            "similarity": "cosine",
+        }
+    ]
+    if doc_filter:
+        fields.append({"type": "filter", "path": "full_doc_id"})
+    return {"fields": fields}
+
+
+def declares_doc_filter(definition: dict | None) -> bool:
+    """Whether a search index definition declares ``full_doc_id`` as a filter."""
+    return any(
+        spec.get("type") == "filter" and spec.get("path") == "full_doc_id"
+        for spec in (definition or {}).get("fields", [])
+    )
+
+
+def serves_doc_filter(index: dict) -> bool:
+    """Whether Atlas SERVES a definition declaring ``full_doc_id`` as a filter.
+
+    ``latestDefinition`` is the last one submitted, not the one queries use:
+    while an update builds, and after one that ended ``FAILED`` but stayed
+    queryable, Atlas keeps serving the previous version. So the index must be
+    ``READY``, and when ``statusDetail`` reports what each host serves
+    (``mainIndex``), every host must serve the field; a host that does not
+    report its definition counts as not serving it. A first build
+    (``PENDING`` / ``BUILDING`` and not queryable) serves no older version,
+    so its definition is the one queries get once it is built.
+
+    Deliberately conservative: ``STALE``, and ``FAILED`` while an older
+    version that already has the field keeps serving, count as not served;
+    the server then refuses ``doc_ids``, the safe direction.
+    """
+    status = index.get("status")
+    if status in ("PENDING", "BUILDING") and index.get("queryable") is False:
+        return declares_doc_filter(index.get("latestDefinition"))
+    if status != "READY":
+        return False
+    details = index.get("statusDetail") or []
+    if details:
+        # Reported per host: every host must serve it, and a host whose
+        # served definition is not reported counts as not serving it.
+        return all(
+            isinstance(detail, dict)
+            and declares_doc_filter((detail.get("mainIndex") or {}).get("definition"))
+            for detail in details
+        )
+    return declares_doc_filter(index.get("latestDefinition"))
+
+
 @dataclass
 class _PendingVectorDoc:
     """Buffered vector upsert waiting for embedding and/or bulk flush."""
@@ -4351,46 +4507,12 @@ class MongoVectorDBStorage(BaseVectorStorage):
         validate_workspace(self.workspace)
         self._validate_embedding_func()
 
-        # Check for MONGODB_WORKSPACE environment variable first (higher priority)
-        # This allows administrators to force a specific workspace for all MongoDB storage instances
-        mongodb_workspace = os.environ.get("MONGODB_WORKSPACE")
-        if mongodb_workspace and mongodb_workspace.strip():
-            # Use environment variable value, overriding the passed workspace parameter
-            effective_workspace = validate_workspace_override(
-                "MONGODB_WORKSPACE", mongodb_workspace
-            )
-            logger.info(
-                f"Using MONGODB_WORKSPACE environment variable: '{effective_workspace}' (overriding '{self.workspace}/{self.namespace}')"
-            )
-        else:
-            # Use the workspace parameter passed during initialization
-            effective_workspace = self.workspace
-            if effective_workspace:
-                logger.debug(
-                    f"Using passed workspace parameter: '{effective_workspace}'"
-                )
-
-        # Build final_namespace with workspace prefix for data isolation
-        # Keep original namespace unchanged for type detection logic
-        if effective_workspace:
-            self.final_namespace = f"{effective_workspace}_{self.namespace}"
-            self.workspace = effective_workspace
-            logger.debug(
-                f"Final namespace with workspace prefix: '{self.final_namespace}'"
-            )
-        else:
-            # When workspace is empty, final_namespace equals original namespace
-            self.final_namespace = self.namespace
-            self.workspace = ""
-            logger.debug(f"Final namespace (no workspace): '{self.final_namespace}'")
-
-        # Set index name based on workspace for backward compatibility
-        if effective_workspace:
-            # Use collection-specific index name for workspaced collections to avoid conflicts
-            self._index_name = f"vector_knn_index_{self.final_namespace}"
-        else:
-            # Keep original index name for backward compatibility with existing deployments
-            self._index_name = "vector_knn_index"
+        # MONGODB_WORKSPACE overrides the passed workspace. The original
+        # namespace stays unchanged for type detection.
+        self.workspace, self.final_namespace, self._index_name = (
+            resolve_vector_index_names(self.workspace, self.namespace)
+        )
+        logger.debug(f"Final namespace: '{self.final_namespace}'")
 
         kwargs = self.global_config.get("vector_db_storage_cls_kwargs", {})
         cosine_threshold = kwargs.get("cosine_better_than_threshold")
@@ -4426,6 +4548,12 @@ class MongoVectorDBStorage(BaseVectorStorage):
         self._pending_vector_docs: dict[str, _PendingVectorDoc] = {}
         self._pending_vector_deletes: set[str] = set()
         self._flush_lock = None
+        # Whether the search index declares full_doc_id as a filter field.
+        # Set by create_vector_index_if_not_exists, which every attach and
+        # rebuild goes through; False until then.
+        self._doc_filter_indexed = False
+        self._doc_filter_pending = False
+        self._doc_filter_index_missing = False
 
     async def initialize(self):
         """Attach to the vector collection, refusing a foreign embedding space.
@@ -4618,27 +4746,28 @@ class MongoVectorDBStorage(BaseVectorStorage):
 
     async def _wait_for_search_index_absent(
         self, index_name: str, *, timeout: float = 120.0, interval: float = 2.0
-    ) -> None:
-        """Poll until a dropped search index disappears.
+    ) -> bool:
+        """Poll until a dropped search index disappears; False on timeout.
 
         ``create_search_index`` rejects a name that still exists while the
         prior drop is in the DELETING state, so a recreate must wait for the
-        old index to clear first. Best-effort: on timeout it logs and returns
-        so the subsequent create surfaces any genuine conflict itself rather
-        than blocking initialize() indefinitely.
+        old index to clear first. On timeout it logs and returns False rather
+        than blocking indefinitely. A caller whose next step would accept the
+        still-listed index as current (a same-dimension one) must refuse on
+        False instead of proceeding.
         """
         deadline = time.monotonic() + timeout
         while True:
             cursor = await self._data.list_search_indexes()
             names = {idx["name"] for idx in await cursor.to_list(length=None)}
             if index_name not in names:
-                return
+                return True
             if time.monotonic() >= deadline:
                 logger.warning(
                     f"[{self.workspace}] dropped search index {index_name} still "
-                    f"present after {timeout:.0f}s; proceeding to recreate"
+                    f"present after {timeout:.0f}s"
                 )
-                return
+                return False
             await asyncio.sleep(interval)
 
     async def create_vector_index_if_not_exists(self):
@@ -4662,7 +4791,17 @@ class MongoVectorDBStorage(BaseVectorStorage):
         ``_assert_collection_is_usable`` before this runs. Transitional states
         (``PENDING``/``BUILDING``) are left alone -- they become queryable
         without intervention.
+
+        A new chunk index declares ``full_doc_id`` as a filter field. An
+        existing one that lacks it is left alone, never updated or rebuilt
+        here: rebuilding stops every query on the collection until the build
+        ends. ``query()`` then refuses ``doc_ids`` and names
+        ``lightrag-migrate-mongo-doc-filter``, re-reading the index first, so
+        a migration takes effect without a restart. ``drop()`` is the
+        exception: the collection is empty then, so it rebuilds the index with
+        the field (see ``_reprovision_vector_space``).
         """
+        doc_filter = "full_doc_id" in self.meta_fields
         try:
             indexes_cursor = await self._data.list_search_indexes()
             indexes = await indexes_cursor.to_list(length=None)
@@ -4699,6 +4838,17 @@ class MongoVectorDBStorage(BaseVectorStorage):
                     stored_model=None,
                     stored_dim=existing_dim,
                 )
+
+                self._set_doc_filter_flags(index)
+                rebuilding = index.get("status") == "FAILED" and not index.get(
+                    "queryable", True
+                )
+                # Not for an index about to be rebuilt with the field.
+                if doc_filter and not self._doc_filter_indexed and not rebuilding:
+                    logger.warning(
+                        f"[{self.workspace}] vector index {self._index_name}: "
+                        f"{self._doc_filter_refusal()}"
+                    )
 
                 # Self-heal a FAILED index, but ONLY when it is actually
                 # non-queryable. Atlas can report status="FAILED" while
@@ -4739,21 +4889,15 @@ class MongoVectorDBStorage(BaseVectorStorage):
                 return
 
             search_index_model = SearchIndexModel(
-                definition={
-                    "fields": [
-                        {
-                            "type": "vector",
-                            "numDimensions": self.embedding_func.embedding_dim,  # Ensure correct dimensions
-                            "path": "vector",
-                            "similarity": "cosine",  # Options: euclidean, cosine, dotProduct
-                        }
-                    ]
-                },
+                definition=vector_index_definition(
+                    self.embedding_func.embedding_dim, doc_filter=doc_filter
+                ),
                 name=self._index_name,
                 type="vectorSearch",
             )
 
             await self._data.create_search_index(search_index_model)
+            self._doc_filter_indexed = doc_filter
             logger.info(
                 f"[{self.workspace}] Vector index {self._index_name} created successfully."
             )
@@ -4800,8 +4944,67 @@ class MongoVectorDBStorage(BaseVectorStorage):
                 self._pending_vector_deletes.discard(doc_id)
                 self._pending_vector_docs[doc_id] = pdoc
 
+    def doc_filter_unavailable(self) -> str | None:
+        # Only the namespace rule: whether the index can filter is decided in
+        # query(), which re-reads the index before refusing (see there).
+        return self._chunk_doc_filter_unavailable()
+
+    def _set_doc_filter_flags(self, index: dict | None) -> None:
+        """Set the doc_ids flags from a listed search index (None: absent)."""
+        doc_filter = "full_doc_id" in self.meta_fields
+        definition = (index or {}).get("latestDefinition") or {}
+        self._doc_filter_index_missing = index is None
+        self._doc_filter_indexed = (
+            doc_filter and index is not None and serves_doc_filter(index)
+        )
+        # Declared but not served yet: an update still building, or one that
+        # FAILED while the old version keeps serving.
+        self._doc_filter_pending = (
+            doc_filter
+            and not self._doc_filter_indexed
+            and declares_doc_filter(definition)
+        )
+
+    def _doc_filter_refusal(self) -> str:
+        """Why this index cannot filter by document, as the flags stand."""
+        if self._doc_filter_index_missing:
+            # The tool leaves a missing index to the server's startup, so
+            # naming it here would send the operator round in a loop.
+            return (
+                f"{type(self).__name__} vector index '{self._index_name}' on "
+                f"collection '{self._collection_name}' does not exist (a clear may "
+                f"be rebuilding it); if it stays missing, restart the server, which "
+                f"creates it with full_doc_id as a filter field"
+            )
+        if self._doc_filter_pending:
+            return (
+                f"{type(self).__name__} vector index '{self._index_name}' declares "
+                f"full_doc_id as a filter field, but Atlas does not serve that "
+                f"definition yet (still building, or its build failed); run "
+                f"lightrag-migrate-mongo-doc-filter"
+            )
+        return (
+            f"{type(self).__name__} vector index '{self._index_name}' on "
+            f"collection '{self._collection_name}' does not declare full_doc_id "
+            f"as a filter field; run lightrag-migrate-mongo-doc-filter"
+        )
+
+    async def _refresh_doc_filter_flags(self) -> None:
+        """Re-read the search index and reset the doc_ids flags from it."""
+        cursor = await self._data.list_search_indexes(self._index_name)
+        found = None
+        for index in await cursor.to_list(length=None):
+            if index.get("name") == self._index_name:
+                found = index
+        self._set_doc_filter_flags(found)
+
     async def query(
-        self, query: str, top_k: int, query_embedding: list[float] = None
+        self,
+        query: str,
+        top_k: int,
+        query_embedding: list[float] = None,
+        *,
+        doc_ids: Collection[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Queries the vector database using Atlas Vector Search.
 
@@ -4812,6 +5015,17 @@ class MongoVectorDBStorage(BaseVectorStorage):
         or flush first. Matches the deferred-embedding contract used by
         OpenSearch / FAISS / Nano.
         """
+        allowed = self._doc_filter_ids(doc_ids)
+        if allowed == []:
+            return []
+        if allowed is not None and not self._doc_filter_indexed:
+            # The flags are set at startup; the migration tool, a finished
+            # build or another worker's drop() may have changed the index
+            # since. Re-read it before refusing (accepted queries pay nothing),
+            # and before the embedding, so a refusal costs none.
+            await self._refresh_doc_filter_flags()
+            if not self._doc_filter_indexed:
+                raise QueryDocFilterError(self._doc_filter_refusal())
         if query_embedding is not None:
             # Convert numpy array to list if needed for MongoDB compatibility
             if hasattr(query_embedding, "tolist"):
@@ -4828,21 +5042,31 @@ class MongoVectorDBStorage(BaseVectorStorage):
 
         # Atlas rejects limit > numCandidates and numCandidates > 10000 (see
         # _VECTOR_SEARCH_MIN_NUM_CANDIDATES above): widen the candidate pool
-        # to top_k, never below the previous fixed 100.
+        # to top_k, never below the previous fixed 100. A doc_ids search
+        # widens it further (_FILTERED_NUM_CANDIDATES_FACTOR).
         limit = min(top_k, _VECTOR_SEARCH_MAX_NUM_CANDIDATES)
         num_candidates = max(limit, _VECTOR_SEARCH_MIN_NUM_CANDIDATES)
+        if allowed is not None:
+            num_candidates = min(
+                max(num_candidates, _FILTERED_NUM_CANDIDATES_FACTOR * limit),
+                _VECTOR_SEARCH_MAX_NUM_CANDIDATES,
+            )
+
+        vector_search: dict[str, Any] = {
+            "index": self._index_name,  # Use stored index name for consistency
+            "path": "vector",
+            "queryVector": query_vector,
+            "numCandidates": num_candidates,
+            "limit": limit,
+        }
+        if allowed is not None:
+            # A pre-filter inside the search, not a cut of the global top
+            # ``limit`` afterwards (still approximate, as the search is).
+            vector_search["filter"] = {"full_doc_id": {"$in": allowed}}
 
         # Define the aggregation pipeline with the converted query vector
         pipeline = [
-            {
-                "$vectorSearch": {
-                    "index": self._index_name,  # Use stored index name for consistency
-                    "path": "vector",
-                    "queryVector": query_vector,
-                    "numCandidates": num_candidates,
-                    "limit": limit,
-                }
-            },
+            {"$vectorSearch": vector_search},
             {"$addFields": {"score": {"$meta": "vectorSearchScore"}}},
             # Atlas Vector Search normalizes a cosine-similarity index's
             # vectorSearchScore to (1 + cosine_similarity) / 2, in [0, 1] --
@@ -4916,41 +5140,16 @@ class MongoVectorDBStorage(BaseVectorStorage):
             ]
 
             if docs_to_embed:
-                contents = [pdoc.content for _, pdoc in docs_to_embed]
-                batches = [
-                    contents[i : i + self._max_batch_size]
-                    for i in range(0, len(contents), self._max_batch_size)
-                ]
-                logger.info(
-                    f"[{self.workspace}] {self.namespace} flush: embedding "
-                    f"{len(docs_to_embed)} vectors in {len(batches)} batch(es) "
-                    f"(batch_num={self._max_batch_size})"
-                )
-                try:
-                    embeddings_list = await asyncio.gather(
-                        *[
-                            self.embedding_func(batch, context="document")
-                            for batch in batches
-                        ]
-                    )
-                except Exception as e:
-                    logger.error(
-                        f"[{self.workspace}] Error embedding pending vector ops "
-                        f"(upserts={len(docs_to_embed)}): {e}"
-                    )
-                    raise
 
-                embeddings = np.concatenate(embeddings_list)
-                if len(embeddings) != len(docs_to_embed):
-                    raise RuntimeError(
-                        f"[{self.workspace}] Embedding count mismatch: expected "
-                        f"{len(docs_to_embed)}, got {len(embeddings)}"
-                    )
-                for i, ((_, pdoc), embedding) in enumerate(
-                    zip(docs_to_embed, embeddings), start=1
-                ):
-                    pdoc.vector = np.array(embedding, dtype=np.float32).tolist()
-                    await _cooperative_yield(i)
+                def _store(batch, vectors) -> None:
+                    for (_, pdoc), embedding in zip(batch, vectors):
+                        pdoc.vector = np.array(embedding, dtype=np.float32).tolist()
+
+                await self._embed_pending_batches(
+                    docs_to_embed,
+                    [pdoc.content for _, pdoc in docs_to_embed],
+                    _store,
+                )
 
             # Assemble final upsert payload. After the embed loop above every
             # pending doc has a non-None vector (count-mismatch was checked),
@@ -5281,7 +5480,7 @@ class MongoVectorDBStorage(BaseVectorStorage):
                     if pending.vector is None:
                         docs_to_embed.append((doc_id, pending))
                     else:
-                        result[doc_id] = pending.vector
+                        result[doc_id] = pending.vector.copy()
                     continue
                 remaining.append(doc_id)
 
@@ -5314,7 +5513,7 @@ class MongoVectorDBStorage(BaseVectorStorage):
                     zip(docs_to_embed, embeddings), start=1
                 ):
                     pdoc.vector = np.array(embedding, dtype=np.float32).tolist()
-                    result[doc_id] = pdoc.vector
+                    result[doc_id] = pdoc.vector.copy()
                     await _cooperative_yield(i)
 
         if not remaining:
@@ -5344,9 +5543,17 @@ class MongoVectorDBStorage(BaseVectorStorage):
         catch that raise, so the drop failed and the operator was left deleting
         the index out of band. Three things have to happen here, in this order:
 
-        1. **Drop the search index when its dimension is wrong.** Only then:
-           the definition records a dimension and nothing else, so a
-           same-dimension MODEL change leaves a perfectly good index, and
+        1. **Drop the search index when its dimension is wrong**, or when a
+           chunk index does not declare ``full_doc_id`` as a filter field.
+           The collection is empty, so the rebuild that startup avoids is
+           short here (about a second on Atlas Local; vector queries fail
+           until it ends, as after a dimension change), and ``doc_ids`` then
+           needs no migration. "Declares" is read from ``latestDefinition``:
+           an update that declares the field but is still building, or whose
+           build failed, is left alone (rerun the migration tool), since
+           judging by what Atlas serves would rebuild on every clear wherever
+           ``statusDetail`` lacks the per-host definitions. Only then:
+           a same-dimension MODEL change leaves a perfectly good index, and
            rebuilding it would cost an Atlas index build for nothing.
         2. **Rewrite the validator marker.** The collection is empty, so this
            process's embedding space is now trivially the true one. Skipping it
@@ -5357,14 +5564,36 @@ class MongoVectorDBStorage(BaseVectorStorage):
         """
         index_dim = await self._read_search_index_dimension()
         expected_dim = self.embedding_func.embedding_dim
+        reason = None
         if index_dim is not None and index_dim != expected_dim:
+            reason = (
+                f"it was built for dimension {index_dim} and this instance embeds "
+                f"at {expected_dim}"
+            )
+        elif "full_doc_id" in self.meta_fields:
+            cursor = await self._data.list_search_indexes(self._index_name)
+            for index in await cursor.to_list(length=None):
+                if index.get("name") == self._index_name and not declares_doc_filter(
+                    index.get("latestDefinition")
+                ):
+                    reason = "it does not declare full_doc_id as a filter field"
+        if reason is not None:
             logger.warning(
-                f"[{self.workspace}] Dropping vector index {self._index_name}: it was "
-                f"built for dimension {index_dim} and this instance embeds at "
-                f"{expected_dim}"
+                f"[{self.workspace}] Dropping vector index {self._index_name}: {reason}"
             )
             await self._data.drop_search_index(self._index_name)
-            await self._wait_for_search_index_absent(self._index_name)
+            if not await self._wait_for_search_index_absent(self._index_name):
+                # create_vector_index_if_not_exists would take the DELETING
+                # index for the current one and create nothing, and the clear
+                # would report a success with no index once Atlas removes it.
+                raise StorageControlPlaneError(
+                    f"[{self.workspace}] Dropped every vector in "
+                    f"'{self._collection_name}' and the vector index "
+                    f"{self._index_name}, but Atlas still lists the index as "
+                    f"being deleted, so no new one was created. Once it is "
+                    f"gone, restart the server (it creates the index) or run "
+                    f"the clear again."
+                )
         if not await self._record_vector_space_marker():
             # A denied write does not leave the collection unmarked -- it
             # leaves whatever was there. On a collection previously marked for

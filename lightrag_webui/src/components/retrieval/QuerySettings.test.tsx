@@ -24,7 +24,7 @@ describe('QuerySettings scope notice', () => {
     cleanup()
   })
 
-  test('renders the scope notice as visible text beside a touch-sized help control', () => {
+  test('renders the scope notice beside a touch-sized help control, and keeps the mode focus ring', () => {
     renderWithProviders(<QuerySettings />)
 
     const notice = screen.getByText(strings.parametersScopeNotice)
@@ -38,6 +38,28 @@ describe('QuerySettings scope notice', () => {
     // a class because happy-dom computes no layout.
     const help = screen.getByRole('button', { name: strings.parametersScopeHelpLabel })
     expect(help.className.split(/\s+/)).toContain('p-1.5')
+
+    // The mode trigger's only visible keyboard focus indicator is the Select
+    // primitive's focus ring: it must survive the trigger's own className,
+    // and nothing there may zero it out.
+    const trigger = screen.getByRole('combobox', { name: strings.queryMode })
+    const classes = (trigger.getAttribute('class') ?? '').split(/\s+/)
+    expect(classes).toContain('focus:ring-2')
+    expect(classes).toContain('focus:ring-ring')
+    expect(classes).toContain('focus:ring-offset-2')
+    expect(
+      classes.filter((token) =>
+        ['focus:ring-0', 'focus:ring-offset-0', 'focus:outline-0'].includes(token)
+      )
+    ).toEqual([])
+
+    // A placeholder whose key no bundle defines is rendered as the key itself:
+    // every input in the panel must show translated text.
+    const placeholders = Array.from(document.querySelectorAll('[placeholder]')).map(
+      (input) => input.getAttribute('placeholder') ?? ''
+    )
+    expect(placeholders).toContain(strings.maxTotalTokensPlaceholder)
+    expect(placeholders.filter((text) => /^[A-Za-z]+(\.[A-Za-z]+)+$/.test(text))).toEqual([])
   })
 
   /**
@@ -90,7 +112,7 @@ describe('QuerySettings scope notice', () => {
     })
   })
 
-  test('every interface language ships the notice, its explanation and the help label', () => {
+  test('every interface language ships the notice, its explanation, the help label and the token-limit placeholders', () => {
     const localesDir = join(import.meta.dir, '..', '..', 'locales')
     const files = readdirSync(localesDir).filter((name) => name.endsWith('.json'))
     expect(files.length).toBeGreaterThan(1)
@@ -98,7 +120,10 @@ describe('QuerySettings scope notice', () => {
     const keys = [
       'parametersScopeNotice',
       'parametersScopeTooltip',
-      'parametersScopeHelpLabel'
+      'parametersScopeHelpLabel',
+      'maxEntityTokensPlaceholder',
+      'maxRelationTokensPlaceholder',
+      'maxTotalTokensPlaceholder'
     ] as const
 
     const missing = files.flatMap((name) => {

@@ -320,9 +320,16 @@ async def test_real_sdk_stream_error_after_chunk_propagates_and_keeps_client():
             openai_client_configs=configs,
         )
         received: list[str] = []
-        with pytest.raises(httpx.ReadError, match="mid-stream failure"):
+        # openai 2.x lets the transport error through; 3.x wraps it in
+        # APIConnectionError and keeps the transport error as the cause.
+        with pytest.raises((httpx.ReadError, APIConnectionError)) as exc_info:
             async for piece in gen:
                 received.append(piece)
+        transport_error = exc_info.value
+        if isinstance(transport_error, APIConnectionError):
+            transport_error = transport_error.__cause__
+        assert isinstance(transport_error, httpx.ReadError)
+        assert str(transport_error) == "mid-stream failure"
 
         assert received == ["A"]
         assert body.closed is True

@@ -21,6 +21,9 @@ Rules pinned here (see ``docs/design/VectorSpaceProvenance.md``):
 
 These run against real files in a tmp directory rather than mocks: the whole
 point is what survives on disk between one instance and the next.
+
+The same harness also pins ``query(doc_ids=...)`` on both stores: an exact
+search over the selected documents' rows, refused outside the chunk namespace.
 """
 
 import asyncio
@@ -34,6 +37,7 @@ import pytest
 
 from lightrag.exceptions import (
     CorruptStorageSnapshotError,
+    QueryDocFilterError,
     VectorSpaceMismatchError,
 )
 from lightrag.kg.vector_space import VECTOR_SPACE_DIM_KEY, VECTOR_SPACE_MODEL_KEY
@@ -111,7 +115,9 @@ class _Backend:
     def __init__(self, name):
         self.name = name
 
-    def storage(self, working_dir, embed):
+    def storage(
+        self, working_dir, embed, namespace="entities", meta_fields=("content",)
+    ):
         if self.name == "faiss":
             faiss_impl = pytest.importorskip("lightrag.kg.faiss_impl")
             cls = faiss_impl.FaissVectorDBStorage
@@ -119,11 +125,11 @@ class _Backend:
             nano_impl = pytest.importorskip("lightrag.kg.nano_vector_db_impl")
             cls = nano_impl.NanoVectorDBStorage
         return cls(
-            namespace="entities",
+            namespace=namespace,
             workspace="",
             global_config=_global_config(working_dir),
             embedding_func=embed,
-            meta_fields={"content"},
+            meta_fields=set(meta_fields),
         )
 
     def marker_path(self, working_dir):
@@ -693,3 +699,82 @@ async def test_a_refusal_names_files_and_not_a_placeholder(backend, tmp_path):
 
     assert caught.value.artifacts
     assert caught.value.container in caught.value.artifacts
+
+
+# ---------------------------------------------------------------------------
+# query(doc_ids=...)
+# ---------------------------------------------------------------------------
+
+# Each chunk's vector, by content. doc-a's rows are the closest to the query,
+# so a filter applied after a global top_k would return nothing for doc-b.
+_DOC_ROWS = {
+    "a1": ("doc-a", [1.0, 0.0, 0.0, 0.0]),
+    "a2": ("doc-a", [0.99, 0.14, 0.0, 0.0]),
+    "b1": ("doc-b", [0.9, 0.0, 0.44, 0.0]),
+    "b2": ("doc-b", [0.8, 0.0, 0.6, 0.0]),
+    "b3": ("doc-b", [0.0, 0.0, 0.0, 1.0]),  # below the 0.2 threshold
+    "c1": ("doc-c", [0.7, 0.0, 0.0, 0.71]),
+}
+_DOC_QUERY = [1.0, 0.0, 0.0, 0.0]
+
+
+class _DocEmbed(_Embed):
+    def __init__(self):
+        super().__init__(model_name="doc-filter", embedding_dim=4)
+
+    async def __call__(self, texts, **kwargs):
+        return np.array([_DOC_ROWS[t][1] for t in texts], dtype=np.float32)
+
+
+async def _doc_store(backend, working_dir, namespace="chunks"):
+    fields = ("full_doc_id", "content") if namespace == "chunks" else ("content",)
+    storage = backend.storage(working_dir, _DocEmbed(), namespace, fields)
+    await storage.initialize()
+    await storage.upsert(
+        {
+            cid: {"content": cid, "full_doc_id": doc}
+            for cid, (doc, _) in _DOC_ROWS.items()
+        }
+    )
+    await storage.index_done_callback()
+    return storage
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize(
+    "doc_ids, top_k, expected",
+    [
+        pytest.param(None, 2, ["a1", "a2"], id="unfiltered"),
+        # The selection's own top_k, though doc-a ranks above every row of it.
+        pytest.param(["doc-b"], 2, ["b1", "b2"], id="one-doc"),
+        # b3 is below the threshold, so fewer rows than top_k come back.
+        pytest.param(["doc-b"], 5, ["b1", "b2"], id="threshold"),
+        pytest.param(["doc-c", "doc-b"], 5, ["b1", "b2", "c1"], id="two-docs"),
+        pytest.param(["doc-x"], 5, [], id="no-row"),
+        pytest.param([], 5, [], id="empty"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_doc_ids_search_ranks_only_the_selected_documents_rows(
+    backend, tmp_path, doc_ids, top_k, expected
+):
+    storage = await _doc_store(backend, tmp_path)
+
+    rows = await storage.query(
+        "q", top_k=top_k, query_embedding=_DOC_QUERY, doc_ids=doc_ids
+    )
+
+    assert [r["id"] for r in rows] == expected
+    assert all(r["full_doc_id"] == _DOC_ROWS[r["id"]][0] for r in rows)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.asyncio
+async def test_doc_ids_are_refused_outside_the_chunk_namespace(backend, tmp_path):
+    storage = await _doc_store(backend, tmp_path, namespace="entities")
+
+    assert "only the chunk vector storage" in storage.doc_filter_unavailable()
+    with pytest.raises(QueryDocFilterError, match="stores no full_doc_id"):
+        await storage.query("q", top_k=2, query_embedding=_DOC_QUERY, doc_ids=["doc-a"])
+    # Unfiltered queries are unaffected.
+    assert len(await storage.query("q", top_k=2, query_embedding=_DOC_QUERY)) == 2

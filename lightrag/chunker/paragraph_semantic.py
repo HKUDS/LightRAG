@@ -52,6 +52,8 @@ import json
 import math
 import os
 import re
+from bisect import bisect_left
+from collections import deque
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Callable
@@ -62,6 +64,7 @@ from lightrag.constants import (
 )
 from lightrag.chunker._html_rowspan import build_rowspan_slicer
 from lightrag.exceptions import BlocksSidecarCorruptError
+from lightrag.parser.docx.smart_heading.style_key import strip_leading_numbering
 from lightrag.table_markup import (
     TABLE_TAG_RE as _TABLE_TAG_RE,
     detect_table_format as _detect_table_format,
@@ -169,8 +172,23 @@ def _apply_part_suffixes(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if len(blocks) <= 1:
         return blocks
     for idx, block in enumerate(blocks, start=1):
-        block["heading"] = _append_part_suffix(block.get("heading", ""), idx)
+        # A display label cannot recover a literal suffix in the source path.
+        block["path_heading"] = block.get("heading", "")
+        block["heading"] = _append_part_suffix(block["path_heading"], idx)
     return blocks
+
+
+# Prose is not escaped, so a literal ``<equation`` or ``<drawing`` that never
+# closes is ordinary input. Attributes stop at the next ``<`` or ``>`` (writers
+# escape both in attribute values) and an equation body at the next
+# ``<equation`` opener, so such an opener fails there instead of scanning on
+# to a later tag's end: that keeps the scan linear and stops a stray opener
+# from swallowing the paragraph boundaries between it and a real tag.
+_MULTIMODAL_TAG_RE = re.compile(
+    r"<equation\b[^<>]*>(?:(?!<equation\b|</equation>).)*</equation>"
+    r"|<drawing\b[^<>]*/>",
+    flags=re.IGNORECASE | re.DOTALL,
+)
 
 
 def _is_table_paragraph(text: str) -> bool:
@@ -178,15 +196,56 @@ def _is_table_paragraph(text: str) -> bool:
     return stripped.startswith("<table ") and stripped.endswith("</table>")
 
 
+def _is_multimodal_tag_paragraph(text: str) -> bool:
+    """Return True when ``text`` is a standalone ``<equation>`` or ``<drawing/>`` tag."""
+    stripped = text.strip()
+    if not stripped.startswith("<"):
+        return False
+    match = _MULTIMODAL_TAG_RE.match(stripped)
+    # Non-greedy match stops at the first closing tag, so prose holding
+    # two separate inline equations leaves match.end() < len(stripped).
+    return match is not None and match.end() == len(stripped)
+
+
+def _split_block_lines(content: str) -> list[str]:
+    """Split ``content`` on newlines except inside complete multimodal tags."""
+    if "<" not in content:
+        return content.split("\n")
+    protected_spans = [
+        (match.start(), match.end()) for match in _MULTIMODAL_TAG_RE.finditer(content)
+    ]
+    if not protected_spans:
+        return content.split("\n")
+
+    lines: list[str] = []
+    chunk_start = 0
+    span_idx = 0
+    num_spans = len(protected_spans)
+    pos = content.find("\n")
+    while pos != -1:
+        while span_idx < num_spans and protected_spans[span_idx][1] <= pos:
+            span_idx += 1
+        if span_idx < num_spans:
+            span_start, span_end = protected_spans[span_idx]
+            if span_start < pos < span_end:
+                pos = content.find("\n", span_end)
+                continue
+        lines.append(content[chunk_start:pos])
+        chunk_start = pos + 1
+        pos = content.find("\n", chunk_start)
+    lines.append(content[chunk_start:])
+    return lines
+
+
 def _block_to_paragraphs(content: str) -> list[dict[str, Any]]:
     """Recover the per-paragraph view of a rewritten block.
 
-    The sidecar writer joins paragraphs with ``\\n`` and emits
-    tables/equations/drawings as single-line tags with no internal newlines,
-    so ``split("\\n")`` faithfully recovers paragraph boundaries.
+    The sidecar writer joins paragraphs with ``\\n``. Tables and drawings are
+    usually single-line, whereas block ``<equation>`` (and multi-line attribute)
+    tags may span lines; splitting preserves those complete tags atomically.
     """
     paragraphs: list[dict[str, Any]] = []
-    for line in content.split("\n"):
+    for line in _split_block_lines(content):
         if not line.strip():
             continue
         paragraphs.append({"text": line, "is_table": _is_table_paragraph(line)})
@@ -306,29 +365,67 @@ def _format_dropped_headings(
     return rendered
 
 
+# Han, kana and Hangul: scripts whose titles are often letter-spaced
+# ("参 考 文 献", "참 고 문 헌") and whose words carry no boundary a prefix match
+# could check.
+_CJK_CHAR_RE = re.compile(
+    "[\u1100-\u11ff\u3040-\u30ff\u3130-\u318f\u3400-\u4dbf"
+    "\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]"
+)
+
+# The only words a CJK reference prefix may be followed by ("参考文献列表",
+# "참고문헌 목록"). Anything else ("参考文献格式", "참고문헌 작성법") names a
+# body section ABOUT references, which must not be dropped.
+_CJK_REFERENCE_LIST_SUFFIXES = ("列表", "目录", "目錄", "一览", "一覽", "一覧", "목록")
+
+
+def _ends_at_boundary(rest: str) -> bool:
+    """Whether the text after a matched prefix starts no new word."""
+    return not rest or not rest[0].isalnum()
+
+
 def _is_reference_heading(heading: str, prefixes: Sequence[str]) -> bool:
     """Whether ``heading`` marks a reference section per ``prefixes``.
 
-    ASCII prefixes (``References``/``Bibliography``) match case-insensitively at
-    a word boundary, so ``Referenced work`` does NOT match.  Non-ASCII prefixes
-    (the Chinese ``参考文献``) match as a plain prefix — CJK has no word boundary,
-    so ``参考文献列表`` still matches.
+    A leading numbering label (``7.``, ``Ⅶ.``, ``第七章``, ``제7장``) is
+    ignored, as :func:`strip_leading_numbering` reads it. Then:
+
+    - A prefix containing Han, kana or Hangul (``参考文献``, ``참고문헌``)
+      matches with whitespace ignored on both sides, so a letter-spaced title
+      (``参 考 文 献``) matches. What follows it may only be punctuation or a
+      bracket (``参考文献（续）``), optionally after one list word from
+      ``_CJK_REFERENCE_LIST_SUFFIXES`` (``参考文献列表``): ``参考文献格式`` is a
+      section about references and is kept.
+    - Any other prefix (``References``) matches case-insensitively at a word
+      boundary, so ``Referenced work`` does NOT match while
+      ``References and Notes`` does.
+
+    A miss only keeps a reference list in the index; a false match drops body
+    text, so a new rule must err towards a miss.
     """
-    low = (heading or "").strip().casefold()
+    text = strip_leading_numbering((heading or "").strip())
+    low = text.casefold()
     if not low:
         return False
+    unspaced = "".join(low.split())
     for prefix in prefixes:
-        pref = (prefix or "").strip()
-        if not pref:
+        pl = (prefix or "").strip().casefold()
+        if not pl:
             continue
-        pl = pref.casefold()
-        if not low.startswith(pl):
+        if _CJK_CHAR_RE.search(pl):
+            key = "".join(pl.split())
+            if not unspaced.startswith(key):
+                continue
+            rest = unspaced[len(key) :]
+            for suffix in _CJK_REFERENCE_LIST_SUFFIXES:
+                if rest.startswith(suffix):
+                    rest = rest[len(suffix) :]
+                    break
+            if _ends_at_boundary(rest):
+                return True
             continue
-        if pref.isascii():
-            rest = low[len(pl) :]
-            if rest and rest[0].isalnum():
-                continue  # e.g. "Referenced" — not a standalone word
-        return True
+        if low.startswith(pl) and _ends_at_boundary(low[len(pl) :]):
+            return True
     return False
 
 
@@ -906,9 +1003,9 @@ def _split_table_text(
         return _character_split_text(table_text, tokenizer, target_max=target_max)
 
     pieces: list[str] = []
-    pending: list[list[Any]] = list(row_chunks)
+    pending: deque[list[Any]] = deque(row_chunks)
     while pending:
-        chunk_rows = pending.pop(0)
+        chunk_rows = pending.popleft()
         wrapped = serialize(chunk_rows)
         wrapped_tokens = _count_tokens(tokenizer, wrapped)
         if json_pinned:
@@ -974,7 +1071,7 @@ def _split_table_text(
             return _degrade_to_recursive()
         # Process the finer cuts before any remaining peer chunks so the
         # output keeps source order.
-        pending[0:0] = sub_chunks
+        pending.extendleft(reversed(sub_chunks))
 
     # HeaderRecovery: re-inject the repeating header. For a pinned JSON table
     # the header was held out of the split body, so EVERY slice (the first
@@ -1177,11 +1274,20 @@ def _expand_block_with_table_splits(
             middle_start = prefix_len
             middle_end = max(middle_start, bridge_len - suffix_len)
 
+            # Byte-level BPE can spread one character over several tokens, and a
+            # cut between them decodes that character to U+FFFD: drop it at the
+            # end of the prefix and the start of the suffix (a U+FFFD of the
+            # source's own there goes with it). Where the two copies meet without
+            # overlapping, a character split there is in neither copy.
             prefix_text = (
-                tokenizer.decode(bridge_tokens[:prefix_len]) if prefix_len else ""
+                tokenizer.decode(bridge_tokens[:prefix_len]).rstrip("\ufffd")
+                if prefix_len
+                else ""
             )
             suffix_text = (
-                tokenizer.decode(bridge_tokens[bridge_len - suffix_len :])
+                tokenizer.decode(bridge_tokens[bridge_len - suffix_len :]).lstrip(
+                    "\ufffd"
+                )
                 if suffix_len
                 else ""
             )
@@ -1365,6 +1471,7 @@ def _split_long_block(
         if (
             idx > 0
             and not para.get("is_table", False)
+            and not _is_multimodal_tag_paragraph(text)
             and 0 < len(text) <= _MAX_ANCHOR_CANDIDATE_LENGTH
         ):
             candidates.append({"index": idx, "text": text, "position": cumulative})
@@ -1498,17 +1605,56 @@ def _split_long_block(
             )
         return sub_blocks
 
-    # Pick the anchors closest to evenly-spaced ideal positions.
-    pool = list(candidates)
-    selected: list[dict[str, Any]] = []
-    for i in range(1, target_blocks):
-        if not pool:
-            break
+    # Pick the anchors closest to evenly-spaced ideal positions in O(C + K log C)
+    # via binary search over non-decreasing token positions plus path-compressed
+    # pointers to the nearest remaining candidate on each side.
+    n_cand = len(candidates)
+    positions = [c["position"] for c in candidates]
+    parent_left = list(range(n_cand))
+    parent_right = list(range(n_cand))
+
+    def _find_left(idx: int) -> int:
+        root = idx
+        while root >= 0 and parent_left[root] != root:
+            root = parent_left[root]
+        while idx >= 0 and parent_left[idx] != root:
+            nxt = parent_left[idx]
+            parent_left[idx] = root
+            idx = nxt
+        return root
+
+    def _find_right(idx: int) -> int:
+        root = idx
+        while root < n_cand and parent_right[root] != root:
+            root = parent_right[root]
+        while idx < n_cand and parent_right[idx] != root:
+            nxt = parent_right[idx]
+            parent_right[idx] = root
+            idx = nxt
+        return root
+
+    selected_indices: list[int] = []
+    for i in range(1, min(target_blocks, n_cand + 1)):
         ideal_position = i * target_size
-        best = min(pool, key=lambda c: abs(c["position"] - ideal_position))
-        selected.append(best)
-        pool.remove(best)
-    selected.sort(key=lambda c: c["index"])
+        pos = bisect_left(positions, ideal_position)
+        right = _find_right(pos)
+        left = _find_left(pos - 1)
+        if left >= 0:
+            # Preserve min()'s earliest-index tie-break across equal positions.
+            left = _find_right(bisect_left(positions, positions[left]))
+        if left >= 0 and (
+            right >= n_cand
+            or abs(positions[left] - ideal_position)
+            <= abs(positions[right] - ideal_position)
+        ):
+            best_idx = left
+        else:
+            best_idx = right
+        selected_indices.append(best_idx)
+        parent_left[best_idx] = best_idx - 1
+        parent_right[best_idx] = best_idx + 1
+    selected_indices.sort()
+    selected = [candidates[idx] for idx in selected_indices]
 
     sub_blocks: list[dict[str, Any]] = []
     prev_idx = 0
@@ -1633,12 +1779,12 @@ def _is_descendant(shallow: dict[str, Any], deep: dict[str, Any]) -> bool:
     its own ``heading``) must be a prefix of the deep block's
     ``parent_headings``. This prevents a shallow block from swallowing a deeper
     block that belongs to an unrelated branch of the document tree. The
-    shallow heading is stripped of any generated ``[part n]`` suffix first
-    because ``parent_headings`` never carry that suffix. A shallow block with
+    path uses the heading before part numbering, including any literal
+    ``[part n]`` in the source. A shallow block with
     no heading (preamble) yields an empty path that prefixes anything, so such
     blocks are not blocked from absorbing — they have no hierarchy to violate.
     """
-    head = _strip_generated_heading_suffixes(shallow.get("heading") or "")
+    head = shallow.get("path_heading", shallow.get("heading")) or ""
     shallow_full = list(shallow.get("parent_headings") or []) + ([head] if head else [])
     deep_parents = list(deep.get("parent_headings") or [])
     return deep_parents[: len(shallow_full)] == shallow_full
@@ -1659,6 +1805,7 @@ def _merged_pair(
     )
     return {
         "heading": base["heading"],
+        "path_heading": base.get("path_heading", base["heading"]),
         "parent_headings": list(base["parent_headings"]),
         "level": base["level"],
         "paragraphs": paragraphs,
@@ -1714,6 +1861,7 @@ def _glue_heading_only_blocks(
     target_max: int,
     target_ideal: int,
     chunk_overlap_token_size: int = 0,
+    ancestry_recorded: bool = True,
 ) -> list[dict[str, Any]]:
     """Glue each body-less heading block forward into its deeper child block.
 
@@ -1726,7 +1874,11 @@ def _glue_heading_only_blocks(
 
     For a block that :func:`_is_heading_only` recognises whose NEXT block is
     STRICTLY DEEPER and whose ``table_chunk_role`` is ``none`` or ``first``,
-    the pair merges with ``keep="left"`` — preserving the shallower parent's
+    a nonempty ``parent_headings`` on the next block must also start with the
+    current heading's full path. Pass ``ancestry_recorded=False`` when the
+    sidecar recorded no paths: AnchorSplit then synthesizes a partial path
+    (``[child heading]``) that must not veto the depth-only rule.
+    The pair merges with ``keep="left"`` — preserving the shallower parent's
     identity (``heading`` / ``level`` / ``parent_headings``) while appending the
     child's content. The merge is re-evaluated in place, so a chain of bare
     ancestors (``# 2`` → ``## 2.4`` → ``### 2.4.1``) collapses into one block
@@ -1839,6 +1991,14 @@ def _glue_heading_only_blocks(
         else:
             out.append(block)
 
+    def _matches_parent_path(parent: dict[str, Any], child: dict[str, Any]) -> bool:
+        # Filtering can leave a deeper block next to an unrelated heading.
+        # Older sidecars without paths still rely on depth alone.
+        ancestors = child.get("parent_headings")
+        if not ancestry_recorded or not ancestors:
+            return True
+        return _is_descendant(parent, child)
+
     cur = blocks[0]
     cur_glued = False
     for nxt in blocks[1:]:
@@ -1852,6 +2012,7 @@ def _glue_heading_only_blocks(
             and not _is_pinned(nxt)
             and nxt.get("level", 1) > cur.get("level", 1)
             and nxt_role in ("none", "first")
+            and _matches_parent_path(cur, nxt)
         ):
             cur = _merged_pair(cur, nxt, keep="left", tokenizer=tokenizer)
             # Preserve a "first" table-slice role so the bonded block still
@@ -1894,6 +2055,40 @@ def _merge_small_blocks(
         changed = True
         while changed:
             changed = False
+            # Precompute, once per pass, the maximal run of tail-absorbable
+            # blocks starting at each index: ``tail_end[idx]`` is the exclusive
+            # end of the run and ``tail_tokens[idx]`` its token sum (both 0 for
+            # a block that cannot be part of a run). ``result`` is not mutated
+            # during the pass, so tail absorption reads them in O(1).
+            n_res = len(result)
+            tail_end = [0] * n_res
+            tail_tokens = [0] * n_res
+            for idx in range(n_res - 1, -1, -1):
+                blk = result[idx]
+                if (
+                    blk.get("level", 1) == current_level
+                    # A split-table slice (first/middle/last) is frozen —
+                    # never pull one into a tail-absorption run, which
+                    # would re-merge it and duplicate its header.
+                    and blk.get("table_chunk_role", "none") == "none"
+                    # Pinned title blocks end a tail run the same way.
+                    and not _is_pinned(blk)
+                ):
+                    # Same-level only is not enough — a sibling under a
+                    # different parent would be cross-topic. Stop the run at
+                    # the first block whose parent path diverges (comparing
+                    # neighbours is enough: parent-path equality is
+                    # transitive).
+                    if (
+                        idx + 1 < n_res
+                        and tail_end[idx + 1] > 0
+                        and _same_parent_path(blk, result[idx + 1])
+                    ):
+                        tail_end[idx] = tail_end[idx + 1]
+                        tail_tokens[idx] = blk["tokens"] + tail_tokens[idx + 1]
+                    else:
+                        tail_end[idx] = idx + 1
+                        tail_tokens[idx] = blk["tokens"]
             new_result: list[dict[str, Any]] = []
             i = 0
             while i < len(result):
@@ -1957,40 +2152,22 @@ def _merge_small_blocks(
                         and cur_role == "none"
                         and not _is_pinned(cur)
                     ):
-                        tail_total = 0
-                        end_idx = i + 1
-                        for j in range(i + 1, len(result)):
-                            nxt = result[j]
-                            if nxt.get("level", 1) != current_level:
-                                break
-                            # A split-table slice (first/middle/last) is frozen —
-                            # never pull one into a tail-absorption run, which
-                            # would re-merge it and duplicate its header.
-                            if nxt.get("table_chunk_role", "none") != "none":
-                                break
-                            # Pinned title blocks end a tail run the same way.
-                            if _is_pinned(nxt):
-                                break
-                            # Same-level only is not enough — a sibling under a
-                            # different parent would be cross-topic. Stop the run
-                            # at the first block whose parent path diverges.
-                            if not _same_parent_path(cur, nxt):
-                                break
-                            tail_total += nxt["tokens"]
-                            end_idx = j + 1
+                        end_idx = tail_end[i]
+                        tail_total = tail_tokens[i] - cur_tokens
                         if (
                             tail_total > 0
                             and tail_total < small_tail_threshold
                             and cur_tokens + tail_total <= target_max
                         ):
                             absorbed_paragraphs = list(cur["paragraphs"])
-                            absorbed_content = cur["content"]
                             absorbed_blockids = list(cur.get("blockids") or [])
                             for j in range(i + 1, end_idx):
                                 nxt = result[j]
                                 absorbed_paragraphs.extend(nxt["paragraphs"])
-                                absorbed_content += "\n\n" + nxt["content"]
                                 absorbed_blockids.extend(nxt.get("blockids") or [])
+                            absorbed_content = "\n\n".join(
+                                result[j]["content"] for j in range(i, end_idx)
+                            )
                             # The cheap predicate above sums per-block
                             # tokens, but absorption joins blocks with
                             # ``"\n\n"`` — those separator tokens are
@@ -2002,6 +2179,9 @@ def _merge_small_blocks(
                                 new_result.append(
                                     {
                                         "heading": cur["heading"],
+                                        "path_heading": cur.get(
+                                            "path_heading", cur["heading"]
+                                        ),
                                         "parent_headings": list(cur["parent_headings"]),
                                         "level": cur["level"],
                                         "paragraphs": absorbed_paragraphs,
@@ -2213,9 +2393,9 @@ def chunking_by_paragraph_semantic(
     Notes:
         blocks.jsonl field analysis vs. algorithm requirements:
 
-          - ``content`` (``\\n``-joined, tags single-line) → split back into
-            per-paragraph text via ``split("\\n")``; lossless because
-            table/equation/drawing tags are single-line replacements.
+          - ``content`` (``\\n``-joined) → split back into per-paragraph text via
+            :func:`_block_to_paragraphs`, keeping multi-line ``<equation>`` /
+            ``<drawing>`` tags atomic.
           - ``heading`` / ``parent_headings`` / ``level`` → consumed by
             AnchorSplit/LevelMerge for hierarchy-aware merging. A row split into
             multiple fragments gets a ``[part n]`` suffix on ``heading`` after
@@ -2333,6 +2513,10 @@ def chunking_by_paragraph_semantic(
                 doc_id or "unknown",
             )
 
+    # Whether the sidecar records ancestry. Read before AnchorSplit, which
+    # synthesizes partial paths HeadingGlue must not mistake for recorded ones.
+    ancestry_recorded = any(row.get("parent_headings") for row in rows)
+
     # Build initial blocks (HeadingBlocks output, already persisted).
     initial: list[dict[str, Any]] = []
     for row in rows:
@@ -2419,6 +2603,7 @@ def chunking_by_paragraph_semantic(
         target_max=target_max,
         target_ideal=target_ideal,
         chunk_overlap_token_size=overlap,
+        ancestry_recorded=ancestry_recorded,
     )
 
     # LevelMerge — bottom-up, level-aware small-block merging.

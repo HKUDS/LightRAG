@@ -63,17 +63,39 @@ async def test_get_client_reuses_shared_pool_for_same_vector_settings() -> None:
     db.check_tables.assert_awaited_once()
 
 
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        pytest.param(
+            ("NanoVectorDBStorage", "true"),
+            ("PGVectorStorage", "true"),
+            id="vector-storage",
+        ),
+        pytest.param(
+            ("PGVectorStorage", "true"),
+            ("PGVectorStorage", "false"),
+            id="migration-policy",
+        ),
+    ],
+)
 @pytest.mark.asyncio
-async def test_get_client_rejects_conflicting_vector_storage_settings() -> None:
+async def test_get_client_rejects_conflicting_vector_storage_settings(
+    monkeypatch, first, second
+) -> None:
     db = MagicMock()
     db.initdb = AsyncMock()
     db.check_tables = AsyncMock()
 
     with patch("lightrag.kg.postgres_impl.PostgreSQLDB", return_value=db):
-        await ClientManager.get_client("NanoVectorDBStorage")
+        monkeypatch.setenv("POSTGRES_AUTO_MIGRATE", first[1])
+        assert await ClientManager.get_client(first[0]) is db
 
+        monkeypatch.setenv("POSTGRES_AUTO_MIGRATE", second[1])
         with pytest.raises(RuntimeError, match="process-wide"):
-            await ClientManager.get_client("PGVectorStorage")
+            await ClientManager.get_client(second[0])
+
+    assert ClientManager._instances["ref_count"] == 1
+    db.initdb.assert_awaited_once()
 
 
 @pytest.mark.asyncio

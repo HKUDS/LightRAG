@@ -5,13 +5,20 @@ This module contains all query-related routes for the LightRAG API.
 import asyncio
 import json
 import time
+from collections.abc import Awaitable, Callable
 from typing import Any, Dict, List, Literal, Optional
-from fastapi import APIRouter, Depends
+import anyio
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import JSONResponse
 from lightrag.base import QueryParam
+from lightrag.exceptions import QueryDocFilterError
 from lightrag.api.input_limits import count_conversation_input_chars
 from lightrag.api.utils_api import (
+    ManagedStreamingResponse,
     get_combined_auth_dependency,
     internal_server_error,
+    iter_async_stream,
+    make_once_stream_closer,
     stream_error_message,
 )
 from lightrag.constants import (
@@ -60,7 +67,11 @@ class QueryRequest(BaseModel):
         min_length=1,
         max_length=MAX_RESPONSE_TYPE_CHARS,
         default=None,
-        description="Defines the response format. Examples: 'Multiple Paragraphs', 'Single Paragraph', 'Bullet Points'.",
+        description=(
+            "Defines the response format. Examples: 'Multiple Paragraphs', "
+            "'Single Paragraph', 'Bullet Points'. Omit or pass null for the "
+            "default; supplied text must contain a non-whitespace character."
+        ),
     )
 
     top_k: Optional[int] = Field(
@@ -101,13 +112,13 @@ class QueryRequest(BaseModel):
     hl_keywords: list[str] = Field(
         default_factory=list,
         max_length=MAX_KEYWORDS_PER_LIST,
-        description="List of high-level keywords to prioritize in retrieval. Leave empty to use the LLM to generate the keywords.",
+        description="List of high-level keywords to prioritize in retrieval. Each keyword is trimmed and blank ones are ignored. Leave both keyword lists empty to use the LLM to generate the keywords.",
     )
 
     ll_keywords: list[str] = Field(
         default_factory=list,
         max_length=MAX_KEYWORDS_PER_LIST,
-        description="List of low-level keywords to refine retrieval focus. Leave empty to use the LLM to generate the keywords.",
+        description="List of low-level keywords to refine retrieval focus. Each keyword is trimmed and blank ones are ignored. Leave both keyword lists empty to use the LLM to generate the keywords.",
     )
 
     conversation_history: Optional[List[Dict[str, Any]]] = Field(
@@ -155,6 +166,11 @@ class QueryRequest(BaseModel):
         description="If True, includes actual chunk text content in references. Only applies when include_references=True. Useful for evaluation and debugging.",
     )
 
+    include_retrieval_diagnostics: Optional[bool] = Field(
+        default=False,
+        description="If True, /query/data adds metadata.retrieval_diagnostics: the chunk IDs that survive each retrieval stage of this same query (merged, after_rerank_top_n, after_rerank, after_top_k, after_token_truncation, final_context). If retrieval runs but returns no results, the failure metadata includes the stages reached. A missing stage was skipped. An empty list means the stage ran and kept nothing. Only /query/data returns diagnostics. /query and /query/stream accept the field but never return them. Costs no extra retrieval or LLM call.",
+    )
+
     include_progress: Optional[bool] = Field(
         default=False,
         description="If True, emits retrieval pipeline progress events (e.g. "
@@ -163,6 +179,20 @@ class QueryRequest(BaseModel):
         "Only applies to /query/stream. When False (default), the stream "
         "preserves the original protocol order: references first, then "
         "response chunks — ensuring backward compatibility for existing clients.",
+    )
+
+    doc_ids: Optional[List[str]] = Field(
+        default=None,
+        max_length=1000,
+        description=(
+            "Answer from these documents only (ids as in /documents). Every "
+            "mode except bypass: every chunk and reference comes from them, "
+            "and the graph modes show only entities and relations their "
+            "chunks name (descriptions are not filtered). Refused with 400 "
+            "for mode='bypass', for an unknown or unprocessed id, or when the "
+            "chunk vector storage cannot filter by document. A relevance "
+            "filter, not access control. Omit to search all."
+        ),
     )
 
     stream: Optional[bool] = Field(
@@ -177,6 +207,17 @@ class QueryRequest(BaseModel):
         # from having to carry a prompt at all. `min_length` on the field would
         # run before the strip and let "   " through.
         return validate_query_not_empty(query)
+
+    @field_validator("response_type", mode="after")
+    @classmethod
+    def response_type_not_blank(cls, response_type: Optional[str]) -> Optional[str]:
+        # `min_length=1` runs on raw length and lets whitespace-only strings
+        # through. Non-blank values are returned verbatim so REST and SDK
+        # callers produce the same answer-cache key and existing entries keep
+        # hitting.
+        if response_type is not None and not response_type.strip():
+            raise ValueError("response_type must not be empty or whitespace-only.")
+        return response_type
 
     @field_validator("hl_keywords", "ll_keywords", mode="after")
     @classmethod
@@ -284,6 +325,10 @@ class ReferenceItem(BaseModel):
         default=None,
         description="List of chunk contents from this file (only present when include_chunk_content=True)",
     )
+    chunk_indices: Optional[List[int]] = Field(
+        default=None,
+        description="Zero-based positions of the content entries in the final query context, aligned with content (only present when include_chunk_content=True)",
+    )
 
 
 class QueryResponse(BaseModel):
@@ -368,6 +413,31 @@ class StreamChunkResponse(BaseModel):
     )
 
 
+def _enrich_references_with_chunks(
+    references: list[dict[str, Any]], chunks: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Attach each reference's chunk contents and their context positions.
+
+    References are ordered by file frequency, chunks by their position in the
+    answering prompt; ``chunk_indices`` keeps that position so a client (the
+    RAGAS evaluator) can restore the prompt order from the grouped contents.
+    """
+    ref_id_to_indices: dict[str, list[int]] = {}
+    for index, chunk in enumerate(chunks):
+        ref_id = chunk.get("reference_id", "")
+        if ref_id and chunk.get("content"):
+            ref_id_to_indices.setdefault(ref_id, []).append(index)
+
+    enriched_references = []
+    for ref in references:
+        ref_copy = ref.copy()
+        if indices := ref_id_to_indices.get(ref.get("reference_id", "")):
+            ref_copy["content"] = [chunks[i]["content"] for i in indices]
+            ref_copy["chunk_indices"] = indices
+        enriched_references.append(ref_copy)
+    return enriched_references
+
+
 def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
     # Fresh router per call. A module-level instance would accumulate
     # duplicate routes when the factory is invoked more than once in the
@@ -405,6 +475,11 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                                                 "items": {"type": "string"},
                                                 "description": "List of chunk contents from this file (only included when include_chunk_content=True)",
                                             },
+                                            "chunk_indices": {
+                                                "type": "array",
+                                                "items": {"type": "integer"},
+                                                "description": "Zero-based positions in the final query context, aligned with content.",
+                                            },
                                         },
                                     },
                                     "description": "Reference list (only included when include_references=True)",
@@ -439,6 +514,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                                         {
                                             "reference_id": "1",
                                             "file_path": "/documents/ai_overview.pdf",
+                                            "chunk_indices": [0, 2],
                                             "content": [
                                                 "Artificial Intelligence (AI) represents a transformative field in computer science focused on creating systems that can perform tasks requiring human-like intelligence. These tasks include learning from experience, understanding natural language, recognizing patterns, and making decisions.",
                                                 "AI systems can be categorized into narrow AI, which is designed for specific tasks, and general AI, which aims to match human cognitive abilities across a wide range of domains.",
@@ -447,6 +523,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                                         {
                                             "reference_id": "2",
                                             "file_path": "/documents/machine_learning.txt",
+                                            "chunk_indices": [1],
                                             "content": [
                                                 "Machine learning is a subset of AI that enables computers to learn and improve from experience without being explicitly programmed. It focuses on the development of algorithms that can access data and use it to learn for themselves."
                                             ],
@@ -625,26 +702,9 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
 
             # Enrich references with chunk content if requested
             if request.include_references and request.include_chunk_content:
-                chunks = data.get("chunks", [])
-                # Create a mapping from reference_id to chunk content
-                ref_id_to_content = {}
-                for chunk in chunks:
-                    ref_id = chunk.get("reference_id", "")
-                    content = chunk.get("content", "")
-                    if ref_id and content:
-                        # Collect chunk content; join later to avoid quadratic string concatenation
-                        ref_id_to_content.setdefault(ref_id, []).append(content)
-
-                # Add content to references
-                enriched_references = []
-                for ref in references:
-                    ref_copy = ref.copy()
-                    ref_id = ref.get("reference_id", "")
-                    if ref_id in ref_id_to_content:
-                        # Keep content as a list of chunks (one file may have multiple chunks)
-                        ref_copy["content"] = ref_id_to_content[ref_id]
-                    enriched_references.append(ref_copy)
-                references = enriched_references
+                references = _enrich_references_with_chunks(
+                    references, data.get("chunks", [])
+                )
 
             # Return response with or without references based on request
             if request.include_references:
@@ -661,6 +721,8 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                     response_time=response_time,
                     llm_generated=llm_generated,
                 )
+        except QueryDocFilterError as e:
+            raise HTTPException(status_code=400, detail=str(e))
         except Exception as e:
             logger.error(f"Error processing query: {str(e)}", exc_info=True)
             raise internal_server_error(e)
@@ -672,6 +734,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
         include_chunk_content: bool,
         include_response_time: bool,
         start_time: float,
+        close_response_stream: Callable[[], Awaitable[None]] | None = None,
     ):
         """Shared async generator that yields NDJSON lines for streaming responses.
 
@@ -687,38 +750,44 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
 
             # Enrich references with chunk content if requested
             if include_references and include_chunk_content:
-                data = result.get("data", {})
-                chunks = data.get("chunks", [])
-                ref_id_to_content: dict[str, list[str]] = {}
-                for chunk in chunks:
-                    ref_id = chunk.get("reference_id", "")
-                    content = chunk.get("content", "")
-                    if ref_id and content:
-                        ref_id_to_content.setdefault(ref_id, []).append(content)
-
-                enriched_references = []
-                for ref in references:
-                    ref_copy = ref.copy()
-                    ref_id = ref.get("reference_id", "")
-                    if ref_id in ref_id_to_content:
-                        ref_copy["content"] = ref_id_to_content[ref_id]
-                    enriched_references.append(ref_copy)
-                references = enriched_references
+                references = _enrich_references_with_chunks(
+                    references, result.get("data", {}).get("chunks", [])
+                )
 
             if llm_response.get("is_streaming"):
-                # Streaming: references first, then response chunks
-                if include_references:
-                    yield f"{json.dumps({'references': references})}\n"
-
                 response_stream = llm_response.get("response_iterator")
-                if response_stream:
-                    try:
-                        async for chunk in response_stream:
-                            if chunk:
-                                yield f"{json.dumps({'response': chunk})}\n"
-                    except Exception as e:
-                        message = stream_error_message(e, "Streaming error")
-                        yield f"{json.dumps({'error': message})}\n"
+                close_upstream = (
+                    close_response_stream
+                    if close_response_stream is not None
+                    else (
+                        make_once_stream_closer(response_stream)
+                        if response_stream is not None
+                        else None
+                    )
+                )
+                try:
+                    # Streaming: references first, then response chunks
+                    if include_references:
+                        yield f"{json.dumps({'references': references})}\n"
+
+                    if response_stream:
+                        chunks = iter_async_stream(
+                            response_stream,
+                            close_stream=close_upstream,
+                        )
+                        try:
+                            async for chunk in chunks:
+                                if chunk:
+                                    yield f"{json.dumps({'response': chunk})}\n"
+                        except Exception as e:
+                            message = stream_error_message(e, "Streaming error")
+                            yield f"{json.dumps({'error': message})}\n"
+                        finally:
+                            # Closes the producer task and the upstream.
+                            await chunks.aclose()
+                finally:
+                    if close_upstream is not None:
+                        await close_upstream()
             else:
                 # Non-streaming: complete response in one message
                 response_content = llm_response.get("content", "")
@@ -772,8 +841,8 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                             },
                             "streaming_with_chunk_content": {
                                 "summary": "Streaming mode with chunk content (stream=true, include_chunk_content=true)",
-                                "description": "Multiple NDJSON lines when stream=True, include_references=True, and include_chunk_content=True. First line contains references with content arrays (one file may have multiple chunks), subsequent lines contain response chunks.",
-                                "value": '{"references": [{"reference_id": "1", "file_path": "/documents/ai_overview.pdf", "content": ["Artificial Intelligence (AI) represents a transformative field...", "AI systems can be categorized into narrow AI and general AI..."]}, {"reference_id": "2", "file_path": "/documents/ml_basics.txt", "content": ["Machine learning is a subset of AI that enables computers to learn..."]}]}\n{"response": "Artificial Intelligence (AI) is a branch of computer science"}\n{"response": " that aims to create intelligent machines capable of performing"}\n{"response": " tasks that typically require human intelligence."}',
+                                "description": "Multiple NDJSON lines when stream=True, include_references=True, and include_chunk_content=True. First line contains references with content arrays (one file may have multiple chunks) and their zero-based context positions in chunk_indices, subsequent lines contain response chunks.",
+                                "value": '{"references": [{"reference_id": "1", "file_path": "/documents/ai_overview.pdf", "content": ["Artificial Intelligence (AI) represents a transformative field...", "AI systems can be categorized into narrow AI and general AI..."], "chunk_indices": [0, 2]}, {"reference_id": "2", "file_path": "/documents/ml_basics.txt", "content": ["Machine learning is a subset of AI that enables computers to learn..."], "chunk_indices": [1]}]}\n{"response": "Artificial Intelligence (AI) is a branch of computer science"}\n{"response": " that aims to create intelligent machines capable of performing"}\n{"response": " tasks that typically require human intelligence."}',
                             },
                             "streaming_without_references": {
                                 "summary": "Streaming mode without references (stream=true)",
@@ -998,8 +1067,6 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
             stream_mode = request.stream if request.stream is not None else True
             param = request.to_query_params(stream_mode)
 
-            from fastapi.responses import StreamingResponse
-
             start_time = time.perf_counter()
 
             # When the client opts in via include_progress, run aquery_llm as a
@@ -1041,7 +1108,44 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                 include_references = request.include_references
                 include_chunk_content = request.include_chunk_content
 
+                stream_iter = None
+                close_stream_iter: Callable[[], Awaitable[None]] | None = None
+                close_response_stream: Callable[[], Awaitable[None]] | None = None
+                progress_cleaned = False
+
+                async def _cleanup_progress_resources():
+                    nonlocal progress_cleaned, close_response_stream
+                    if progress_cleaned:
+                        return
+                    progress_cleaned = True
+                    with anyio.CancelScope(shield=True):
+                        if close_stream_iter is not None:
+                            await close_stream_iter()
+                        if not query_task.done():
+                            query_task.cancel()
+                        results = await asyncio.gather(
+                            query_task, return_exceptions=True
+                        )
+                        if close_response_stream is not None:
+                            await close_response_stream()
+                        elif (
+                            stream_iter is None
+                            and results
+                            and isinstance(results[0], dict)
+                        ):
+                            unconsumed = (
+                                results[0]
+                                .get("llm_response", {})
+                                .get("response_iterator")
+                            )
+                            if unconsumed is not None:
+                                close_response_stream = make_once_stream_closer(
+                                    unconsumed
+                                )
+                                await close_response_stream()
+
                 async def merged_generator():
+                    nonlocal stream_iter, close_stream_iter, close_response_stream
                     try:
                         # Drain progress events until the sentinel: a blocking get
                         # with no polling, no timeout, and no dropped-item race.
@@ -1060,31 +1164,52 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                         try:
                             result = await query_task
                         except Exception as e:
-                            message = stream_error_message(
-                                e, "Error in progress-enabled streaming query"
+                            # A caller's doc_ids mistake is safe to show; any
+                            # other failure gets the redacted message.
+                            message = (
+                                str(e)
+                                if isinstance(e, QueryDocFilterError)
+                                else stream_error_message(
+                                    e, "Error in progress-enabled streaming query"
+                                )
                             )
                             yield f"{json.dumps({'error': message})}\n"
                             return
 
                         # Yield references + LLM response chunks + response_time.
+                        response_iterator = result.get("llm_response", {}).get(
+                            "response_iterator"
+                        )
+                        if response_iterator is not None:
+                            close_response_stream = make_once_stream_closer(
+                                response_iterator
+                            )
                         stream_gen = _build_stream_generator(
                             result=result,
                             include_references=include_references,
                             include_chunk_content=include_chunk_content,
                             include_response_time=True,
                             start_time=start_time,
+                            close_response_stream=close_response_stream,
                         )
-                        async for line in stream_gen():
+                        stream_iter = stream_gen()
+                        close_stream_iter = make_once_stream_closer(stream_iter)
+                        async for line in stream_iter:
                             yield line
                     finally:
-                        if not query_task.done():
-                            query_task.cancel()
-                            # Wait for cancellation cleanup so the task cannot
-                            # outlive the response generator after disconnect.
-                            await asyncio.gather(query_task, return_exceptions=True)
+                        await _cleanup_progress_resources()
 
-                return StreamingResponse(
-                    merged_generator(),
+                stream = merged_generator()
+                close_merged = make_once_stream_closer(stream)
+
+                async def _close_progress_response():
+                    try:
+                        await close_merged()
+                    finally:
+                        await _cleanup_progress_resources()
+
+                return ManagedStreamingResponse(
+                    stream,
                     media_type="application/x-ndjson",
                     headers={
                         "Cache-Control": "no-cache",
@@ -1092,20 +1217,39 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                         "Content-Type": "application/x-ndjson",
                         "X-Accel-Buffering": "no",
                     },
+                    on_close=_close_progress_response,
                 )
             else:
                 # Default path: no progress events, original protocol order preserved.
                 result = await rag.aquery_llm(request.query, param=param)
+                response_iterator = result.get("llm_response", {}).get(
+                    "response_iterator"
+                )
+                close_response_stream = (
+                    make_once_stream_closer(response_iterator)
+                    if response_iterator is not None
+                    else None
+                )
                 stream_gen = _build_stream_generator(
                     result=result,
                     include_references=request.include_references,
                     include_chunk_content=request.include_chunk_content,
                     include_response_time=False,
                     start_time=start_time,
+                    close_response_stream=close_response_stream,
                 )
+                stream = stream_gen()
+                close_stream = make_once_stream_closer(stream)
 
-                return StreamingResponse(
-                    stream_gen(),
+                async def _close_default_response():
+                    try:
+                        await close_stream()
+                    finally:
+                        if close_response_stream is not None:
+                            await close_response_stream()
+
+                return ManagedStreamingResponse(
+                    stream,
                     media_type="application/x-ndjson",
                     headers={
                         "Cache-Control": "no-cache",
@@ -1113,7 +1257,10 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                         "Content-Type": "application/x-ndjson",
                         "X-Accel-Buffering": "no",
                     },
+                    on_close=_close_default_response,
                 )
+        except QueryDocFilterError as e:
+            raise HTTPException(status_code=400, detail=str(e))
         except Exception as e:
             logger.error(f"Error processing streaming query: {str(e)}", exc_info=True)
             raise internal_server_error(e)
@@ -1243,6 +1390,10 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                                                 "final_chunks_count": {
                                                     "type": "integer"
                                                 },
+                                                "rerank_applied": {
+                                                    "type": "boolean",
+                                                    "description": "Whether the chunks are in reranker order; false when reranking is off, no reranker is configured, or the reranker failed and retrieval order was kept",
+                                                },
                                             },
                                         },
                                     },
@@ -1312,6 +1463,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                                             "entities_after_truncation": 1,
                                             "relations_after_truncation": 1,
                                             "final_chunks_count": 1,
+                                            "rerank_applied": False,
                                         },
                                     },
                                 },
@@ -1553,6 +1705,18 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                     data={},
                     metadata={},
                 )
+        except QueryDocFilterError as e:
+            # The shape this endpoint promises for a 400 (see its validation
+            # handler in lightrag_server.py), not FastAPI's {"detail": ...}.
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "status": "failure",
+                    "message": str(e),
+                    "data": {},
+                    "metadata": {},
+                },
+            )
         except Exception as e:
             logger.error(f"Error processing data query: {str(e)}", exc_info=True)
             raise internal_server_error(e)

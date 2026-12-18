@@ -161,6 +161,7 @@ def test_env_base_flow_resets_remote_embedding_host_when_switching_to_vllm(
             "LLM_BINDING_API_KEY=sk-existing",
             "EMBEDDING_BINDING=jina",
             "EMBEDDING_MODEL=jina-embeddings-v4",
+            "EMBEDDING_TOKENIZER=hf:/models/jina/tokenizer.json",
             "EMBEDDING_DIM=2048",
             "EMBEDDING_BINDING_HOST=https://api.jina.ai/v1/embeddings",
             "EMBEDDING_BINDING_API_KEY=jina-key",
@@ -187,12 +188,14 @@ confirm_default_no() {{
 confirm_default_yes() {{ return 1; }}
 
 finalize_base_setup() {{
+  printf 'EMBEDDING_TOKENIZER=%s\\n' "${{ENV_VALUES[EMBEDDING_TOKENIZER]:-}}"
   printf 'EMBEDDING_BINDING_HOST=%s\\n' "${{ENV_VALUES[EMBEDDING_BINDING_HOST]}}"
   printf 'LIGHTRAG_SETUP_EMBEDDING_PROVIDER=%s\\n' "${{ENV_VALUES[LIGHTRAG_SETUP_EMBEDDING_PROVIDER]}}"
 }}
 
 env_base_flow
 """)
+    assert values["EMBEDDING_TOKENIZER"] == ""
     assert values["EMBEDDING_BINDING_HOST"] == "http://localhost:9101/v1"
     assert values["LIGHTRAG_SETUP_EMBEDDING_PROVIDER"] == "vllm"
 
@@ -315,6 +318,7 @@ def test_env_base_flow_vllm_defaults_prefer_original_env_values_on_rerun(
             "LLM_BINDING_API_KEY=sk-existing",
             "EMBEDDING_BINDING=openai",
             "EMBEDDING_MODEL=BAAI/original-embed",
+            "EMBEDDING_TOKENIZER=hf:BAAI/bge-m3",
             "EMBEDDING_DIM=768",
             "EMBEDDING_BINDING_HOST=http://localhost:9101/v1",
             "EMBEDDING_BINDING_API_KEY=embed-key",
@@ -365,6 +369,8 @@ confirm_default_yes() {{
 }}
 
 finalize_base_setup() {{
+  printf 'EMBEDDING_TOKENIZER=%s\\n' "${{ENV_VALUES[EMBEDDING_TOKENIZER]:-}}"
+  printf 'TOKENIZER_DIR=%s\\n' "${{ENV_VALUES[TOKENIZER_DIR]:-}}"
   printf 'VLLM_EMBED_MODEL=%s\\n' "${{ENV_VALUES[VLLM_EMBED_MODEL]}}"
   printf 'EMBEDDING_DIM=%s\\n' "${{ENV_VALUES[EMBEDDING_DIM]}}"
   printf 'VLLM_EMBED_PORT=%s\\n' "${{ENV_VALUES[VLLM_EMBED_PORT]}}"
@@ -380,6 +386,9 @@ finalize_base_setup() {{
 
 env_base_flow
 """)
+    assert values["EMBEDDING_TOKENIZER"] == "hf:BAAI/bge-m3"
+    # The root stays unset: unset already means the default the files sit under.
+    assert values["TOKENIZER_DIR"] == ""
     assert values["EMBEDDING_MODEL"] == "BAAI/original-embed"
     assert values["RERANK_MODEL"] == "BAAI/original-rerank"
     assert values["VLLM_EMBED_MODEL"] == "BAAI/original-embed"

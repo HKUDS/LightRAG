@@ -2,7 +2,7 @@ import pytest
 
 from lightrag.exceptions import ChunkTokenLimitExceededError
 from lightrag.chunker import chunking_by_token_size
-from lightrag.utils import Tokenizer, TokenizerInterface
+from lightrag.utils import TiktokenTokenizer, Tokenizer, TokenizerInterface
 
 
 class DummyTokenizer(TokenizerInterface):
@@ -61,6 +61,13 @@ class MultiTokenCharacterTokenizer(TokenizerInterface):
                 result.append(chr(base_token))
                 i += 1
         return "".join(result)
+
+
+class SuffixMergingTokenizer(MultiTokenCharacterTokenizer):
+    """Encodes exactly ``"a" * 11`` as one token: counts not monotonic in length."""
+
+    def encode(self, content: str):
+        return [0] if content == "a" * 11 else super().encode(content)
 
 
 def make_tokenizer() -> Tokenizer:
@@ -142,42 +149,82 @@ def test_split_by_character_only_one_over_limit():
 
 
 @pytest.mark.offline
-def test_split_with_chunk_overlap():
-    """
-    Test chunk splitting with overlap using distinctive content.
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "char",
+        "char-trailing-space",
+        "char-inner-space-fallback",
+        "multi-token-retry",
+        "merging-single-span-fallback",
+        "tiktoken",
+    ],
+)
+def test_split_with_chunk_overlap(kind):
+    """Rebalance a genuinely new small tail without exceeding the window cap.
 
-    With distinctive characters, we can verify overlap positions are exact.
-    Misaligned overlap would produce wrong content and fail the test.
+    The character fixture checks exact offsets; the real default tokenizer
+    checks the production 1200-token budget without relying on its decoder.
+    The inner-space case keeps the original windows because a balanced pair
+    would store a stripped chunk under half the budget; the multi-token case
+    needs a raised budget because the generic path only estimates overlap.
+    In the merging case the final pair re-splits into a single span (its
+    whole text is one token), which keeps the original windows.
     """
-    tokenizer = make_tokenizer()
-    # Each character is unique - enables exact position verification
-    content = "0123456789abcdefghijklmno"  # 25 chars
+    if kind == "char":
+        tokenizer = make_tokenizer()
+        content = "0123456789abcdefghijklmno"
+        size, overlap = 10, 3
+        expected_counts = [10, 10, 7, 7]
+        expected_spans = [(0, 10), (7, 17), (14, 21), (18, 25)]
+    elif kind == "char-trailing-space":
+        tokenizer = make_tokenizer()
+        content = "abcdefghijK    "
+        size, overlap = 10, 3
+        expected_counts = [9, 5]
+        expected_spans = [(0, 9), (6, 11)]
+    elif kind == "char-inner-space-fallback":
+        tokenizer = make_tokenizer()
+        content = "ab      XYZ"
+        size, overlap = 10, 3
+        expected_counts = [10, 3]
+        expected_spans = [(0, 10), (8, 11)]
+    elif kind == "multi-token-retry":
+        tokenizer = make_multi_token_tokenizer()
+        content = "ABCDabc"
+        size, overlap = 10, 3
+        expected_counts = [8, 7]
+        expected_spans = [(0, 4), (2, 7)]
+    elif kind == "merging-single-span-fallback":
+        tokenizer = Tokenizer(model_name="merging", tokenizer=SuffixMergingTokenizer())
+        content = "B" * 8 + "a" * 11
+        size, overlap = 8, 0
+        expected_counts = [8, 8, 8, 3]
+        expected_spans = [(0, 4), (4, 8), (8, 16), (16, 19)]
+    else:
+        tokenizer = TiktokenTokenizer()
+        content = "hello!" * 1250
+        size, overlap = 1200, 100
+        expected_counts = [1200, 750, 750]
+        expected_spans = [(0, 3600), (3300, 5550), (5250, 7500)]
 
     chunks = chunking_by_token_size(
         tokenizer,
         content,
         split_by_character="\n\n",
         split_by_character_only=False,
-        chunk_token_size=10,
-        chunk_overlap_token_size=3,
+        chunk_token_size=size,
+        chunk_overlap_token_size=overlap,
+        _emit_source_span=True,
     )
 
-    # With overlap=3, step size = chunk_size - overlap = 10 - 3 = 7
-    # Chunks start at positions: 0, 7, 14, 21
-    assert len(chunks) == 4
-
-    # Verify exact content and token counts
-    assert chunks[0]["tokens"] == 10
-    assert chunks[0]["content"] == "0123456789"  # [0:10]
-
-    assert chunks[1]["tokens"] == 10
-    assert chunks[1]["content"] == "789abcdefg"  # [7:17] - overlaps with "789"
-
-    assert chunks[2]["tokens"] == 10
-    assert chunks[2]["content"] == "efghijklmn"  # [14:24] - overlaps with "efg"
-
-    assert chunks[3]["tokens"] == 4
-    assert chunks[3]["content"] == "lmno"  # [21:25] - overlaps with "lmn"
+    assert [chunk["tokens"] for chunk in chunks] == expected_counts
+    assert [chunk["content"] for chunk in chunks] == [
+        content[start:end] for start, end in expected_spans
+    ]
+    assert [chunk["_source_span"] for chunk in chunks] == [
+        {"start": start, "end": end} for start, end in expected_spans
+    ]
 
 
 @pytest.mark.offline
@@ -352,13 +399,22 @@ def test_every_window_adds_new_text(split_by_character):
                 chunk_overlap_token_size=chunk_overlap_token_size,
                 _emit_source_span=True,
             )
-            ends = [chunk["_source_span"]["end"] for chunk in chunks]
+            spans = [chunk["_source_span"] for chunk in chunks]
+            ends = [span["end"] for span in spans]
+            counts = [chunk["tokens"] for chunk in chunks]
             expected_count = 1 + max(0, -(-(length - chunk_token_size) // step))
             if (
                 not ends
                 or ends != sorted(set(ends))
                 or ends[-1] != length
                 or len(chunks) != expected_count
+                or any(count > chunk_token_size for count in counts)
+                or (len(chunks) > 1 and counts[-1] * 2 < chunk_token_size)
+                or any(
+                    spans[index - 1]["end"] - span["start"] != chunk_overlap_token_size
+                    for index, span in enumerate(spans)
+                    if index
+                )
             ):
                 mismatches.append(
                     (length, chunk_overlap_token_size, ends, expected_count)
@@ -391,7 +447,8 @@ def test_negative_overlap_raises_with_split_by_character(split_by_character_only
 
 @pytest.mark.offline
 def test_empty_content():
-    """Test chunking with empty content."""
+    """Empty content yields no chunks: ``"".split(...)`` is ``[""]``, one
+    blank segment, dropped like any other."""
     tokenizer = make_tokenizer()
 
     chunks = chunking_by_token_size(
@@ -402,9 +459,7 @@ def test_empty_content():
         chunk_token_size=10,
     )
 
-    assert len(chunks) == 1
-    assert chunks[0]["content"] == ""
-    assert chunks[0]["tokens"] == 0
+    assert chunks == []
 
 
 # ============================================================================
@@ -622,23 +677,59 @@ def test_whitespace_handling():
 
 
 @pytest.mark.offline
-def test_consecutive_delimiters():
-    """Test handling of consecutive delimiters."""
+@pytest.mark.parametrize(
+    "content,split_by_character,chunk_size,expected",
+    [
+        pytest.param(
+            "\n\nalpha\n\n\n\n   \n\nbeta\n\n",
+            "\n\n",
+            20,
+            ["alpha", "beta"],
+            id="delimiter-segments",
+        ),
+        pytest.param(
+            "alpha" + " " * 10 + "omega",
+            None,
+            5,
+            ["alpha", "omega"],
+            id="window-inside-blank-run",
+        ),
+        pytest.param("   ", None, 5, [], id="whitespace-only-document"),
+        pytest.param(
+            "alpha" + " " * 10 + "omega",
+            "\n\n",
+            5,
+            ["alpha", "omega"],
+            id="window-of-oversized-segment",
+        ),
+    ],
+)
+def test_blank_segments_and_windows_are_dropped(
+    content, split_by_character, chunk_size, expected
+):
+    """A blank segment or token window never becomes a chunk.
+
+    Covers every shape of blank ``split_by_character`` segment (leading
+    delimiter, run of delimiters, whitespace-only segment, trailing
+    delimiter) and token windows that fall wholly inside a whitespace run.
+    Each used to surface as ``{"content": "", "tokens": 0}`` and take a
+    ``chunk_order_index``, so the kept chunks must also be numbered without
+    gaps.
+    """
     tokenizer = make_tokenizer()
-    content = "alpha\n\n\n\nbeta"
 
     chunks = chunking_by_token_size(
         tokenizer,
         content,
-        split_by_character="\n\n",
-        split_by_character_only=True,
-        chunk_token_size=20,
+        split_by_character=split_by_character,
+        chunk_overlap_token_size=0,
+        chunk_token_size=chunk_size,
     )
 
-    # Should split on delimiter and include empty chunks
-    assert len(chunks) >= 2
-    assert "alpha" in [c["content"] for c in chunks]
-    assert "beta" in [c["content"] for c in chunks]
+    assert [(c["chunk_order_index"], c["content"]) for c in chunks] == list(
+        enumerate(expected)
+    )
+    assert all(c["tokens"] > 0 for c in chunks)
 
 
 # ============================================================================

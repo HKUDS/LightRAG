@@ -15,7 +15,11 @@ Conversion rules:
   the link, the sidecar doesn't make it either.
 - ``content_layer != "body"`` is filtered everywhere (top-level traversal,
   group expansion, picture children). Furniture / background never leaks
-  into blocks, positions, or consumed_refs.
+  into blocks, positions, or consumed_refs. The body children of a
+  non-body text or group are still read, as docling-core's own traversal
+  reads them: Docling nests the paragraphs that follow a hidden DOCX
+  heading or title under it. A non-body table or picture still drops its
+  children.
 - ``texts[*].label="title"`` → heading level 1; ``"section_header"`` →
   Docling ``level + 1`` (default 2 when level missing).
 - ``texts[*].label="caption"|"footnote"`` are dropped from the reading
@@ -26,7 +30,13 @@ Conversion rules:
 - ``pictures[*]`` without a usable image reference are skipped instead of
   emitting empty-path drawings. ``pictures[*].children`` references that
   are NOT caption/footnote are treated as inner-OCR text and excluded from
-  the reading stream only for pictures that are emitted.
+  the reading stream only for pictures that are emitted. A skipped
+  picture's children (OCR text, captions, footnotes) are visited in its
+  place as ordinary reading flow, so text reachable only through it is
+  not lost.
+- ``tables[*]`` without any cell text are skipped the same way: their
+  captions and footnotes are visited in their place as ordinary reading
+  flow.
 - ``IRPosition`` writes ``origin="LEFTTOP"`` only when the source
   ``prov.bbox.coord_origin == "TOPLEFT"``. ``BOTTOMLEFT`` inherits the
   doc-level meta (``{"origin":"LEFTBOTTOM"}`` by default). Coordinates
@@ -155,6 +165,7 @@ class DoclingIRBuilder:
         cb_parents: list[str] = []
 
         visited: set[str] = set()
+        visited_cell_groups: set[str] = set()
         kv_count = len(doc.get("key_value_items") or [])
         form_count = len(doc.get("form_items") or [])
 
@@ -264,9 +275,18 @@ class DoclingIRBuilder:
             item = ref_index.get(ref)
             if item is None:
                 return
-            if _content_layer(item) != "body":
-                return
             kind = _ref_kind(ref)
+            if _content_layer(item) != "body":
+                # Left out, but not its children, as docling-core's own
+                # traversal does for a text or group: Word's backend nests
+                # the paragraphs that follow a hidden heading or title under
+                # it, and they are body text. A child outside the body is
+                # filtered by its own layer here. A non-body table or
+                # picture keeps dropping its children: the Word backend
+                # nests no body text under one.
+                if kind in {"texts", "groups"}:
+                    _visit_children(item)
+                return
 
             if kind == "groups":
                 _visit_group(item)
@@ -315,9 +335,12 @@ class DoclingIRBuilder:
                 _visit_ref(ref)
 
         def _handle_inline_group(group: dict) -> None:
-            """``inline`` groups concatenate text and inline formulas on one line."""
+            """``inline`` groups concatenate text and inline formulas on one line.
+
+            Every child that contributes a piece records its own positions: a
+            child without ``prov`` must not drop the boxes of the others.
+            """
             buf: list[str] = []
-            pages_recorded = False
             for child_ref in group.get("children") or []:
                 ref = _ref_str(child_ref)
                 if ref in consumed_refs:
@@ -338,9 +361,7 @@ class DoclingIRBuilder:
                 )
                 if piece:
                     buf.append(piece)
-                    if not pages_recorded:
-                        _record_positions(child)
-                        pages_recorded = True
+                    _record_positions(child)
             line = " ".join(buf).strip()
             if line:
                 _append_text(line)
@@ -434,18 +455,50 @@ class DoclingIRBuilder:
             )
             return f"{{{{{token}:{placeholder}}}}}"
 
+        def _visit_cell_content(ref: str) -> None:
+            # RichTableCell.text already carries the group's ordinary text, so
+            # only the tables and pictures a rich cell holds are followed.
+            # Expanded groups are tracked apart from ``visited``: marking one
+            # visited here would drop its text if body traversal reached it.
+            kind = _ref_kind(ref)
+            if kind in {"tables", "pictures"}:
+                _visit_ref(ref)
+            elif kind == "groups" and ref not in visited_cell_groups:
+                visited_cell_groups.add(ref)
+                group = ref_index.get(ref)
+                if group is None:
+                    return
+                for child in _iter_refs(group.get("children")):
+                    _visit_cell_content(child)
+
+        def _visit_cell_refs(cells: Any) -> None:
+            if not isinstance(cells, list):
+                return
+            for cell in cells:
+                if isinstance(cell, dict) and cell.get("ref"):
+                    _visit_cell_content(_ref_str(cell["ref"]))
+
         def _handle_table(item: dict) -> None:
             table = _build_ir_table(item, ref_index)
             if table is None:
                 # Empty body — _build_ir_table already logged the drop.
-                # Skip placeholder allocation and position recording so the
-                # body-less table item leaves no trace in the IR.
+                # No placeholder or position for the table itself, but its
+                # caption and footnotes are still document text.
+                _visit_children(item)
                 return
             placeholder = _next_key("tb")
             table.placeholder_key = placeholder
             cb_tables.append(table)
             cb_lines.append(f"{{{{TBL:{placeholder}}}}}")
             _record_positions(item)
+
+            # Docling's computed grid can omit refs retained in table_cells.
+            data = item["data"]
+            _visit_cell_refs(data.get("table_cells"))
+            grid = data.get("grid")
+            if isinstance(grid, list):
+                for row in grid:
+                    _visit_cell_refs(row)
 
         def _handle_picture(item: dict) -> None:
             built = _build_ir_drawing(
@@ -456,6 +509,7 @@ class DoclingIRBuilder:
                 seen_asset_refs=seen_asset_refs,
             )
             if built is None:
+                _visit_children(item)
                 return
             drawing, asset = built
             placeholder = _next_key("im")
@@ -556,7 +610,8 @@ def _precompute_consumed_refs(doc: dict, raw_dir: Path) -> tuple[set[str], set[s
     background items are ignored so they do not block legitimate body text
     that might be reachable through ``body.children``:
 
-    - body ``tables[*].captions`` and ``tables[*].footnotes``
+    - body ``tables[*].captions`` and ``tables[*].footnotes`` only when the
+      table has cell text and will be emitted
     - body ``pictures[*].captions`` and ``pictures[*].footnotes`` only when
       the picture has a usable image reference and will be emitted
     - body ``tables[*].children`` / ``pictures[*].children`` that resolve
@@ -584,6 +639,9 @@ def _precompute_consumed_refs(doc: dict, raw_dir: Path) -> tuple[set[str], set[s
         if not isinstance(table, dict):
             continue
         if _content_layer(table) != "body":
+            continue
+        grid = _table_grid(table)
+        if not _table_rows_have_content(_rows_from_grid(grid)):
             continue
         for ref in _iter_refs(table.get("captions")):
             consumed.add(ref)
@@ -691,10 +749,8 @@ def _build_ir_table(
     ref_index: dict[str, dict],
 ) -> IRTable | None:
     data = item.get("data") or {}
-    grid = data.get("grid") if isinstance(data, dict) else None
+    grid = _table_grid(item)
     rows = _rows_from_grid(grid)
-    if not rows and isinstance(data, dict) and data.get("table_cells"):
-        rows = _rows_from_table_cells(data)
 
     # Docling never populates IRTable.html, so a table without visible row
     # content would land in the sidecar as ``content=""`` and trip the
@@ -748,6 +804,22 @@ def _build_ir_table(
     )
 
 
+def _table_grid(item: dict) -> list[Any]:
+    """Return the cell grid that both body rows and repeating headers read.
+
+    A ``data.grid`` with at least one row wins; ``data.table_cells`` is
+    expanded into an equivalent grid only when no such grid exists, keeping
+    each cell's metadata so header detection sees its ``column_header`` flag.
+    """
+    data = item.get("data") or {}
+    if not isinstance(data, dict):
+        return []
+    grid = data.get("grid")
+    if isinstance(grid, list) and any(isinstance(row, list) for row in grid):
+        return grid
+    return _grid_from_table_cells(data) if data.get("table_cells") else []
+
+
 def _table_rows_have_content(rows: list[list[str]]) -> bool:
     """True iff at least one cell carries visible text."""
     for row in rows:
@@ -757,10 +829,8 @@ def _table_rows_have_content(rows: list[list[str]]) -> bool:
     return False
 
 
-def _rows_from_grid(grid: Any) -> list[list[str]]:
+def _rows_from_grid(grid: list[Any]) -> list[list[str]]:
     out: list[list[str]] = []
-    if not isinstance(grid, list):
-        return out
     for row in grid:
         if not isinstance(row, list):
             continue
@@ -770,34 +840,34 @@ def _rows_from_grid(grid: Any) -> list[list[str]]:
     return out
 
 
-def _rows_from_table_cells(data: dict) -> list[list[str]]:
+def _grid_from_table_cells(data: dict) -> list[list[Any]]:
     num_rows = int(data.get("num_rows") or 0)
     num_cols = int(data.get("num_cols") or 0)
     cells = data.get("table_cells") or []
     if num_rows <= 0 or num_cols <= 0 or not isinstance(cells, list):
         return []
-    grid = [[""] * num_cols for _ in range(num_rows)]
+    grid: list[list[Any]] = [[""] * num_cols for _ in range(num_rows)]
     for cell in cells:
         if not isinstance(cell, dict):
             continue
-        text = str(cell.get("text") or "")
+        # Preserve the flat format's empty text without mutating the input.
+        if not cell.get("text"):
+            cell = {**cell, "text": ""}
         rs = int(cell.get("start_row_offset_idx") or 0)
         re_ = int(cell.get("end_row_offset_idx") or rs + 1)
         cs = int(cell.get("start_col_offset_idx") or 0)
         ce_ = int(cell.get("end_col_offset_idx") or cs + 1)
         for r in range(max(rs, 0), min(re_, num_rows)):
             for c in range(max(cs, 0), min(ce_, num_cols)):
-                grid[r][c] = text
+                grid[r][c] = cell
     return grid
 
 
-def _extract_table_header(grid: Any) -> list[list[str]] | None:
+def _extract_table_header(grid: list[Any]) -> list[list[str]] | None:
     """Return the contiguous top rows where every cell has
     ``column_header=True`` and ``start_row_offset_idx==0`` (the spec calls
     out both conditions to defeat false positives from spanning cells).
     """
-    if not isinstance(grid, list):
-        return None
     header_rows: list[list[str]] = []
     for row in grid:
         if not isinstance(row, list):

@@ -9,11 +9,15 @@ from dotenv import load_dotenv
 from tenacity import (
     retry,
     retry_if_exception,
-    stop_after_attempt,
     wait_exponential,
 )
 
-from .llm._aiohttp_retry import is_transient_aiohttp_error
+from .llm._aiohttp_retry import (
+    aiohttp_retry_after,
+    is_aiohttp_rate_limit_error,
+    is_transient_aiohttp_error,
+)
+from .llm._rate_limit_retry import RateLimitAwareRetry, rerank_rate_limit_budget
 from .utils import (
     logger,
     normalize_rerank_result,
@@ -179,7 +183,11 @@ def aggregate_chunk_scores(
         chunk_results: Rerank results for chunks [{"index": chunk_idx, "relevance_score": score}, ...]
         doc_indices: Maps each chunk index to original document index
         num_original_docs: Total number of original documents
-        aggregation: Strategy for aggregating scores ("max", "mean", "first")
+        aggregation: Strategy for aggregating scores ("max", "mean", "first").
+            "first" selects the score of each document's earliest scored chunk
+            (lowest chunk index present in chunk_results), independent of
+            provider result ordering. A chunk index the provider returns more
+            than once counts once, at its highest score, under every strategy.
 
     Returns:
         List of results for original documents [{"index": doc_idx, "relevance_score": score}, ...]
@@ -187,8 +195,8 @@ def aggregate_chunk_scores(
     if not chunk_results or not doc_indices:
         return []
 
-    # Group scores by original document index
-    doc_scores: Dict[int, List[float]] = {i: [] for i in range(num_original_docs)}
+    # Keep one score per chunk, matching indexed query reranking.
+    doc_scores: Dict[int, Dict[int, float]] = {}
 
     for result in chunk_results:
         normalized_result, _ = normalize_rerank_result(result, len(doc_indices))
@@ -203,22 +211,27 @@ def aggregate_chunk_scores(
             isinstance(original_doc_idx, int)
             and 0 <= original_doc_idx < num_original_docs
         ):
-            doc_scores[original_doc_idx].append(score)
+            scores = doc_scores.setdefault(original_doc_idx, {})
+            scores[chunk_idx] = max(scores.get(chunk_idx, score), score)
+
     # Aggregate scores
     aggregated_results = []
-    for doc_idx, scores in doc_scores.items():
-        if not scores:
+    # Preserve original document order for tied scores.
+    for doc_idx in range(num_original_docs):
+        if doc_idx not in doc_scores:
             continue
+        entries = doc_scores[doc_idx]
 
         if aggregation == "max":
-            final_score = max(scores)
+            final_score = max(entries.values())
         elif aggregation == "mean":
-            final_score = sum(scores) / len(scores)
+            final_score = sum(entries.values()) / len(entries)
         elif aggregation == "first":
-            final_score = scores[0]
+            # Providers typically return results sorted by score, not chunk order.
+            final_score = entries[min(entries)]
         else:
             logger.warning(f"Unknown aggregation strategy: {aggregation}, using max")
-            final_score = max(scores)
+            final_score = max(entries.values())
 
         aggregated_results.append(
             {
@@ -233,9 +246,20 @@ def aggregate_chunk_scores(
     return aggregated_results
 
 
+# A throughput 429 is waited out within the call's rerank timeout (the shared
+# schedule in lightrag.llm._rate_limit_retry); every other transient error
+# gets three attempts.
+_RERANK_RETRY = RateLimitAwareRetry(
+    wait_exponential(multiplier=1, min=4, max=60),
+    rerank_rate_limit_budget,
+    is_rate_limit=is_aiohttp_rate_limit_error,
+    retry_after=aiohttp_retry_after,
+)
+
+
 @retry(
-    stop=stop_after_attempt(3),
-    wait=wait_exponential(multiplier=1, min=4, max=60),
+    stop=_RERANK_RETRY.stop,
+    wait=_RERANK_RETRY.wait,
     retry=retry_if_exception(is_transient_aiohttp_error),
     # Surface the last attempt's own exception rather than tenacity.RetryError,
     # so the "Error during reranking" log names the provider's message.
@@ -267,7 +291,10 @@ async def generic_rerank_api(
         api_key: API key for authentication
         top_n: Number of top results to return
         return_documents: Whether to return document text (Jina only)
-        extra_body: Additional body parameters
+        extra_body: Additional body parameters, merged into the request last.
+            Its ``top_n`` therefore takes precedence over the explicit
+            ``top_n``; with chunking enabled it limits documents after
+            aggregation instead, and neither limit is sent to the provider.
         response_format: Response format type ("standard" for Jina/Cohere, "aliyun" for Aliyun)
         request_format: Request format type
         enable_chunking: Whether to chunk documents exceeding token limit
@@ -278,15 +305,20 @@ async def generic_rerank_api(
             keeps aiohttp's session default (300 s).
 
     Returns:
-        List of dictionary of ["index": int, "relevance_score": float]
+        List of dictionary of ["index": int, "relevance_score": float].
+        Returns an empty list for a non-object JSON response or no usable results.
 
     Raises:
         aiohttp.ClientResponseError: If the rerank API returns a non-200
-            response. Connection failures and 408 / 409 / 429 / 5xx responses
-            are retried up to three attempts first; the last attempt's
-            exception is raised as-is, never wrapped in ``tenacity.RetryError``.
+            response. Connection failures and 408 / 409 / 5xx responses are
+            retried up to three attempts first; a 429 is retried with backoff
+            (honoring ``Retry-After``) within the rerank timeout. The last
+            attempt's exception is raised as-is, never wrapped in
+            ``tenacity.RetryError``.
         TimeoutError: If an attempt exceeds ``timeout``; retried the same way.
-        ValueError: If ``top_n`` is negative.
+        ValueError: If ``top_n`` is negative, ``extra_body["top_n"]`` is not a
+            non-negative integer with chunking enabled, or ``response_format``
+            is unsupported.
     """
     if not base_url:
         raise ValueError("Base URL is required")
@@ -294,6 +326,9 @@ async def generic_rerank_api(
     if top_n is not None and top_n < 0:
         # A negative slice stop would silently drop the last |top_n| results.
         raise ValueError(f"top_n must be non-negative, got {top_n}")
+
+    if response_format not in ("aliyun", "standard"):
+        raise ValueError(f"Unsupported response format: {response_format}")
 
     headers = {"Content-Type": "application/json"}
     if api_key is not None:
@@ -305,6 +340,18 @@ async def generic_rerank_api(
     original_top_n = top_n  # Save original top_n for post-aggregation limiting
 
     if enable_chunking:
+        if extra_body is not None and "top_n" in extra_body:
+            extra_body = extra_body.copy()
+            extra_top_n = extra_body.pop("top_n")
+            # Without chunking, extra_body overrides the explicit top_n in the
+            # request, so it takes precedence here too.
+            if extra_top_n is not None:
+                if type(extra_top_n) is not int or extra_top_n < 0:
+                    raise ValueError(
+                        "extra_body['top_n'] must be a non-negative integer"
+                    )
+                original_top_n = extra_top_n
+
         documents, doc_indices = await achunk_documents_for_rerank(
             documents, max_tokens=max_tokens_per_doc
         )
@@ -376,10 +423,13 @@ async def generic_rerank_api(
     async with aiohttp.ClientSession(**session_kwargs) as session:
         async with session.post(base_url, headers=headers, json=payload) as response:
             if response.status != 200:
-                error_text = await response.text()
+                error_text = await response.text(errors="replace")
                 content_type = response.headers.get("content-type", "").lower()
+                # The doctype is case-insensitive in HTML, and a legacy one
+                # (<!DOCTYPE HTML PUBLIC ...>) continues after "html", so the
+                # prefix is compared lowercased and without the closing ">".
                 is_html_error = (
-                    error_text.strip().startswith("<!DOCTYPE html>")
+                    error_text.strip().lower().startswith("<!doctype html")
                     or "text/html" in content_type
                 )
                 if is_html_error:
@@ -399,19 +449,35 @@ async def generic_rerank_api(
                     history=response.history,
                     status=response.status,
                     message=f"Rerank API error: {clean_error}",
+                    # Retry-After, read by the 429 schedule above.
+                    headers=response.headers,
                 )
 
             response_json = await response.json()
 
+            if not isinstance(response_json, dict):
+                logger.warning(
+                    "Expected rerank response to be a JSON object, got %s",
+                    type(response_json).__name__,
+                )
+                return []
+
             if response_format == "aliyun":
                 # Aliyun format: {"output": {"results": [...]}}
-                results = response_json.get("output", {}).get("results", [])
+                output = response_json.get("output", {})
+                if not isinstance(output, dict):
+                    logger.warning(
+                        "Expected 'output' to be a JSON object, got %s",
+                        type(output).__name__,
+                    )
+                    return []
+                results = output.get("results", [])
                 if not isinstance(results, list):
                     logger.warning(
                         f"Expected 'output.results' to be list, got {type(results)}: {results}"
                     )
                     results = []
-            elif response_format == "standard":
+            else:
                 # Standard format: {"results": [...]}
                 results = response_json.get("results", [])
                 if not isinstance(results, list):
@@ -419,9 +485,6 @@ async def generic_rerank_api(
                         f"Expected 'results' to be list, got {type(results)}: {results}"
                     )
                     results = []
-            else:
-                raise ValueError(f"Unsupported response format: {response_format}")
-
             if not results:
                 logger.warning("Rerank API returned empty results")
                 return []

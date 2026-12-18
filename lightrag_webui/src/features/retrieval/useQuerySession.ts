@@ -164,7 +164,10 @@ export function useQuerySession({
             ...msg,
             id: msg.id || `hist-${Date.now()}-${index}`, // Add ID if missing
             mermaidRendered: msg.mermaidRendered ?? true, // Assume historical mermaid is rendered
-            latexRendered: msg.latexRendered ?? true, // Assume historical LaTeX is rendered
+            // Restored text is final, so its gate is open whatever was
+            // saved: answers stored before the gate opened at the end of a
+            // stream may carry `false`.
+            latexRendered: true,
             // Conversations persisted before the flag existed carry no
             // origin; resolve it once here so the renderer only ever sees an
             // explicit boolean.
@@ -386,13 +389,13 @@ export function useQuerySession({
 
         // Update content based on parsing results
         assistantMessage.thinkingContent = cotResult.thinkingContent
-        // Only fallback to full content if not in a thinking state.
-        if (cotResult.isThinking) {
-          assistantMessage.displayContent = ''
-        } else {
-          assistantMessage.displayContent =
-            cotResult.displayContent || assistantMessage.content
-        }
+        // The parser already returns the full content when there is no
+        // think block to strip. An empty result means the block has closed
+        // and no answer has arrived yet: falling back to the raw content
+        // there would show the reasoning as if it were the answer.
+        assistantMessage.displayContent = cotResult.isThinking
+          ? ''
+          : cotResult.displayContent
 
         // Detect if the assistant message contains a complete mermaid code block
         // Simple heuristic: look for ```mermaid ... ```
@@ -408,8 +411,13 @@ export function useQuerySession({
         }
         assistantMessage.mermaidRendered = mermaidRendered
 
-        // Detect if the assistant message contains complete LaTeX formulas
-        assistantMessage.latexRendered = detectLatexCompleteness(assistantMessage.content)
+        // Hold KaTeX back while the text being streamed ends inside a
+        // formula. Only that text is checked, never the whole message: a
+        // lone "$" in the reasoning (a price) must not switch formulas off
+        // in the answer.
+        assistantMessage.latexRendered = detectLatexCompleteness(
+          cotResult.isThinking ? cotResult.thinkingContent : cotResult.displayContent
+        )
 
         publish()
       }
@@ -529,6 +537,12 @@ export function useQuerySession({
 
               // Force set final state - stream ended so thinking must be false
               assistantMessage.isThinking = false
+              // The text is final, so there is no formula left to wait for.
+              // remark-math reads an unpaired "$" as plain text. An unpaired
+              // "$$" line is different: it takes the rest of the answer as
+              // one display formula, which KaTeX then renders. Accepted:
+              // holding the gate shut would leave every formula unrendered.
+              assistantMessage.latexRendered = true
 
               // If we have a complete thinking block but time wasn't calculated, finalize
               if (
@@ -537,6 +551,17 @@ export function useQuerySession({
                 !assistantMessage.thinkingTime
               ) {
                 const duration = (Date.now() - thinkingStartTime.current) / 1000
+                assistantMessage.thinkingTime = parseFloat(duration.toFixed(2))
+              }
+
+              // The stream ended inside an unclosed think block (the model
+              // or a gateway dropped "</think>"). Finalize the block the way
+              // handleStop does, so the reasoning stays visible instead of
+              // the whole message rendering empty.
+              if (finalCotResult.isThinking && assistantMessage.thinkingTime == null) {
+                const duration = thinkingStartTime.current
+                  ? (Date.now() - thinkingStartTime.current) / 1000
+                  : 0
                 assistantMessage.thinkingTime = parseFloat(duration.toFixed(2))
               }
 
@@ -625,6 +650,8 @@ export function useQuerySession({
       }
       draft.isThinking = false
       draft.isAborted = true
+      // Final text, as in the normal end of a stream.
+      draft.latexRendered = true
     }
     const finalizedMessages = messages.map((m) =>
       draft && m.id === draft.id ? { ...draft } : m

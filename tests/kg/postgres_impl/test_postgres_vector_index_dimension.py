@@ -16,9 +16,11 @@ Regression for two first-run problems with the default configuration
 
 from unittest.mock import AsyncMock
 
+import asyncpg
 import pytest
 
 import lightrag.kg.postgres_impl as pg
+from lightrag.exceptions import PostgresSchemaProvisioningError
 from lightrag.kg.postgres_impl import (
     PGVectorStorage,
     PostgreSQLDB,
@@ -146,7 +148,14 @@ async def test_check_tables_probes_existence_without_failing_queries(monkeypatch
         },
     )
     db = _bare_db("HNSW_HALFVEC")
-    db.check_table_exists = AsyncMock(side_effect=lambda t: t == "LIGHTRAG_PRESENT")
+    existing = {"LIGHTRAG_PRESENT"}
+    db.check_table_exists = AsyncMock(side_effect=lambda t: t in existing)
+
+    async def _execute(sql, *args, **kwargs):
+        if sql.startswith("CREATE TABLE "):
+            existing.add(sql.split()[2])
+
+    db.execute = AsyncMock(side_effect=_execute)
     db.query = AsyncMock(return_value=[])
     # The migrations after the table loop are out of scope here.
     for name in dir(PostgreSQLDB):
@@ -164,3 +173,74 @@ async def test_check_tables_probes_existence_without_failing_queries(monkeypatch
         str(call.args[0]).lstrip().upper().startswith("SELECT 1 FROM")
         for call in db.query.await_args_list
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("create_error", "exists_after"),
+    [
+        pytest.param(
+            asyncpg.exceptions.UniqueViolationError(
+                'duplicate key value violates unique constraint "pg_type_typname_nsp_index"'
+            ),
+            True,
+            id="lost_race_pg_type_23505",
+        ),
+        pytest.param(
+            asyncpg.exceptions.DuplicateTableError(
+                'relation "lightrag_raced" already exists'
+            ),
+            True,
+            id="lost_race_duplicate_table_42P07",
+        ),
+        pytest.param(
+            asyncpg.exceptions.InvalidSchemaNameError(
+                "no schema has been selected to create in"
+            ),
+            False,
+            id="no_schema_3F000",
+        ),
+    ],
+)
+async def test_check_tables_tolerates_only_a_table_created_concurrently(
+    monkeypatch, create_error, exists_after
+):
+    """Two instances first-starting on one database both probe the table as
+    missing; the one that loses the CREATE must still start. execute() swallows
+    3F000 under the same flag, and a search_path naming no schema must still
+    fail the start."""
+    monkeypatch.setattr(
+        pg,
+        "TABLES",
+        {"LIGHTRAG_RACED": {"ddl": "CREATE TABLE LIGHTRAG_RACED (id int)"}},
+    )
+    db = _bare_db("HNSW_HALFVEC")
+    db.check_table_exists = AsyncMock(side_effect=[False, exists_after])
+    db.query = AsyncMock(return_value=[])
+    for name in dir(PostgreSQLDB):
+        if name.startswith(("_migrate", "_check_llm_cache_needs_migration")):
+            monkeypatch.setattr(db, name, AsyncMock(return_value=False), raising=False)
+    # The real execute(), against a connection that fails the CREATE.
+    db.execute = PostgreSQLDB.execute.__get__(db)
+    statements = []
+
+    class _CreateFails:
+        async def execute(self, sql, *args):
+            statements.append(sql)
+            if sql.startswith("CREATE TABLE"):
+                raise create_error
+            return "OK"
+
+    async def _run_with_retry(operation, **_):
+        return await operation(_CreateFails())
+
+    db._run_with_retry = _run_with_retry
+
+    if exists_after:
+        await db.check_tables()
+    else:
+        with pytest.raises(PostgresSchemaProvisioningError, match="LIGHTRAG_RACED"):
+            await db.check_tables()
+
+    assert statements[0] == "CREATE TABLE LIGHTRAG_RACED (id int)"
+    assert db.check_table_exists.await_count == 2
