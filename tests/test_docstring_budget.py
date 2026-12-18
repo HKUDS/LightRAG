@@ -52,7 +52,6 @@ _MAX_CLASS_DOCSTRING_LINES = 100
 # ``_KNOWN_OVERSIZED_SIZE`` below is what makes that mechanical.
 _KNOWN_OVERSIZED: frozenset[tuple[str, str]] = frozenset(
     {
-        ("lightrag/api/routers/graph_routes.py", "update_entity"),
         ("lightrag/api/routers/query_routes.py", "query_text_stream"),
         ("lightrag/api/routers/query_routes.py", "query_data"),
         ("lightrag/base.py", "get_knowledge_graph"),
@@ -70,7 +69,7 @@ _KNOWN_OVERSIZED: frozenset[tuple[str, str]] = frozenset(
 # editing two lines instead of one; what this buys is that growing the list
 # cannot happen as a quiet append, because it also has to move a number whose
 # comment says what moving it means.
-_KNOWN_OVERSIZED_SIZE = 8
+_KNOWN_OVERSIZED_SIZE = 7
 
 
 # A BARE ``#NNNN``, which resolves against whatever repository the reader
