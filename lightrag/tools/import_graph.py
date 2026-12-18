@@ -38,6 +38,7 @@ import argparse
 import asyncio
 import json
 import os
+import shlex
 import sqlite3
 import sys
 import tempfile
@@ -112,7 +113,9 @@ class ImportReport:
             out["dangling_edge_examples"] = [list(e) for e in self.dangling_edges]
         if not self.dry_run:
             out["next_step"] = (
-                "run lightrag-rebuild-vdb to rebuild the entity and relation vectors"
+                "run lightrag-rebuild-vdb --workspace "
+                f"{shlex.quote(self.workspace)} to rebuild the entity and "
+                "relation vectors"
             )
         return out
 
@@ -131,6 +134,10 @@ class _IdSpool:
         self._db.execute("CREATE TABLE nodes (id TEXT PRIMARY KEY) WITHOUT ROWID")
         self._db.execute(
             "CREATE TABLE pairs (a TEXT NOT NULL, b TEXT NOT NULL, PRIMARY KEY (a, b))"
+            " WITHOUT ROWID"
+        )
+        self._db.execute(
+            "CREATE TABLE written (a TEXT NOT NULL, b TEXT NOT NULL, PRIMARY KEY (a, b))"
             " WITHOUT ROWID"
         )
 
@@ -152,6 +159,20 @@ class _IdSpool:
             (min(source, target), max(source, target)),
         )
         return self._db.total_changes > before
+
+    def mark_written(self, source: str, target: str) -> None:
+        """Record that this run wrote the undirected pair."""
+        self._db.execute(
+            "INSERT OR IGNORE INTO written (a, b) VALUES (?, ?)",
+            (min(source, target), max(source, target)),
+        )
+
+    def was_written(self, source: str, target: str) -> bool:
+        row = self._db.execute(
+            "SELECT 1 FROM written WHERE a = ? AND b = ?",
+            (min(source, target), max(source, target)),
+        )
+        return row.fetchone() is not None
 
     def close(self) -> None:
         self._db.close()
@@ -209,12 +230,41 @@ def _string_field(number: int, record: dict[str, Any], name: str) -> str:
     return value
 
 
-def _properties(number: int, record: dict[str, Any], context: str) -> dict:
-    from lightrag.utils import validate_graph_attributes
+# Fields a backend adds to its own records, which an export of that backend
+# carries: MongoDB and OpenSearch store ``source_ids`` (derived from
+# ``source_id``) and return their document ``_id``, and MongoDB edges also hold
+# their endpoints as ``source_node_id`` / ``target_node_id``. Every backend
+# derives them again on write, and some refuse them as properties (a list
+# value, MongoDB's immutable ``_id``), so the import drops them.
+BACKEND_MANAGED_KEYS = ("_id", "source_ids", "source_node_id", "target_node_id")
+
+
+def _properties(number: int, record: dict[str, Any]) -> dict:
+    """The record's properties without backend-managed fields (not validated)."""
+    from lightrag.constants import GRAPH_FIELD_SEP
 
     props = record.get("properties", {})
     if not isinstance(props, dict):
         raise ImportRefused(f"line {number}: 'properties' must be a JSON object")
+    props = dict(props)
+    source_ids = props.get("source_ids")
+    # A legacy row may hold its provenance in source_ids alone: keep it.
+    if (
+        not props.get("source_id")
+        and isinstance(source_ids, list)
+        and source_ids
+        and all(isinstance(sid, str) for sid in source_ids)
+    ):
+        props["source_id"] = GRAPH_FIELD_SEP.join(source_ids)
+    for key in BACKEND_MANAGED_KEYS:
+        props.pop(key, None)
+    return props
+
+
+def _validated(number: int, props: dict, context: str) -> dict:
+    """Check the properties exactly as they will be written."""
+    from lightrag.utils import validate_graph_attributes
+
     try:
         validate_graph_attributes(props, context=context)
     except ValueError as exc:
@@ -230,10 +280,10 @@ def _node(number: int, record: dict[str, Any]) -> tuple[str, dict, Any]:
     different value would rename the node and leave its edges unmatched.
     """
     node_id = _string_field(number, record, "id")
-    props = dict(_properties(number, record, f"node {node_id!r}"))
+    props = _properties(number, record)
     stored = props.get("entity_id")
     props["entity_id"] = node_id
-    return node_id, props, stored
+    return node_id, _validated(number, props, f"node {node_id!r}"), stored
 
 
 def _edge(number: int, record: dict[str, Any]) -> tuple[str, str, dict]:
@@ -243,8 +293,8 @@ def _edge(number: int, record: dict[str, Any]) -> tuple[str, str, dict]:
         raise ImportRefused(
             f"line {number}: self-loop edge on {source!r}; a graph must not contain one"
         )
-    props = _properties(number, record, f"edge {source!r} -> {target!r}")
-    return source, target, dict(props)
+    props = _properties(number, record)
+    return source, target, _validated(number, props, f"edge {source!r} -> {target!r}")
 
 
 def _scan(
@@ -402,11 +452,20 @@ async def import_graph(
                 found = await storage.get_edges_batch(
                     [{"src": s, "tgt": t} for s, t, _ in edges]
                 )
-                kept = [(s, t, p) for s, t, p in edges if (s, t) not in found]
+                # An edge this run already wrote is not target data: a later
+                # record for the same pair still wins, whatever the batching.
+                kept = [
+                    (s, t, p)
+                    for s, t, p in edges
+                    if (s, t) not in found or spool.was_written(s, t)
+                ]
                 report.edges_skipped_existing += len(edges) - len(kept)
                 edges = kept
             if edges:
                 await storage.upsert_edges_batch(edges)
+                if skip:
+                    for s, t, _ in edges:
+                        spool.mark_written(s, t)
             report.edges_written += len(edges)
 
         await _commit_graph_or_raise(storage, "graph import")

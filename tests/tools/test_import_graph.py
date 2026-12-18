@@ -87,7 +87,8 @@ async def test_round_trip_restores_every_property_durably(tmp_path):
 
     assert (report.nodes_written, report.edges_written) == (4, 2)
     assert report.source["workspace"] == "src"
-    assert "lightrag-rebuild-vdb" in report.as_dict()["next_step"]
+    # The rebuild hint names the imported workspace, not the WORKSPACE default.
+    assert "lightrag-rebuild-vdb --workspace dst " in report.as_dict()["next_step"]
     # A fresh instance reads the GraphML file: the import was committed.
     nodes, edges = await _graph(await _networkx(tmp_path, "dst"))
     assert nodes == _NODES
@@ -159,6 +160,8 @@ def _bad_header(header, message, id):
             [_node("a"), _edge("a", "ghost")], "--skip-dangling-edges", "dangling"
         ),
         _bad_body([{"type": "comment"}], "unknown record type", "unknown-type"),
+        # The filled-in entity_id is validated too: NetworkX cannot store \x01.
+        _bad_body([_node("bad\x01id")], "line 3:", "unstorable-filled-entity-id"),
         _bad_header(
             {"type": "node", "id": "a"}, "must be the export header", "no-header"
         ),
@@ -190,11 +193,13 @@ async def test_an_invalid_file_is_refused_before_any_write(
 async def test_dangling_edges_are_skipped_and_counted_on_request(tmp_path):
     path = _write(
         tmp_path,
-        _node("a", entity_type="t"),
+        # Backend-managed fields of a MongoDB / OpenSearch export are dropped;
+        # provenance held only in source_ids survives as source_id.
+        _node("a", entity_type="t", _id="a", source_ids=["c1", "c2"]),
         # A stale entity_id would rename the node on Neo4j and orphan its edges.
         _node("b", entity_id="stale"),
         _edge("a", "ghost"),
-        _edge("a", "b", weight=1.0),
+        _edge("a", "b", weight=1.0, _id="0f", source_node_id="a", target_node_id="b"),
         _edge("b", "a", weight=3.0),
     )
     storage = RecordingGraph()
@@ -205,7 +210,10 @@ async def test_dangling_edges_are_skipped_and_counted_on_request(tmp_path):
         # entity_id is filled in when the file has none.
         (
             "nodes",
-            [("a", {"entity_type": "t", "entity_id": "a"}), ("b", {"entity_id": "b"})],
+            [
+                ("a", {"entity_type": "t", "source_id": "c1<SEP>c2", "entity_id": "a"}),
+                ("b", {"entity_id": "b"}),
+            ],
         ),
         ("edges", [("a", "b", {"weight": 1.0}), ("b", "a", {"weight": 3.0})]),
         ("commit", None),
@@ -261,6 +269,27 @@ async def test_merge_into_a_non_empty_target(tmp_path, merge):
         assert edges[_pair("bob", "alice")]["weight"] == 2.0
         assert (report.nodes_written, report.edges_written) == (4, 2)
     assert report.target_was_empty is False
+
+
+async def test_skip_merge_lets_a_later_record_win_across_batches(tmp_path):
+    # test_merge_into_a_non_empty_target builds its file with export_graph,
+    # which cannot hold two records for one pair; this file can.
+    path = _write(
+        tmp_path,
+        _node("a"),
+        _node("b"),
+        _edge("a", "b", weight=1.0),
+        _edge("b", "a", weight=3.0),
+    )
+    target = await _networkx(tmp_path, "dst", {"other": {"entity_id": "other"}})
+
+    # batch_size 1 puts the two records in different batches: the second must
+    # not read the first one's write as an edge the target already had.
+    report = await ig.import_graph(target, path, merge="skip", batch_size=1)
+
+    _, edges = await _graph(target)
+    assert edges[_pair("a", "b")]["weight"] == 3.0
+    assert (report.edges_written, report.edges_skipped_existing) == (2, 0)
 
 
 async def test_cli_imports_into_the_configured_networkx_workspace(

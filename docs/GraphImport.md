@@ -28,8 +28,8 @@ lightrag-import-graph --input graph.jsonl --dry-run
 lightrag-import-graph --input graph.jsonl --merge skip       # keep what is there
 lightrag-import-graph --input graph.jsonl --merge overwrite  # the file wins
 
-# Then rebuild the entity and relation vectors
-lightrag-rebuild-vdb
+# Then rebuild the entity and relation vectors of the same workspace
+lightrag-rebuild-vdb --workspace space1
 ```
 
 The tool reads the same `.env` as the server and the exporter:
@@ -82,6 +82,14 @@ would rename the node and leave its edges without an endpoint. The summary
 counts the rewritten nodes under `entity_id_rewritten` and lists up to 20
 `[id, old entity_id]` pairs under `entity_id_rewritten_examples`.
 
+Fields a backend adds to its own records are dropped before validation:
+`_id` and `source_ids` (MongoDB and OpenSearch) and `source_node_id` /
+`target_node_id` (MongoDB edges). The target backend derives its own from
+`source_id` and the endpoints. A record whose provenance is in `source_ids`
+alone gets a `source_id` joined from it first. The validation then checks the
+properties exactly as they will be written, the filled-in `entity_id`
+included.
+
 Values the exporter wrote as the strings `"NaN"`, `"Infinity"` and
 `"-Infinity"` are imported as those strings (see *Non-finite numbers* in the
 export README).
@@ -96,13 +104,17 @@ import never mixes into existing data by accident.
   summary counts them under `nodes_skipped_existing` and
   `edges_skipped_existing`.
 - `--merge overwrite` upserts every node and edge in the file. Every property
-  the file names replaces the stored value; a stored property the file does
-  not name is kept, because backends merge properties into an existing object
-  rather than replacing the object.
+  the file names replaces the stored value. What happens to a stored property
+  the file does not name depends on the backend: NetworkX, Neo4j, Memgraph,
+  MongoDB and PostgreSQL nodes keep it, while OpenSearch (nodes and edges) and
+  PostgreSQL edges replace the whole stored object, so the property is
+  dropped. Treat `overwrite` as
+  "the file's record replaces the object" unless you know the backend merges.
 
 Two edges in the file for the same undirected pair (`A->B` beside `B->A`) are
-both upserted; the later one wins. The summary counts them under
-`duplicate_edge_pairs`.
+both upserted; the later one wins, in every mode and whatever `--batch-size`
+is (with `--merge skip`, an edge this run wrote does not count as one the
+target already had). The summary counts them under `duplicate_edge_pairs`.
 
 ## Imported objects have no document provenance
 
