@@ -2656,6 +2656,25 @@ class TestDocStatusStorage:
             assert s._index_ready is False
             assert mock_client.search.await_count == 1
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["get_status_counts", "get_all_status_counts"])
+    async def test_status_counts_raise_on_search_failure(
+        self, global_config, embed_func, mock_client, method
+    ):
+        # Only a missing index means "no documents". Any other failure must
+        # raise: ``{}`` reads as zero documents to /documents/status_counts
+        # and /metrics, which then report no failed documents and no error.
+        mock_client.search = AsyncMock(
+            side_effect=OpenSearchException("search_phase_execution_exception")
+        )
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            s = self._make(global_config, embed_func)
+            await s.initialize()
+
+            with pytest.raises(OpenSearchException, match="search_phase"):
+                await getattr(s, method)()
+            assert s._index_ready is True
+
 
 # ---------------------------------------------------------------------------
 # Graph Storage
