@@ -13,6 +13,9 @@ Rules a caller must know:
   order (header, nodes, edges), duplicate node ids, self-loops, and every
   property against ``validate_graph_attributes``. Any error refuses the import
   and names the line; nothing is written.
+- A node's ``entity_id`` property is set to its id. A stored ``entity_id``
+  that differs is rewritten and counted: Neo4j and Memgraph identify a node
+  by that property, so keeping it would rename the node and drop its edges.
 - An edge whose endpoint is not a node in the file is refused, because most
   backends would create a bare endpoint node without properties.
   ``skip_dangling_edges`` drops such edges instead and counts them.
@@ -75,6 +78,8 @@ class ImportReport:
     duplicate_edge_pairs: int = 0
     dangling_edge_count: int = 0
     dangling_edges: list[tuple[str, str]] = field(default_factory=list)
+    entity_id_rewritten_count: int = 0
+    entity_id_rewritten: list[tuple[str, str]] = field(default_factory=list)
     target_was_empty: bool = True
 
     def as_dict(self) -> dict[str, Any]:
@@ -97,6 +102,11 @@ class ImportReport:
             out["edges_skipped_existing"] = self.edges_skipped_existing
         if self.duplicate_edge_pairs:
             out["duplicate_edge_pairs"] = self.duplicate_edge_pairs
+        if self.entity_id_rewritten_count:
+            out["entity_id_rewritten"] = self.entity_id_rewritten_count
+            out["entity_id_rewritten_examples"] = [
+                list(e) for e in self.entity_id_rewritten
+            ]
         if self.dangling_edge_count:
             out["dangling_edges_skipped"] = self.dangling_edge_count
             out["dangling_edge_examples"] = [list(e) for e in self.dangling_edges]
@@ -212,14 +222,18 @@ def _properties(number: int, record: dict[str, Any], context: str) -> dict:
     return props
 
 
-def _node(number: int, record: dict[str, Any]) -> tuple[str, dict]:
+def _node(number: int, record: dict[str, Any]) -> tuple[str, dict, Any]:
+    """``(node_id, properties, stored entity_id or None)``.
+
+    The returned properties always carry ``entity_id == node_id``: Neo4j and
+    Memgraph merge a node on that property and then ``SET n += props``, so a
+    different value would rename the node and leave its edges unmatched.
+    """
     node_id = _string_field(number, record, "id")
     props = dict(_properties(number, record, f"node {node_id!r}"))
-    # Every backend looks a node up by its entity_id property. An export keeps
-    # a stored entity_id that differs from the label, so only a missing one is
-    # filled in.
-    props.setdefault("entity_id", node_id)
-    return node_id, props
+    stored = props.get("entity_id")
+    props["entity_id"] = node_id
+    return node_id, props, stored
 
 
 def _edge(number: int, record: dict[str, Any]) -> tuple[str, str, dict]:
@@ -251,10 +265,14 @@ def _scan(
                     f"line {number}: a node after the first edge; the export "
                     "writes every node before any edge"
                 )
-            node_id, _ = _node(number, record)
+            node_id, _, stored = _node(number, record)
             if not spool.add_node(node_id):
                 raise ImportRefused(f"line {number}: duplicate node id {node_id!r}")
             report.nodes_in_file += 1
+            if stored is not None and stored != node_id:
+                report.entity_id_rewritten_count += 1
+                if len(report.entity_id_rewritten) < MAX_REPORTED_EXAMPLES:
+                    report.entity_id_rewritten.append((node_id, str(stored)))
         elif kind == "edge":
             seen_edge = True
             source, target, _ = _edge(number, record)
@@ -288,7 +306,8 @@ def _batched(
         if record.get("type") != kind:
             continue
         if kind == "node":
-            batch.append(_node(number, record))
+            node_id, props, _ = _node(number, record)
+            batch.append((node_id, props))
         else:
             source, target, props = _edge(number, record)
             if not (spool.has_node(source) and spool.has_node(target)):
@@ -440,6 +459,13 @@ async def _async_main(args: argparse.Namespace) -> int:
     finally:
         await storage.finalize()
     print_json(report.as_dict(), indent=2)
+    if report.entity_id_rewritten_count:
+        print(
+            f"warning: {report.entity_id_rewritten_count} node(s) had an "
+            "entity_id that differs from the node id and was rewritten to it "
+            "(see entity_id_rewritten_examples)",
+            file=sys.stderr,
+        )
     if report.dangling_edge_count:
         print(
             f"warning: {report.dangling_edge_count} dangling edge(s) were not "

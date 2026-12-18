@@ -94,8 +94,8 @@ async def test_round_trip_restores_every_property_durably(tmp_path):
     assert edges == {_pair(s, t): p for s, t, p in _EDGES}
 
 
-def _write(tmp_path, *records) -> str:
-    header = {"type": "header", "format": "lightrag-graph", "version": 1}
+def _write(tmp_path, *records, header=None) -> str:
+    header = header or {"type": "header", "format": "lightrag-graph", "version": 1}
     path = tmp_path / "graph.jsonl"
     with open(path, "w", encoding="utf-8") as f:
         for record in (header, *records):
@@ -134,28 +134,51 @@ class RecordingGraph:
         self.writes.append(("commit", None))
 
 
+def _bad_body(records, message, id):
+    return pytest.param(None, records, message, id=id)
+
+
+def _bad_header(header, message, id):
+    return pytest.param(header, [], message, id=id)
+
+
 @pytest.mark.parametrize(
-    "records, message",
+    "header, records, message",
     [
-        pytest.param(["{not json"], "line 3: not valid JSON", id="bad-json"),
-        pytest.param(
+        _bad_body(["{not json"], "line 3: not valid JSON", "bad-json"),
+        _bad_body(
             [_node("b"), _edge("first", "b"), _node("c")],
             "line 5: a node after the first edge",
-            id="node-after-edge",
+            "node-after-edge",
         ),
-        pytest.param([_node("a"), _node("a")], "duplicate node id 'a'", id="dup-node"),
-        pytest.param([_node("a"), _edge("a", "a")], "self-loop", id="self-loop"),
-        pytest.param([_node("a", bad=None)], "line 3:", id="none-property"),
-        pytest.param([_node("")], "'id' must be a non-empty string", id="empty-id"),
-        pytest.param(
-            [_node("a"), _edge("a", "ghost")], "--skip-dangling-edges", id="dangling"
+        _bad_body([_node("a"), _node("a")], "duplicate node id 'a'", "dup-node"),
+        _bad_body([_node("a"), _edge("a", "a")], "self-loop", "self-loop"),
+        _bad_body([_node("a", bad=None)], "line 3:", "none-property"),
+        _bad_body([_node("")], "'id' must be a non-empty string", "empty-id"),
+        _bad_body(
+            [_node("a"), _edge("a", "ghost")], "--skip-dangling-edges", "dangling"
         ),
-        pytest.param([{"type": "comment"}], "unknown record type", id="unknown-type"),
+        _bad_body([{"type": "comment"}], "unknown record type", "unknown-type"),
+        _bad_header(
+            {"type": "node", "id": "a"}, "must be the export header", "no-header"
+        ),
+        _bad_header(
+            {"type": "header", "format": "other", "version": 1},
+            "is not 'lightrag-graph'",
+            "foreign-format",
+        ),
+        _bad_header(
+            {"type": "header", "format": "lightrag-graph", "version": 2},
+            "version 2",
+            "future-version",
+        ),
     ],
 )
-async def test_an_invalid_file_is_refused_before_any_write(tmp_path, records, message):
+async def test_an_invalid_file_is_refused_before_any_write(
+    tmp_path, header, records, message
+):
     # A valid node first, so a refusal that came after a write would show.
-    path = _write(tmp_path, _node("first"), *records)
+    path = _write(tmp_path, _node("first"), *records, header=header)
     storage = RecordingGraph()
 
     with pytest.raises(ig.ImportRefused, match=message):
@@ -164,33 +187,12 @@ async def test_an_invalid_file_is_refused_before_any_write(tmp_path, records, me
     assert storage.writes == []
 
 
-@pytest.mark.parametrize(
-    "header, message",
-    [
-        ({"type": "node", "id": "a"}, "must be the export header"),
-        (
-            {"type": "header", "format": "other", "version": 1},
-            "is not 'lightrag-graph'",
-        ),
-        ({"type": "header", "format": "lightrag-graph", "version": 2}, "version 2"),
-    ],
-)
-async def test_a_foreign_header_is_refused(tmp_path, header, message):
-    path = tmp_path / "graph.jsonl"
-    path.write_text(json.dumps(header) + "\n", encoding="utf-8")
-    storage = RecordingGraph()
-
-    with pytest.raises(ig.ImportRefused, match=message):
-        await ig.import_graph(storage, str(path))
-
-    assert storage.writes == []
-
-
 async def test_dangling_edges_are_skipped_and_counted_on_request(tmp_path):
     path = _write(
         tmp_path,
         _node("a", entity_type="t"),
-        _node("b"),
+        # A stale entity_id would rename the node on Neo4j and orphan its edges.
+        _node("b", entity_id="stale"),
         _edge("a", "ghost"),
         _edge("a", "b", weight=1.0),
         _edge("b", "a", weight=3.0),
@@ -214,6 +216,10 @@ async def test_dangling_edges_are_skipped_and_counted_on_request(tmp_path):
         [["a", "ghost"]],
     )
     assert out["duplicate_edge_pairs"] == 1
+    assert (out["entity_id_rewritten"], out["entity_id_rewritten_examples"]) == (
+        1,
+        [["b", "stale"]],
+    )
 
 
 async def test_dry_run_and_a_non_empty_target_write_nothing(tmp_path):

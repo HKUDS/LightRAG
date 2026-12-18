@@ -73,9 +73,14 @@ An export that reported `"consistent": false` can hold dangling edges. Pass
 counts the skipped edges under `dangling_edges_skipped` and lists up to 20
 under `dangling_edge_examples`.
 
-A node without an `entity_id` property gets one equal to its id, because every
-backend looks nodes up by it. A stored `entity_id` that differs from the id is
-kept as it is.
+Every node is written with an `entity_id` property equal to its id, because
+backends look nodes up by it. A stored `entity_id` that differs from the id
+(an export can carry one, and an offline edit that renames `id` leaves one
+behind) is rewritten to the id, not refused: Neo4j and Memgraph merge a node
+on `entity_id` and then copy the properties onto it, so keeping the old value
+would rename the node and leave its edges without an endpoint. The summary
+counts the rewritten nodes under `entity_id_rewritten` and lists up to 20
+`[id, old entity_id]` pairs under `entity_id_rewritten_examples`.
 
 Values the exporter wrote as the strings `"NaN"`, `"Infinity"` and
 `"-Infinity"` are imported as those strings (see *Non-finite numbers* in the
@@ -90,12 +95,40 @@ import never mixes into existing data by accident.
   (`has_nodes_batch` / `get_edges_batch`) and writes only the new ones. The
   summary counts them under `nodes_skipped_existing` and
   `edges_skipped_existing`.
-- `--merge overwrite` upserts every node and edge in the file, so an existing
-  object takes the file's properties.
+- `--merge overwrite` upserts every node and edge in the file. Every property
+  the file names replaces the stored value; a stored property the file does
+  not name is kept, because backends merge properties into an existing object
+  rather than replacing the object.
 
 Two edges in the file for the same undirected pair (`A->B` beside `B->A`) are
 both upserted; the later one wins. The summary counts them under
 `duplicate_edge_pairs`.
+
+## Imported objects have no document provenance
+
+An import writes the graph only. The imported entities and relations get no
+chunk-tracking rows (`entity_chunks` / `relation_chunks`) and no per-document
+anchors (`full_entities` / `full_relations`), and the chunks their `source_id`
+names are not in the target's `text_chunks`. They therefore behave like data
+inserted with `insert_custom_kg`:
+
+- When a later document extracts an imported entity or relation, its chunk
+  tracking is seeded from the imported `source_id`. Deleting that document
+  later keeps the object, because the imported chunk ids still name it, but
+  the rebuild has no record behind those ids to regenerate the description
+  from, so the description keeps the deleted document's text. A deletion
+  never removes data here; it can leave text behind.
+- With `--merge` into a workspace that holds documents, an existing object
+  that already has tracking rows keeps them. With `overwrite`, its `source_id`
+  and description now come from the file while its tracking still names the
+  target's chunks; tracking wins, so the next extraction or deletion rebuild
+  of that object recomputes `source_id` from tracking and the file's
+  provenance is gone. Use `skip` when the target's documents must stay the
+  source of truth.
+
+When deletions must stay exact, move or restore the whole workspace (its KV,
+document-status and vector stores along with the graph) instead of importing
+the graph alone.
 
 ## How it writes
 
