@@ -181,12 +181,54 @@ def _parsed(tmp_path, name: str, data: bytes = _LOCAL) -> None:
             id="source-conflict",
         ),
         pytest.param(
-            # Any numbered variant (not only _001) means the plain name may be
-            # another document's bytes: no guess, report changed.
+            # The last copy of an unbroken sequence is the newest archive.
             _row("processed", source_file="report.pdf"),
-            lambda d: (_parsed(d, "report.pdf"), _parsed(d, "report_002.pdf")),
-            {"state": "changed", "basis": "none"},
-            id="legacy-ambiguous-archive",
+            lambda d: (
+                _parsed(d, "report.pdf", b"oldest"),
+                _parsed(d, "report_001.pdf", b"older"),
+                _parsed(d, "report_002.pdf"),
+            ),
+            {"state": "unchanged", "basis": "stored_file", "warning": None},
+            id="legacy-latest-copy",
+        ),
+        pytest.param(
+            # report_001.pdf is another document's own file, not a copy.
+            [
+                _row("processed", source_file="report.pdf"),
+                _row("processed", file_path="report_001.pdf"),
+            ],
+            lambda d: (_parsed(d, "report.pdf"), _parsed(d, "report_001.pdf", b"x")),
+            {"state": "unchanged", "basis": "stored_file", "warning": None},
+            id="legacy-copy-owned-by-another-document",
+        ),
+        pytest.param(
+            _row("processed", source_file="report.pdf"),
+            lambda d: (_parsed(d, "report.pdf", b"old"), _parsed(d, "report_002.pdf")),
+            {"state": "changed", "basis": "none", "warning": "unbroken sequence"},
+            id="legacy-copies-with-gap",
+        ),
+        pytest.param(
+            _row("processed", source_file="report.pdf"),
+            lambda d: _parsed(d, "report_001.pdf"),
+            {"state": "changed", "basis": "none", "warning": "unbroken sequence"},
+            id="legacy-copies-without-plain",
+        ),
+        pytest.param(
+            _row("processed", source_file="report.pdf"),
+            lambda d: (
+                _parsed(d, "report.pdf", b"old"),
+                _parsed(d, "report_1700000000.pdf"),
+            ),
+            {"state": "changed", "basis": "none", "warning": "unbroken sequence"},
+            id="legacy-timestamp-copy-before-999",
+        ),
+        pytest.param(
+            # Archiving this record's source failed: the newest archive is an
+            # earlier document's, whatever its bytes.
+            _row("processed", source_file="report.pdf"),
+            lambda d: (_parsed(d, "report.pdf"), (d / "report.pdf").write_bytes(b"x")),
+            {"state": "changed", "basis": "none", "warning": "input directory"},
+            id="legacy-source-still-in-input",
         ),
     ],
 )
@@ -204,9 +246,49 @@ def test_source_check_states(tmp_path, row, setup, expected):
     (result,) = resp.json()["files"]
     assert result["name"] == "report.pdf"
     assert result["canonical_name"] == "report.pdf"
+    expected = dict(expected)
+    warning = expected.pop("warning", None)
     assert {key: result[key] for key in expected} == expected
+    if warning is None:
+        assert result["warning"] is None
+    else:
+        assert warning in result["warning"]
     if expected["state"] not in ("unchanged", "changed"):
         assert result["basis"] is None
+
+
+def test_source_check_lists_archives_once_per_request(tmp_path, monkeypatch):
+    """Several legacy records in one request share one ``__parsed__`` listing."""
+    calls: list = []
+    original = _document_routes._archive_index
+
+    def counting_index(parsed_dir):
+        calls.append(parsed_dir)
+        return original(parsed_dir)
+
+    monkeypatch.setattr(_document_routes, "_archive_index", counting_index)
+    rows = {
+        "doc-1": _row("processed", source_file="report.pdf"),
+        "doc-2": _row("processed", file_path="notes.pdf", source_file="notes.pdf"),
+    }
+    _parsed(tmp_path, "report.pdf")
+    _parsed(tmp_path, "notes.pdf")
+    files = [{"name": n, "sha256": _LOCAL_SHA} for n in ("report.pdf", "notes.pdf")]
+    resp = _check(tmp_path, rows, files)
+    assert resp.status_code == 200, resp.text
+    assert [r["basis"] for r in resp.json()["files"]] == ["stored_file"] * 2
+    assert len(calls) == 1
+
+
+def test_source_check_storage_error_is_not_read_as_absent(tmp_path, monkeypatch):
+    """A failed lookup must surface, not turn an indexed file into ``new``."""
+
+    async def failing(self, canonical_source_key):
+        raise RuntimeError("doc_status unavailable")
+
+    monkeypatch.setattr(_DocStatus, "resolve_doc_source_strict", failing)
+    resp = _check(tmp_path, {}, [{"name": "report.pdf", "sha256": _LOCAL_SHA}])
+    assert resp.status_code == 500
 
 
 def test_source_check_hint_unicode_and_duplicates_resolve_to_one_record(tmp_path):
