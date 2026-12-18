@@ -63,6 +63,12 @@ HTML_ROW_PARTS_RE = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 
+# A nested table makes the non-greedy row pattern pair the outer ``<tr>``
+# with the inner ``</tr>``.  ``split_html_rows`` detects it and returns
+# ``None`` so the paragraph-semantic chunker character-splits the whole
+# table instead of emitting a truncated row.
+_HTML_NESTED_TABLE_RE = re.compile(r"<table\b", re.IGNORECASE)
+
 # Where a tag may start in what follows the last complete row: a ``<tr>``
 # start tag, a row-group tag or a comment. Only the opening is matched here;
 # ``_tail_tags`` finds each closing ``>`` with ``str.find``.
@@ -219,7 +225,8 @@ def split_html_rows(body: str) -> list[tuple[str, str]] | None:
     ``wrapper_name`` is ``"thead"`` / ``"tbody"`` / ``"tfoot"`` (lower-
     cased) for rows that sit inside the corresponding wrapper, or ``""``
     for rows outside any of those wrappers.  ``None`` signals "no row
-    found" so the caller falls through to character splitting.
+    found" so the paragraph-semantic chunker falls through to character
+    splitting.
 
     A row normally ends at its ``</tr>``.  Rows after the last ``</tr>`` of
     the body (a table whose final end tag is omitted, or whose markup was
@@ -237,8 +244,16 @@ def split_html_rows(body: str) -> list[tuple[str, str]] | None:
     extractor, not a full DOM parser.  Wrapper attributes (e.g.
     ``<thead class="…">``) are also dropped on re-emission; chunked
     output uses bare wrapper tags.
+
+    A body containing a nested ``<table>`` returns ``None``.  The regex row
+    extractor cannot pair the outer ``<tr>`` across the inner ``</tr>``;
+    returning a truncated row would silently drop the live cell text after
+    the inner table.  Callers treat ``None`` as "no safe row boundary"; the
+    paragraph-semantic chunker character-splits the original table text.
     """
     body = body or ""
+    if _HTML_NESTED_TABLE_RE.search(body):
+        return None
     rows: list[tuple[str, str]] = []
     current_wrapper = ""
     # Where the last complete row ended, and the row group open at that point.
