@@ -401,6 +401,133 @@ def test_fenced_code_suppresses_all_detection(lead, opener, inner, closer):
     assert "$$ not eq $$" in ex.blocks[0]["content"]
 
 
+@pytest.mark.parametrize(
+    ("md", "expected_srcs", "expected_headings"),
+    [
+        pytest.param(
+            "<pre>\n# fake\n![pic](a.png)\n</pre>\n# Real\n![real](b.png)",
+            ["b.png"],
+            ["Preface/Uncategorized", "Real"],
+            id="heading-and-image-after-block",
+        ),
+        pytest.param(
+            "<pre>\n![pic](unclosed.png)",
+            [],
+            ["Preface/Uncategorized"],
+            id="unclosed-pre-consumes-to-eof",
+        ),
+        pytest.param(
+            ">\t<pre>\n>\t![pic](tabbed.png)\n>\t</pre>",
+            [],
+            ["Preface/Uncategorized"],
+            id="tab-indented-blockquote-pre",
+        ),
+        pytest.param(
+            "x\u2028y\n\n<pre>\n</pre>![pic](a.png)\n",
+            [],
+            ["Preface/Uncategorized"],
+            id="separator-before-html-block",
+        ),
+        pytest.param(
+            "---\ntitle: x\n  <pre>\n---\n# Heading\nx < y\n![real](b.png)\n",
+            ["b.png"],
+            ["Preface/Uncategorized", "Heading"],
+            id="front-matter-block-scalar-not-html-block",
+        ),
+        pytest.param(
+            # The <div> block holds the first marker, so the block parser sees
+            # no fence and reads the <pre> as open to the end.  To the
+            # extractor that <pre> is fenced code, so it opens no block.
+            "<div>\n```\n\n<pre>\n```\n\n# Real\n![real](real.png)\n",
+            ["real.png"],
+            ["Preface/Uncategorized", "Real"],
+            id="opener-inside-extractor-fence",
+        ),
+        pytest.param(
+            # The equation consumes the <pre> opener the block parser saw.
+            "$$\n<pre>\n$$\n\n# Real\n![real](real.png)\n",
+            ["real.png"],
+            ["Preface/Uncategorized", "Real"],
+            id="opener-consumed-by-equation",
+        ),
+        pytest.param(
+            # The fence the first block opens runs over the second opener;
+            # the first block's range must not carry on into the second's.
+            "<pre>\n~~~\n</pre>\n\n<pre>\n~~~\n\n# Real\n![real](real.png)\n",
+            ["real.png"],
+            ["Preface/Uncategorized", "Real"],
+            id="block-ends-inside-its-own-fence",
+        ),
+        pytest.param(
+            # An equation, an HTML table and a pipe table inside the block are
+            # still consumed whole: the fence markers in the first two open
+            # no fence, and the table row opens no list.
+            "<pre>\n$$\n~~~~~\n$$\n<table><tr><td>\n```\n</td></tr></table>\n"
+            "| a | b |\n| --- | --- |\n- item | x\n</pre>\n  ## Real\n![real](real.png)\n",
+            ["real.png"],
+            ["Preface/Uncategorized", "Real"],
+            id="payloads-inside-block-are-still-consumed",
+        ),
+        pytest.param(
+            # A heading line inside the block is kept as one line: it must not
+            # become the header of a pipe table that swallows the list item.
+            "<!--\n# a | b\n| --- | --- |\n- item | x\n-->\n  ## Next\n",
+            [],
+            ["Preface/Uncategorized"],
+            id="heading-inside-block-starts-no-table",
+        ),
+        pytest.param(
+            # A table that starts in the block and closes after it is read as
+            # before, and so is the text after it on the closing line.
+            "<!--\n<table><tr><td>a\n-->\n</td></tr></table>![real](real.png)\n",
+            ["real.png"],
+            ["Preface/Uncategorized"],
+            id="table-running-past-block-end",
+        ),
+    ],
+)
+def test_literal_html_block_boundaries_keep_real_content(
+    md, expected_srcs, expected_headings
+):
+    ex = _extract(md)
+    assert [d["src"] for d in ex.drawings.values()] == expected_srcs
+    assert [block["heading"] for block in ex.blocks] == expected_headings
+
+
+@pytest.mark.parametrize(
+    ("md", "expected_srcs", "expected_tables"),
+    [
+        pytest.param(
+            "<div>\n<table><tr><td>Engine</td><td>native</td></tr></table>\n</div>",
+            [],
+            1,
+            id="div-wrapped-table",
+        ),
+        pytest.param(
+            '<div align="center">\n![logo](logo.png)\n</div>',
+            ["logo.png"],
+            0,
+            id="image-inside-div",
+        ),
+        pytest.param(
+            "<preview>\n![pic](preview.png)\n</preview>",
+            ["preview.png"],
+            0,
+            id="preview-is-not-pre",
+        ),
+    ],
+)
+def test_html_block_types_six_and_seven_keep_existing_extraction(
+    md, expected_srcs, expected_tables
+):
+    """Types 6–7 are not raw text: their images/tables keep resolving as before."""
+    # The comment makes the document a block-parse candidate, so the type of
+    # each html_block decides, not the cheap pre-filter.
+    ex = _extract(md + "\n\n<!-- note -->\n")
+    assert [d["src"] for d in ex.drawings.values()] == expected_srcs
+    assert len(ex.tables) == expected_tables
+
+
 @pytest.mark.parametrize("indent", ["    ", "\t"], ids=["four-spaces", "tab"])
 def test_deeper_fence_markers_stay_inside_a_fence(indent):
     """A fence example in a docstring does not close the block around it."""
