@@ -79,6 +79,8 @@ def _rag(*, status_row=None, entity_row=None, relation_row=None):
     }
     edges = {
         ("Alpha", "Beta"): {"source_id": "c1", "weight": 2.0},
+        # a legacy self-loop kept in the anchors by migration
+        ("Alpha", "Alpha"): {"source_id": "c1"},
         ("Beta", "Gamma"): {"source_id": f"c2{GRAPH_FIELD_SEP}c7"},
         # hand-made, no source, not in the anchors: goes with Alpha
         ("Zeta", "Alpha"): {"description": "curated"},
@@ -118,8 +120,9 @@ def _rag(*, status_row=None, entity_row=None, relation_row=None):
                         ["Beta", "Gamma"],
                         ["Alpha", "Gone"],
                         ["Alpha", "Delta"],
+                        ["Alpha", "Alpha"],
                     ],
-                    "count": 4,
+                    "count": 5,
                 }
             }
         ),
@@ -143,7 +146,7 @@ async def test_document_graph_classifies_exclusive_shared_and_missing(monkeypatc
     assert graph.exclusive_entities == ["Alpha", "Delta"]
     assert graph.shared_entities == ["Beta", "Gamma"]
     assert graph.missing_entities == ["Gone"]
-    assert graph.exclusive_relations == [["Beta", "Alpha"]]
+    assert graph.exclusive_relations == [["Alpha", "Alpha"], ["Beta", "Alpha"]]
     assert graph.shared_relations == [["Beta", "Gamma"]]
     assert graph.missing_relations == [["Alpha", "Delta"], ["Alpha", "Gone"]]
     assert graph.removed_with_endpoint_relations == [["Alpha", "Zeta"]]
@@ -160,11 +163,11 @@ async def test_document_graph_classifies_exclusive_shared_and_missing(monkeypatc
 @pytest.mark.parametrize(
     ("limit", "relation_count", "graph_read"),
     [
-        # Five entities (Gone included) and four relations: one over the
+        # Five entities (Gone included) and five relations: one over the
         # bound, refused before any graph read.
-        pytest.param(8, 4, False, id="anchors"),
+        pytest.param(9, 5, False, id="anchors"),
         # The anchors fit; the hand-made Alpha-Zeta edge then tips it over.
-        pytest.param(9, 5, True, id="removed_with_endpoint"),
+        pytest.param(10, 6, True, id="removed_with_endpoint"),
     ],
 )
 async def test_document_graph_over_the_bound_is_refused(

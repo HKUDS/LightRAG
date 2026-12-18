@@ -4240,8 +4240,9 @@ async def get_document_graph(
             not isinstance(pair, (list, tuple))
             or len(pair) != 2
             or not all(isinstance(part, str) and part for part in pair)
-            or pair[0] == pair[1]
         ):
+            # A self-loop pair is kept: migration preserves a legacy one, and
+            # deletion classifies it like any other relation.
             continue
         key = tuple(sorted(pair))
         if key in seen_pair_keys:
