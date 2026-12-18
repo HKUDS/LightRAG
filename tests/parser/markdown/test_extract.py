@@ -476,6 +476,14 @@ def test_fenced_code_suppresses_all_detection(lead, opener, inner, closer):
             ["Preface/Uncategorized"],
             id="heading-inside-block-starts-no-table",
         ),
+        pytest.param(
+            # A table that starts in the block and closes after it is read as
+            # before, and so is the text after it on the closing line.
+            "<!--\n<table><tr><td>a\n-->\n</td></tr></table>![real](real.png)\n",
+            ["real.png"],
+            ["Preface/Uncategorized"],
+            id="table-running-past-block-end",
+        ),
     ],
 )
 def test_literal_html_block_boundaries_keep_real_content(

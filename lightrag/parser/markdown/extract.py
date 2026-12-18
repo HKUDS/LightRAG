@@ -925,8 +925,10 @@ def extract_markdown(
         # it consumed before raw-text blocks were read, so the loop visits
         # the same lines and the fence and list states cannot drift from
         # what the rest of the loop expects; the consumed source is kept
-        # verbatim instead of becoming a payload.  Accepted: a fence marker
-        # inside such a block still opens a fence, as it always did.
+        # verbatim instead of becoming a payload.  An equation or a table
+        # that starts in the block and ends after it is read as before, with
+        # the text after it.  Accepted: a fence marker inside such a block
+        # still opens a fence, as it always did.
         #
         # A block counts only once this point is reached on its first line,
         # and then up to its own end.  When a fence, a ``$$`` equation or an
@@ -964,7 +966,7 @@ def extract_markdown(
         if i not in code_lines and stripped.startswith("$$"):
             consumed, latex = _consume_block_equation(lines, i)
             if consumed > 0:
-                if in_html_block:
+                if i + consumed <= html_block_end:
                     cur_lines.extend(lines[i : i + consumed])
                 else:
                     ref = _next_ref("e")
@@ -981,11 +983,7 @@ def extract_markdown(
                 # Source of the lines overwritten below, for a table that
                 # stays verbatim in a raw-text HTML block.
                 source: dict[int, str] = {}
-                if not in_html_block:
-                    ref = _next_ref("t")
-                    out.tables[ref] = {"kind": "html", "html": html}
-                    cur_lines.append(table_marker(ref))
-                    has_block_payload = True
+                found = [html]
                 last_idx = i + consumed - 1
                 # A second supported table can immediately follow on the
                 # same line, e.g. "<table>A</table><table>B</table>" -- keep
@@ -1010,18 +1008,21 @@ def extract_markdown(
                         # lines[last_idx]) so it falls through to the
                         # plain-text emit below instead of being lost.
                         break
-                    if not in_html_block:
-                        sub_ref = _next_ref("t")
-                        out.tables[sub_ref] = {"kind": "html", "html": sub_html}
-                        cur_lines.append(table_marker(sub_ref))
+                    found.append(sub_html)
                     last_idx += sub_consumed - 1
                     trailing = sub_trailing
-                if in_html_block:
+                if last_idx < html_block_end:
                     cur_lines.extend(
                         source.get(k, lines[k]) for k in range(i, last_idx + 1)
                     )
-                elif trailing:
-                    _emit_inline(trailing)
+                else:
+                    for table_html in found:
+                        ref = _next_ref("t")
+                        out.tables[ref] = {"kind": "html", "html": table_html}
+                        cur_lines.append(table_marker(ref))
+                    has_block_payload = True
+                    if trailing:
+                        _emit_inline(trailing)
                 i = last_idx + 1
                 continue
 
@@ -1034,7 +1035,7 @@ def extract_markdown(
         ):
             consumed, rows, header = _consume_pipe_table(lines, i, code_lines)
             if consumed > 0:
-                if in_html_block:
+                if i + consumed <= html_block_end:
                     cur_lines.extend(lines[i : i + consumed])
                 else:
                     ref = _next_ref("t")
