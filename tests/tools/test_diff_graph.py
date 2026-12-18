@@ -366,14 +366,20 @@ def test_cli_exit_codes_and_output_overwrite(tmp_path, capsys, monkeypatch):
         raise sqlite3.OperationalError("database or disk is full")
 
     monkeypatch.setattr(dg.tempfile, "tempdir", str(tmp_path))
-    for stage in ("insert", "create"):
-        with monkeypatch.context() as patch:
-            if stage == "insert":
-                patch.setattr(dg.Spool, "insert", disk_full)
-            else:
-                _limit_spool_to_one_page(patch)
-            with pytest.raises(SystemExit) as failed:
-                dg.main([old, new])
-            assert failed.value.code == 2
-            assert "database or disk is full" in capsys.readouterr().err
-            assert not list(tmp_path.glob("lightrag-diff-*"))
+    with monkeypatch.context() as patch:
+        patch.setattr(dg.Spool, "insert", disk_full)
+        with pytest.raises(SystemExit) as failed:
+            dg.main([old, new])
+        assert failed.value.code == 2
+        assert "database or disk is full" in capsys.readouterr().err
+        assert not list(tmp_path.glob("lightrag-diff-*"))
+
+    # The same failure while the spool creates its tables still removes the
+    # spool directory: the constructor never returns a spool to close.
+    with monkeypatch.context() as patch:
+        _limit_spool_to_one_page(patch)
+        with pytest.raises(SystemExit) as failed:
+            dg.main([old, new])
+        assert failed.value.code == 2
+        assert "database or disk is full" in capsys.readouterr().err
+        assert not list(tmp_path.glob("lightrag-diff-*"))
