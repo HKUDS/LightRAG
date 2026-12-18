@@ -118,12 +118,23 @@ def test_bearer_api_key_is_an_ollama_only_allowance(monkeypatch):
     assert client.get("/documents", headers={"X-API-Key": API_KEY}).status_code == 200
 
 
-def test_an_empty_bearer_never_matches_an_unset_key(monkeypatch):
-    """Without a configured key there is nothing for a bearer value to match:
-    under AUTH_ACCOUNTS it is validated as a JWT and refused."""
-    client = _client(monkeypatch, accounts=True, api_key=None)
+@pytest.mark.parametrize(
+    "accounts,expected",
+    [
+        # Nothing for a bearer value to match: it is validated as a JWT.
+        (True, 401),
+        # Fully open server: nothing is protected, and OpenAI SDKs always send
+        # a placeholder bearer, so it must not be rejected as a malformed JWT.
+        (False, 200),
+    ],
+    ids=["auth-accounts", "fully-open"],
+)
+def test_a_bearer_without_a_configured_key(monkeypatch, accounts, expected):
+    client = _client(monkeypatch, accounts=accounts, api_key=None)
 
-    assert client.get("/api/version", headers=_bearer("anything")).status_code == 401
+    assert (
+        client.get("/api/version", headers=_bearer("anything")).status_code == expected
+    )
 
 
 @pytest.mark.parametrize(

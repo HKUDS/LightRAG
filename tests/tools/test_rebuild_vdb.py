@@ -863,26 +863,50 @@ def _register_json_workspace_for_fakes(working_dir: str, workspace: str) -> list
     return [{**row, "_id": key} for key, row in rows.items()]
 
 
-def test_build_embedding_func_resolves_the_limit_counter_once(monkeypatch):
-    """The tool builds no LightRAG, so it resolves the spec itself; an
-    unresolved hf: spec would reload its tokenizer file per payload."""
+@pytest.mark.asyncio
+async def test_build_embedding_func_applies_the_server_embedding_settings(monkeypatch):
+    """The tool builds no LightRAG, so it does what ``__post_init__`` does
+    itself: resolve the limit counter once (an unresolved hf: spec would
+    reload its tokenizer file per payload), and cap concurrent calls at
+    EMBEDDING_FUNC_MAX_ASYNC with EMBEDDING_TIMEOUT bound inside each call --
+    a deferred-embedding flush otherwise sends every batch at once."""
+    import asyncio
     import sys
 
-    from lightrag.utils import EmbeddingFunc, describe_token_counter
+    import numpy as np
+
+    from lightrag.utils import EmbeddingFunc, describe_token_counter, embedding_timeout
 
     monkeypatch.setattr(sys, "argv", ["lightrag-rebuild-vdb"])
     import lightrag.api.config as api_config
     import lightrag.api.lightrag_server as server
 
+    in_flight, peak, timeouts = 0, 0, []
+
+    async def provider(texts):
+        nonlocal in_flight, peak
+        in_flight += 1
+        peak = max(peak, in_flight)
+        timeouts.append(embedding_timeout())
+        await asyncio.sleep(0)
+        in_flight -= 1
+        return np.zeros((len(texts), 2))
+
     from_factory = EmbeddingFunc(
         embedding_dim=2,
-        func=lambda texts: None,
+        func=provider,
         model_name="text-embedding-3-large",
         max_token_size=8192,
         tokenizer="tiktoken:o200k_base",
     )
     monkeypatch.setattr(
-        api_config, "global_args", SimpleNamespace(embedding_binding="openai")
+        api_config,
+        "global_args",
+        SimpleNamespace(
+            embedding_binding="openai",
+            embedding_func_max_async=3,
+            embedding_timeout=47,
+        ),
     )
     monkeypatch.setattr(
         server, "create_embedding_function_from_args", lambda args: from_factory
@@ -893,6 +917,34 @@ def test_build_embedding_func_resolves_the_limit_counter_once(monkeypatch):
     # Resolved to the explicit spec, not the model-name or fallback encoding.
     assert describe_token_counter(built.tokenizer) == "tiktoken:o200k_base"
     assert (built.model_name, built.max_token_size) == ("text-embedding-3-large", 8192)
+
+    await asyncio.gather(*(built([f"text {i}"]) for i in range(10)))
+    assert (len(timeouts), peak) == (10, 3)
+    assert set(timeouts) == {47}
+
+    # A limit that lets no call start is refused, never left to hang.
+    api_config.global_args.embedding_func_max_async = 0
+    with pytest.raises(ValueError, match="EMBEDDING_FUNC_MAX_ASYNC"):
+        rebuild_vdb.RebuildTool().build_embedding_func()
+
+    # A call that ignores its timeout is cut at the server's worker cap
+    # (2 x timeout); a timeout <= 0 sets no cap, as on the server.
+    from lightrag.utils import WorkerTimeoutError
+
+    async def hangs(texts):
+        await asyncio.Event().wait()
+
+    async def yields_once(texts):
+        # Any cap, even 0s, would cancel this call at its first yield.
+        await asyncio.sleep(0)
+        return np.zeros((len(texts), 2))
+
+    capped = rebuild_vdb._limit_embedding_calls(hangs, 1, 0.01)
+    with pytest.raises(WorkerTimeoutError, match="0.02s"):
+        # The outer guard turns a missing cap into a failure, not a hang.
+        await asyncio.wait_for(capped(["x"]), 2)
+    uncapped = rebuild_vdb._limit_embedding_calls(yields_once, 1, 0)
+    assert (await uncapped(["x"])).shape == (1, 2)
 
 
 @pytest.mark.asyncio

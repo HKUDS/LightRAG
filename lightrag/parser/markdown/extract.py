@@ -24,12 +24,16 @@ the content string entirely.
 
 Supported subset (NOT full CommonMark/GFM, by design — see the parser plan):
 ATX headings, simple pipe tables (with a header row), block-level ``$$`` math,
-inline ``![alt](src)`` images, and HTML ``<table>`` blocks. Escaped pipes
-(``\\|``) inside a table cell are unescaped into cell text. An escaped
+inline ``![alt](src)`` images, and HTML ``<table>`` blocks. An image
+destination's CommonMark backslash escapes and HTML character references are
+decoded before it is resolved. Escaped pipes (``\\|``) inside a table cell
+are unescaped into cell text. An escaped
 ``\\![`` and an image inside a single-line inline code span stay literal
-text. Reference-style images, nested tables, setext headings and
-list/quote-nested structures are left as verbatim text rather than
-misrecognised. An ATX heading may be indented by up to three spaces, except
+text, and so do a block equation, a pipe/HTML table and an image on a line
+CommonMark reads as indented code (see ``_indented_code_lines``).
+Reference-style images, nested tables,
+setext headings and list/quote-nested structures are left as verbatim text
+rather than misrecognised. An ATX heading may be indented by up to three spaces, except
 while a list may be open: there an indented ``#`` line stays text. A YAML
 front matter block at the top of the file stays verbatim text in the preface:
 see ``_front_matter_length``.
@@ -38,11 +42,14 @@ see ``_front_matter_length``.
 from __future__ import annotations
 
 import re
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import Protocol
+
+from markdown_it import MarkdownIt
+from markdown_it.common.utils import unescapeAll
 
 from lightrag.parser._html_table import starts_with_html_tag
 from lightrag.parser._markdown import render_heading_line
@@ -287,12 +294,21 @@ _BACKTICK_RUN_RE = re.compile(r"`+")
 _PAREN_SOURCE_MAX_CHARS = 4096
 
 
+def _is_escaped_at(value: str, index: int) -> bool:
+    """Whether an odd run of backslashes directly precedes ``index``."""
+    run_start = index
+    while run_start > 0 and value[run_start - 1] == "\\":
+        run_start -= 1
+    return (index - run_start) % 2 == 1
+
+
 class _ForwardCharFinder:
     """:class:`_ForwardFinder` for one literal character, at C speed."""
 
-    def __init__(self, line: str, char: str) -> None:
+    def __init__(self, line: str, char: str, *, skip_escaped: bool = False) -> None:
         self._line = line
         self._char = char
+        self._skip_escaped = skip_escaped
         self._match = -1
         self._exhausted = False
 
@@ -301,11 +317,17 @@ class _ForwardCharFinder:
             return self._match
         if self._exhausted:
             return None
-        self._match = self._line.find(self._char, start)
-        if self._match < 0:
-            self._exhausted = True
-            return None
-        return self._match
+        position = start
+        while True:
+            position = self._line.find(self._char, position)
+            if position < 0:
+                self._exhausted = True
+                self._match = -1
+                return None
+            if not (self._skip_escaped and _is_escaped_at(self._line, position)):
+                self._match = position
+                return position
+            position += 1
 
 
 class _ForwardFinder:
@@ -376,7 +398,9 @@ def _replace_inline_images(line: str, replace: Callable[[str], str]) -> str:
         return line
 
     close_bracket = _ForwardFinder(line, lambda char: char == "]")
-    close_angle = _ForwardFinder(line, lambda char: char == ">")
+    # MarkdownIt skips ``\`` + the next character while finding an angle
+    # destination's closing ``>`` and while counting bare-destination parens.
+    close_angle = _ForwardCharFinder(line, ">", skip_escaped=True)
     whitespace = _ForwardFinder(line, str.isspace)
     source_non_whitespace = _ForwardFinder(line, lambda char: not char.isspace())
 
@@ -394,8 +418,8 @@ def _replace_inline_images(line: str, replace: Callable[[str], str]) -> str:
     )
     bare_quote = _ForwardFinder(line, lambda char: char == '"')
 
-    open_paren = _ForwardCharFinder(line, "(")
-    close_paren = _ForwardCharFinder(line, ")")
+    open_paren = _ForwardCharFinder(line, "(", skip_escaped=True)
+    close_paren = _ForwardCharFinder(line, ")", skip_escaped=True)
 
     # Parenthesis index over a sliding window of the line: the position of
     # every parenthesis in it, the nesting depth in front of each (relative to
@@ -423,6 +447,8 @@ def _replace_inline_images(line: str, replace: Callable[[str], str]) -> str:
         depth = 0
         for found in _PAREN_RE.finditer(line, window_start, window_end):
             position = found.start()
+            if _escaped(position):
+                continue
             window_positions.append(position)
             window_depths.append(depth)
             if line[position] == "(":
@@ -582,6 +608,8 @@ def _replace_inline_images(line: str, replace: Callable[[str], str]) -> str:
             if line.find('"', checked, source_end) >= 0:
                 return None
             for paren in _PAREN_RE.finditer(line, checked, source_end):
+                if _escaped(paren.start()):
+                    continue
                 if line[paren.start()] == "(":
                     depth += 1
                 elif depth == 0:
@@ -598,11 +626,7 @@ def _replace_inline_images(line: str, replace: Callable[[str], str]) -> str:
         return None
 
     def _escaped(index: int) -> bool:
-        """Whether an odd run of backslashes directly precedes ``index``."""
-        run_start = index
-        while run_start > 0 and line[run_start - 1] == "\\":
-            run_start -= 1
-        return (index - run_start) % 2 == 1
+        return _is_escaped_at(line, index)
 
     # A closing backtick run is found the way cmark finds one: a forward scan
     # that remembers, per run length, the furthest run end it has seen. Once a
@@ -762,7 +786,21 @@ def extract_markdown(
     def _resolve_image(src: str) -> str:
         src = src.strip()
         if src.startswith("<") and src.endswith(">"):
-            src = src[1:-1].strip()
+            # Strip only a well-formed angle destination: the first unescaped
+            # ``>`` must be the final character.  A bare-source fallback that
+            # happens to end in ``>`` (e.g. ``<a\>b>c.png>``) is not an angle
+            # destination; leave it intact so its backslash reaches the unsafe
+            # path check instead of decoding to a path MarkdownIt never emits.
+            angle_end = src.find(">")
+            while angle_end >= 0 and _is_escaped_at(src, angle_end):
+                angle_end = src.find(">", angle_end + 1)
+            if angle_end == len(src) - 1:
+                src = src[1:-1].strip()
+        # One left-to-right pass, as CommonMark does: ``\(`` names ``(``
+        # and ``\&amp;`` is an escaped ``&`` followed by ``amp;``, while a
+        # backslash before a letter (a Windows path) stays literal for the
+        # resolver's unsafe-path check.
+        src = unescapeAll(src)
         resolved = image_resolver.resolve(src)
         if resolved.kind == "skip":
             # Resolver already warned/counted; drop the image, keep nothing.
@@ -818,6 +856,7 @@ def extract_markdown(
     # headings. It stays verbatim at the start of the preface block.
     i = _front_matter_length(lines)
     cur_lines.extend(lines[:i])
+    code_lines = _indented_code_lines(text, lines, i)
     while i < n:
         line = lines[i]
         stripped = line.strip()
@@ -877,7 +916,7 @@ def extract_markdown(
             continue
 
         # --- block equation ($$ … $$) --------------------------------------
-        if stripped.startswith("$$"):
+        if i not in code_lines and stripped.startswith("$$"):
             consumed, latex = _consume_block_equation(lines, i)
             if consumed > 0:
                 ref = _next_ref("e")
@@ -888,7 +927,7 @@ def extract_markdown(
                 continue
 
         # --- HTML <table> block --------------------------------------------
-        if starts_with_html_tag(stripped.lower(), "table"):
+        if i not in code_lines and starts_with_html_tag(stripped.lower(), "table"):
             consumed, html, trailing = _consume_html_table(lines, i)
             if consumed > 0:
                 ref = _next_ref("t")
@@ -930,11 +969,12 @@ def extract_markdown(
 
         # --- pipe table ----------------------------------------------------
         if (
-            _has_unescaped_pipe(line)
+            i not in code_lines
+            and _has_unescaped_pipe(line)
             and i + 1 < n
             and _is_pipe_table_delimiter(line, lines[i + 1])
         ):
-            consumed, rows, header = _consume_pipe_table(lines, i)
+            consumed, rows, header = _consume_pipe_table(lines, i, code_lines)
             if consumed > 0:
                 ref = _next_ref("t")
                 out.tables[ref] = {"kind": "pipe", "rows": rows, "header": header}
@@ -944,11 +984,121 @@ def extract_markdown(
                 continue
 
         # --- plain text line (inline images resolved here) -----------------
-        _emit_inline(line)
+        if i in code_lines:
+            # An image or block payload example in indented code stays literal.
+            cur_lines.append(line)
+        else:
+            _emit_inline(line)
         i += 1
 
     _flush()
     return out
+
+
+# Block structure only: inline parsing is the larger cost and is not needed.
+# Pipe tables are on because this extractor reads them too, so the parser sees
+# the same table blocks around an indented line.
+_BLOCK_PARSER = MarkdownIt("commonmark").enable("table").disable("inline")
+
+
+def _may_hold_indented_code_image(line: str) -> bool:
+    """True when four spaces or a tab precede the line's first ``![``.
+
+    Every line of indented code with an image passes, inside a quote or a
+    list item too (``>     ![x](x.png)``): its indent is four columns past
+    any container marker. ``str.find`` keeps this linear on long lines.
+    """
+    pos = line.find("![")
+    if pos < 0:
+        return False
+    prefix = line[:pos]
+    return "    " in prefix or "\t" in prefix
+
+
+def _may_hold_indented_code_block(line: str) -> bool:
+    """True when an indented line could open a block payload this extractor reads.
+
+    A ``$$`` block, a line holding a pipe or an HTML ``<table>`` opening. The
+    pipe check deliberately ignores escaping: an indented code line such as
+    ``echo a \\| b`` is a candidate for the block parser, and the pipe-table
+    row scan stops at it once it is confirmed as code. The block parser still
+    decides whether the line is inside an indented code block; this only
+    selects the lines that need the parse.
+    """
+    stripped = line.strip()
+    if not stripped:
+        return False
+    leading = line[: len(line) - len(line.lstrip(" \t"))]
+    if len(leading.expandtabs(4)) < 4:
+        return False
+    return (
+        stripped.startswith("$$")
+        or "|" in line
+        or starts_with_html_tag(stripped.lower(), "table")
+    )
+
+
+def _indented_code_lines(text: str, lines: list[str], start: int) -> frozenset[int]:
+    """Indexes of ``lines[start:]`` that hold an image or block payload in code.
+
+    Whether an indented line is code or the continuation of a paragraph, a
+    list item or a quote depends on the block structure around it, which only
+    a block parser gets right; the extractor's own line rules do not model it.
+    ``lines`` must be ``text.splitlines()``. The parser runs only when some
+    line holds an image or a block payload after four spaces or a tab, so a
+    document without one is extracted exactly as before, and only those lines
+    are returned. The parse costs time and memory linear in the document,
+    roughly ten times what the extraction itself takes.
+
+    ``str.splitlines`` also breaks at U+2028, form feed and other separators
+    that CommonMark keeps inside a line, so the parser reads the original text
+    and each candidate is mapped to the CommonMark line it starts in. A
+    candidate that starts after such a separator is judged by that whole
+    line; an image after the separator in an indented code line, with no
+    indent of its own, is not a candidate and still resolves.
+    """
+    candidates = [
+        index
+        for index in range(start, len(lines))
+        if _may_hold_indented_code_image(lines[index])
+        or _may_hold_indented_code_block(lines[index])
+    ]
+    if not candidates:
+        return frozenset()
+    # Walk the line terminators: only CR, LF and CRLF end a CommonMark line.
+    # The parser reads the text after the front matter, so its line numbers
+    # count from ``start``.
+    cm_lines: list[int] = []
+    pending = iter(candidates)
+    next_candidate = next(pending)
+    source_offset = cm_start = cm_line = position = 0
+    for index in range(candidates[-1] + 1):
+        if index == start:
+            source_offset, cm_start = position, cm_line
+        if index == next_candidate:
+            cm_lines.append(cm_line - cm_start)
+            next_candidate = next(pending, -1)
+        position += len(lines[index])
+        if text.startswith("\r\n", position):
+            position += 2
+            cm_line += 1
+        else:
+            if position < len(text) and text[position] in "\r\n":
+                cm_line += 1
+            position += 1
+    source = text[source_offset:]
+    ranges = [
+        token.map
+        for token in _BLOCK_PARSER.parse(source)
+        if token.type == "code_block" and token.map
+    ]
+    range_starts = [first for first, _ in ranges]
+    code: set[int] = set()
+    for index, line_number in zip(candidates, cm_lines):
+        k = bisect_right(range_starts, line_number) - 1
+        if k >= 0 and line_number < ranges[k][1]:
+            code.add(index)
+    return frozenset(code)
 
 
 # CommonMark indents a fence by at most three columns relative to its container
@@ -1125,24 +1275,31 @@ def _consume_html_table(lines: list[str], start: int) -> tuple[int, str, str]:
 
 
 def _consume_pipe_table(
-    lines: list[str], start: int
+    lines: list[str], start: int, code_lines: frozenset[int]
 ) -> tuple[int, list[list[str]], list[list[str]] | None]:
     """Parse a GFM pipe table whose header is ``lines[start]`` and delimiter is
     ``lines[start+1]``. Returns ``(consumed, body_rows, header_grid)``.
 
     A body row is a following line containing a ``|`` unless it starts an ATX
-    heading or code fence recognized by ``extract_markdown``. An escaped pipe
-    counts as cell content once the table is established. This subset still
-    requires a pipe in each body row and does not detect all GFM block types.
-    Rows keep the cell count they were written with, shorter or longer than
-    the header; the IR builder pads every row, header included, to the widest
-    one."""
+    heading or code fence recognized by ``extract_markdown``, or is one of the
+    block parser's confirmed indented-code lines (``code_lines``): an indented
+    table example after a real table is code, not more body rows. An escaped
+    pipe counts as cell content once the table is established. This subset
+    still requires a pipe in each body row and does not detect all GFM block
+    types. Rows keep the cell count they were written with, shorter or longer
+    than the header; the IR builder pads every row, header included, to the
+    widest one."""
     header = _split_pipe_row(lines[start])
     body: list[list[str]] = []
     j = start + 2  # skip header + delimiter
     while j < len(lines):
         line = lines[j]
-        if "|" not in line or _HEADING_RE.match(line) or _FENCE_RE.match(line.rstrip()):
+        if (
+            j in code_lines
+            or "|" not in line
+            or _HEADING_RE.match(line)
+            or _FENCE_RE.match(line.rstrip())
+        ):
             break
         body.append(_split_pipe_row(line))
         j += 1

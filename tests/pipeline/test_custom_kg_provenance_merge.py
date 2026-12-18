@@ -165,6 +165,27 @@ async def test_issue_reproduction_curated_objects_survive_document_deletion(rag)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["description", "keywords"])
+async def test_missing_relation_field_leaves_stores_unchanged(rag, field):
+    await _insert_doc(rag)
+    entity_id = compute_mdhash_id("Foo", prefix="ent-")
+    vector = await rag.entities_vdb.get_by_id(entity_id)
+    assert vector is not None
+
+    payload = _custom_kg()
+    del payload["relationships"][0][field]
+    with pytest.raises(ValueError, match=rf"relationships\[0\]\.{field} is required"):
+        await rag.ainsert_custom_kg(payload)
+
+    foo = await rag.chunk_entity_relation_graph.get_node("Foo")
+    assert foo["description"] == "Foo fact from v3"
+    assert await rag.entities_vdb.get_by_id(entity_id) == vector
+    assert await _tracking(rag) == ([DOC_CHUNK],) * 3
+    assert await rag.text_chunks.get_by_id(CURATED_CHUNK) is None
+    assert await rag.chunks_vdb.get_by_id(CURATED_CHUNK) is None
+
+
+@pytest.mark.asyncio
 async def test_endpoint_entity_vector_carries_merged_source(rag):
     await _insert_doc(rag)
     await rag.ainsert_custom_kg(_custom_kg(entities=False))

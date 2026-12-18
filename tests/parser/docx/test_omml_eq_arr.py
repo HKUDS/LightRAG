@@ -34,6 +34,29 @@ def _omath(body: str) -> ET.Element:
             r"\begin{cases} a=1 \\ b=2 \end{cases}",
             id="brace-to-cases",
         ),
+        # The numerator needs its own environment for its alignment points.
+        pytest.param(
+            '<m:d><m:dPr><m:begChr m:val="{"/><m:endChr m:val=""/></m:dPr>'
+            "<m:e><m:eqArr><m:e><m:f><m:num><m:eqArr>"
+            "<m:e><m:r><m:t>&amp;a</m:t></m:r></m:e>"
+            "<m:e><m:r><m:t>&amp;+b</m:t></m:r></m:e>"
+            "</m:eqArr></m:num><m:den><m:r><m:t>c</m:t></m:r></m:den></m:f></m:e>"
+            "<m:e><m:r><m:t>d</m:t></m:r></m:e></m:eqArr></m:e></m:d>",
+            r"\begin{cases} \frac{\begin{aligned}&a \\ &+b\end{aligned}}{c} \\ d \end{cases}",
+            id="aligned-numerator-in-cases",
+        ),
+        pytest.param(
+            '<m:d><m:dPr><m:begChr m:val="["/><m:endChr m:val=""/></m:dPr>'
+            f"<m:e><m:eqArr>{ROWS}</m:eqArr></m:e></m:d>",
+            r"\left[ \begin{aligned}a=1 \\ b=2\end{aligned} \right.",
+            id="one-sided-bracket-keeps-array",
+        ),
+        pytest.param(
+            '<m:d><m:dPr><m:begChr m:val="{"/><m:endChr m:val=""/></m:dPr>'
+            f"<m:e><m:r><m:t>x+</m:t></m:r><m:eqArr>{ROWS}</m:eqArr></m:e></m:d>",
+            r"\left\{ x+\begin{aligned}a=1 \\ b=2\end{aligned} \right.",
+            id="array-beside-a-term",
+        ),
         # Word stores an alignment point as a plain "&" in the row's runs: it
         # must reach the environment as LaTeX syntax, not as an escaped symbol.
         pytest.param(

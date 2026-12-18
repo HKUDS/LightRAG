@@ -5889,7 +5889,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         written. A chunk's path never reaches the graph, but the same source
         is stamped on the entities and relations taken from it.
         A chunk whose content is empty after control characters and surrounding
-        whitespace are removed also raises ``ValueError`` before any write.
+        whitespace are removed also raises ``ValueError`` before any write, and
+        so does a relationship without a ``description`` or ``keywords`` key
+        (an empty string is accepted).
         A relationship weight is bounded below by its number of distinct real
         evidence sources. Explicit weights may boost that baseline; omit the
         relationship ``source_id`` to use a fractional source-less weight.
@@ -5996,6 +5998,14 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                         relationship_data.get("file_path", "custom_kg"),
                         field=f"relationships[{index}].file_path",
                     )
+                    # Read only when the edge is built, after chunks, tracking
+                    # rows and nodes are written: a missing key found there
+                    # would leave those writes behind.
+                    for key in ("description", "keywords"):
+                        if key not in relationship_data:
+                            raise ValueError(
+                                f"Custom KG relationships[{index}].{key} is required"
+                            )
                     normalized_relationship_data = dict(relationship_data)
                     normalized_relationship_data["src_id"] = (
                         _normalize_custom_kg_entity_name(
@@ -6956,6 +6966,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             mmr_lambda=param.mmr_lambda,
         )
 
+        # Both retrieval paths return None when all evidence is lost. Keep
+        # the trace here so that it survives that exit without changing the
+        # no-result contract for callers that generate an answer.
+        diagnostics = {} if data_param.include_retrieval_diagnostics else None
         query_result = None
 
         if data_param.mode in ["local", "global", "hybrid", "mix"]:
@@ -6970,7 +6984,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 global_config,
                 hashing_kv=self.llm_response_cache,
                 system_prompt=None,
+                diagnostics=diagnostics,
                 chunks_vdb=self.chunks_vdb,
+                chunk_kg_refs=self.chunk_kg_refs,
             )
         elif data_param.mode == "naive":
             logger.debug(f"[aquery_data] Using naive_query for mode: {data_param.mode}")
@@ -6981,6 +6997,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 global_config,
                 hashing_kv=self.llm_response_cache,
                 system_prompt=None,
+                diagnostics=diagnostics,
                 text_chunks_db=self.text_chunks,
             )
         elif data_param.mode == "bypass":
@@ -7013,6 +7030,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     "mode": data_param.mode,
                 },
             }
+            # Still empty if we stopped before search (e.g. no keywords).
+            if diagnostics:
+                final_data["metadata"]["retrieval_diagnostics"] = diagnostics
             logger.info("[aquery_data] Query returned no results.")
         else:
             # Extract raw_data from QueryResult
@@ -7099,6 +7119,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 system_prompt=system_prompt,
                 chunks_vdb=self.chunks_vdb,
                 progress_callback=progress_callback,
+                chunk_kg_refs=self.chunk_kg_refs,
             )
         elif param.mode == "naive":
             query_result = await naive_query(

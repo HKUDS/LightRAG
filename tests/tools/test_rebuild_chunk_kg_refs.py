@@ -10,6 +10,11 @@ import argparse
 
 import pytest
 
+from lightrag.config_store import (
+    CONFIG_KEY_REGISTRY,
+    CORPUS_VERSION_SUFFIX,
+    read_corpus_version,
+)
 from lightrag.constants import GRAPH_FIELD_SEP
 from lightrag.tools import rebuild_chunk_kg_refs as tool
 from lightrag.tools.rebuild_chunk_kg_refs import (
@@ -91,13 +96,21 @@ async def test_rebuild_reproduces_the_rows_ingestion_writes(
 
     monkeypatch.setattr(rag.chunk_kg_refs, "index_done_callback", counted_flush)
 
+    async def version():
+        return await read_corpus_version(rag.configuration_storage, rag.workspace)
+
+    before = await version()
     dry = await rebuild_chunk_kg_refs(rag)
     assert (dry.rows_new, dry.rows_new_empty, dry.untracked) == (2, 1, 0)
     assert await rag.chunk_kg_refs.get_by_id_strict(a) is None, "dry run wrote"
     assert flushes == []
+    assert await version() == before, "a dry run moved the corpus version"
 
     report = await rebuild_chunk_kg_refs(rag, apply=True)
     assert flushes, "the written rows were never flushed"
+    # The rows change what a doc_ids query retrieves: cached answers expire.
+    written = await version()
+    assert written != before
     assert (report.entities, report.relations) == (2, 1)
     assert (report.rows_new, report.rows_new_empty) == (2, 1)
     assert _fields(await rag.chunk_kg_refs.get_by_id_strict(a)) == FULL
@@ -105,6 +118,7 @@ async def test_rebuild_reproduces_the_rows_ingestion_writes(
 
     again = await rebuild_chunk_kg_refs(rag, apply=True)
     assert (again.rows_new, again.rows_extended, again.rows_unchanged) == (0, 0, 2)
+    assert await version() == written, "a run that wrote nothing moved it"
 
 
 @pytest.mark.asyncio
@@ -216,6 +230,13 @@ async def test_cli(creation_rag, monkeypatch, capsys, outcome):
         return rag
 
     monkeypatch.setattr(tool, "_build_rag", build)
+    moves = []
+
+    async def advance(config, workspace, *, source):
+        moves.append(source)
+        return True
+
+    monkeypatch.setattr(tool, "advance_corpus_version", advance)
     writes = []
 
     async def record(data):
@@ -249,6 +270,12 @@ async def test_cli(creation_rag, monkeypatch, capsys, outcome):
         assert "the graph is empty while 2 PROCESSED documents exist" in err
     if outcome == "retained":
         assert "writes still buffered after flush" in err
+    # A failed run that may have landed rows moves the corpus version too;
+    # the others wrote none.
+    assert moves == (
+        ["lightrag-rebuild-chunk-kg-refs"] if outcome == "retained" else []
+    )
+    assert set(moves) <= set(CONFIG_KEY_REGISTRY[CORPUS_VERSION_SUFFIX].writers)
 
 
 def test_build_rag_opens_the_configured_workspace(monkeypatch):

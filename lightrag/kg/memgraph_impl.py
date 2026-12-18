@@ -920,12 +920,12 @@ class MemgraphStorage(BaseGraphStorage):
                 query = f"""
                 UNWIND $ids AS id
                 MATCH (n:`{workspace_label}` {{entity_id: id}})
-                RETURN n.entity_id AS entity_id
+                RETURN collect(n.entity_id) AS ids
                 """
                 result = await session.run(query, ids=node_ids)
-                records = await result.data()
+                record = await result.single()
                 await result.consume()
-                return {r["entity_id"] for r in records}
+                return set(record["ids"]) if record else set()
         except Exception as e:
             logger.error(
                 f"[{self.workspace}] Error during batch node existence check: {str(e)}"
@@ -950,27 +950,28 @@ class MemgraphStorage(BaseGraphStorage):
             async with self._driver.session(
                 database=self._DATABASE, default_access_mode="READ"
             ) as session:
+                # One record for the whole batch, as in get_edges_batch.
+                # properties(n) is what dict(n) gave.
                 query = f"""
                 UNWIND $ids AS id
                 MATCH (n:`{workspace_label}` {{entity_id: id}})
-                RETURN id AS entity_id, n
+                RETURN collect([id, properties(n)]) AS rows
                 """
                 result = await session.run(query, ids=list(dict.fromkeys(node_ids)))
-                records = [record async for record in result]
+                record = await result.single()
                 await result.consume()
         except Exception as e:
             logger.error(f"[{self.workspace}] Error batch-getting nodes: {str(e)}")
             raise
         nodes: dict[str, dict] = {}
-        for record in records:
-            entity_id = record["entity_id"]
+        for entity_id, properties in record["rows"] if record else []:
             if entity_id in nodes:
                 logger.warning(
                     f"[{self.workspace}] Multiple nodes found with label "
                     f"'{entity_id}'. Using first node."
                 )
                 continue
-            node_dict = dict(record["n"])
+            node_dict = dict(properties)
             if "labels" in node_dict:
                 node_dict["labels"] = [
                     label for label in node_dict["labels"] if label != workspace_label
@@ -1076,12 +1077,14 @@ class MemgraphStorage(BaseGraphStorage):
                 UNWIND $node_ids AS id
                 MATCH (n:`{workspace_label}` {{entity_id: id}})
                 OPTIONAL MATCH (n)-[r]-()
-                RETURN id AS entity_id, count(r) AS degree
+                WITH id, count(r) AS degree
+                RETURN collect([id, degree]) AS rows
                 """
                 result = await session.run(query, node_ids=unique_ids)
-                async for record in result:
-                    degrees[record["entity_id"]] = record["degree"]
+                record = await result.single()
                 await result.consume()
+                for entity_id, degree in record["rows"] if record else []:
+                    degrees[entity_id] = degree
         except Exception as e:
             logger.error(
                 f"[{self.workspace}] Error batch-getting node degrees: {str(e)}"
@@ -1133,22 +1136,24 @@ class MemgraphStorage(BaseGraphStorage):
                 MATCH (n:`{workspace_label}` {{entity_id: id}})
                 OPTIONAL MATCH (n)-[r]-(connected:`{workspace_label}`)
                 WHERE connected.entity_id IS NOT NULL
-                RETURN id AS queried_id,
-                       connected.entity_id AS connected_entity_id,
-                       startNode(r).entity_id AS start_entity_id
+                WITH id,
+                     collect(CASE WHEN connected IS NULL THEN null
+                             ELSE [connected.entity_id, startNode(r).entity_id]
+                             END) AS incident
+                RETURN collect([id, incident]) AS rows
                 """
                 result = await session.run(query, node_ids=unique_ids)
-                async for record in result:
-                    queried_id = record["queried_id"]
-                    connected_id = record["connected_entity_id"]
-                    if connected_id is None:
-                        continue
-                    # Keep the stored direction, as get_node_edges does.
-                    if record["start_entity_id"] == queried_id:
-                        edges[queried_id].append((queried_id, connected_id))
-                    else:
-                        edges[queried_id].append((connected_id, queried_id))
+                record = await result.single()
                 await result.consume()
+                for queried_id, incident in record["rows"] if record else []:
+                    for connected_id, start_id in incident:
+                        if connected_id is None:
+                            continue
+                        # Keep the stored direction, as get_node_edges does.
+                        if start_id == queried_id:
+                            edges[queried_id].append((queried_id, connected_id))
+                        else:
+                            edges[queried_id].append((connected_id, queried_id))
         except Exception as e:
             logger.error(f"[{self.workspace}] Error batch-getting node edges: {str(e)}")
             raise

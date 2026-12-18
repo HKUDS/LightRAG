@@ -210,17 +210,25 @@ class QueryParam:
     after retrieval, merge, rerank, MMR (when
     ``mmr_lambda`` is set), ``chunk_top_k`` and token truncation, and in
     the final context. The IDs come from the query being answered, with no extra
-    retrieval or LLM call. Only ``/query/data`` returns them. Default False:
-    nothing is recorded and behaviour is unchanged.
+    retrieval or LLM call. Of the HTTP endpoints, only ``/query/data`` returns
+    them. If retrieval runs but leaves no evidence, ``aquery_data`` includes
+    the stages reached in the failure metadata. Default False.
     """
 
     # Declared last for the same reason as ``disable_user_prompt_prefix``.
     doc_ids: list[str] | None = None
     """Answer from these documents only. ``None`` (default) searches all.
 
-    Supported in ``naive`` mode: the chunk vector storage returns chunks of the
-    listed documents only, so every chunk sent to the LLM, and every reference,
-    comes from them. The knowledge-graph modes and ``bypass`` refuse it.
+    Supported in every retrieval mode; ``bypass`` refuses it. Every chunk
+    sent to the LLM, and every reference, comes from the listed documents. In
+    ``naive`` mode the chunk vector storage filters its own search. The graph
+    modes start from the selected documents' chunks and show only the
+    entities and relations those chunks name, each with only their chunks
+    and file paths; entity and relation descriptions are not filtered, since
+    each summarizes every document that mentions the object. Data indexed
+    before the ``chunk_kg_refs`` forward index existed adds no entities or
+    relations until ``lightrag-rebuild-chunk-kg-refs`` has run. See
+    docs/design/DocIdsGraphQueries.md.
 
     The query fails with ``QueryDocFilterError`` before any retrieval when an
     id does not name a PROCESSED document, or when the chunk vector storage
