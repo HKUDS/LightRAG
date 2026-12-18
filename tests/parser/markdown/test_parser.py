@@ -8,6 +8,7 @@ policy.
 
 from __future__ import annotations
 
+import base64
 import codecs
 import http.client
 import io
@@ -36,6 +37,7 @@ from tests.parser.markdown.conftest import PNG_BYTES as _PNG_BYTES
 pytestmark = pytest.mark.offline
 
 _PNG_B64 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+_SECOND_PNG_BYTES = base64.b64decode(_PNG_B64.partition(",")[2])
 
 
 def _make_parser() -> NativeMarkdownParser:
@@ -451,21 +453,72 @@ def _write_textpack(path: Path, *, text: str, assets: dict[str, bytes]) -> None:
             zf.writestr(f"assets/{name}", data)
 
 
-def test_textpack_file_reference_resolved(tmp_path: Path):
+@pytest.mark.parametrize(
+    ("destination", "expected_src", "expected_name", "expected_data"),
+    [
+        pytest.param(
+            "assets/pic.png", "assets/pic.png", "pic.png", _PNG_BYTES, id="plain"
+        ),
+        # CommonMark decodes character references in a destination, so these
+        # name R&D.png; reading the literal R&amp;D.png decoy is the old bug.
+        pytest.param(
+            "assets/R&amp;D.png",
+            "assets/R&D.png",
+            "R&D.png",
+            _PNG_BYTES,
+            id="named-entity",
+        ),
+        pytest.param(
+            "assets/R&#x26;D.png",
+            "assets/R&D.png",
+            "R&D.png",
+            _PNG_BYTES,
+            id="numeric-entity",
+        ),
+        pytest.param(
+            "assets/R%26D.png",
+            "assets/R%26D.png",
+            "R&D.png",
+            _PNG_BYTES,
+            id="percent-encoded",
+        ),
+        # Without a semicolon it is no reference: it must stay literal.
+        pytest.param(
+            "assets/R&ampD.png",
+            "assets/R&ampD.png",
+            "R&ampD.png",
+            _SECOND_PNG_BYTES,
+            id="semicolonless-literal",
+        ),
+    ],
+)
+def test_textpack_file_reference_resolved(
+    tmp_path: Path,
+    destination: str,
+    expected_src: str,
+    expected_name: str,
+    expected_data: bytes,
+):
     pack = tmp_path / "note.textpack"
     _write_textpack(
         pack,
-        text="# Note\n\n![pic](assets/pic.png)\n",
-        assets={"pic.png": _PNG_BYTES},
+        text=f"# Note\n\n![pic]({destination})\n",
+        assets={
+            "pic.png": _PNG_BYTES,
+            "R&D.png": _PNG_BYTES,
+            "R&amp;D.png": _SECOND_PNG_BYTES,
+            "R&ampD.png": _SECOND_PNG_BYTES,
+        },
     )
     p = _make_parser()
-    blocks, warnings, meta = p.extract(
+    _, warnings, meta = p.extract(
         pack, parsed_dir=tmp_path, asset_dir=tmp_path, base_name="note"
     )
-    assert len(meta["md_assets"]) == 1
+    (drawing,) = meta["md_drawings"].values()
     (asset,) = meta["md_assets"].values()
-    assert asset["data"] == _PNG_BYTES
-    assert asset["suggested_name"] == "pic.png"
+    assert drawing["src"] == expected_src
+    assert asset["data"] == expected_data
+    assert asset["suggested_name"] == expected_name
     assert not warnings
 
 
@@ -536,13 +589,23 @@ def test_textpack_oversized_image_is_skipped(tmp_path: Path, monkeypatch):
     assert warnings.get("images_skipped") == 1
 
 
-def test_textpack_traversal_reference_is_skipped(tmp_path: Path):
+@pytest.mark.parametrize(
+    "reference",
+    [
+        pytest.param("../../../etc/passwd", id="parent-traversal"),
+        pytest.param(
+            "assets/&#46;&#46;/secret.png", id="entity-encoded-parent-traversal"
+        ),
+    ],
+)
+def test_textpack_traversal_reference_is_skipped(tmp_path: Path, reference: str):
     pack = tmp_path / "evil.textpack"
-    _write_textpack(
-        pack,
-        text="# Evil\n\n![x](../../../etc/passwd)\n",
-        assets={"pic.png": _PNG_BYTES},
-    )
+    # secret.png sits inside the bundle but outside assets/: an entity-encoded
+    # ``assets/../secret.png`` must be rejected by the path check, not read.
+    with zipfile.ZipFile(pack, "w") as zf:
+        zf.writestr("text.markdown", f"# Evil\n\n![x]({reference})\n")
+        zf.writestr("secret.png", _PNG_BYTES)
+        zf.writestr("assets/pic.png", _PNG_BYTES)
     p = _make_parser()
     _, warnings, meta = p.extract(
         pack, parsed_dir=tmp_path, asset_dir=tmp_path, base_name="evil"

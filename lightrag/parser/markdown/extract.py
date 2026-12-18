@@ -47,6 +47,7 @@ from html.parser import HTMLParser
 from typing import Protocol
 
 from markdown_it import MarkdownIt
+from markdown_it.common.utils import unescapeAll
 
 from lightrag.parser._html_table import starts_with_html_tag
 from lightrag.parser._markdown import render_heading_line
@@ -289,6 +290,20 @@ _BACKTICK_RUN_RE = re.compile(r"`+")
 # keeps that index a fixed-size window however long the line is. Sources
 # without parentheses (every base64 ``data:`` URL) are not limited.
 _PAREN_SOURCE_MAX_CHARS = 4096
+
+# CommonMark decodes HTML character references in a link destination before
+# resolving it.  Match the tokenizer's syntax (a semicolon is required) and
+# let markdown-it validate and decode each reference, so unknown names and
+# invalid numeric codepoints stay literal.  Backslash escapes are a separate
+# destination rule and are intentionally not decoded here.
+_CHARACTER_REFERENCE_RE = re.compile(r"&[a-z#][a-z0-9]{1,31};", re.IGNORECASE)
+
+
+def _decode_character_references(value: str) -> str:
+    """Decode HTML character references in one image destination."""
+    if "&" not in value:
+        return value
+    return _CHARACTER_REFERENCE_RE.sub(lambda match: unescapeAll(match.group(0)), value)
 
 
 class _ForwardCharFinder:
@@ -767,6 +782,7 @@ def extract_markdown(
         src = src.strip()
         if src.startswith("<") and src.endswith(">"):
             src = src[1:-1].strip()
+        src = _decode_character_references(src)
         resolved = image_resolver.resolve(src)
         if resolved.kind == "skip":
             # Resolver already warned/counted; drop the image, keep nothing.
