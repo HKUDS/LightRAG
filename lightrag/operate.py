@@ -943,7 +943,7 @@ def _handle_single_relationship_extraction(
         edge_keywords = sanitize_and_normalize_extracted_text(
             record_attributes[3], remove_inner_quotes=True
         )
-        edge_keywords = edge_keywords.replace("，", ",")
+        edge_keywords = edge_keywords.replace("，", ",").replace("،", ",")
 
         # Process relationship description with same cleaning pipeline
         edge_description = sanitize_and_normalize_extracted_text(
@@ -1255,7 +1255,7 @@ async def _process_json_extraction_result(
                 _json_extraction_field_text(rel_data.get("keywords"), ", "),
                 remove_inner_quotes=True,
             )
-            edge_keywords = edge_keywords.replace("，", ",")
+            edge_keywords = edge_keywords.replace("，", ",").replace("،", ",")
 
             edge_description = sanitize_and_normalize_extracted_text(
                 _json_extraction_field_text(rel_data.get("description"), "\n"),
@@ -5881,10 +5881,11 @@ def _normalize_keyword_list(raw_values: Any, field_name: str) -> list[str]:
     """Normalize keyword payloads into a clean list of strings.
 
     When the field is a plain string (e.g. LLM returned CSV), split on
-    newlines, commas and semicolons, including fullwidth forms and the
-    ideographic comma (full and halfwidth). List-shaped payloads are preserved
-    per-item so multi-word phrases that legitimately contain commas are not
-    broken apart.
+    newlines, commas and semicolons, including fullwidth forms, the
+    ideographic comma (full and halfwidth) and the Arabic comma and
+    semicolon (U+060C, U+061B), which Arabic, Persian and Urdu write.
+    List-shaped payloads are preserved per-item so multi-word phrases that
+    legitimately contain commas are not broken apart.
     """
 
     if raw_values is None:
@@ -5893,7 +5894,7 @@ def _normalize_keyword_list(raw_values: Any, field_name: str) -> list[str]:
     if isinstance(raw_values, str):
         raw_values = [
             part.strip()
-            for part in re.split(r"[\n,;，；、､]+", raw_values)
+            for part in re.split(r"[\n,;，；、､،؛]+", raw_values)
             if part and part.strip()
         ]
 
