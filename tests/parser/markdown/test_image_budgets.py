@@ -191,6 +191,144 @@ def test_byte_budget_charges_data_urls(monkeypatch, fake_network):
     assert "images_skipped" not in warnings
 
 
+_RASTER_HEADERS = [
+    pytest.param("image/png", _PNG_HEADER, id="png"),
+    pytest.param("image/jpeg", b"\xff\xd8\xff\xe0", id="jpeg"),
+    pytest.param("image/gif", b"GIF89a", id="gif"),
+    pytest.param("image/webp", b"RIFF\x00\x00\x00\x00WEBP", id="webp"),
+]
+
+
+def _data_url(mime: str, header: bytes, size: int) -> str:
+    raw = header + b"\x00" * (size - len(header))
+    return f"data:{mime};base64,{base64.b64encode(raw).decode()}"
+
+
+def _forbid_b64decode(*args, **kwargs):
+    raise AssertionError("must not decode oversized payload")
+
+
+@pytest.mark.parametrize(("mime", "header"), _RASTER_HEADERS)
+def test_data_url_at_max_bytes_is_accepted(monkeypatch, mime, header):
+    monkeypatch.setenv("NATIVE_MD_IMAGE_MAX_BYTES", "1024")
+    monkeypatch.setenv("NATIVE_MD_IMAGE_MAX_TOTAL_BYTES", str(64 * 1024))
+    md = f"![ok]({_data_url(mime, header, 1024)})"
+
+    kinds, warnings, meta = _extract(md)
+
+    assert kinds == ["local"]
+    assert "images_skipped" not in warnings
+    assert "images_byte_budget_exceeded" not in warnings
+    assert sum(len(a["data"]) for a in meta["md_assets"].values()) == 1024
+
+
+@pytest.mark.parametrize(("mime", "header"), _RASTER_HEADERS)
+def test_data_url_over_max_bytes_is_skipped_before_decode(monkeypatch, mime, header):
+    monkeypatch.setenv("NATIVE_MD_IMAGE_MAX_BYTES", "1024")
+    monkeypatch.setenv("NATIVE_MD_IMAGE_MAX_TOTAL_BYTES", str(64 * 1024))
+    monkeypatch.setattr(md_parser.base64, "b64decode", _forbid_b64decode)
+    md = f"![big]({_data_url(mime, header, 1025)})"
+
+    kinds, warnings, _ = _extract(md)
+
+    assert kinds == []
+    assert warnings.get("images_skipped") == 1
+    assert "images_byte_budget_exceeded" not in warnings
+
+
+def test_data_url_zero_max_bytes_skips_before_decode(monkeypatch):
+    monkeypatch.setenv("NATIVE_MD_IMAGE_MAX_BYTES", "0")
+    monkeypatch.setenv("NATIVE_MD_IMAGE_MAX_TOTAL_BYTES", str(64 * 1024))
+    monkeypatch.setattr(md_parser.base64, "b64decode", _forbid_b64decode)
+    md = f"![zero]({_data_url('image/png', _PNG_HEADER, 64)})"
+
+    kinds, warnings, _ = _extract(md)
+
+    assert kinds == []
+    assert warnings.get("images_skipped") == 1
+    assert "images_byte_budget_exceeded" not in warnings
+
+
+def test_data_url_max_bytes_takes_precedence_over_remaining_budget(monkeypatch):
+    monkeypatch.setenv("NATIVE_MD_IMAGE_MAX_BYTES", "1024")
+    monkeypatch.setenv("NATIVE_MD_IMAGE_MAX_TOTAL_BYTES", "1500")
+    oversized = _data_url("image/png", _PNG_HEADER, 2048)
+    valid = _data_url("image/png", _PNG_HEADER, 512)
+    md = f"![oversized]({oversized})\n\n![valid]({valid})"
+
+    kinds, warnings, meta = _extract(md)
+
+    assert kinds == ["local"]
+    assert warnings.get("images_skipped") == 1
+    assert "images_byte_budget_exceeded" not in warnings
+    assert sum(len(a["data"]) for a in meta["md_assets"].values()) == 512
+
+
+def test_data_url_excess_padding_cannot_bypass_max_bytes(monkeypatch):
+    monkeypatch.setenv("NATIVE_MD_IMAGE_MAX_BYTES", "1024")
+    monkeypatch.setenv("NATIVE_MD_IMAGE_MAX_TOTAL_BYTES", str(64 * 1024))
+    monkeypatch.setattr(md_parser.base64, "b64decode", _forbid_b64decode)
+    raw = _PNG_HEADER + b"\x00" * (1200 - len(_PNG_HEADER))
+    payload = base64.b64encode(raw).decode() + "=" * 704
+    md = f"![padded](data:image/png;base64,{payload})"
+
+    kinds, warnings, _ = _extract(md)
+
+    assert kinds == []
+    assert warnings.get("images_skipped") == 1
+    assert "images_byte_budget_exceeded" not in warnings
+
+
+def test_data_url_zero_padding_boundary(monkeypatch):
+    monkeypatch.setenv("NATIVE_MD_IMAGE_MAX_BYTES", "1023")
+    monkeypatch.setenv("NATIVE_MD_IMAGE_MAX_TOTAL_BYTES", str(64 * 1024))
+    md = f"![ok]({_data_url('image/png', _PNG_HEADER, 1023)})"
+
+    kinds, warnings, meta = _extract(md)
+
+    assert kinds == ["local"]
+    assert "images_skipped" not in warnings
+    assert "images_byte_budget_exceeded" not in warnings
+    assert sum(len(a["data"]) for a in meta["md_assets"].values()) == 1023
+
+    monkeypatch.setattr(md_parser.base64, "b64decode", _forbid_b64decode)
+    md_over = f"![big]({_data_url('image/png', _PNG_HEADER, 1024)})"
+
+    kinds_over, warnings_over, _ = _extract(md_over)
+
+    assert kinds_over == []
+    assert warnings_over.get("images_skipped") == 1
+    assert "images_byte_budget_exceeded" not in warnings_over
+
+
+def test_data_url_line_wrapped_at_max_bytes_is_accepted():
+    raw = _PNG_HEADER + b"\x00" * (1024 - len(_PNG_HEADER))
+    encoded = base64.b64encode(raw).decode()
+    wrapped = "\n".join(encoded[i : i + 76] for i in range(0, len(encoded), 76))
+    warnings: dict[str, int] = {}
+    resolver = md_parser._MarkdownImageResolver(
+        bundle_root=None,
+        warnings=warnings,
+        download_enabled=False,
+        download_required=False,
+        timeout=5,
+        max_bytes=1024,
+        max_svg_pixels=1024 * 1024,
+        max_total_bytes=64 * 1024,
+        max_requests=10,
+        total_timeout=5,
+    )
+    try:
+        resolved = resolver.resolve(f"data:image/png;base64,{wrapped}")
+    finally:
+        resolver.close()
+
+    assert resolved.kind == "local"
+    assert len(resolved.data) == 1024
+    assert "images_skipped" not in warnings
+    assert "images_byte_budget_exceeded" not in warnings
+
+
 def test_byte_budget_charges_bundle_files(monkeypatch, tmp_path, fake_network):
     bundle = tmp_path / "bundle"
     bundle.mkdir()
