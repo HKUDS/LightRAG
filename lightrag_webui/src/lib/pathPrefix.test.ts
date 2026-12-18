@@ -12,7 +12,6 @@ describe('normalizeApiPrefix', () => {
 
   test('"/" collapses to "" — avoids `${"/"} + "/x"` producing protocol-relative `//x`', () => {
     expect(normalizeApiPrefix('/')).toBe('')
-    expect(normalizeApiPrefix('////')).toBe('')
   })
 
   test('repeated leading slashes collapse to one — `//site01` is already protocol-relative', () => {

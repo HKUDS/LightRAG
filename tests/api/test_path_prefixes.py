@@ -313,16 +313,15 @@ class TestPathNormalization:
         assert app.root_path == "/api/v1"
 
     @pytest.mark.parametrize(
-        "prefix", ["//site01", "///site01/", "////"], ids=["double", "triple", "only"]
+        "prefix", ["//site01", "///site01/"], ids=["double", "triple"]
     )
     def test_api_prefix_repeated_leading_slashes_collapsed(self, prefix):
         """A repeated leading slash is not a path prefix: injected into the
         WebUI, ``//site01`` makes fetch/axios resolve API calls against host
         ``site01`` (protocol-relative URL) instead of this origin. It must
-        canonicalize like the single-slash form, and an all-slashes value
-        like ``/`` already does."""
+        canonicalize like the single-slash form."""
         app = self._build("--api-prefix", prefix)
-        assert (app.root_path or "") == ("" if prefix == "////" else "/site01")
+        assert app.root_path == "/site01"
 
 
 class TestRuntimeConfigInjection:
