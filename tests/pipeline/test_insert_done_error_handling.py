@@ -481,25 +481,80 @@ async def test_insert_done_with_cleanup_index_flush_error_discards_and_reraises(
 
 
 @pytest.mark.asyncio
-async def test_insert_done_with_cleanup_cancelled_propagates_no_discard(
+async def test_insert_done_with_cleanup_cancelled_discards_and_propagates(
     tmp_path, monkeypatch
 ):
     rag = await _make_rag(tmp_path)
     try:
         spy = _SpyStorage("cancel", flush_error=asyncio.CancelledError())
         monkeypatch.setattr(rag, "_index_storages", lambda: [spy])
-        discard_calls = 0
+        seen_kwargs = {}
 
         async def spy_discard(*, skip_enqueue_owned=True):
-            nonlocal discard_calls
-            discard_calls += 1
+            seen_kwargs["skip_enqueue_owned"] = skip_enqueue_owned
 
         monkeypatch.setattr(rag, "_discard_pending_index_ops", spy_discard)
 
-        # CancelledError is not an IndexFlushError, so cleanup must NOT run.
+        # CancelledError is a BaseException, yet cleanup must still run so a
+        # poisoned buffer cannot replay on the next attempt; then re-raise.
         with pytest.raises(asyncio.CancelledError):
             await rag._insert_done_with_cleanup()
-        assert discard_calls == 0
+        assert seen_kwargs == {"skip_enqueue_owned": False}
+    finally:
+        await rag.finalize_storages()
+
+
+@pytest.mark.asyncio
+async def test_insert_done_with_cleanup_unexpected_exception_discards_and_propagates(
+    tmp_path, monkeypatch
+):
+    rag = await _make_rag(tmp_path)
+    try:
+
+        def _unexpected_storage_listing():
+            raise RuntimeError("unexpected bookkeeping failure")
+
+        monkeypatch.setattr(rag, "_index_storages", _unexpected_storage_listing)
+        seen_kwargs = {}
+
+        async def spy_discard(*, skip_enqueue_owned=True):
+            seen_kwargs["skip_enqueue_owned"] = skip_enqueue_owned
+
+        monkeypatch.setattr(rag, "_discard_pending_index_ops", spy_discard)
+
+        # Any abnormal exit -- not only IndexFlushError -- must clear the
+        # buffer before the original exception propagates.
+        with pytest.raises(RuntimeError, match="unexpected bookkeeping failure"):
+            await rag._insert_done_with_cleanup()
+        assert seen_kwargs == {"skip_enqueue_owned": False}
+    finally:
+        await rag.finalize_storages()
+
+
+@pytest.mark.asyncio
+async def test_insert_done_with_cleanup_discard_failure_logs_and_reraises_original(
+    tmp_path, monkeypatch, lightrag_caplog
+):
+    rag = await _make_rag(tmp_path)
+    try:
+        spy = _SpyStorage("bad", flush_error=RuntimeError("boom"))
+        monkeypatch.setattr(rag, "_index_storages", lambda: [spy])
+
+        async def failing_discard(*, skip_enqueue_owned=True):
+            raise RuntimeError("discard boom")
+
+        monkeypatch.setattr(rag, "_discard_pending_index_ops", failing_discard)
+
+        with lightrag_caplog.at_level("ERROR", logger="lightrag"):
+            with pytest.raises(IndexFlushError, match="boom"):
+                await rag._insert_done_with_cleanup()
+
+        # Cleanup failure is logged, never allowed to mask the flush failure.
+        assert any(
+            "Failed to discard pending index ops after interrupted flush: "
+            "discard boom" in record.message
+            for record in lightrag_caplog.records
+        )
     finally:
         await rag.finalize_storages()
 

@@ -14,6 +14,7 @@ from typing import (
     Callable,
     ClassVar,
     Collection,
+    Iterable,
     Sequence,
     TypeVar,
     Union,
@@ -5832,6 +5833,29 @@ class PGVectorStorage(BaseVectorStorage):
 
     async def index_done_callback(self) -> None:
         await self._flush_pending_vector_ops()
+
+    def discard_buffered_writes(self, *, ids: Iterable[str] | None = None) -> int:
+        """Synchronous drop of buffered vector upserts/deletes.
+
+        Counterpart of ``drop_pending_index_ops`` for
+        ``LightRAG._admin_write_gate`` and operation-scoped cleanup: no await,
+        so cancellation cannot interrupt it. ``ids=None`` drops every buffered
+        operation; ``ids`` drops only those record IDs, leaving unrelated
+        concurrent writers untouched.
+        """
+        if ids is None:
+            dropped = len(self._pending_vector_docs) + len(self._pending_vector_deletes)
+            self._pending_vector_docs.clear()
+            self._pending_vector_deletes.clear()
+            return dropped
+        dropped = 0
+        for doc_id in set(ids):
+            if self._pending_vector_docs.pop(doc_id, None) is not None:
+                dropped += 1
+            if doc_id in self._pending_vector_deletes:
+                self._pending_vector_deletes.discard(doc_id)
+                dropped += 1
+        return dropped
 
     async def drop_pending_index_ops(self) -> None:
         """Discard buffered upserts/deletes (pipeline aborting on error)."""

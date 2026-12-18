@@ -1035,3 +1035,70 @@ async def test_drop_pending_index_ops_clears_buffers():
     await storage.drop_pending_index_ops()
     assert not storage._pending_vector_docs
     assert not storage._pending_vector_deletes
+
+
+@pytest.mark.asyncio
+async def test_discard_buffered_writes_all_clears_buffers_without_flush():
+    """Synchronous discard_buffered_writes() clears all pending upserts and
+    deletes, returns the dropped count, and leaves index_done_callback a no-op."""
+    storage = _make_storage()
+    await storage.upsert(
+        {
+            "u1": _chunk_data(content="one"),
+            "u2": _chunk_data(content="two"),
+        }
+    )
+    await storage.delete(["d1", "d2"])
+    assert len(storage._pending_vector_docs) == 2
+    assert len(storage._pending_vector_deletes) == 2
+
+    dropped = storage.discard_buffered_writes()
+    assert dropped == 4
+    assert storage._pending_vector_docs == {}
+    assert storage._pending_vector_deletes == set()
+    assert storage.discard_buffered_writes() == 0
+
+    await storage.index_done_callback()
+    assert storage._counting_embed.call_count == 0
+    assert storage._retry_call_count["n"] == 0
+    assert storage._captured_executemany == []
+    assert storage._captured_execute == []
+
+
+@pytest.mark.asyncio
+async def test_discard_buffered_writes_scoped_ids_preserves_unrelated_entries():
+    """Scoped discard_buffered_writes(ids=...) drops only matching pending
+    upserts/deletes (idempotently) and flushes only the surviving entries."""
+    storage = _make_storage()
+    await storage.upsert(
+        {
+            "u_drop": _chunk_data(content="drop-me"),
+            "u_keep": _chunk_data(content="keep-me"),
+        }
+    )
+    await storage.delete(["d_drop", "d_keep"])
+
+    dropped = storage.discard_buffered_writes(
+        ids=["u_drop", "d_drop", "u_drop", "nonexistent"]
+    )
+    assert dropped == 2
+    assert set(storage._pending_vector_docs.keys()) == {"u_keep"}
+    assert storage._pending_vector_deletes == {"d_keep"}
+    # Calling again with the same IDs is a no-op.
+    assert storage.discard_buffered_writes(ids=["u_drop", "d_drop"]) == 0
+
+    await storage.index_done_callback()
+    assert storage._counting_embed.call_count == 1
+    assert storage._counting_embed.batches == [["keep-me"]]
+    assert len(storage._captured_executemany) == 1
+    rows = storage._captured_executemany[0][1]
+    assert len(rows) == 1
+    assert rows[0][1] == "u_keep"
+    assert rows[0][5] == "keep-me"
+    assert len(storage._captured_execute) == 1
+    sql, args = storage._captured_execute[0]
+    assert "DELETE FROM" in sql
+    assert args[0] == "test_ws"
+    assert args[1] == ["d_keep"]
+    assert storage._pending_vector_docs == {}
+    assert storage._pending_vector_deletes == set()

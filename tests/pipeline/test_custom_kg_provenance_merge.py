@@ -11,6 +11,7 @@ only provenance is merged. Every case runs the real pipeline on the
 file-backed default storages with a stub LLM.
 """
 
+import asyncio
 from uuid import uuid4
 
 import numpy as np
@@ -23,6 +24,7 @@ from lightrag.utils import (
     Tokenizer,
     compute_mdhash_id,
     make_relation_chunk_key,
+    make_relation_vdb_ids,
 )
 
 pytestmark = pytest.mark.offline
@@ -362,3 +364,165 @@ async def test_tracking_rows_are_committed_before_the_graph_is_written(
     assert {"commit:entity_chunks", "commit:relation_chunks"} <= set(
         events[:first_graph_write]
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure_factory",
+    [
+        pytest.param(lambda: RuntimeError("vdb flush boom"), id="runtime_error"),
+        pytest.param(
+            lambda: asyncio.CancelledError("vdb flush cancelled"),
+            id="cancelled_error",
+        ),
+    ],
+)
+async def test_non_exclusive_flush_failure_discards_only_custom_kg_vdb_ids(
+    rag, monkeypatch, failure_factory
+):
+    """On the non-exclusive path, a flush failure or cancellation in
+    ``ainsert_custom_kg`` must discard only this call's buffered VDB writes so
+    unrelated concurrent writers keep their pending records intact."""
+    monkeypatch.setattr(rag, "_admin_write_gate_required", lambda: False)
+
+    # Pre-buffer unrelated concurrent writer records in every VDB.
+    other_chunk_id = compute_mdhash_id("Concurrent chunk body.", prefix="chunk-")
+    other_entity_id = compute_mdhash_id("ConcurrentEntity", prefix="ent-")
+    other_rel_id = compute_mdhash_id("AlphaOmega", prefix="rel-")
+    other_rel_delete_id = compute_mdhash_id("BetaGamma", prefix="rel-")
+
+    await rag.chunks_vdb.upsert(
+        {
+            other_chunk_id: {
+                "content": "Concurrent chunk body.",
+                "full_doc_id": "doc-concurrent",
+                "file_path": "concurrent.txt",
+            }
+        }
+    )
+    await rag.entities_vdb.upsert(
+        {
+            other_entity_id: {
+                "content": "ConcurrentEntity\nConcurrent description",
+                "entity_name": "ConcurrentEntity",
+                "source_id": other_chunk_id,
+                "description": "Concurrent description",
+                "entity_type": "concept",
+                "file_path": "concurrent.txt",
+            }
+        }
+    )
+    await rag.relationships_vdb.upsert(
+        {
+            other_rel_id: {
+                "src_id": "Alpha",
+                "tgt_id": "Omega",
+                "source_id": other_chunk_id,
+                "content": "concurrent\tAlpha\nOmega\nConcurrent relation",
+                "keywords": "concurrent",
+                "description": "Concurrent relation",
+                "weight": 1.0,
+                "file_path": "concurrent.txt",
+            }
+        }
+    )
+    await rag.relationships_vdb.delete([other_rel_delete_id])
+
+    # Spy on scoped discard while delegating to the real VDB implementation.
+    discard_calls: dict[str, list[set[str] | None]] = {
+        "chunks_vdb": [],
+        "entities_vdb": [],
+        "relationships_vdb": [],
+    }
+    full_drop_calls: list[str] = []
+
+    for name, storage in (
+        ("chunks_vdb", rag.chunks_vdb),
+        ("entities_vdb", rag.entities_vdb),
+        ("relationships_vdb", rag.relationships_vdb),
+    ):
+        original_discard = storage.discard_buffered_writes
+
+        def _make_discard_spy(storage_name, orig):
+            def _spy(*, ids=None):
+                discard_calls[storage_name].append(None if ids is None else set(ids))
+                return orig(ids=ids)
+
+            return _spy
+
+        monkeypatch.setattr(
+            storage,
+            "discard_buffered_writes",
+            _make_discard_spy(name, original_discard),
+        )
+
+        async def _forbid_full_drop(storage_name=name):
+            full_drop_calls.append(storage_name)
+            raise AssertionError(
+                f"drop_pending_index_ops must not run on non-exclusive path ({storage_name})"
+            )
+
+        monkeypatch.setattr(storage, "drop_pending_index_ops", _forbid_full_drop)
+
+    async def _forbid_insert_done_with_cleanup():
+        raise AssertionError(
+            "_insert_done_with_cleanup must not run on non-exclusive path"
+        )
+
+    async def _forbid_discard_pending_index_ops(*args, **kwargs):
+        raise AssertionError(
+            "_discard_pending_index_ops must not run on non-exclusive path"
+        )
+
+    monkeypatch.setattr(
+        rag, "_insert_done_with_cleanup", _forbid_insert_done_with_cleanup
+    )
+    monkeypatch.setattr(
+        rag, "_discard_pending_index_ops", _forbid_discard_pending_index_ops
+    )
+
+    failure = failure_factory()
+
+    async def _failing_insert_done(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(rag, "_insert_done", _failing_insert_done)
+
+    with pytest.raises(type(failure)) as exc_info:
+        await rag.ainsert_custom_kg(_custom_kg())
+
+    assert exc_info.value is failure
+    assert full_drop_calls == []
+
+    expected_entity_ids = {
+        compute_mdhash_id("Foo", prefix="ent-"),
+        compute_mdhash_id("Bar", prefix="ent-"),
+    }
+    expected_rel_ids = set(make_relation_vdb_ids("Foo", "Bar"))
+
+    assert discard_calls == {
+        "chunks_vdb": [{CURATED_CHUNK}],
+        "entities_vdb": [expected_entity_ids],
+        "relationships_vdb": [expected_rel_ids],
+    }
+
+    # Custom KG buffered writes (including the legacy reverse relation delete)
+    # were dropped, while unrelated concurrent writer buffers survive intact.
+    assert CURATED_CHUNK not in rag.chunks_vdb._pending_upserts
+    assert other_chunk_id in rag.chunks_vdb._pending_upserts
+    assert await rag.chunks_vdb.get_by_id(CURATED_CHUNK) is None
+    assert await rag.chunks_vdb.get_by_id(other_chunk_id) is not None
+
+    for entity_id in expected_entity_ids:
+        assert entity_id not in rag.entities_vdb._pending_upserts
+        assert await rag.entities_vdb.get_by_id(entity_id) is None
+    assert other_entity_id in rag.entities_vdb._pending_upserts
+    assert await rag.entities_vdb.get_by_id(other_entity_id) is not None
+
+    for rel_id in expected_rel_ids:
+        assert rel_id not in rag.relationships_vdb._pending_upserts
+        assert rel_id not in rag.relationships_vdb._pending_deletes
+        assert await rag.relationships_vdb.get_by_id(rel_id) is None
+    assert other_rel_id in rag.relationships_vdb._pending_upserts
+    assert other_rel_delete_id in rag.relationships_vdb._pending_deletes
+    assert await rag.relationships_vdb.get_by_id(other_rel_id) is not None

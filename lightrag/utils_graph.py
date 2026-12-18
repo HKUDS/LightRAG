@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import time
 import asyncio
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, cast
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable, cast
 
 from .base import DeletionResult
 from .exceptions import CommitBookkeepingError
@@ -415,6 +415,36 @@ def _declined_commit_error(context: str) -> RuntimeError:
         f"{context}: the graph commit was skipped because another process "
         "updated the graph, so the in-memory mutation was discarded"
     )
+
+
+def _discard_scoped_vector_writes(
+    storage: Any, ids: Iterable[str], context: str
+) -> None:
+    """Synchronously drop buffered vector writes for the given IDs only.
+
+    Used while a cancellation or error is propagating, so there is no await
+    (one could be interrupted) and no exception may mask the original one.
+    Never acquires the admin lock.
+    """
+    id_set = set(ids)
+    if not id_set or storage is None:
+        return
+    discard = getattr(storage, "discard_buffered_writes", None)
+    if not callable(discard):
+        return
+    try:
+        dropped = discard(ids=id_set)
+    except Exception as e:
+        logger.error(
+            f"{context}: failed to discard {len(id_set)} scoped buffered "
+            f"vector write(s): {e}"
+        )
+        return
+    if dropped:
+        logger.warning(
+            f"{context}: discarded {dropped} uncommitted vector write(s) "
+            "so they cannot be replayed by a later flush."
+        )
 
 
 async def _discard_buffered_tracking(tracking_storages, *, only_retained: bool) -> list:
@@ -899,9 +929,6 @@ async def adelete_by_entity(
                         make_relation_chunk_key(normalized_src, normalized_tgt)
                     )
 
-            await entities_vdb.delete_entity(entity_name)
-            await relationships_vdb.delete_entity_relation(entity_name)
-
             # PHASE 2 — the node is gone for good; drop its tracking rows.
             # Relation rows first: an entity row left behind is reachable by the
             # not_found sweep, while an orphaned relation row is not once the
@@ -977,6 +1004,8 @@ async def adelete_by_entity(
             # durably gone, stranding tracking rows the sweep cannot reach.
             # Their own residue is the window this codebase already accepts
             # elsewhere: graph updated, vector storage stale and rebuildable.
+            await entities_vdb.delete_entity(entity_name)
+            await relationships_vdb.delete_entity_relation(entity_name)
             await _persist_graph_updates(
                 entities_vdb=entities_vdb,
                 relationships_vdb=relationships_vdb,
@@ -1118,14 +1147,6 @@ async def adelete_by_relation(
                     status_code=404,
                 )
 
-            # Delete relation from vector database
-            rel_ids_to_delete = [
-                compute_mdhash_id(source_entity + target_entity, prefix="rel-"),
-                compute_mdhash_id(target_entity + source_entity, prefix="rel-"),
-            ]
-
-            await relationships_vdb.delete(rel_ids_to_delete)
-
             async def _commit_graph_and_drop_relation_tracking() -> None:
                 await chunk_entity_relation_graph.remove_edges(
                     [(source_entity, target_entity)]
@@ -1157,6 +1178,12 @@ async def adelete_by_relation(
                 f"Relation Delete: `{source_entity}`~`{target_entity}` graph and tracking cleanup",
             )
 
+            # PHASE 3 — vector store last, after the graph removal is durable.
+            rel_ids_to_delete = [
+                compute_mdhash_id(source_entity + target_entity, prefix="rel-"),
+                compute_mdhash_id(target_entity + source_entity, prefix="rel-"),
+            ]
+            await relationships_vdb.delete(rel_ids_to_delete)
             await _persist_graph_updates(relationships_vdb=relationships_vdb)
 
             message = f"Relation Delete: `{source_entity}`~`{target_entity}` deleted successfully"
@@ -1300,14 +1327,17 @@ async def _edit_entity_impl(
     # the removal can be applied after the graph commit that justifies it.
     pending_entity_shrink: list[str] | None = None
     entity_tracking_key: str | None = None
+    old_entity_id: str | None = None
+    relations_to_update: list[tuple[str, str, dict[str, Any]]] = []
+    relations_to_delete: list[str] = []
+    buffered_ent_vdb_ids: set[str] = set()
+    buffered_rel_vdb_ids: set[str] = set()
 
     if is_renaming:
         logger.info(f"Entity Edit: renaming `{entity_name}` to `{new_entity_name}`")
 
         await chunk_entity_relation_graph.upsert_node(new_entity_name, new_node_data)
 
-        relations_to_update = []
-        relations_to_delete = []
         edges = await chunk_entity_relation_graph.get_node_edges(entity_name)
         if edges:
             for source, target in edges:
@@ -1350,53 +1380,16 @@ async def _edit_entity_impl(
         # exit with the old node gone and its tracking rows still on disk.
         # adelete_by_entity stages its own `delete_node` the same way.
         old_entity_id = compute_mdhash_id(entity_name, prefix="ent-")
-        await entities_vdb.delete([old_entity_id])
-
-        await relationships_vdb.delete(relations_to_delete)
-
-        for src, tgt, edge_data in relations_to_update:
-            normalized_src, normalized_tgt = sorted([src, tgt])
-
-            description = edge_data.get("description", "")
-            keywords = edge_data.get("keywords", "")
-            source_id = edge_data.get("source_id", "")
-            weight = float(edge_data.get("weight", 1.0))
-
-            relation_id = compute_mdhash_id(
-                normalized_src + normalized_tgt, prefix="rel-"
+        buffered_ent_vdb_ids.add(old_entity_id)
+        try:
+            await entities_vdb.delete([old_entity_id])
+        except BaseException:
+            _discard_scoped_vector_writes(
+                entities_vdb,
+                buffered_ent_vdb_ids,
+                f"Entity Edit: `{original_entity_name}`",
             )
-
-            # The graph rename cascade above already mutated this edge; a
-            # truncation failure here is the same "graph updated, VDB
-            # payload could not be completed" class of failure.
-            try:
-                content = _truncate_vdb_content(
-                    f"{keywords}\t{normalized_src}\n{normalized_tgt}\n{description}",
-                    relationships_vdb.global_config,
-                    f"relation:{normalized_src}-{normalized_tgt}",
-                )
-                relation_data = {
-                    relation_id: {
-                        "content": content,
-                        "src_id": normalized_src,
-                        "tgt_id": normalized_tgt,
-                        "source_id": source_id,
-                        "description": description,
-                        "keywords": keywords,
-                        "weight": weight,
-                        "file_path": edge_data.get("file_path", ""),
-                    }
-                }
-                await relationships_vdb.upsert(relation_data)
-            except Exception as e:
-                raise VectorStorageConsistencyError(
-                    f"Vector storage upsert failed for relation `{normalized_src}`~`{normalized_tgt}` "
-                    f"while renaming entity `{original_entity_name}` to `{new_entity_name}`: {e}. "
-                    "The knowledge graph was already updated, so it may now be inconsistent "
-                    "with the vector storage. No data is lost (the graph is the authoritative "
-                    "source). Stop the LightRAG server and run the offline rebuild tool "
-                    "(lightrag-rebuild-vdb) to restore consistency."
-                ) from e
+            raise
 
         entity_name = new_entity_name
     else:
@@ -1494,348 +1487,418 @@ async def _edit_entity_impl(
     # replaced them is durable -- see the retirement block below.
     tracking_keys_to_retire: list[tuple[Any, str]] = []
 
-    if entity_chunks_storage is not None or relation_chunks_storage is not None:
-        from .utils import make_relation_chunk_key, has_chunk_tracking_row
+    try:
+        if entity_chunks_storage is not None or relation_chunks_storage is not None:
+            from .utils import make_relation_chunk_key, has_chunk_tracking_row
 
-        # Rename only. The non-rename edit stages its own row above, ahead of
-        # the graph mutation; reaching this point for it would put the row's
-        # write after the mutation again, which is the defect that ordering fixed.
-        if is_renaming and entity_chunks_storage is not None:
-            stored_data = await entity_chunks_storage.get_by_id(original_entity_name)
-            # A rename always migrates the row, even when the source_id is
-            # untouched and the helper would leave it alone: the row has to
-            # reappear under the new key. `final` is used directly -- a rename
-            # writes a FRESH node whose source_id already equals what this row
-            # will name, so there is no wider durable evidence to stay above and
-            # no reason to stage a superset.
-            tracking_update = _entity_chunk_tracking_update(
-                stored_data, node_data, new_node_data
-            )
-            if tracking_update is not None:
-                updated_chunk_ids = tracking_update[0]
-            else:
-                # `None` means the helper saw an unchanged source_id AND a
-                # present row, so the row is already the authoritative list and
-                # migrating it verbatim is the whole job. There is deliberately
-                # no reseed-from-source_id arm here: an absent row cannot reach
-                # this branch, and reseeding one that could would be the stale
-                # source_id reseed -- the graph's ``source_id`` is a
-                # KEEP-truncated view that can still name chunks a previous
-                # purge pruned, so seeding a row from it resurrects stale
-                # attribution (see ``has_authoritative_chunk_ids``).
-                updated_chunk_ids = [
-                    cid for cid in stored_data.get("chunk_ids", []) if cid
-                ]
-
-            # On rename, write the new key BEFORE deleting the old one: on
-            # RPC-backed KV storages each call commits independently, so the
-            # reverse order opens a crash window in which the row exists under
-            # neither key — turning a curated row absent and re-arming the
-            # stale reseed. An orphaned old-key row is dead bookkeeping; a
-            # lost row is the bug.
-            await entity_chunks_storage.upsert(
-                {
-                    entity_name: {
-                        "chunk_ids": updated_chunk_ids,
-                        "count": len(updated_chunk_ids),
-                    }
-                }
-            )
-            # Retired below, after the graph commit that actually removes the
-            # old node. Deleting it here would strip the provenance of an
-            # entity still on disk.
-            tracking_keys_to_retire.append(
-                (entity_chunks_storage, original_entity_name)
-            )
-
-            logger.info(
-                f"Entity Edit: find {len(updated_chunk_ids)} chunks related to `{entity_name}`"
-            )
-
-        if is_renaming and relation_chunks_storage is not None and relations_to_update:
-            for src, tgt, edge_data in relations_to_update:
-                old_src = original_entity_name if src == entity_name else src
-                old_tgt = original_entity_name if tgt == entity_name else tgt
-
-                old_normalized_src, old_normalized_tgt = sorted([old_src, old_tgt])
-                new_normalized_src, new_normalized_tgt = sorted([src, tgt])
-
-                old_storage_key = make_relation_chunk_key(
-                    old_normalized_src, old_normalized_tgt
+            # Rename only. The non-rename edit stages its own row above, ahead of
+            # the graph mutation; reaching this point for it would put the row's
+            # write after the mutation again, which is the defect that ordering fixed.
+            if is_renaming and entity_chunks_storage is not None:
+                stored_data = await entity_chunks_storage.get_by_id(
+                    original_entity_name
                 )
-                new_storage_key = make_relation_chunk_key(
-                    new_normalized_src, new_normalized_tgt
+                # A rename always migrates the row, even when the source_id is
+                # untouched and the helper would leave it alone: the row has to
+                # reappear under the new key. `final` is used directly -- a rename
+                # writes a FRESH node whose source_id already equals what this row
+                # will name, so there is no wider durable evidence to stay above and
+                # no reason to stage a superset.
+                tracking_update = _entity_chunk_tracking_update(
+                    stored_data, node_data, new_node_data
                 )
+                if tracking_update is not None:
+                    updated_chunk_ids = tracking_update[0]
+                else:
+                    # `None` means the helper saw an unchanged source_id AND a
+                    # present row, so the row is already the authoritative list and
+                    # migrating it verbatim is the whole job. There is deliberately
+                    # no reseed-from-source_id arm here: an absent row cannot reach
+                    # this branch, and reseeding one that could would be the stale
+                    # source_id reseed -- the graph's ``source_id`` is a
+                    # KEEP-truncated view that can still name chunks a previous
+                    # purge pruned, so seeding a row from it resurrects stale
+                    # attribution (see ``has_authoritative_chunk_ids``).
+                    updated_chunk_ids = [
+                        cid for cid in stored_data.get("chunk_ids", []) if cid
+                    ]
 
-                if old_storage_key != new_storage_key:
-                    old_stored_data = await relation_chunks_storage.get_by_id(
-                        old_storage_key
-                    )
-                    # Row presence by schema (see has_chunk_tracking_row): a
-                    # curated row — including an empty one — is authoritative and
-                    # must be migrated as-is; an absent or legacy/partial shape is
-                    # unknown and reseeded from the edge's source_id.
-                    old_row_present = has_chunk_tracking_row(old_stored_data)
-                    relation_chunk_ids = []
-
-                    if old_row_present:
-                        relation_chunk_ids = [
-                            cid
-                            for cid in old_stored_data.get("chunk_ids", [])
-                            if cid and cid not in RELATION_NO_EVIDENCE_SOURCE_IDS
-                        ]
-                    else:
-                        relation_source_id = edge_data.get("source_id", "")
-                        relation_chunk_ids = relation_evidence_source_ids(
-                            relation_source_id
-                        )
-
-                    # Migrate the row to the new key. A present-but-empty row is
-                    # authoritative ("this relation tracks no chunks") and must
-                    # survive the rename; dropping it would make the row absent and
-                    # cause the next relation edit to reseed it from a possibly-stale
-                    # source_id — the exact bug this PR fixes, re-armed at rename.
-                    # Only skip the write when the row was absent AND source_id
-                    # yielded nothing to seed from. Upsert the new key BEFORE
-                    # deleting the old one: on RPC-backed KV storages each call
-                    # commits independently, and the reverse order opens a crash
-                    # window in which the row exists under neither key — losing the
-                    # curated row this migration exists to preserve.
-                    if old_row_present or relation_chunk_ids:
-                        await relation_chunks_storage.upsert(
-                            {
-                                new_storage_key: {
-                                    "chunk_ids": relation_chunk_ids,
-                                    "count": len(relation_chunk_ids),
-                                }
-                            }
-                        )
-
-                    tracking_keys_to_retire.append(
-                        (relation_chunks_storage, old_storage_key)
-                    )
-            logger.info(
-                f"Entity Edit: migrate {len(relations_to_update)} relations after rename"
-            )
-
-    # Commit the graph on its own, and confirm it, before retiring any old
-    # tracking key. A rename removes the old node and republishes its edges
-    # under new keys; until that is durable the OLD objects are what is on disk,
-    # and their rows are the only authoritative provenance those objects have.
-    # A declined commit discards the rename entirely, so it must not be read as
-    # success either -- same staging, and same reason, as adelete_by_entity.
-    #
-    # The migrated rows are written before this point on purpose: that ordering
-    # is the fix for the opposite failure, where a crash left the row
-    # under neither key. An orphaned new-key row is dead bookkeeping a retry
-    # overwrites; a live object with no row is the bug.
-    # Same staging as the merge: the migrated rows have to be on disk before the
-    # commit that removes the objects the old rows describe. A deferred KV
-    # backend keeps them in shared memory until this flush, so a process exit
-    # between the commit and it would restart with the renamed graph and only
-    # the old keys' rows -- the surviving node and its relations with no
-    # authoritative tracking at all.
-    if is_renaming:
-        try:
-            await _persist_graph_updates(
-                entity_chunks_storage=entity_chunks_storage,
-                relation_chunks_storage=relation_chunks_storage,
-            )
-        except Exception as e:
-            raise VectorStorageConsistencyError(
-                f"Persisting the migrated chunk tracking failed while renaming "
-                f"`{original_entity_name}` to `{new_entity_name}`: {e}. The old "
-                "node was NOT removed and still carries its chunk tracking, so "
-                "nothing has lost its provenance. Retry the rename."
-            ) from e
-
-    async def _commit_graph_and_settle_tracking() -> None:
-        # `entity_name` has been rebound to the new name by now, so the removal
-        # names the original explicitly.
-        if is_renaming:
-            await chunk_entity_relation_graph.delete_node(original_entity_name)
-
-        await _commit_graph_or_raise(
-            chunk_entity_relation_graph, f"Entity Edit: `{original_entity_name}`"
-        )
-
-        for storage, key in tracking_keys_to_retire:
-            try:
-                await storage.delete([key])
-            except Exception as e:
-                orphaned = [k for _, k in tracking_keys_to_retire]
-                logger.error(
-                    "Entity Edit: failed to retire chunk tracking after renaming "
-                    f"`{original_entity_name}`; these rows are now orphaned: "
-                    f"{orphaned}"
-                )
-                # Typed for the same reason as the merge path: the rename is
-                # already durable here, so a failure that reads as "the rename
-                # did not happen" would be a lie about the graph.
-                raise VectorStorageConsistencyError(
-                    f"Retiring the chunk tracking of `{original_entity_name}` failed "
-                    f"after renaming it to `{new_entity_name}`: {e}. The rename "
-                    "itself is durable -- the old node is gone and its relations "
-                    f"were republished -- but these rows survive as orphans: "
-                    f"{orphaned}. They describe objects that no longer exist and are "
-                    "dead bookkeeping unless the same keys reappear later, at which "
-                    "point extraction would read them back as authoritative "
-                    "provenance."
-                ) from e
-
-        # Flushed inside the region: on a deferred KV backend the deletes above
-        # only touch memory, so a cancellation delivered before this flush would
-        # leave the retired rows on disk -- the orphan the region prevents.
-        #
-        # Rename-only, because retiring is the only thing that needs it. A
-        # non-rename edit touches neither storage here -- its superset row was
-        # flushed before the graph mutation and its shrink flushes its own row
-        # below -- so flushing them anyway only added a way to fail: this helper
-        # re-raises the first phase-1 error, so an unrelated
-        # `relation_chunks_storage` flush failure would skip the shrink and
-        # surface an error naming neither the row nor the repair tool.
-        if is_renaming:
-            await _persist_graph_updates(
-                entity_chunks_storage=entity_chunks_storage,
-                relation_chunks_storage=relation_chunks_storage,
-            )
-
-        # Shrink phase of the non-rename staging (mutually exclusive with the
-        # rename retirement above): the graph write that justifies dropping
-        # these ids is durable now, so the row may finally lose them.
-        #
-        # Inside the region for the same reason the retirement is. A
-        # cancellation delivered during the commit is deferred to the END of
-        # this coroutine, so a shrink placed after the region would simply never
-        # run -- `CancelledError` is a `BaseException`, so no `except Exception`
-        # out there can catch it either. That leaves the un-healable residue: a
-        # row still holding the staged superset, which no retry reaches because
-        # the next edit reads the already-narrowed source_id and
-        # `_entity_chunk_tracking_update` returns None.
-        #
-        # A failure raises `VectorStorageConsistencyError`, matching the
-        # retirement above and `aedit_relation`: the edit IS durable, so the
-        # message says so, but the row is left wider than the node's evidence
-        # and only the offline tool can reconcile it. When a cancel is already
-        # pending, `_finish_deferring_cancellation` logs it instead -- that is
-        # the one place the failure can still be seen. The residue is the
-        # accepted direction (a row naming ids the entity no longer cites);
-        # reordering to avoid it would produce the over-deleting mirror.
-        if pending_entity_shrink is not None:
-            try:
+                # On rename, write the new key BEFORE deleting the old one: on
+                # RPC-backed KV storages each call commits independently, so the
+                # reverse order opens a crash window in which the row exists under
+                # neither key — turning a curated row absent and re-arming the
+                # stale reseed. An orphaned old-key row is dead bookkeeping; a
+                # lost row is the bug.
                 await entity_chunks_storage.upsert(
                     {
-                        entity_tracking_key: {
-                            "chunk_ids": pending_entity_shrink,
-                            "count": len(pending_entity_shrink),
+                        entity_name: {
+                            "chunk_ids": updated_chunk_ids,
+                            "count": len(updated_chunk_ids),
                         }
                     }
                 )
+                # Retired below, after the graph commit that actually removes the
+                # old node. Deleting it here would strip the provenance of an
+                # entity still on disk.
+                tracking_keys_to_retire.append(
+                    (entity_chunks_storage, original_entity_name)
+                )
+
+                logger.info(
+                    f"Entity Edit: find {len(updated_chunk_ids)} chunks related to `{entity_name}`"
+                )
+
+            if (
+                is_renaming
+                and relation_chunks_storage is not None
+                and relations_to_update
+            ):
+                for src, tgt, edge_data in relations_to_update:
+                    old_src = original_entity_name if src == entity_name else src
+                    old_tgt = original_entity_name if tgt == entity_name else tgt
+
+                    old_normalized_src, old_normalized_tgt = sorted([old_src, old_tgt])
+                    new_normalized_src, new_normalized_tgt = sorted([src, tgt])
+
+                    old_storage_key = make_relation_chunk_key(
+                        old_normalized_src, old_normalized_tgt
+                    )
+                    new_storage_key = make_relation_chunk_key(
+                        new_normalized_src, new_normalized_tgt
+                    )
+
+                    if old_storage_key != new_storage_key:
+                        old_stored_data = await relation_chunks_storage.get_by_id(
+                            old_storage_key
+                        )
+                        # Row presence by schema (see has_chunk_tracking_row): a
+                        # curated row — including an empty one — is authoritative and
+                        # must be migrated as-is; an absent or legacy/partial shape is
+                        # unknown and reseeded from the edge's source_id.
+                        old_row_present = has_chunk_tracking_row(old_stored_data)
+                        relation_chunk_ids = []
+
+                        if old_row_present:
+                            relation_chunk_ids = [
+                                cid
+                                for cid in old_stored_data.get("chunk_ids", [])
+                                if cid and cid not in RELATION_NO_EVIDENCE_SOURCE_IDS
+                            ]
+                        else:
+                            relation_source_id = edge_data.get("source_id", "")
+                            relation_chunk_ids = relation_evidence_source_ids(
+                                relation_source_id
+                            )
+
+                        # Migrate the row to the new key. A present-but-empty row is
+                        # authoritative ("this relation tracks no chunks") and must
+                        # survive the rename; dropping it would make the row absent and
+                        # cause the next relation edit to reseed it from a possibly-stale
+                        # source_id — the exact bug this PR fixes, re-armed at rename.
+                        # Only skip the write when the row was absent AND source_id
+                        # yielded nothing to seed from. Upsert the new key BEFORE
+                        # deleting the old one: on RPC-backed KV storages each call
+                        # commits independently, and the reverse order opens a crash
+                        # window in which the row exists under neither key — losing the
+                        # curated row this migration exists to preserve.
+                        if old_row_present or relation_chunk_ids:
+                            await relation_chunks_storage.upsert(
+                                {
+                                    new_storage_key: {
+                                        "chunk_ids": relation_chunk_ids,
+                                        "count": len(relation_chunk_ids),
+                                    }
+                                }
+                            )
+
+                        tracking_keys_to_retire.append(
+                            (relation_chunks_storage, old_storage_key)
+                        )
+                logger.info(
+                    f"Entity Edit: migrate {len(relations_to_update)} relations after rename"
+                )
+
+        # Commit the graph on its own, and confirm it, before retiring any old
+        # tracking key. A rename removes the old node and republishes its edges
+        # under new keys; until that is durable the OLD objects are what is on disk,
+        # and their rows are the only authoritative provenance those objects have.
+        # A declined commit discards the rename entirely, so it must not be read as
+        # success either -- same staging, and same reason, as adelete_by_entity.
+        #
+        # The migrated rows are written before this point on purpose: that ordering
+        # is the fix for the opposite failure, where a crash left the row
+        # under neither key. An orphaned new-key row is dead bookkeeping a retry
+        # overwrites; a live object with no row is the bug.
+        # Same staging as the merge: the migrated rows have to be on disk before the
+        # commit that removes the objects the old rows describe. A deferred KV
+        # backend keeps them in shared memory until this flush, so a process exit
+        # between the commit and it would restart with the renamed graph and only
+        # the old keys' rows -- the surviving node and its relations with no
+        # authoritative tracking at all.
+        if is_renaming:
+            try:
                 await _persist_graph_updates(
                     entity_chunks_storage=entity_chunks_storage,
+                    relation_chunks_storage=relation_chunks_storage,
                 )
             except Exception as e:
-                logger.error(
-                    f"Entity Edit: `{entity_name}` is durable, but pruning its "
-                    f"chunk tracking row `{entity_tracking_key}` down to "
-                    f"{pending_entity_shrink} failed: {e}"
-                )
                 raise VectorStorageConsistencyError(
-                    f"Pruning the chunk tracking row `{entity_tracking_key}` "
-                    f"failed after editing entity `{entity_name}`: {e}. The edit "
-                    "itself is durable -- the graph carries the new values -- but "
-                    "the row still names chunk IDs the edit removed, so it is "
-                    "wider than the entity's evidence. No data is lost (a purge "
-                    "reading the wider row is more conservative, not less), and "
-                    "re-issuing the edit cannot repair it: the second run sees an "
-                    "unchanged source_id and skips the tracking staging. Run "
-                    "lightrag-repair-chunk-tracking to reconcile the row. The "
-                    "vector records were not flushed either, so re-issue the edit "
-                    "or run lightrag-rebuild-vdb for those."
+                    f"Persisting the migrated chunk tracking failed while renaming "
+                    f"`{original_entity_name}` to `{new_entity_name}`: {e}. The old "
+                    "node was NOT removed and still carries its chunk tracking, so "
+                    "nothing has lost its provenance. Retry the rename."
                 ) from e
 
-    # One cancellation-deferring region, as in adelete_by_entity: after the
-    # commit the old node is gone for good, so its rows describe nothing and the
-    # cleanup is owed; a cancellation delivered mid-cleanup would strand them.
-    # The region starts before the commit because that await is itself where a
-    # deferred cancellation reappears, and it ENDS after the tracking is
-    # settled -- retired on a rename, shrunk on a non-rename edit -- because
-    # everything it owes the graph state has to survive a cancel.
-    await _finish_deferring_cancellation(
-        _commit_graph_and_settle_tracking(),
-        f"Entity Edit: `{original_entity_name}` graph and tracking cleanup",
-    )
-    # The entity's vector record is written only once the graph state it mirrors
-    # is durable AND the tracking is settled. It used to sit between the
-    # mutation and that region, which made it one more thing that could strand
-    # the pending shrink: on an immediate-write backend `upsert_node` is already
-    # durable when this runs, so a truncation or upsert failure left the node
-    # narrowed with the row still holding the superset -- and nothing heals
-    # that, because the next edit reads the narrowed source_id and skips the
-    # staging. Writing it here instead removes the hazard rather than guarding
-    # it, and matches what the note below has always said about vector residue.
-    try:
-        content = _truncate_vdb_content(
-            entity_name + "\n" + description,
-            entities_vdb.global_config,
-            f"entity:{entity_name}",
-        )
-        entity_data = {
-            entity_id: {
-                "content": content,
-                "entity_name": entity_name,
-                "source_id": source_id,
-                "description": description,
-                "entity_type": entity_type,
-                "file_path": new_node_data.get("file_path", ""),
-            }
-        }
-        await entities_vdb.upsert(entity_data)
-    except Exception as e:
-        raise VectorStorageConsistencyError(
-            f"Vector storage upsert failed for entity `{entity_name}` during entity edit: "
-            f"{e}. The knowledge graph was already updated, so it may now be inconsistent "
-            "with the vector storage. No data is lost (the graph is the authoritative "
-            "source). Stop the LightRAG server and run the offline rebuild tool "
-            "(lightrag-rebuild-vdb) to restore consistency."
-        ) from e
+        async def _commit_graph_and_settle_tracking() -> None:
+            # `entity_name` has been rebound to the new name by now, so the removal
+            # names the original explicitly.
+            if is_renaming:
+                await chunk_entity_relation_graph.delete_node(original_entity_name)
 
-    # Vector stores last: their residue is the rebuildable window this codebase
-    # accepts elsewhere, and bundling them earlier would let a vector failure
-    # abort an edit whose graph state is already durable. It is also strictly
-    # AFTER the tracking is settled inside the region above, so a raising vector
-    # callback can no longer strand the staged shrink. The reverse exposure is
-    # the acceptable one: a shrink failure skips this flush, leaving vector
-    # records a re-issued edit rewrites and `lightrag-rebuild-vdb` restores,
-    # rather than a tracking row nothing but the offline tool can heal.
-    #
-    # A rename that fails here raises `VectorStorageConsistencyError`, as the
-    # final flush of `_merge_entities_impl` does: the rename is durable by now,
-    # and the retry a bare error invites is refused because the new name
-    # already exists. A non-rename edit keeps the bare error, since re-issuing
-    # it rewrites these records. On a deferred-embedding backend (NanoVectorDB,
-    # the default) the embedding call runs in this flush, not in the upsert
-    # above, so the wrapper around that upsert never sees it.
-    try:
-        await _persist_graph_updates(
-            entities_vdb=entities_vdb,
-            relationships_vdb=relationships_vdb,
+            await _commit_graph_or_raise(
+                chunk_entity_relation_graph, f"Entity Edit: `{original_entity_name}`"
+            )
+
+            for storage, key in tracking_keys_to_retire:
+                try:
+                    await storage.delete([key])
+                except Exception as e:
+                    orphaned = [k for _, k in tracking_keys_to_retire]
+                    logger.error(
+                        "Entity Edit: failed to retire chunk tracking after renaming "
+                        f"`{original_entity_name}`; these rows are now orphaned: "
+                        f"{orphaned}"
+                    )
+                    # Typed for the same reason as the merge path: the rename is
+                    # already durable here, so a failure that reads as "the rename
+                    # did not happen" would be a lie about the graph.
+                    raise VectorStorageConsistencyError(
+                        f"Retiring the chunk tracking of `{original_entity_name}` failed "
+                        f"after renaming it to `{new_entity_name}`: {e}. The rename "
+                        "itself is durable -- the old node is gone and its relations "
+                        f"were republished -- but these rows survive as orphans: "
+                        f"{orphaned}. They describe objects that no longer exist and are "
+                        "dead bookkeeping unless the same keys reappear later, at which "
+                        "point extraction would read them back as authoritative "
+                        "provenance."
+                    ) from e
+
+            # Flushed inside the region: on a deferred KV backend the deletes above
+            # only touch memory, so a cancellation delivered before this flush would
+            # leave the retired rows on disk -- the orphan the region prevents.
+            #
+            # Rename-only, because retiring is the only thing that needs it. A
+            # non-rename edit touches neither storage here -- its superset row was
+            # flushed before the graph mutation and its shrink flushes its own row
+            # below -- so flushing them anyway only added a way to fail: this helper
+            # re-raises the first phase-1 error, so an unrelated
+            # `relation_chunks_storage` flush failure would skip the shrink and
+            # surface an error naming neither the row nor the repair tool.
+            if is_renaming:
+                await _persist_graph_updates(
+                    entity_chunks_storage=entity_chunks_storage,
+                    relation_chunks_storage=relation_chunks_storage,
+                )
+
+            # Shrink phase of the non-rename staging (mutually exclusive with the
+            # rename retirement above): the graph write that justifies dropping
+            # these ids is durable now, so the row may finally lose them.
+            #
+            # Inside the region for the same reason the retirement is. A
+            # cancellation delivered during the commit is deferred to the END of
+            # this coroutine, so a shrink placed after the region would simply never
+            # run -- `CancelledError` is a `BaseException`, so no `except Exception`
+            # out there can catch it either. That leaves the un-healable residue: a
+            # row still holding the staged superset, which no retry reaches because
+            # the next edit reads the already-narrowed source_id and
+            # `_entity_chunk_tracking_update` returns None.
+            #
+            # A failure raises `VectorStorageConsistencyError`, matching the
+            # retirement above and `aedit_relation`: the edit IS durable, so the
+            # message says so, but the row is left wider than the node's evidence
+            # and only the offline tool can reconcile it. When a cancel is already
+            # pending, `_finish_deferring_cancellation` logs it instead -- that is
+            # the one place the failure can still be seen. The residue is the
+            # accepted direction (a row naming ids the entity no longer cites);
+            # reordering to avoid it would produce the over-deleting mirror.
+            if pending_entity_shrink is not None:
+                try:
+                    await entity_chunks_storage.upsert(
+                        {
+                            entity_tracking_key: {
+                                "chunk_ids": pending_entity_shrink,
+                                "count": len(pending_entity_shrink),
+                            }
+                        }
+                    )
+                    await _persist_graph_updates(
+                        entity_chunks_storage=entity_chunks_storage,
+                    )
+                except Exception as e:
+                    logger.error(
+                        f"Entity Edit: `{entity_name}` is durable, but pruning its "
+                        f"chunk tracking row `{entity_tracking_key}` down to "
+                        f"{pending_entity_shrink} failed: {e}"
+                    )
+                    raise VectorStorageConsistencyError(
+                        f"Pruning the chunk tracking row `{entity_tracking_key}` "
+                        f"failed after editing entity `{entity_name}`: {e}. The edit "
+                        "itself is durable -- the graph carries the new values -- but "
+                        "the row still names chunk IDs the edit removed, so it is "
+                        "wider than the entity's evidence. No data is lost (a purge "
+                        "reading the wider row is more conservative, not less), and "
+                        "re-issuing the edit cannot repair it: the second run sees an "
+                        "unchanged source_id and skips the tracking staging. Run "
+                        "lightrag-repair-chunk-tracking to reconcile the row. The "
+                        "vector records were not flushed either, so re-issue the edit "
+                        "or run lightrag-rebuild-vdb for those."
+                    ) from e
+
+        # One cancellation-deferring region, as in adelete_by_entity: after the
+        # commit the old node is gone for good, so its rows describe nothing and the
+        # cleanup is owed; a cancellation delivered mid-cleanup would strand them.
+        # The region starts before the commit because that await is itself where a
+        # deferred cancellation reappears, and it ENDS after the tracking is
+        # settled -- retired on a rename, shrunk on a non-rename edit -- because
+        # everything it owes the graph state has to survive a cancel.
+        await _finish_deferring_cancellation(
+            _commit_graph_and_settle_tracking(),
+            f"Entity Edit: `{original_entity_name}` graph and tracking cleanup",
         )
-    except Exception as e:
-        if not is_renaming:
-            raise
-        raise VectorStorageConsistencyError(
-            f"Vector storage flush failed after renaming entity "
-            f"`{original_entity_name}` to `{entity_name}`: {e}. The rename is "
-            "durable -- the knowledge graph (the authoritative source) already "
-            "carries the new name, so re-issuing the rename is refused -- but the "
-            "vector storage may not mirror it yet. No data is lost. A vector "
-            "backend that buffers its writes (NanoVectorDB) keeps them and "
-            "publishes them on this process's next successful flush. If the "
-            "records are still stale after that, or the server restarted "
-            "first, stop the LightRAG server and run the offline rebuild tool "
-            "(lightrag-rebuild-vdb) to restore consistency."
-        ) from e
+
+        if is_renaming:
+            if relations_to_delete:
+                buffered_rel_vdb_ids.update(relations_to_delete)
+                await relationships_vdb.delete(relations_to_delete)
+
+            for src, tgt, edge_data in relations_to_update:
+                normalized_src, normalized_tgt = sorted([src, tgt])
+
+                rel_description = edge_data.get("description", "")
+                rel_keywords = edge_data.get("keywords", "")
+                rel_source_id = edge_data.get("source_id", "")
+                rel_weight = float(edge_data.get("weight", 1.0))
+
+                relation_id = compute_mdhash_id(
+                    normalized_src + normalized_tgt, prefix="rel-"
+                )
+                buffered_rel_vdb_ids.add(relation_id)
+
+                # The graph rename cascade above already mutated this edge; a
+                # truncation failure here is the same "graph updated, VDB
+                # payload could not be completed" class of failure.
+                try:
+                    content = _truncate_vdb_content(
+                        f"{rel_keywords}\t{normalized_src}\n{normalized_tgt}\n{rel_description}",
+                        relationships_vdb.global_config,
+                        f"relation:{normalized_src}-{normalized_tgt}",
+                    )
+                    relation_data_for_vdb = {
+                        relation_id: {
+                            "content": content,
+                            "src_id": normalized_src,
+                            "tgt_id": normalized_tgt,
+                            "source_id": rel_source_id,
+                            "description": rel_description,
+                            "keywords": rel_keywords,
+                            "weight": rel_weight,
+                            "file_path": edge_data.get("file_path", ""),
+                        }
+                    }
+                    await relationships_vdb.upsert(relation_data_for_vdb)
+                except Exception as e:
+                    raise VectorStorageConsistencyError(
+                        f"Vector storage upsert failed for relation `{normalized_src}`~`{normalized_tgt}` "
+                        f"while renaming entity `{original_entity_name}` to `{new_entity_name}`: {e}. "
+                        "The knowledge graph was already updated, so it may now be inconsistent "
+                        "with the vector storage. No data is lost (the graph is the authoritative "
+                        "source). Stop the LightRAG server and run the offline rebuild tool "
+                        "(lightrag-rebuild-vdb) to restore consistency."
+                    ) from e
+
+        # The entity's vector record is written only once the graph state it mirrors
+        # is durable AND the tracking is settled. It used to sit between the
+        # mutation and that region, which made it one more thing that could strand
+        # the pending shrink: on an immediate-write backend `upsert_node` is already
+        # durable when this runs, so a truncation or upsert failure left the node
+        # narrowed with the row still holding the superset -- and nothing heals
+        # that, because the next edit reads the narrowed source_id and skips the
+        # staging. Writing it here instead removes the hazard rather than guarding
+        # it, and matches what the note below has always said about vector residue.
+        try:
+            content = _truncate_vdb_content(
+                entity_name + "\n" + description,
+                entities_vdb.global_config,
+                f"entity:{entity_name}",
+            )
+            entity_data = {
+                entity_id: {
+                    "content": content,
+                    "entity_name": entity_name,
+                    "source_id": source_id,
+                    "description": description,
+                    "entity_type": entity_type,
+                    "file_path": new_node_data.get("file_path", ""),
+                }
+            }
+            buffered_ent_vdb_ids.add(entity_id)
+            await entities_vdb.upsert(entity_data)
+        except Exception as e:
+            raise VectorStorageConsistencyError(
+                f"Vector storage upsert failed for entity `{entity_name}` during entity edit: "
+                f"{e}. The knowledge graph was already updated, so it may now be inconsistent "
+                "with the vector storage. No data is lost (the graph is the authoritative "
+                "source). Stop the LightRAG server and run the offline rebuild tool "
+                "(lightrag-rebuild-vdb) to restore consistency."
+            ) from e
+
+        # Vector stores last: their residue is the rebuildable window this codebase
+        # accepts elsewhere, and bundling them earlier would let a vector failure
+        # abort an edit whose graph state is already durable. It is also strictly
+        # AFTER the tracking is settled inside the region above, so a raising vector
+        # callback can no longer strand the staged shrink. The reverse exposure is
+        # the acceptable one: a shrink failure skips this flush, leaving vector
+        # records a re-issued edit rewrites and `lightrag-rebuild-vdb` restores,
+        # rather than a tracking row nothing but the offline tool can heal.
+        #
+        # A rename that fails here raises `VectorStorageConsistencyError`, as the
+        # final flush of `_merge_entities_impl` does: the rename is durable by now,
+        # and the retry a bare error invites is refused because the new name
+        # already exists. A non-rename edit keeps the bare error, since re-issuing
+        # it rewrites these records. On a deferred-embedding backend (NanoVectorDB,
+        # the default) the embedding call runs in this flush, not in the upsert
+        # above, so the wrapper around that upsert never sees it.
+        try:
+            await _persist_graph_updates(
+                entities_vdb=entities_vdb,
+                relationships_vdb=relationships_vdb,
+            )
+        except Exception as e:
+            if not is_renaming:
+                raise
+            raise VectorStorageConsistencyError(
+                f"Vector storage flush failed after renaming entity "
+                f"`{original_entity_name}` to `{entity_name}`: {e}. The rename is "
+                "durable -- the knowledge graph (the authoritative source) already "
+                "carries the new name, so re-issuing the rename is refused -- but the "
+                "vector storage may not mirror it yet. No data is lost: the "
+                "uncommitted vector writes for this rename were discarded rather "
+                "than left in a pending buffer, so they cannot be replayed by a "
+                "later flush. Stop the LightRAG server and run the offline rebuild "
+                "tool (lightrag-rebuild-vdb) to restore consistency."
+            ) from e
+    except BaseException:
+        _discard_scoped_vector_writes(
+            entities_vdb,
+            buffered_ent_vdb_ids,
+            f"Entity Edit: `{original_entity_name}`",
+        )
+        _discard_scoped_vector_writes(
+            relationships_vdb,
+            buffered_rel_vdb_ids,
+            f"Entity Edit: `{original_entity_name}`",
+        )
+        raise
 
     logger.info(f"Entity Edit: `{entity_name}` successfully updated")
     return await get_entity_info(
@@ -2582,35 +2645,44 @@ async def aedit_relation(
             #    and skips the staging. The reverse exposure is the acceptable
             #    one: vector records a re-issued edit rewrites and
             #    `lightrag-rebuild-vdb` restores.
+            # Delete the old relation record from the vector database.
+            # Delete both permutations to handle relationships created
+            # before normalization.
+            rel_ids_to_delete = [
+                compute_mdhash_id(source_entity + target_entity, prefix="rel-"),
+                compute_mdhash_id(target_entity + source_entity, prefix="rel-"),
+            ]
+            scoped_vector_ids = {*rel_ids_to_delete, relation_id}
             try:
-                # Delete the old relation record from the vector database.
-                # Delete both permutations to handle relationships created
-                # before normalization.
-                rel_ids_to_delete = [
-                    compute_mdhash_id(source_entity + target_entity, prefix="rel-"),
-                    compute_mdhash_id(target_entity + source_entity, prefix="rel-"),
-                ]
-                await relationships_vdb.delete(rel_ids_to_delete)
-                logger.debug(
-                    f"Relation Edit: delete vdb for `{source_entity}`~`{target_entity}`"
-                )
-                await relationships_vdb.upsert(relation_data)
-            except Exception as e:
-                raise VectorStorageConsistencyError(
-                    f"Vector storage write failed for relation `{source_entity}`~"
-                    f"`{target_entity}` during relation edit: {e}. The knowledge "
-                    "graph was already updated, so it may now be inconsistent with "
-                    "the vector storage. No data is lost (the graph is the "
-                    "authoritative source). Stop the LightRAG server and run the "
-                    "offline rebuild tool (lightrag-rebuild-vdb) to restore "
-                    "consistency."
-                ) from e
+                try:
+                    await relationships_vdb.delete(rel_ids_to_delete)
+                    logger.debug(
+                        f"Relation Edit: delete vdb for `{source_entity}`~`{target_entity}`"
+                    )
+                    await relationships_vdb.upsert(relation_data)
+                except Exception as e:
+                    raise VectorStorageConsistencyError(
+                        f"Vector storage write failed for relation `{source_entity}`~"
+                        f"`{target_entity}` during relation edit: {e}. The knowledge "
+                        "graph was already updated, so it may now be inconsistent with "
+                        "the vector storage. No data is lost (the graph is the "
+                        "authoritative source). Stop the LightRAG server and run the "
+                        "offline rebuild tool (lightrag-rebuild-vdb) to restore "
+                        "consistency."
+                    ) from e
 
-            # Vector store last: its residue is the rebuildable window this
-            # codebase accepts elsewhere, and it is strictly AFTER the tracking
-            # is settled inside the region above, so a raising vector callback
-            # can no longer strand the staged shrink.
-            await _persist_graph_updates(relationships_vdb=relationships_vdb)
+                # Vector store last: its residue is the rebuildable window this
+                # codebase accepts elsewhere, and it is strictly AFTER the tracking
+                # is settled inside the region above, so a raising vector callback
+                # can no longer strand the staged shrink.
+                await _persist_graph_updates(relationships_vdb=relationships_vdb)
+            except BaseException:
+                _discard_scoped_vector_writes(
+                    relationships_vdb,
+                    scoped_vector_ids,
+                    f"Relation Edit: `{source_entity}`~`{target_entity}`",
+                )
+                raise
 
             logger.info(
                 f"Relation Edit: `{source_entity}`~`{target_entity}` successfully updated"
@@ -2802,15 +2874,23 @@ async def acreate_entity(
             await chunk_entity_relation_graph.upsert_node(entity_name, node_data)
 
             # Update vector database
-            await entities_vdb.upsert(entity_data_for_vdb)
+            try:
+                await entities_vdb.upsert(entity_data_for_vdb)
 
-            # Save changes
-            await _persist_graph_updates(
-                entities_vdb=entities_vdb,
-                relationships_vdb=relationships_vdb,
-                chunk_entity_relation_graph=chunk_entity_relation_graph,
-                context=f"Entity Create: `{entity_name}`",
-            )
+                # Save changes
+                await _persist_graph_updates(
+                    entities_vdb=entities_vdb,
+                    relationships_vdb=relationships_vdb,
+                    chunk_entity_relation_graph=chunk_entity_relation_graph,
+                    context=f"Entity Create: `{entity_name}`",
+                )
+            except BaseException:
+                _discard_scoped_vector_writes(
+                    entities_vdb,
+                    [entity_id],
+                    f"Entity Create: `{entity_name}`",
+                )
+                raise
 
             logger.info(f"Entity Create: '{entity_name}' successfully created")
             return await get_entity_info(
@@ -3045,14 +3125,22 @@ async def acreate_relation(
             )
 
             # Update vector database
-            await relationships_vdb.upsert(relation_data_for_vdb)
+            try:
+                await relationships_vdb.upsert(relation_data_for_vdb)
 
-            # Save changes
-            await _persist_graph_updates(
-                relationships_vdb=relationships_vdb,
-                chunk_entity_relation_graph=chunk_entity_relation_graph,
-                context=f"Relation Create: `{vdb_src}`~`{vdb_tgt}`",
-            )
+                # Save changes
+                await _persist_graph_updates(
+                    relationships_vdb=relationships_vdb,
+                    chunk_entity_relation_graph=chunk_entity_relation_graph,
+                    context=f"Relation Create: `{vdb_src}`~`{vdb_tgt}`",
+                )
+            except BaseException:
+                _discard_scoped_vector_writes(
+                    relationships_vdb,
+                    [relation_id],
+                    f"Relation Create: `{vdb_src}`~`{vdb_tgt}`",
+                )
+                raise
 
             logger.info(
                 f"Relation Create: `{vdb_src}`~`{vdb_tgt}` successfully created"
@@ -3363,131 +3451,6 @@ async def _merge_entities_impl(
             if key not in relation_chunk_tracking
         ]
 
-    # 7. Update relationship vector representations
-    logger.debug(
-        f"Entity Merge: deleting {len(relations_to_delete)} relations from vdb"
-    )
-    if relations_to_delete:
-        try:
-            await safe_vdb_operation_with_exception(
-                operation=lambda ids=relations_to_delete: relationships_vdb.delete(ids),
-                operation_name="merge_relation_delete",
-                entity_name=target_entity,
-                max_retries=3,
-                retry_delay=0.2,
-            )
-        except Exception as e:
-            raise VectorStorageConsistencyError(
-                f"Vector storage delete of {len(relations_to_delete)} stale relation "
-                f"record(s) failed while merging entities into '{target_entity}': {e}. "
-                "The knowledge graph was updated but the vector storage was not, so they "
-                "may now be inconsistent. No data is lost (the graph is the authoritative "
-                "source and the source entities were not deleted). Stop the LightRAG server "
-                "and run the offline rebuild tool (lightrag-rebuild-vdb) to restore "
-                "consistency."
-            ) from e
-
-    for rel_data in relation_updates.values():
-        edge_data = rel_data["data"]
-        normalized_src = rel_data["norm_src"]
-        normalized_tgt = rel_data["norm_tgt"]
-
-        description = edge_data.get("description", "")
-        keywords = edge_data.get("keywords", "")
-        source_id = edge_data.get("source_id", "")
-        weight = float(edge_data.get("weight", 1.0))
-        relation_id = compute_mdhash_id(normalized_src + normalized_tgt, prefix="rel-")
-
-        # The graph was already updated above (step 6); a truncation failure
-        # here is the same class of "graph updated, VDB payload could not be
-        # completed" failure as a VDB-operation failure below, so it gets the
-        # same VectorStorageConsistencyError treatment.
-        try:
-            # Use normalized order for content and relation ID
-            content = _truncate_vdb_content(
-                f"{keywords}\t{normalized_src}\n{normalized_tgt}\n{description}",
-                entities_vdb.global_config,
-                f"relation:{normalized_src}-{normalized_tgt}",
-            )
-            relation_data_for_vdb = {
-                relation_id: {
-                    "content": content,
-                    "src_id": normalized_src,
-                    "tgt_id": normalized_tgt,
-                    "source_id": source_id,
-                    "description": description,
-                    "keywords": keywords,
-                    "weight": weight,
-                    "file_path": edge_data.get("file_path", ""),
-                }
-            }
-            await safe_vdb_operation_with_exception(
-                operation=lambda payload=relation_data_for_vdb: (
-                    relationships_vdb.upsert(payload)
-                ),
-                operation_name="merge_relation_upsert",
-                entity_name=f"{normalized_src}-{normalized_tgt}",
-                max_retries=3,
-                retry_delay=0.2,
-            )
-        except Exception as e:
-            raise VectorStorageConsistencyError(
-                f"Vector storage upsert failed for relation `{normalized_src}`~`{normalized_tgt}` "
-                f"while merging entities into '{target_entity}': {e}. "
-                "The knowledge graph was updated but the vector storage was not, so they may "
-                "now be inconsistent. No data is lost (the graph is the authoritative source "
-                "and the source entities were not deleted). Stop the LightRAG server and run "
-                "the offline rebuild tool (lightrag-rebuild-vdb) to restore consistency."
-            ) from e
-        logger.debug(
-            f"Entity Merge: updating vdb `{normalized_src}`~`{normalized_tgt}`"
-        )
-
-    logger.info(f"Entity Merge: {len(relation_updates)} relations in vdb updated")
-
-    # 8. Update entity vector representation
-    description = merged_entity_data.get("description", "")
-    source_id = merged_entity_data.get("source_id", "")
-    entity_type = merged_entity_data.get("entity_type", "")
-    entity_id = compute_mdhash_id(target_entity, prefix="ent-")
-
-    # The graph was already updated above (step 5); a truncation failure here
-    # is the same class of "graph updated, VDB payload could not be
-    # completed" failure as a VDB-operation failure below, so it gets the
-    # same VectorStorageConsistencyError treatment.
-    try:
-        content = _truncate_vdb_content(
-            target_entity + "\n" + description,
-            entities_vdb.global_config,
-            f"entity:{target_entity}",
-        )
-        entity_data_for_vdb = {
-            entity_id: {
-                "content": content,
-                "entity_name": target_entity,
-                "source_id": source_id,
-                "description": description,
-                "entity_type": entity_type,
-                "file_path": merged_entity_data.get("file_path", ""),
-            }
-        }
-        await safe_vdb_operation_with_exception(
-            operation=lambda payload=entity_data_for_vdb: entities_vdb.upsert(payload),
-            operation_name="merge_entity_upsert",
-            entity_name=target_entity,
-            max_retries=3,
-            retry_delay=0.2,
-        )
-    except Exception as e:
-        raise VectorStorageConsistencyError(
-            f"Vector storage upsert failed for entity '{target_entity}' during entity merge: {e}. "
-            "The knowledge graph was updated but the vector storage was not, so they may "
-            "now be inconsistent. No data is lost (the graph is the authoritative source "
-            "and the source entities were not deleted). Stop the LightRAG server and run "
-            "the offline rebuild tool (lightrag-rebuild-vdb) to restore consistency."
-        ) from e
-    logger.info(f"Entity Merge: updating vdb `{target_entity}`")
-
     # The sources that step 11 actually removes, and whose tracking rows step
     # 11b retires once that removal is durable -- never before it: a row retired
     # ahead of the object it describes is the state the purge recovery contract
@@ -3629,66 +3592,226 @@ async def _merge_entities_impl(
     await _commit_graph_or_raise(
         chunk_entity_relation_graph, f"Entity Merge: into '{target_entity}'"
     )
+    merge_rel_vdb_ids: set[str] = set()
+    merge_ent_vdb_ids: set[str] = set()
     try:
-        await safe_vdb_operation_with_exception(
-            operation=relationships_vdb.index_done_callback,
-            operation_name="merge_relation_flush",
-            entity_name=target_entity,
-            max_retries=3,
-            retry_delay=0.2,
+        # 7. Update relationship vector representations
+        logger.debug(
+            f"Entity Merge: deleting {len(relations_to_delete)} relations from vdb"
         )
-        await safe_vdb_operation_with_exception(
-            operation=entities_vdb.index_done_callback,
-            operation_name="merge_entity_flush",
-            entity_name=target_entity,
-            max_retries=3,
-            retry_delay=0.2,
-        )
-    except Exception as e:
-        raise VectorStorageConsistencyError(
-            f"Vector storage flush failed after merging entities into '{target_entity}': {e}. "
-            "The knowledge graph was updated but the vector storage embeddings could not be "
-            "persisted, so they may now be inconsistent. No data is lost (the graph is the "
-            "authoritative source and the source entities were not deleted). Stop the LightRAG "
-            "server and run the offline rebuild tool (lightrag-rebuild-vdb) to restore consistency."
-        ) from e
+        if relations_to_delete:
+            merge_rel_vdb_ids.update(relations_to_delete)
+            try:
+                await safe_vdb_operation_with_exception(
+                    operation=lambda ids=relations_to_delete: relationships_vdb.delete(
+                        ids
+                    ),
+                    operation_name="merge_relation_delete",
+                    entity_name=target_entity,
+                    max_retries=3,
+                    retry_delay=0.2,
+                )
+            except Exception as e:
+                raise VectorStorageConsistencyError(
+                    f"Vector storage delete of {len(relations_to_delete)} stale relation "
+                    f"record(s) failed while merging entities into '{target_entity}': {e}. "
+                    "The knowledge graph was updated but the vector storage was not, so they "
+                    "may now be inconsistent. No data is lost (the graph is the authoritative "
+                    "source and the source entities were not deleted). Stop the LightRAG server "
+                    "and run the offline rebuild tool (lightrag-rebuild-vdb) to restore "
+                    "consistency."
+                ) from e
 
-    # 11. Delete the source entities' vector records, BEFORE the node removals
-    # below. Same order, and same reason, as adelete_by_entity: on an
-    # immediate-write graph backend (Neo4j, Memgraph, MongoDB, PostgreSQL --
-    # their graph `index_done_callback` is a no-op) `delete_node` is durable the
-    # moment it returns, so a vector failure after it would exit with the source
-    # already gone and its tracking rows unretired. Doing the vector work first
-    # leaves the inverse residue -- a live node whose vector record is missing --
-    # which is the rebuildable window this codebase already accepts.
-    if target_entity in source_entities:
-        logger.warning(
-            f"Entity Merge: source entity'{target_entity}' is same as target entity"
-        )
+        for rel_data in relation_updates.values():
+            edge_data = rel_data["data"]
+            normalized_src = rel_data["norm_src"]
+            normalized_tgt = rel_data["norm_tgt"]
 
-    for entity_name in entities_to_remove:
-        logger.info(f"Entity Merge: deleting '{entity_name}' from vdb")
+            description = edge_data.get("description", "")
+            keywords = edge_data.get("keywords", "")
+            source_id = edge_data.get("source_id", "")
+            weight = float(edge_data.get("weight", 1.0))
+            relation_id = compute_mdhash_id(
+                normalized_src + normalized_tgt, prefix="rel-"
+            )
+            merge_rel_vdb_ids.add(relation_id)
 
-        entity_id = compute_mdhash_id(entity_name, prefix="ent-")
+            # The graph was already updated above (step 6); a truncation failure
+            # here is the same class of "graph updated, VDB payload could not be
+            # completed" failure as a VDB-operation failure below, so it gets the
+            # same VectorStorageConsistencyError treatment.
+            try:
+                # Use normalized order for content and relation ID
+                content = _truncate_vdb_content(
+                    f"{keywords}\t{normalized_src}\n{normalized_tgt}\n{description}",
+                    entities_vdb.global_config,
+                    f"relation:{normalized_src}-{normalized_tgt}",
+                )
+                relation_data_for_vdb = {
+                    relation_id: {
+                        "content": content,
+                        "src_id": normalized_src,
+                        "tgt_id": normalized_tgt,
+                        "source_id": source_id,
+                        "description": description,
+                        "keywords": keywords,
+                        "weight": weight,
+                        "file_path": edge_data.get("file_path", ""),
+                    }
+                }
+                await safe_vdb_operation_with_exception(
+                    operation=lambda payload=relation_data_for_vdb: (
+                        relationships_vdb.upsert(payload)
+                    ),
+                    operation_name="merge_relation_upsert",
+                    entity_name=f"{normalized_src}-{normalized_tgt}",
+                    max_retries=3,
+                    retry_delay=0.2,
+                )
+            except Exception as e:
+                raise VectorStorageConsistencyError(
+                    f"Vector storage upsert failed for relation `{normalized_src}`~`{normalized_tgt}` "
+                    f"while merging entities into '{target_entity}': {e}. "
+                    "The knowledge graph was updated but the vector storage was not, so they may "
+                    "now be inconsistent. No data is lost (the graph is the authoritative source "
+                    "and the source entities were not deleted). Stop the LightRAG server and run "
+                    "the offline rebuild tool (lightrag-rebuild-vdb) to restore consistency."
+                ) from e
+            logger.debug(
+                f"Entity Merge: updating vdb `{normalized_src}`~`{normalized_tgt}`"
+            )
+
+        logger.info(f"Entity Merge: {len(relation_updates)} relations in vdb updated")
+
+        # 8. Update entity vector representation
+        description = merged_entity_data.get("description", "")
+        source_id = merged_entity_data.get("source_id", "")
+        entity_type = merged_entity_data.get("entity_type", "")
+        entity_id = compute_mdhash_id(target_entity, prefix="ent-")
+        merge_ent_vdb_ids.add(entity_id)
+
+        # The graph was already updated above (step 5); a truncation failure here
+        # is the same class of "graph updated, VDB payload could not be
+        # completed" failure as a VDB-operation failure below, so it gets the
+        # same VectorStorageConsistencyError treatment.
         try:
+            content = _truncate_vdb_content(
+                target_entity + "\n" + description,
+                entities_vdb.global_config,
+                f"entity:{target_entity}",
+            )
+            entity_data_for_vdb = {
+                entity_id: {
+                    "content": content,
+                    "entity_name": target_entity,
+                    "source_id": source_id,
+                    "description": description,
+                    "entity_type": entity_type,
+                    "file_path": merged_entity_data.get("file_path", ""),
+                }
+            }
             await safe_vdb_operation_with_exception(
-                operation=lambda eid=entity_id: entities_vdb.delete([eid]),
-                operation_name="merge_source_entity_delete",
-                entity_name=entity_name,
+                operation=lambda payload=entity_data_for_vdb: entities_vdb.upsert(
+                    payload
+                ),
+                operation_name="merge_entity_upsert",
+                entity_name=target_entity,
                 max_retries=3,
                 retry_delay=0.2,
             )
         except Exception as e:
             raise VectorStorageConsistencyError(
-                f"Vector storage delete of merged-away source entity '{entity_name}' "
-                f"failed while finalizing the merge into '{target_entity}': {e}. "
-                "The source entities were NOT removed from the knowledge graph (the "
-                "authoritative source) and still carry their chunk tracking, so no "
-                "data is lost and nothing has lost its provenance; retrying the "
-                "merge is safe. Vector records deleted before this failure leave "
-                "those entities with no embedding until the merge is retried or the "
-                "offline rebuild tool (lightrag-rebuild-vdb) is run."
+                f"Vector storage upsert failed for entity '{target_entity}' during entity merge: {e}. "
+                "The knowledge graph was updated but the vector storage was not, so they may "
+                "now be inconsistent. No data is lost (the graph is the authoritative source "
+                "and the source entities were not deleted). Stop the LightRAG server and run "
+                "the offline rebuild tool (lightrag-rebuild-vdb) to restore consistency."
             ) from e
+        logger.info(f"Entity Merge: updating vdb `{target_entity}`")
+
+        try:
+            await safe_vdb_operation_with_exception(
+                operation=relationships_vdb.index_done_callback,
+                operation_name="merge_relation_flush",
+                entity_name=target_entity,
+                max_retries=3,
+                retry_delay=0.2,
+            )
+            await safe_vdb_operation_with_exception(
+                operation=entities_vdb.index_done_callback,
+                operation_name="merge_entity_flush",
+                entity_name=target_entity,
+                max_retries=3,
+                retry_delay=0.2,
+            )
+        except Exception as e:
+            raise VectorStorageConsistencyError(
+                f"Vector storage flush failed after merging entities into '{target_entity}': {e}. "
+                "The knowledge graph was updated but the vector storage embeddings could not be "
+                "persisted, so they may now be inconsistent. No data is lost (the graph is the "
+                "authoritative source and the source entities were not deleted). Stop the LightRAG "
+                "server and run the offline rebuild tool (lightrag-rebuild-vdb) to restore consistency."
+            ) from e
+    except BaseException:
+        _discard_scoped_vector_writes(
+            relationships_vdb,
+            merge_rel_vdb_ids,
+            f"Entity Merge: into '{target_entity}'",
+        )
+        _discard_scoped_vector_writes(
+            entities_vdb,
+            merge_ent_vdb_ids,
+            f"Entity Merge: into '{target_entity}'",
+        )
+        raise
+
+    # 11. Delete the source entities' vector records, BEFORE the node removals
+    # below. On an immediate-write graph backend (Neo4j, Memgraph, MongoDB,
+    # PostgreSQL -- their graph `index_done_callback` is a no-op) `delete_node`
+    # is durable the moment it returns, so a vector failure after it would exit
+    # with the source already gone and its tracking rows unretired. Doing the
+    # vector work first leaves the inverse residue -- a live node whose vector
+    # record is missing -- which is the rebuildable window this codebase already
+    # accepts.
+    if target_entity in source_entities:
+        logger.warning(
+            f"Entity Merge: source entity'{target_entity}' is same as target entity"
+        )
+
+    source_vdb_ids: set[str] = set()
+    source_removal_committed = False
+    try:
+        for entity_name in entities_to_remove:
+            logger.info(f"Entity Merge: deleting '{entity_name}' from vdb")
+
+            entity_id = compute_mdhash_id(entity_name, prefix="ent-")
+            source_vdb_ids.add(entity_id)
+            try:
+                await safe_vdb_operation_with_exception(
+                    operation=lambda eid=entity_id: entities_vdb.delete([eid]),
+                    operation_name="merge_source_entity_delete",
+                    entity_name=entity_name,
+                    max_retries=3,
+                    retry_delay=0.2,
+                )
+            except Exception as e:
+                raise VectorStorageConsistencyError(
+                    f"Vector storage delete of merged-away source entity '{entity_name}' "
+                    f"failed while finalizing the merge into '{target_entity}': {e}. "
+                    "The source entities were NOT removed from the knowledge graph (the "
+                    "authoritative source) and still carry their chunk tracking, so no "
+                    "data is lost and nothing has lost its provenance; retrying the "
+                    "merge is safe. Vector records deleted before this failure leave "
+                    "those entities with no embedding until the merge is retried or the "
+                    "offline rebuild tool (lightrag-rebuild-vdb) is run."
+                ) from e
+    except BaseException:
+        _discard_scoped_vector_writes(
+            entities_vdb,
+            source_vdb_ids,
+            f"Entity Merge: source removal for '{target_entity}'",
+        )
+        raise
 
     # 11b. Make the source entities' removal durable, and only then retire the
     # tracking rows they and their old relation keys owned. Same staging as
@@ -3704,6 +3827,7 @@ async def _merge_entities_impl(
     # bug. Both invariants hold with the upserts before the commit and the
     # deletes after it.
     async def _commit_source_removal_and_retire_tracking() -> None:
+        nonlocal source_removal_committed
         # The node removals belong INSIDE the region, not before it: on an
         # immediate-write graph backend they are durable as they run, so a
         # cancellation between them and the commit would strand the tracking
@@ -3726,6 +3850,7 @@ async def _merge_entities_impl(
                 "tracking, so nothing has lost its provenance. Retry the merge; it is "
                 "idempotent from this state."
             ) from e
+        source_removal_committed = True
 
         # A failure below is raised as VectorStorageConsistencyError, not bare:
         # the merge is already durable at this point, and only that type is
@@ -3796,27 +3921,44 @@ async def _merge_entities_impl(
     # commit await is itself where a deferred cancellation reappears, so the
     # region has to start before it -- protecting only the deletes would mean
     # never reaching them.
-    await _finish_deferring_cancellation(
-        _commit_source_removal_and_retire_tracking(),
-        f"Entity Merge: source removal and tracking cleanup for '{target_entity}'",
-    )
+    try:
+        await _finish_deferring_cancellation(
+            _commit_source_removal_and_retire_tracking(),
+            f"Entity Merge: source removal and tracking cleanup for '{target_entity}'",
+        )
+    except BaseException:
+        if not source_removal_committed:
+            _discard_scoped_vector_writes(
+                entities_vdb,
+                source_vdb_ids,
+                f"Entity Merge: source removal for '{target_entity}'",
+            )
+        raise
 
     # 12. Save the vector storages. The graph is already committed above, so
     # flushing it again here would rewrite the whole file for nothing.
     try:
-        await _persist_graph_updates(
-            entities_vdb=entities_vdb,
-            relationships_vdb=relationships_vdb,
+        try:
+            await _persist_graph_updates(
+                entities_vdb=entities_vdb,
+                relationships_vdb=relationships_vdb,
+            )
+        except Exception as e:
+            raise VectorStorageConsistencyError(
+                f"Persisting the merged state failed while finalizing the merge into "
+                f"'{target_entity}': {e}. The merge has been applied to the knowledge graph "
+                "(the authoritative source) and the source entities were removed, but the "
+                "vector storage may not be fully persisted, so they may now be "
+                "inconsistent. No data is lost. Stop the LightRAG server and run the "
+                "offline rebuild tool (lightrag-rebuild-vdb) to restore consistency."
+            ) from e
+    except BaseException:
+        _discard_scoped_vector_writes(
+            entities_vdb,
+            source_vdb_ids,
+            f"Entity Merge: into '{target_entity}'",
         )
-    except Exception as e:
-        raise VectorStorageConsistencyError(
-            f"Persisting the merged state failed while finalizing the merge into "
-            f"'{target_entity}': {e}. The merge has been applied to the knowledge graph "
-            "(the authoritative source) and the source entities were removed, but the "
-            "vector storage may not be fully persisted, so they may now be "
-            "inconsistent. No data is lost. Stop the LightRAG server and run the "
-            "offline rebuild tool (lightrag-rebuild-vdb) to restore consistency."
-        ) from e
+        raise
 
     logger.info(
         f"Entity Merge: successfully merged {len(source_entities)} entities into '{target_entity}'"

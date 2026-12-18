@@ -33,7 +33,11 @@ import pytest
 from lightrag import utils_graph
 from lightrag.kg.networkx_impl import NetworkXStorage
 from lightrag.kg.shared_storage import finalize_share_data, initialize_share_data
-from lightrag.utils import VectorStorageConsistencyError, make_relation_chunk_key
+from lightrag.utils import (
+    VectorStorageConsistencyError,
+    compute_mdhash_id,
+    make_relation_chunk_key,
+)
 
 pytestmark = pytest.mark.offline
 
@@ -100,9 +104,13 @@ class _VectorStorage:
         self.global_config = global_config
         self.delete_error: BaseException | None = None
         self.flush_error: BaseException | None = None
+        self.pending_upserts: dict[str, dict] = {}
+        self.pending_deletes: set[str] = set()
+        self.discard_calls: list[set[str] | None] = []
 
     async def upsert(self, data):
-        pass
+        await asyncio.sleep(0)
+        self.pending_upserts.update(data)
 
     async def delete(self, ids):
         # A real vector store round-trips here; the yield makes this a genuine
@@ -110,17 +118,42 @@ class _VectorStorage:
         await asyncio.sleep(0)
         if self.delete_error is not None:
             raise self.delete_error
+        for doc_id in ids:
+            self.pending_upserts.pop(doc_id, None)
+            self.pending_deletes.add(doc_id)
 
     async def delete_entity(self, entity_name):
-        pass
+        await asyncio.sleep(0)
+        self.pending_upserts.pop(entity_name, None)
+        self.pending_deletes.add(entity_name)
 
     async def delete_entity_relation(self, entity_name):
-        pass
+        await asyncio.sleep(0)
+        self.pending_upserts.pop(entity_name, None)
+        self.pending_deletes.add(entity_name)
+
+    def discard_buffered_writes(self, *, ids: set[str] | None = None) -> int:
+        self.discard_calls.append(None if ids is None else set(ids))
+        if ids is None:
+            dropped = len(self.pending_upserts) + len(self.pending_deletes)
+            self.pending_upserts.clear()
+            self.pending_deletes.clear()
+            return dropped
+        dropped = 0
+        for doc_id in ids:
+            if self.pending_upserts.pop(doc_id, None) is not None:
+                dropped += 1
+            if doc_id in self.pending_deletes:
+                self.pending_deletes.discard(doc_id)
+                dropped += 1
+        return dropped
 
     async def index_done_callback(self):
         await asyncio.sleep(0)
         if self.flush_error is not None:
             raise self.flush_error
+        self.pending_upserts.clear()
+        self.pending_deletes.clear()
 
 
 class _DeferredKVStorage(_KVStorage):
@@ -371,6 +404,19 @@ class _Fixture:
             self.relationships_vdb,
             SOURCE,
             {"entity_name": RENAMED},
+            True,
+            False,
+            self.entity_chunks,
+            self.relation_chunks,
+        )
+
+    async def edit(self):
+        return await utils_graph.aedit_entity(
+            self.graph,
+            self.entities_vdb,
+            self.relationships_vdb,
+            SOURCE,
+            {"description": "updated description"},
             True,
             False,
             self.entity_chunks,
@@ -908,3 +954,277 @@ class TestMigratedRowsAreDurableBeforeTheRemovalCommit:
             f"existed only in memory; snapshot={at_removal}"
         )
         assert make_relation_chunk_key(RENAMED, OTHER) in at_removal["relations"].keys()
+
+
+async def _seed_unrelated_pending(*storages):
+    for storage in storages:
+        await storage.upsert({"unrelated-pending-upsert": {"content": "other writer"}})
+        await storage.delete(["unrelated-pending-delete"])
+        assert set(storage.pending_upserts) == {"unrelated-pending-upsert"}
+        assert storage.pending_deletes == {"unrelated-pending-delete"}
+
+
+def _assert_only_unrelated_pending(storage):
+    assert set(storage.pending_upserts) == {"unrelated-pending-upsert"}
+    assert storage.pending_deletes == {"unrelated-pending-delete"}
+
+
+def _one_attempt_safe_vdb(monkeypatch):
+    async def _one(operation, operation_name, entity_name="", **kwargs):
+        await operation()
+
+    monkeypatch.setattr(utils_graph, "safe_vdb_operation_with_exception", _one)
+
+
+def _block_vector_flushes(monkeypatch, *storages):
+    entered = asyncio.Event()
+    never = asyncio.Event()
+
+    async def _blocked():
+        entered.set()
+        await never.wait()
+
+    for storage in storages:
+        monkeypatch.setattr(storage, "index_done_callback", _blocked)
+    return entered
+
+
+def _merge_relation_vdb_ids():
+    return {
+        compute_mdhash_id(SOURCE + OTHER, prefix="rel-"),
+        compute_mdhash_id(OTHER + SOURCE, prefix="rel-"),
+        compute_mdhash_id(TARGET + OTHER, prefix="rel-"),
+        compute_mdhash_id(OTHER + TARGET, prefix="rel-"),
+    }
+
+
+def _seed_unrelated_after_entity_flush(rag, monkeypatch, *, delete_error=None):
+    storage = rag.entities_vdb
+    original_flush = storage.index_done_callback
+    original_upsert = storage.upsert
+    original_delete = storage.delete
+
+    async def _flush_then_seed():
+        await original_flush()
+        await original_upsert({"unrelated-pending-upsert": {"content": "other writer"}})
+        await original_delete(["unrelated-pending-delete"])
+        if delete_error is not None:
+            storage.delete_error = delete_error
+
+    monkeypatch.setattr(storage, "index_done_callback", _flush_then_seed)
+
+
+class TestStepTenMergeCommitBuffersNoVectorWrites:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("declined", [False, True])
+    async def test_merge_step_ten_commit_failure_buffers_no_vector_writes(
+        self, rag, monkeypatch, declined
+    ):
+        rag.fail_graph_commit(monkeypatch, declined=declined)
+
+        with pytest.raises(Exception):
+            await rag.merge()
+
+        assert SOURCE in rag.persisted_graph().nodes()
+        for storage in (rag.entities_vdb, rag.relationships_vdb):
+            assert storage.pending_upserts == {}
+            assert storage.pending_deletes == set()
+            assert storage.discard_calls == []
+
+
+class TestMergeVectorAbortDiscardsOnlyItsIds:
+    @pytest.mark.asyncio
+    async def test_merge_vector_flush_failure_discards_only_merge_ids(
+        self, rag, monkeypatch
+    ):
+        await _seed_unrelated_pending(rag.entities_vdb, rag.relationships_vdb)
+        _one_attempt_safe_vdb(monkeypatch)
+        rag.relationships_vdb.flush_error = _Boom("vector flush failed")
+
+        with pytest.raises(VectorStorageConsistencyError):
+            await rag.merge()
+
+        assert rag.relationships_vdb.discard_calls == [_merge_relation_vdb_ids()]
+        assert rag.entities_vdb.discard_calls == [
+            {compute_mdhash_id(TARGET, prefix="ent-")}
+        ]
+        _assert_only_unrelated_pending(rag.entities_vdb)
+        _assert_only_unrelated_pending(rag.relationships_vdb)
+
+    @pytest.mark.asyncio
+    async def test_merge_vector_flush_cancellation_discards_only_merge_ids(
+        self, rag, monkeypatch
+    ):
+        await _seed_unrelated_pending(rag.entities_vdb, rag.relationships_vdb)
+        entered = _block_vector_flushes(monkeypatch, rag.relationships_vdb)
+
+        task = asyncio.create_task(rag.merge())
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert rag.relationships_vdb.discard_calls == [_merge_relation_vdb_ids()]
+        assert rag.entities_vdb.discard_calls == [
+            {compute_mdhash_id(TARGET, prefix="ent-")}
+        ]
+        _assert_only_unrelated_pending(rag.entities_vdb)
+        _assert_only_unrelated_pending(rag.relationships_vdb)
+
+    @pytest.mark.asyncio
+    async def test_merge_source_delete_failure_discards_only_source_ids(
+        self, rag, monkeypatch
+    ):
+        _seed_unrelated_after_entity_flush(
+            rag, monkeypatch, delete_error=_Boom("vector delete failed")
+        )
+        _one_attempt_safe_vdb(monkeypatch)
+
+        with pytest.raises(VectorStorageConsistencyError):
+            await rag.merge()
+
+        assert rag.entities_vdb.discard_calls == [
+            {compute_mdhash_id(SOURCE, prefix="ent-")}
+        ]
+        assert rag.relationships_vdb.discard_calls == []
+        _assert_only_unrelated_pending(rag.entities_vdb)
+
+    @pytest.mark.asyncio
+    async def test_merge_source_delete_cancellation_discards_only_source_ids(
+        self, rag, monkeypatch
+    ):
+        _seed_unrelated_after_entity_flush(rag, monkeypatch)
+        original_delete = rag.entities_vdb.delete
+        started = asyncio.Event()
+        never = asyncio.Event()
+
+        async def _block_after_buffer(ids):
+            await original_delete(ids)
+            started.set()
+            await never.wait()
+
+        monkeypatch.setattr(rag.entities_vdb, "delete", _block_after_buffer)
+
+        task = asyncio.create_task(rag.merge())
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert rag.entities_vdb.discard_calls == [
+            {compute_mdhash_id(SOURCE, prefix="ent-")}
+        ]
+        assert rag.relationships_vdb.discard_calls == []
+        _assert_only_unrelated_pending(rag.entities_vdb)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("declined", [False, True])
+    async def test_merge_source_removal_commit_failure_discards_only_source_ids(
+        self, rag, monkeypatch, declined
+    ):
+        _seed_unrelated_after_entity_flush(rag, monkeypatch)
+        rag.fail_graph_commit(monkeypatch, after=1, declined=declined)
+
+        with pytest.raises(VectorStorageConsistencyError):
+            await rag.merge()
+
+        assert rag.entities_vdb.discard_calls == [
+            {compute_mdhash_id(SOURCE, prefix="ent-")}
+        ]
+        assert rag.relationships_vdb.discard_calls == []
+        _assert_only_unrelated_pending(rag.entities_vdb)
+
+
+class TestEditVectorAbortDiscardsOnlyItsIds:
+    @staticmethod
+    def _rename_expected_ids():
+        renamed_src, renamed_tgt = sorted([RENAMED, OTHER])
+        entity_ids = {
+            compute_mdhash_id(SOURCE, prefix="ent-"),
+            compute_mdhash_id(RENAMED, prefix="ent-"),
+        }
+        relation_ids = {
+            compute_mdhash_id(SOURCE + OTHER, prefix="rel-"),
+            compute_mdhash_id(OTHER + SOURCE, prefix="rel-"),
+            compute_mdhash_id(renamed_src + renamed_tgt, prefix="rel-"),
+        }
+        return entity_ids, relation_ids
+
+    @pytest.mark.asyncio
+    async def test_rename_vector_flush_failure_discards_only_rename_ids(
+        self, rag, monkeypatch
+    ):
+        await _seed_unrelated_pending(rag.entities_vdb, rag.relationships_vdb)
+        rag.entities_vdb.flush_error = _Boom("entity flush failed")
+        rag.relationships_vdb.flush_error = _Boom("relation flush failed")
+
+        with pytest.raises(VectorStorageConsistencyError) as excinfo:
+            await rag.rename()
+
+        assert "Vector storage flush failed after renaming entity" in str(excinfo.value)
+        entity_ids, relation_ids = self._rename_expected_ids()
+        assert rag.entities_vdb.discard_calls == [entity_ids]
+        assert rag.relationships_vdb.discard_calls == [relation_ids]
+        _assert_only_unrelated_pending(rag.entities_vdb)
+        _assert_only_unrelated_pending(rag.relationships_vdb)
+
+    @pytest.mark.asyncio
+    async def test_rename_vector_flush_cancellation_discards_only_rename_ids(
+        self, rag, monkeypatch
+    ):
+        await _seed_unrelated_pending(rag.entities_vdb, rag.relationships_vdb)
+        entered = _block_vector_flushes(
+            monkeypatch, rag.entities_vdb, rag.relationships_vdb
+        )
+
+        task = asyncio.create_task(rag.rename())
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        entity_ids, relation_ids = self._rename_expected_ids()
+        assert rag.entities_vdb.discard_calls == [entity_ids]
+        assert rag.relationships_vdb.discard_calls == [relation_ids]
+        _assert_only_unrelated_pending(rag.entities_vdb)
+        _assert_only_unrelated_pending(rag.relationships_vdb)
+
+    @pytest.mark.asyncio
+    async def test_non_rename_vector_flush_failure_discards_only_edit_id(
+        self, rag, monkeypatch
+    ):
+        await _seed_unrelated_pending(rag.entities_vdb, rag.relationships_vdb)
+        rag.entities_vdb.flush_error = _Boom("entity flush failed")
+        rag.relationships_vdb.flush_error = _Boom("relation flush failed")
+
+        with pytest.raises(_Boom, match="entity flush failed"):
+            await rag.edit()
+
+        assert rag.entities_vdb.discard_calls == [
+            {compute_mdhash_id(SOURCE, prefix="ent-")}
+        ]
+        assert rag.relationships_vdb.discard_calls == []
+        _assert_only_unrelated_pending(rag.entities_vdb)
+        _assert_only_unrelated_pending(rag.relationships_vdb)
+
+    @pytest.mark.asyncio
+    async def test_non_rename_vector_flush_cancellation_discards_only_edit_id(
+        self, rag, monkeypatch
+    ):
+        await _seed_unrelated_pending(rag.entities_vdb, rag.relationships_vdb)
+        entered = _block_vector_flushes(
+            monkeypatch, rag.entities_vdb, rag.relationships_vdb
+        )
+
+        task = asyncio.create_task(rag.edit())
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert rag.entities_vdb.discard_calls == [
+            {compute_mdhash_id(SOURCE, prefix="ent-")}
+        ]
+        assert rag.relationships_vdb.discard_calls == []
+        _assert_only_unrelated_pending(rag.entities_vdb)
+        _assert_only_unrelated_pending(rag.relationships_vdb)

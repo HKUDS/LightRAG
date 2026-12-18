@@ -580,6 +580,65 @@ async def test_drop_pending_index_ops_clears_buffers():
 
 
 @pytest.mark.asyncio
+async def test_discard_buffered_writes_all_clears_buffers_without_flush():
+    """Synchronous discard_buffered_writes() clears all pending upserts and
+    deletes, returns the dropped count, and leaves index_done_callback a no-op."""
+    embed = CountingEmbeddingFunc()
+    s = _make_storage(embed)
+    await s.upsert({"u1": {"content": "one"}, "u2": {"content": "two"}})
+    await s.delete(["d1", "d2"])
+    assert len(s._pending_vector_docs) == 2
+    assert len(s._pending_vector_deletes) == 2
+
+    dropped = s.discard_buffered_writes()
+    assert dropped == 4
+    assert s._pending_vector_docs == {}
+    assert s._pending_vector_deletes == set()
+    assert s.discard_buffered_writes() == 0
+
+    await s.index_done_callback()
+    assert embed.call_count == 0
+    s._data.bulk_write.assert_not_called()
+    s._data.delete_many.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_discard_buffered_writes_scoped_ids_preserves_unrelated_entries():
+    """Scoped discard_buffered_writes(ids=...) drops only matching pending
+    upserts/deletes (idempotently) and flushes only the surviving entries."""
+    embed = CountingEmbeddingFunc()
+    s = _make_storage(embed)
+    await s.upsert(
+        {
+            "u_drop": {"content": "drop-me"},
+            "u_keep": {"content": "keep-me"},
+        }
+    )
+    await s.delete(["d_drop", "d_keep"])
+
+    dropped = s.discard_buffered_writes(
+        ids=["u_drop", "d_drop", "u_drop", "nonexistent"]
+    )
+    assert dropped == 2
+    assert set(s._pending_vector_docs.keys()) == {"u_keep"}
+    assert s._pending_vector_deletes == {"d_keep"}
+    # Calling again with the same IDs is a no-op.
+    assert s.discard_buffered_writes(ids=["u_drop", "d_drop"]) == 0
+
+    await s.index_done_callback()
+    assert embed.call_count == 1
+    assert embed.texts == ["keep-me"]
+    s._data.bulk_write.assert_called_once()
+    ops = s._data.bulk_write.call_args.args[0]
+    assert len(ops) == 1
+    assert isinstance(ops[0], UpdateOne)
+    assert ops[0]._filter == {"_id": "u_keep"}
+    s._data.delete_many.assert_awaited_once_with({"_id": {"$in": ["d_keep"]}})
+    assert s._pending_vector_docs == {}
+    assert s._pending_vector_deletes == set()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("buffered", [False, True], ids=["flushed", "buffered"])
 async def test_exact_count_refuses_while_writes_are_buffered(buffered):
     from lightrag.exceptions import StorageCapabilityError

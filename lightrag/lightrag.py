@@ -132,6 +132,7 @@ from lightrag.kg.shared_storage import (
     get_pipeline_ingress,
     get_storage_keyed_lock,
     release_owned_reservation,
+    run_to_completion,
     with_reservation_lock,
 )
 
@@ -5875,7 +5876,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
     async def _insert_done_with_cleanup(self) -> None:
         """``_insert_done`` for UPSERT-oriented direct (non-pipeline) callers,
-        discarding the pending buffers on a flush failure.
+        discarding the pending buffers when the flush is interrupted or fails.
 
         The file pipeline aborts and calls ``_discard_pending_index_ops()``
         centrally, but direct insert callers (custom KG / chunks insert) have
@@ -5883,9 +5884,12 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         poisoned op buffered — OpenSearch keeps a non-retryable bulk item;
         milvus/qdrant/postgres/mongo keep the whole buffer — and every later
         ``_insert_done()`` replays it, even after the caller submits otherwise
-        valid work. Discard pending on ``IndexFlushError`` so the buffer is
+        valid work. Discard pending on any abnormal exit (``IndexFlushError``,
+        another exception, or ``asyncio.CancelledError``) so the buffer is
         clean for the next attempt, then re-raise so the failure still
-        surfaces to the caller.
+        surfaces to the caller. The discard itself runs through
+        ``run_to_completion`` so a cancellation delivered during cleanup cannot
+        leave the buffer half-cleared.
 
         WARNING: do NOT use this on deletion paths. ``_discard_pending_index_ops``
         drops pending DELETES too, but deletes are not regenerable by
@@ -5896,12 +5900,20 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         """
         try:
             await self._insert_done()
-        except IndexFlushError:
+        except BaseException:
             # Direct callers have no concurrent-enqueue contract, so clear
             # full_docs too (skip_enqueue_owned=False) — otherwise a permanent
             # full_docs bulk failure stays buffered and replays on every later
             # _insert_done().
-            await self._discard_pending_index_ops(skip_enqueue_owned=False)
+            try:
+                await run_to_completion(
+                    lambda: self._discard_pending_index_ops(skip_enqueue_owned=False)
+                )
+            except Exception as cleanup_error:
+                logger.error(
+                    "Failed to discard pending index ops after interrupted "
+                    f"flush: {cleanup_error}"
+                )
             raise
 
     def insert_custom_kg(
@@ -5975,6 +5987,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             # a stranger's cancellation would put this flush's durability claim
             # on an operation that has nothing to do with it.
             interrupted: BaseException | None = None
+            custom_chunk_ids: set[str] = set()
+            custom_entity_vdb_ids: set[str] = set()
+            custom_rel_vdb_ids: set[str] = set()
             try:
                 from lightrag.utils_graph import (
                     _persist_graph_updates,
@@ -6159,6 +6174,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
                 if all_chunks_data:
                     update_storage = True
+                    custom_chunk_ids.update(all_chunks_data.keys())
                     await asyncio.gather(
                         self.chunks_vdb.upsert(all_chunks_data),
                         self.text_chunks.upsert(all_chunks_data),
@@ -6699,12 +6715,15 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     )
 
                     # Parallel VDB upserts (was serial in original)
+                    custom_entity_vdb_ids.update(data_for_entities_vdb.keys())
+                    custom_rel_vdb_ids.update(data_for_rels_vdb.keys())
                     await asyncio.gather(
                         self.entities_vdb.upsert(data_for_entities_vdb),
                         self.relationships_vdb.upsert(data_for_rels_vdb),
                     )
 
                     if legacy_rel_ids_to_delete:
+                        custom_rel_vdb_ids.update(legacy_rel_ids_to_delete)
                         await self.relationships_vdb.delete(legacy_rel_ids_to_delete)
 
                 if lock_key_set:
@@ -6746,7 +6765,28 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     # own is known to have completed" over a custom KG that is
                     # on disk. Stamp the very exception that is propagating --
                     # only after the flush returns, so the claim is true.
-                    await self._insert_done_with_cleanup()
+                    if self._admin_write_gate_required():
+                        await self._insert_done_with_cleanup()
+                    else:
+                        try:
+                            await self._insert_done()
+                        except BaseException:
+                            self._discard_scoped_vector_writes(
+                                self.chunks_vdb,
+                                custom_chunk_ids,
+                                "ainsert_custom_kg",
+                            )
+                            self._discard_scoped_vector_writes(
+                                self.entities_vdb,
+                                custom_entity_vdb_ids,
+                                "ainsert_custom_kg",
+                            )
+                            self._discard_scoped_vector_writes(
+                                self.relationships_vdb,
+                                custom_rel_vdb_ids,
+                                "ainsert_custom_kg",
+                            )
+                            raise
                     if interrupted is not None:
                         mark_cancellation_deferred(interrupted)
             # Success path only: every failure exit has already propagated, and
@@ -10035,6 +10075,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             if entered_body:
                 self._discard_uncommitted_graph_mutations(operation)
                 self._discard_buffered_tracking_writes(operation)
+                self._discard_buffered_vector_writes(operation)
             # Only a real cancellation suppresses the release-time drive:
             # driving the pipeline from a cancelled task would start work
             # nobody is waiting for, and the mailbox flag is sticky so the next
@@ -10055,6 +10096,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             # flow -- see ``_discard_buffered_tracking_writes``.
             if entered_body:
                 self._discard_buffered_tracking_writes(operation)
+                self._discard_buffered_vector_writes(operation)
             raise
         finally:
             try:
@@ -10204,6 +10246,46 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     f"{name} write(s) buffered; they were discarded so they "
                     "cannot overwrite a later commit."
                 )
+
+    def _discard_buffered_vector_writes(self, operation: str) -> None:
+        """Drop buffered vector writes a failed exclusive admin write left behind.
+
+        Called from the gate's failure exits only when the exclusive path ran
+        (``entered_body``), where the reservation guarantees no other writer is
+        active, so clearing the whole buffer is safe. Non-exclusive exits use
+        operation-scoped cleanup instead and never call this. Synchronous and
+        never raising, for the reasons on
+        :meth:`_discard_uncommitted_graph_mutations`.
+        """
+        for name in ("entities_vdb", "relationships_vdb", "chunks_vdb"):
+            storage = getattr(self, name, None)
+            if storage is None:
+                continue
+            discard = getattr(storage, "discard_buffered_writes", None)
+            if not callable(discard):
+                continue
+            try:
+                dropped = discard()
+            except Exception as e:  # pragma: no cover - defensive
+                logger.error(
+                    f"Failed to discard buffered {name} writes after the failed "
+                    f"admin write `{operation}`: {e}"
+                )
+                continue
+            if dropped:
+                logger.warning(
+                    f"Admin write `{operation}` failed with {dropped} uncommitted "
+                    f"{name} write(s) buffered; they were discarded so they "
+                    "cannot be replayed by a later flush."
+                )
+
+    def _discard_scoped_vector_writes(
+        self, storage: Any, ids: Iterable[str], context: str
+    ) -> None:
+        """Drop buffered vector writes for the given record IDs only."""
+        from lightrag.utils_graph import _discard_scoped_vector_writes
+
+        _discard_scoped_vector_writes(storage, ids, context)
 
     async def _drive_pipeline_if_deferred(self, workspace: str) -> None:
         """Start the release-time queue drive when the hold turned a start away.

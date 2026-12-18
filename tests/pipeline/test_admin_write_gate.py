@@ -70,7 +70,7 @@ from lightrag.kg.shared_storage import (
     make_owner_record,
     reconcile_dead_pipeline_reservations,
 )
-from lightrag.utils import EmbeddingFunc, Tokenizer
+from lightrag.utils import EmbeddingFunc, Tokenizer, compute_mdhash_id
 
 # ``check_pipeline_busy_or_raise`` is the preflight every /graph/* route runs
 # before the core method, so the REST-path tests at the bottom need it. Import
@@ -1668,3 +1668,255 @@ async def test_ainsert_custom_kg_fails_on_a_retained_tracking_write(
 
     status, _lock = await _status_handles(rag)
     assert status["busy"] is False and status["busy_owner"] is None
+
+
+# ---------------------------------------------------------------------------
+# Buffered vector writes: the exclusive gate drops them on every failure exit
+# while it still holds the admin lock and reservation; it leaves them alone on
+# successful and refused exits. Outside the full gate, each graph operation
+# drops only the vector IDs it owns so a concurrent writer's buffered IDs
+# survive.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("exit_kind", ["exception", "cancelled", "hold_exceeded"])
+async def test_an_aborted_admin_write_discards_buffered_vector_writes_under_the_hold(
+    rag, monkeypatch, exit_kind
+):
+    status, _lock = await _status_handles(rag)
+    calls: list[dict] = []
+    second_entered = asyncio.Event()
+
+    for name in ("entities_vdb", "relationships_vdb", "chunks_vdb"):
+
+        def _discard(*, ids=None, _name=name):
+            calls.append(
+                {
+                    "name": _name,
+                    "ids": ids,
+                    "busy": status.get("busy"),
+                    "owner_kind": (status.get("busy_owner") or {}).get("kind"),
+                    "second_entered": second_entered.is_set(),
+                }
+            )
+            return 1
+
+        monkeypatch.setattr(getattr(rag, name), "discard_buffered_writes", _discard)
+
+    entered = asyncio.Event()
+    proceed = asyncio.Event()
+    second_started = asyncio.Event()
+
+    async def _first():
+        async with rag._admin_write_gate("test"):
+            entered.set()
+            if exit_kind == "cancelled":
+                await asyncio.Event().wait()
+            else:
+                await proceed.wait()
+                if exit_kind == "exception":
+                    raise RuntimeError("boom")
+                raise AdminWriteHoldExceededError("hold ceiling exceeded")
+
+    async def _second():
+        second_started.set()
+        async with rag._admin_write_gate("second"):
+            second_entered.set()
+
+    first_task = asyncio.create_task(_first())
+    await entered.wait()
+    second_task = asyncio.create_task(_second())
+    await second_started.wait()
+    await asyncio.sleep(0)
+    assert not second_entered.is_set()
+
+    if exit_kind == "cancelled":
+        first_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first_task
+    elif exit_kind == "exception":
+        proceed.set()
+        with pytest.raises(RuntimeError, match="boom"):
+            await first_task
+    else:
+        proceed.set()
+        with pytest.raises(AdminWriteHoldExceededError, match="hold ceiling exceeded"):
+            await first_task
+
+    assert [call["name"] for call in calls] == [
+        "entities_vdb",
+        "relationships_vdb",
+        "chunks_vdb",
+    ]
+    assert all(call["ids"] is None for call in calls)
+    assert all(call["busy"] is True for call in calls)
+    assert all(call["owner_kind"] == "admin" for call in calls)
+    assert all(call["second_entered"] is False for call in calls)
+
+    await second_task
+    assert second_entered.is_set()
+    assert status["busy"] is False and status["busy_owner"] is None
+
+
+@pytest.mark.parametrize("outcome", ["success", "refused"])
+async def test_a_successful_or_refused_admin_write_keeps_buffered_vector_writes(
+    rag, outcome
+):
+    status, lock = await _status_handles(rag)
+    storages = [rag.entities_vdb, rag.relationships_vdb, rag.chunks_vdb]
+    for storage in storages:
+        await storage.upsert({"unrelated-pending-upsert": {"content": "other writer"}})
+        await storage.delete(["unrelated-pending-delete"])
+        assert set(storage._pending_upserts) == {"unrelated-pending-upsert"}
+        assert storage._pending_deletes == {"unrelated-pending-delete"}
+
+    if outcome == "refused":
+        async with lock:
+            status.update(
+                {"busy": True, "busy_owner": {"token": "p", "kind": "process"}}
+            )
+        try:
+            with pytest.raises(AdminWriteGateRefusedError):
+                async with rag._admin_write_gate("test"):
+                    raise AssertionError("the body must not run")  # pragma: no cover
+        finally:
+            async with lock:
+                status.update({"busy": False, "busy_owner": None})
+    else:
+        async with rag._admin_write_gate("test"):
+            pass
+
+    for storage in storages:
+        assert set(storage._pending_upserts) == {"unrelated-pending-upsert"}
+        assert storage._pending_deletes == {"unrelated-pending-delete"}
+
+
+async def _seed_unrelated_pending(storage):
+    await storage.upsert({"unrelated-pending-upsert": {"content": "other writer"}})
+    await storage.delete(["unrelated-pending-delete"])
+    assert set(storage._pending_upserts) == {"unrelated-pending-upsert"}
+    assert storage._pending_deletes == {"unrelated-pending-delete"}
+
+
+def _record_scoped_discards(monkeypatch, storage):
+    calls: list[set[str] | None] = []
+    original = storage.discard_buffered_writes
+
+    def _record(*, ids=None):
+        calls.append(None if ids is None else set(ids))
+        return original(ids=ids)
+
+    monkeypatch.setattr(storage, "discard_buffered_writes", _record)
+    return calls
+
+
+async def _seed_entities(rag):
+    for name in ("Alice", "Bob"):
+        await rag.chunk_entity_relation_graph.upsert_node(
+            name,
+            {"entity_id": name, "description": "old", "source_id": "chunk-1"},
+        )
+
+
+async def _seed_relation(rag):
+    await _seed_entities(rag)
+    await rag.chunk_entity_relation_graph.upsert_edge(
+        "Alice",
+        "Bob",
+        {
+            "description": "old",
+            "keywords": "old",
+            "weight": 1.0,
+            "source_id": "chunk-1",
+        },
+    )
+
+
+async def _run_scoped_abort_case(
+    rag, monkeypatch, storage, expected_ids, call, outcome
+):
+    await _seed_unrelated_pending(storage)
+    calls = _record_scoped_discards(monkeypatch, storage)
+    entered = asyncio.Event()
+
+    if outcome == "failure":
+
+        async def _fail():
+            raise RuntimeError("flush failed")
+
+        monkeypatch.setattr(storage, "index_done_callback", _fail)
+        with pytest.raises(RuntimeError, match="flush failed"):
+            await call()
+    else:
+
+        async def _block():
+            entered.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(storage, "index_done_callback", _block)
+        task = asyncio.create_task(call())
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert calls == [set(expected_ids)]
+    assert set(storage._pending_upserts) == {"unrelated-pending-upsert"}
+    assert storage._pending_deletes == {"unrelated-pending-delete"}
+
+
+@pytest.mark.parametrize("outcome", ["failure", "cancelled"])
+async def test_non_exclusive_acreate_entity_abort_discards_only_its_vector_id(
+    rag, monkeypatch, outcome
+):
+    monkeypatch.setattr(rag, "_admin_write_gate_required", lambda: False)
+    await _run_scoped_abort_case(
+        rag,
+        monkeypatch,
+        rag.entities_vdb,
+        {compute_mdhash_id("Alice", prefix="ent-")},
+        lambda: rag.acreate_entity(
+            "Alice", {"description": "a person", "entity_type": "PERSON"}
+        ),
+        outcome,
+    )
+
+
+@pytest.mark.parametrize("outcome", ["failure", "cancelled"])
+async def test_non_exclusive_acreate_relation_abort_discards_only_its_vector_id(
+    rag, monkeypatch, outcome
+):
+    monkeypatch.setattr(rag, "_admin_write_gate_required", lambda: False)
+    await _seed_entities(rag)
+    await _run_scoped_abort_case(
+        rag,
+        monkeypatch,
+        rag.relationships_vdb,
+        {compute_mdhash_id("Alice" + "Bob", prefix="rel-")},
+        lambda: rag.acreate_relation(
+            "Alice", "Bob", {"description": "knows", "keywords": "k"}
+        ),
+        outcome,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["failure", "cancelled"])
+async def test_non_exclusive_aedit_relation_abort_discards_only_its_vector_ids(
+    rag, monkeypatch, outcome
+):
+    monkeypatch.setattr(rag, "_admin_write_gate_required", lambda: False)
+    await _seed_relation(rag)
+    await _run_scoped_abort_case(
+        rag,
+        monkeypatch,
+        rag.relationships_vdb,
+        {
+            compute_mdhash_id("Alice" + "Bob", prefix="rel-"),
+            compute_mdhash_id("Bob" + "Alice", prefix="rel-"),
+        },
+        lambda: rag.aedit_relation(
+            "Alice", "Bob", {"description": "updated", "keywords": "updated"}
+        ),
+        outcome,
+    )

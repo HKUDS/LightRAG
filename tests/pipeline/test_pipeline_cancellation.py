@@ -805,3 +805,363 @@ async def test_analyze_multimodal_pre_schedule_cancellation_skips_task_creation(
     finally:
         await _shutdown_role_workers(rag)
         await rag.finalize_storages()
+
+
+async def _seed_pending_vdb_buffers(rag: LightRAG) -> None:
+    """Buffer one pending upsert in each VDB so teardown discard is observable."""
+    await rag.chunks_vdb.upsert(
+        {
+            "chunk-pending": {
+                "content": "buffered chunk",
+                "full_doc_id": "doc-pending",
+                "file_path": "pending.txt",
+            }
+        }
+    )
+    await rag.entities_vdb.upsert(
+        {
+            "ent-pending": {
+                "content": "Pending\nbuffered entity",
+                "entity_name": "Pending",
+                "source_id": "chunk-pending",
+                "description": "buffered entity",
+                "entity_type": "concept",
+                "file_path": "pending.txt",
+            }
+        }
+    )
+    await rag.relationships_vdb.upsert(
+        {
+            "rel-pending": {
+                "src_id": "PendingA",
+                "tgt_id": "PendingB",
+                "source_id": "chunk-pending",
+                "content": "pending\tPendingA\nPendingB\nbuffered rel",
+                "keywords": "pending",
+                "description": "buffered rel",
+                "weight": 1.0,
+                "file_path": "pending.txt",
+            }
+        }
+    )
+
+
+def _instrument_batch_teardown(
+    rag: LightRAG, monkeypatch
+) -> tuple[list[dict[str, Any]], set[str], list[asyncio.Task]]:
+    """Spy on worker lifecycle, storage drops, and ``_discard_pending_index_ops``."""
+    active_workers = 0
+    worker_tasks: list[asyncio.Task] = []
+
+    for method_name in ("_parse_worker", "_analyze_worker", "_process_worker"):
+        orig_worker = getattr(rag, method_name)
+
+        def _make_worker_spy(orig):
+            async def _wrapped(*args, **kwargs):
+                nonlocal active_workers
+                task = asyncio.current_task()
+                if task is not None:
+                    worker_tasks.append(task)
+                active_workers += 1
+                try:
+                    return await orig(*args, **kwargs)
+                finally:
+                    active_workers -= 1
+
+            return _wrapped
+
+        monkeypatch.setattr(rag, method_name, _make_worker_spy(orig_worker))
+
+    dropped_storages: set[str] = set()
+    for name in (
+        "full_docs",
+        "doc_status",
+        "text_chunks",
+        "entity_chunks",
+        "relation_chunks",
+        "chunks_vdb",
+        "entities_vdb",
+        "relationships_vdb",
+    ):
+        storage = getattr(rag, name)
+        orig_drop = storage.drop_pending_index_ops
+
+        def _make_drop_spy(storage_name, orig):
+            async def _spy():
+                dropped_storages.add(storage_name)
+                return await orig()
+
+            return _spy
+
+        monkeypatch.setattr(
+            storage, "drop_pending_index_ops", _make_drop_spy(name, orig_drop)
+        )
+
+    discard_calls: list[dict[str, Any]] = []
+    orig_discard = rag._discard_pending_index_ops
+
+    async def _spy_discard(*, skip_enqueue_owned: bool = True) -> None:
+        discard_calls.append(
+            {
+                "skip_enqueue_owned": skip_enqueue_owned,
+                "active_workers": active_workers,
+                "all_workers_done": all(t.done() for t in worker_tasks),
+                "active_run_ctx": getattr(rag, "_active_run_ctx", None),
+            }
+        )
+        await orig_discard(skip_enqueue_owned=skip_enqueue_owned)
+
+    monkeypatch.setattr(rag, "_discard_pending_index_ops", _spy_discard)
+    return discard_calls, dropped_storages, worker_tasks
+
+
+@pytest.mark.asyncio
+async def test_run_pipeline_batch_user_cancel_discards_pending_after_workers_join(
+    tmp_path, monkeypatch
+):
+    """``user_requested`` cancellation must trigger ``_discard_pending_index_ops``
+    with ``skip_enqueue_owned=True`` after all workers have stopped and joined,
+    keeping enqueue-owned buffers intact while clearing processing buffers."""
+    rag = _build_rag(tmp_path)
+    await rag.initialize_storages()
+    try:
+        _ctx, pipeline_status, pipeline_status_lock = await _make_ctx(rag)
+        doc_id = "doc-user-cancel-discard"
+        status_doc = _make_status_doc(doc_id)
+        await rag.full_docs.upsert(
+            {doc_id: {"content": "source", "file_path": status_doc.file_path}}
+        )
+        await rag.doc_status.upsert(
+            {
+                doc_id: {
+                    "status": DocStatus.PENDING.value,
+                    "content_summary": status_doc.content_summary,
+                    "content_length": status_doc.content_length,
+                    "file_path": status_doc.file_path,
+                    "created_at": status_doc.created_at,
+                    "updated_at": status_doc.updated_at,
+                    "track_id": "t",
+                }
+            }
+        )
+        await _seed_pending_vdb_buffers(rag)
+        discard_calls, dropped_storages, worker_tasks = _instrument_batch_teardown(
+            rag, monkeypatch
+        )
+
+        parse_started = asyncio.Event()
+        release_parse = asyncio.Event()
+
+        class _CancellableParser:
+            async def parse(self, parse_ctx):
+                parse_started.set()
+                await release_parse.wait()
+                raise ParsePipelineCancelled("User cancelled during parse")
+
+        monkeypatch.setattr(
+            "lightrag.pipeline.get_parser", lambda *_a, **_k: _CancellableParser()
+        )
+
+        batch = asyncio.create_task(
+            rag._run_pipeline_batch(
+                {doc_id: status_doc},
+                pipeline_status=pipeline_status,
+                pipeline_status_lock=pipeline_status_lock,
+                ingress=await get_pipeline_ingress(rag.workspace),
+            )
+        )
+        started = asyncio.create_task(parse_started.wait())
+        done, _ = await asyncio.wait(
+            {started, batch}, timeout=15.0, return_when=asyncio.FIRST_COMPLETED
+        )
+        if started not in done:
+            started.cancel()
+            await asyncio.gather(started, return_exceptions=True)
+            if batch in done:
+                batch.result()
+                raise AssertionError("batch finished before parser started")
+            batch.cancel()
+            await asyncio.gather(batch, return_exceptions=True)
+            raise AssertionError("parser never started within hang guard")
+
+        async with pipeline_status_lock:
+            pipeline_status["cancellation_requested"] = True
+            pipeline_status["cancellation_reason"] = "user_requested"
+        release_parse.set()
+
+        await asyncio.wait_for(batch, timeout=15.0)
+
+        assert len(worker_tasks) >= 1
+        assert discard_calls == [
+            {
+                "skip_enqueue_owned": True,
+                "active_workers": 0,
+                "all_workers_done": True,
+                "active_run_ctx": None,
+            }
+        ]
+        assert "full_docs" not in dropped_storages
+        assert "doc_status" not in dropped_storages
+        assert {
+            "text_chunks",
+            "entity_chunks",
+            "relation_chunks",
+            "chunks_vdb",
+            "entities_vdb",
+            "relationships_vdb",
+        } <= dropped_storages
+        assert rag.chunks_vdb._pending_upserts == {}
+        assert rag.entities_vdb._pending_upserts == {}
+        assert rag.relationships_vdb._pending_upserts == {}
+        assert await rag.full_docs.get_by_id(doc_id) is not None
+        assert await rag.doc_status.get_by_id(doc_id) is not None
+    finally:
+        await rag.finalize_storages()
+
+
+@pytest.mark.asyncio
+async def test_run_pipeline_batch_external_cancel_discards_pending_after_workers_join(
+    tmp_path, monkeypatch
+):
+    """External ``asyncio.CancelledError`` on the batch task must stop/join
+    workers, discard processing-owned buffers with ``skip_enqueue_owned=True``,
+    preserve enqueue-owned buffers, and propagate ``CancelledError``."""
+    rag = _build_rag(tmp_path)
+    await rag.initialize_storages()
+    try:
+        _ctx, pipeline_status, pipeline_status_lock = await _make_ctx(rag)
+        doc_id = "doc-ext-cancel-discard"
+        status_doc = _make_status_doc(doc_id)
+        await rag.full_docs.upsert(
+            {doc_id: {"content": "source", "file_path": status_doc.file_path}}
+        )
+        await rag.doc_status.upsert(
+            {
+                doc_id: {
+                    "status": DocStatus.PENDING.value,
+                    "content_summary": status_doc.content_summary,
+                    "content_length": status_doc.content_length,
+                    "file_path": status_doc.file_path,
+                    "created_at": status_doc.created_at,
+                    "updated_at": status_doc.updated_at,
+                    "track_id": "t",
+                }
+            }
+        )
+        await _seed_pending_vdb_buffers(rag)
+        discard_calls, dropped_storages, worker_tasks = _instrument_batch_teardown(
+            rag, monkeypatch
+        )
+
+        parse_started = asyncio.Event()
+
+        class _BlockingParser:
+            async def parse(self, parse_ctx):
+                parse_started.set()
+                await asyncio.Future()
+
+        monkeypatch.setattr(
+            "lightrag.pipeline.get_parser", lambda *_a, **_k: _BlockingParser()
+        )
+
+        batch = asyncio.create_task(
+            rag._run_pipeline_batch(
+                {doc_id: status_doc},
+                pipeline_status=pipeline_status,
+                pipeline_status_lock=pipeline_status_lock,
+                ingress=await get_pipeline_ingress(rag.workspace),
+            )
+        )
+        started = asyncio.create_task(parse_started.wait())
+        done, _ = await asyncio.wait(
+            {started, batch}, timeout=15.0, return_when=asyncio.FIRST_COMPLETED
+        )
+        if started not in done:
+            started.cancel()
+            await asyncio.gather(started, return_exceptions=True)
+            if batch in done:
+                batch.result()
+                raise AssertionError("batch finished before parser started")
+            batch.cancel()
+            await asyncio.gather(batch, return_exceptions=True)
+            raise AssertionError("parser never started within hang guard")
+
+        batch.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(batch, timeout=15.0)
+
+        assert len(worker_tasks) >= 1
+        assert discard_calls == [
+            {
+                "skip_enqueue_owned": True,
+                "active_workers": 0,
+                "all_workers_done": True,
+                "active_run_ctx": None,
+            }
+        ]
+        assert "full_docs" not in dropped_storages
+        assert "doc_status" not in dropped_storages
+        assert {
+            "text_chunks",
+            "entity_chunks",
+            "relation_chunks",
+            "chunks_vdb",
+            "entities_vdb",
+            "relationships_vdb",
+        } <= dropped_storages
+        assert rag.chunks_vdb._pending_upserts == {}
+        assert rag.entities_vdb._pending_upserts == {}
+        assert rag.relationships_vdb._pending_upserts == {}
+    finally:
+        await rag.finalize_storages()
+
+
+@pytest.mark.asyncio
+async def test_run_pipeline_batch_normal_completion_skips_discard(
+    tmp_path, monkeypatch
+):
+    """A normal, non-cancelled batch must not discard pending index ops."""
+    rag = _build_rag(tmp_path)
+    await rag.initialize_storages()
+    try:
+        _ctx, pipeline_status, pipeline_status_lock = await _make_ctx(rag)
+        doc_id = "doc-normal-complete"
+        status_doc = _make_status_doc(doc_id)
+        status_doc.file_path = f"{doc_id}.txt"
+        await rag.full_docs.upsert(
+            {doc_id: {"content": "plain text body", "file_path": status_doc.file_path}}
+        )
+        await rag.doc_status.upsert(
+            {
+                doc_id: {
+                    "status": DocStatus.PENDING.value,
+                    "content_summary": status_doc.content_summary,
+                    "content_length": status_doc.content_length,
+                    "file_path": status_doc.file_path,
+                    "created_at": status_doc.created_at,
+                    "updated_at": status_doc.updated_at,
+                    "track_id": "t",
+                }
+            }
+        )
+
+        process_mock = AsyncMock(return_value=None)
+        discard_mock = AsyncMock(
+            side_effect=AssertionError(
+                "_discard_pending_index_ops must not be called on normal completion"
+            )
+        )
+        monkeypatch.setattr(rag, "process_single_document", process_mock)
+        monkeypatch.setattr(rag, "_discard_pending_index_ops", discard_mock)
+
+        await rag._run_pipeline_batch(
+            {doc_id: status_doc},
+            pipeline_status=pipeline_status,
+            pipeline_status_lock=pipeline_status_lock,
+            ingress=await get_pipeline_ingress(rag.workspace),
+        )
+
+        assert process_mock.await_count == 1
+        assert discard_mock.await_count == 0
+    finally:
+        await rag.finalize_storages()
