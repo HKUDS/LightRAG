@@ -1515,6 +1515,8 @@ notes.[-R].md
 
 设置 `ENABLE_API_DOCS=false` 可完全关闭交互式接口文档——`/docs`、`/redoc`、`/openapi.json` 及内置 Swagger UI 静态资源全部返回 404（建议加固的生产部署使用）。`/health` 以 `api_docs_available` 字段报告该状态，WebUI 会据此隐藏 API 文档入口。
 
+设置 `ENABLE_METRICS=true` 后，服务器会在 `GET /metrics` 以 Prometheus 文本格式暴露全局指标（各状态文档数、流水线状态、LLM / 嵌入 / 重排队列统计）。详见 [PrometheusMetrics.md](PrometheusMetrics.md)。
+
 您可以使用提供的 curl 命令或通过 Swagger UI 界面测试 API 端点。确保：
 
 1. 启动相应的后端服务，或确认托管 provider 的凭据可用

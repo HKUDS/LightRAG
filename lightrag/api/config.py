@@ -957,6 +957,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     # /static/swagger-ui mount). When False all five return 404 (one flag). Any route audit must condition the same set on this flag.
     args.enable_api_docs = get_env_value("ENABLE_API_DOCS", True, bool)
 
+    # Opt-in Prometheus endpoint (GET /metrics). Off by default: when False the
+    # route is not registered at all, so it answers 404 like any unknown path.
+    # See docs/PrometheusMetrics.md.
+    args.enable_metrics = get_env_value("ENABLE_METRICS", False, bool)
+
     # AI-generated content notice shown under every answer in the two query
     # UIs (the admin /webui retrieval panel and the /workspace query entry).
     # Deployments that must label machine-generated output (a regulatory
