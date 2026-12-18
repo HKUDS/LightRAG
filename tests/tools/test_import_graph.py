@@ -162,6 +162,17 @@ def _bad_header(header, message, id):
         _bad_body([{"type": "comment"}], "unknown record type", "unknown-type"),
         # The filled-in entity_id is validated too: NetworkX cannot store \x01.
         _bad_body([_node("bad\x01id")], "line 3:", "unstorable-filled-entity-id"),
+        # Reserved fields need the type backends parse (MongoDB splits source_id).
+        _bad_body(
+            [_node("a", source_id=123)],
+            "line 3: node 'a': Entity field 'source_id' must be a string",
+            "non-string-source-id",
+        ),
+        _bad_body(
+            [_node("a"), _edge("first", "a", weight="heavy")],
+            "line 4: .*Relation field 'weight' must be a number",
+            "non-numeric-weight",
+        ),
         _bad_header(
             {"type": "node", "id": "a"}, "must be the export header", "no-header"
         ),
@@ -238,7 +249,11 @@ async def test_dangling_edges_are_skipped_and_counted_on_request(tmp_path):
     )
     assert out["duplicate_edge_pairs"] == 1
     assert out["workspace"] == ""
-    assert "lightrag-rebuild-vdb --workspace '' " in out["next_step"]
+    # The rebuild tool takes its graph backend from the environment only.
+    assert (
+        "LIGHTRAG_GRAPH_STORAGE=RecordingGraph lightrag-rebuild-vdb --workspace '' "
+        in out["next_step"]
+    )
     assert (out["entity_id_rewritten"], out["entity_id_rewritten_examples"]) == (
         1,
         [["b", "stale"]],

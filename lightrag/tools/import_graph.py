@@ -112,10 +112,13 @@ class ImportReport:
             out["dangling_edges_skipped"] = self.dangling_edge_count
             out["dangling_edge_examples"] = [list(e) for e in self.dangling_edges]
         if not self.dry_run:
+            # The rebuild tool reads its graph backend from the environment
+            # only, so the hint pins the one this import wrote to.
             out["next_step"] = (
-                "run lightrag-rebuild-vdb --workspace "
-                f"{shlex.quote(self.workspace)} to rebuild the entity and "
-                "relation vectors"
+                "run LIGHTRAG_GRAPH_STORAGE="
+                f"{shlex.quote(self.graph_storage)} lightrag-rebuild-vdb "
+                f"--workspace {shlex.quote(self.workspace)} to rebuild the "
+                "entity and relation vectors"
             )
         return out
 
@@ -261,14 +264,35 @@ def _properties(number: int, record: dict[str, Any]) -> dict:
     return props
 
 
-def _validated(number: int, props: dict, context: str) -> dict:
-    """Check the properties exactly as they will be written."""
+def _validated(number: int, props: dict, context: str, *, relation: bool) -> dict:
+    """Check the properties exactly as they will be written.
+
+    Besides the portable value rules, the reserved fields must have the type
+    the manual graph APIs require (text fields strings, ``weight`` a number):
+    backends parse them on write (MongoDB and OpenSearch split ``source_id``),
+    so a wrong type would fail mid-import instead of here. The values are
+    checked, not rewritten.
+    """
     from lightrag.utils import validate_graph_attributes
+    from lightrag.utils_graph import (
+        _ENTITY_DATA_FIELDS,
+        _RELATION_DATA_FIELDS,
+        _sanitize_graph_fields,
+    )
 
     try:
         validate_graph_attributes(props, context=context)
     except ValueError as exc:
         raise ImportRefused(f"line {number}: {exc}") from None
+    try:
+        _sanitize_graph_fields(
+            props,
+            allowed_fields=_RELATION_DATA_FIELDS if relation else _ENTITY_DATA_FIELDS,
+            object_type="relation" if relation else "entity",
+            reject_unknown=False,
+        )
+    except ValueError as exc:
+        raise ImportRefused(f"line {number}: {context}: {exc}") from None
     return props
 
 
@@ -283,7 +307,11 @@ def _node(number: int, record: dict[str, Any]) -> tuple[str, dict, Any]:
     props = _properties(number, record)
     stored = props.get("entity_id")
     props["entity_id"] = node_id
-    return node_id, _validated(number, props, f"node {node_id!r}"), stored
+    return (
+        node_id,
+        _validated(number, props, f"node {node_id!r}", relation=False),
+        stored,
+    )
 
 
 def _edge(number: int, record: dict[str, Any]) -> tuple[str, str, dict]:
@@ -294,7 +322,11 @@ def _edge(number: int, record: dict[str, Any]) -> tuple[str, str, dict]:
             f"line {number}: self-loop edge on {source!r}; a graph must not contain one"
         )
     props = _properties(number, record)
-    return source, target, _validated(number, props, f"edge {source!r} -> {target!r}")
+    return (
+        source,
+        target,
+        _validated(number, props, f"edge {source!r} -> {target!r}", relation=True),
+    )
 
 
 def _scan(

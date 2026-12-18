@@ -37,7 +37,10 @@ The tool reads the same `.env` as the server and the exporter:
 usual connection variables locate it, and `WORKSPACE` selects the workspace
 unless `--workspace` names one exactly (`--workspace ""` is the default
 workspace). With `NetworkXStorage`, the GraphML file under `WORKING_DIR` is
-written.
+written. `lightrag-rebuild-vdb` reads its graph backend from
+`LIGHTRAG_GRAPH_STORAGE` only, so after an import with `--graph-storage`, run
+it with that variable set to the same backend; the summary's `next_step` gives
+the full command.
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -66,6 +69,7 @@ refuses the import (exit code `2`), names the line, and writes nothing:
 | Node ids are unique and every id, `source` and `target` is a non-empty string | a duplicate would silently replace the earlier node |
 | No edge has the same source and target | a graph must not contain a self-loop |
 | Every property passes `validate_graph_attributes` | the shared rule for values every graph backend can store |
+| The reserved fields have the type the graph edit API requires: `entity_type`, `description`, `keywords`, `source_id` and `file_path` are strings, `weight` is a number | backends parse them on write (MongoDB and OpenSearch split `source_id`), so a wrong type would fail part-way through the import |
 | Every edge endpoint is a node in the file | most backends would create a bare endpoint node without properties |
 
 An export that reported `"consistent": false` can hold dangling edges. Pass
@@ -93,7 +97,8 @@ included.
 
 Values the exporter wrote as the strings `"NaN"`, `"Infinity"` and
 `"-Infinity"` are imported as those strings (see *Non-finite numbers* in the
-export README).
+export README), except in `weight`, which must be a finite number: such an
+edge is refused.
 
 ## Non-empty targets
 
