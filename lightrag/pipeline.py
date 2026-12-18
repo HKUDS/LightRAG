@@ -161,6 +161,8 @@ from lightrag.utils_pipeline import (
     doc_status_metadata_has_attempt_fields,
     doc_status_reset_metadata,
     normalize_source_digest,
+    SOURCE_LOCATION_METADATA_KEY,
+    archived_source_location,
     read_source_file_basename,
     require_doc_status_record,
     resolve_source_key_spellings,
@@ -1204,6 +1206,9 @@ class _PipelineMixin:
             source_file = _read_source_file(content_data)
             if source_file:
                 metadata["source_file"] = source_file
+                # The source sits in its enqueue directory under this name
+                # until the parse stage archives it.
+                metadata[SOURCE_LOCATION_METADATA_KEY] = source_file
             metadata.update(_source_digest_at(index))
             if metadata:
                 base["metadata"] = metadata
@@ -4567,22 +4572,32 @@ class _PipelineMixin:
                             f"engine {effective_key!r} does not support "
                             f".{suffix_w or '<no suffix>'}: doc_id={doc_id_w}"
                         )
-                parsed_data_w = (
-                    await parser.parse(
-                        ParseContext(
-                            self,
-                            doc_id_w,
-                            file_path_w,
-                            content_data_w,
-                            pipeline_cancel_event=ctx.pipeline_cancel_event,
-                        )
-                    )
-                ).to_dict()
+                parse_ctx_w = ParseContext(
+                    self,
+                    doc_id_w,
+                    file_path_w,
+                    content_data_w,
+                    pipeline_cancel_event=ctx.pipeline_cancel_event,
+                )
+                parsed_data_w = (await parser.parse(parse_ctx_w)).to_dict()
 
                 # Mirror parse-stage LLM cache keys before the post-parse
                 # cancellation check. A cancellation flushes completed cache
                 # rows, and the FAILED status must retain their IDs so document
                 # deletion can purge them instead of leaving orphaned entries.
+                # Record where the parser's archive move put the source, before
+                # the cancellation check for the same reason: the file has
+                # already moved, so every later write of this row must say so.
+                # A location that cannot be expressed is dropped, not kept stale.
+                if parse_ctx_w.archived_source:
+                    if not isinstance(status_doc_w.metadata, dict):
+                        status_doc_w.metadata = {}
+                    location_w = archived_source_location(parse_ctx_w.archived_source)
+                    if location_w:
+                        status_doc_w.metadata[SOURCE_LOCATION_METADATA_KEY] = location_w
+                    else:
+                        status_doc_w.metadata.pop(SOURCE_LOCATION_METADATA_KEY, None)
+
                 smartheading_ids_w = parsed_data_w.get("smartheading_llm_cache_ids")
                 if smartheading_ids_w:
                     if not isinstance(status_doc_w.metadata, dict):

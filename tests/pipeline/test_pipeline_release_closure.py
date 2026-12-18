@@ -489,6 +489,8 @@ def test_carry_over_keys_grouped_by_stage():
         # /documents/source_check compares against them for the record's life.
         "source_sha256",
         "source_size",
+        # Where that source is now: the one exact locator of the file.
+        "source_location",
         # Duplicate demotion — NOT stage fields, so they sit after the stage
         # groups and do not disturb the dialog's timeline. ``is_duplicate`` is
         # the predicate every backend uses to exclude a row from its canonical
@@ -3282,6 +3284,8 @@ def test_parse_mineru_uses_hint_source_and_canonical_upload_name(tmp_path, monke
         assert status is not None
         assert status["file_path"] == canonical_name
         assert status["metadata"]["source_file"] == hinted_name
+        # The source sits in its enqueue directory under the hinted name.
+        assert status["metadata"]["source_location"] == hinted_name
 
         content_data = await rag.full_docs.get_by_id(doc_id)
         assert content_data is not None

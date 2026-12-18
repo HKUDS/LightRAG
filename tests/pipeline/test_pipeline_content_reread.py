@@ -329,10 +329,23 @@ async def test_parse_cache_flush_error_does_not_block_handoff(tmp_path, monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("archived_path", "expected_location"),
+    [
+        pytest.param(
+            "/in/__parsed__/report_001.pdf",
+            "__parsed__/report_001.pdf",
+            id="archived-into-parsed",
+        ),
+        # A path the location cannot express drops the stale enqueue value.
+        pytest.param("/in/elsewhere/report.pdf", None, id="unexpressible"),
+    ],
+)
 async def test_post_parse_cancellation_preserves_smart_heading_cache_ids(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, archived_path, expected_location
 ):
-    """A cancellation after parse still leaves cache IDs deletable on FAILED."""
+    """A cancellation after parse still leaves cache IDs deletable on FAILED,
+    and the row records where the parser's archive move put the source."""
     rag = _build_rag(tmp_path)
     await rag.initialize_storages()
     try:
@@ -350,8 +363,20 @@ async def test_post_parse_cancellation_preserves_smart_heading_cache_ids(
         )
         await _seed_doc_status(rag, doc_id)
 
+        archive_calls: list[str] = []
+
+        async def _fake_archive(source_path):
+            archive_calls.append(source_path)
+            return archived_path
+
+        monkeypatch.setattr(
+            "lightrag.pipeline.archive_docx_source_after_full_docs_sync",
+            _fake_archive,
+        )
+
         class _Parser:
             async def parse(self, _ctx):
+                await _ctx.archive_source("/in/report.pdf")
                 async with ctx.pipeline_status_lock:
                     ctx.pipeline_status["cancellation_requested"] = True
                 return ParseResult(
@@ -372,9 +397,10 @@ async def test_post_parse_cancellation_preserves_smart_heading_cache_ids(
         cache_spy = _CacheSpy()
         rag.llm_response_cache = cache_spy
         monkeypatch.setattr("lightrag.pipeline.get_parser", lambda *_a, **_k: _Parser())
-        await ctx.parse_queues["native"].put(
-            (doc_id, _make_status_doc(doc_id, content_hash="hash-smart-cancel"))
-        )
+        status_doc = _make_status_doc(doc_id, content_hash="hash-smart-cancel")
+        # The enqueue-time location, which the archive move makes stale.
+        status_doc.metadata = {"source_location": "report.pdf"}
+        await ctx.parse_queues["native"].put((doc_id, status_doc))
 
         worker = asyncio.create_task(
             rag._parse_worker("native", ctx.parse_queues["native"], ctx)
@@ -390,6 +416,8 @@ async def test_post_parse_cancellation_preserves_smart_heading_cache_ids(
         assert row is not None
         assert row["status"] == DocStatus.FAILED.value
         assert row["metadata"]["smartheading_llm_cache_ids"] == cache_ids
+        assert archive_calls == ["/in/report.pdf"]
+        assert row["metadata"].get("source_location") == expected_location
         assert cache_spy.calls == 1
         assert ctx.q_analyze.empty()
     finally:

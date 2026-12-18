@@ -148,6 +148,7 @@ from lightrag.utils_pipeline import (
     resolve_source_key_spellings,
     SOURCE_SHA256_METADATA_KEY,
     SOURCE_SIZE_METADATA_KEY,
+    SOURCE_LOCATION_METADATA_KEY,
 )
 from lightrag.api.admission import adopt_admission_ticket
 from lightrag.api.utils_api import get_combined_auth_dependency
@@ -1154,9 +1155,12 @@ class DeleteDocRequest(BaseModel):
 
 # doc_status.metadata keys that are internal pipeline bookkeeping and must
 # never reach the frontend. smartheading_llm_cache_ids is a deletion-time
-# LLM-cache purge list (written by the parse pipeline at pipeline.py:1748,
-# consumed only by adelete_by_doc_id).
-_INTERNAL_METADATA_KEYS = frozenset({"smartheading_llm_cache_ids"})
+# LLM-cache purge list (written by the parse pipeline, consumed only by
+# adelete_by_doc_id); source_location is the exact on-disk locator of the
+# source, which only an artifact API may turn into a public name.
+_INTERNAL_METADATA_KEYS = frozenset(
+    {"smartheading_llm_cache_ids", SOURCE_LOCATION_METADATA_KEY}
+)
 
 
 class DocStatusResponse(BaseModel):
