@@ -10,8 +10,9 @@ only; rebuild the entity and relation vectors afterwards with
 Rules a caller must know:
 
 - The whole file is validated before the first write: the header, the record
-  order (header, nodes, edges), duplicate node ids, self-loops, and every
-  property against ``validate_graph_attributes``. Any error refuses the import
+  order (header, nodes, edges), duplicate node ids, a second edge for the
+  same undirected pair, self-loops, and every property against
+  ``validate_graph_attributes``. Any error refuses the import
   and names the line; nothing is written.
 - A node's ``entity_id`` property is set to its id. A stored ``entity_id``
   that differs is rewritten and counted: Neo4j and Memgraph identify a node
@@ -21,15 +22,16 @@ Rules a caller must know:
 - An edge whose endpoint is not a node in the file is refused, because most
   backends would create a bare endpoint node without properties.
   ``skip_dangling_edges`` drops such edges instead and counts them.
-- A target workspace that already holds nodes is refused unless ``merge`` is
-  ``"skip"`` (existing nodes and edges are kept) or ``"overwrite"`` (the file
-  wins).
+- The target graph must be empty. This is not a merge tool: every object is
+  written exactly once, which is what makes the per-record checks above
+  sufficient on every backend. ``resume`` accepts a target whose nodes are
+  all in the file, to finish a run of the same file that failed part-way.
 - Node ids are spooled to a private temporary SQLite file, and writes go out in
   ``batch_size`` batches, so memory does not grow with the graph.
 - The write is committed through ``_commit_graph_or_raise``, so a NetworkX
   commit that is declined fails instead of being reported as an import.
-- Upserts are idempotent: a run that fails part-way is healed by re-running it
-  with ``merge="overwrite"``.
+- Upserts are idempotent: a run that fails part-way is healed by re-running
+  the same file with ``resume``.
 
 See ``docs/GraphImport.md`` for usage and examples.
 """
@@ -57,8 +59,6 @@ from lightrag.tools.export_graph import (
     _workspace_argument,
 )
 
-MERGE_MODES = ("skip", "overwrite")
-
 
 class ImportRefused(RuntimeError):
     """A refusal the operator can act on; nothing was written."""
@@ -70,15 +70,12 @@ class ImportReport:
     workspace: str
     input: str
     source: dict[str, Any] = field(default_factory=dict)
-    merge: str | None = None
+    resume: bool = False
     dry_run: bool = False
     nodes_in_file: int = 0
     edges_in_file: int = 0
     nodes_written: int = 0
     edges_written: int = 0
-    nodes_skipped_existing: int = 0
-    edges_skipped_existing: int = 0
-    duplicate_edge_pairs: int = 0
     dangling_edge_count: int = 0
     dangling_edges: list[tuple[str, str]] = field(default_factory=list)
     entity_id_rewritten_count: int = 0
@@ -93,7 +90,7 @@ class ImportReport:
             "workspace": self.workspace,
             "input": self.input,
             "source": self.source,
-            "merge": self.merge,
+            "resume": self.resume,
             "dry_run": self.dry_run,
             "target_was_empty": self.target_was_empty,
             "nodes_in_file": self.nodes_in_file,
@@ -101,12 +98,6 @@ class ImportReport:
             "nodes_written": self.nodes_written,
             "edges_written": self.edges_written,
         }
-        if self.nodes_skipped_existing:
-            out["nodes_skipped_existing"] = self.nodes_skipped_existing
-        if self.edges_skipped_existing:
-            out["edges_skipped_existing"] = self.edges_skipped_existing
-        if self.duplicate_edge_pairs:
-            out["duplicate_edge_pairs"] = self.duplicate_edge_pairs
         if self.entity_id_rewritten_count:
             out["entity_id_rewritten"] = self.entity_id_rewritten_count
             out["entity_id_rewritten_examples"] = [
@@ -148,10 +139,6 @@ class _IdSpool:
             "CREATE TABLE pairs (a TEXT NOT NULL, b TEXT NOT NULL, PRIMARY KEY (a, b))"
             " WITHOUT ROWID"
         )
-        self._db.execute(
-            "CREATE TABLE written (a TEXT NOT NULL, b TEXT NOT NULL, PRIMARY KEY (a, b))"
-            " WITHOUT ROWID"
-        )
 
     def add_node(self, node_id: str) -> bool:
         """Record ``node_id``; ``False`` if it was already recorded."""
@@ -171,20 +158,6 @@ class _IdSpool:
             (min(source, target), max(source, target)),
         )
         return self._db.total_changes > before
-
-    def mark_written(self, source: str, target: str) -> None:
-        """Record that this run wrote the undirected pair."""
-        self._db.execute(
-            "INSERT OR IGNORE INTO written (a, b) VALUES (?, ?)",
-            (min(source, target), max(source, target)),
-        )
-
-    def was_written(self, source: str, target: str) -> bool:
-        row = self._db.execute(
-            "SELECT 1 FROM written WHERE a = ? AND b = ?",
-            (min(source, target), max(source, target)),
-        )
-        return row.fetchone() is not None
 
     def close(self) -> None:
         self._db.close()
@@ -253,21 +226,10 @@ BACKEND_MANAGED_KEYS = ("_id", "source_ids", "source_node_id", "target_node_id")
 
 def _properties(number: int, record: dict[str, Any]) -> dict:
     """The record's properties without backend-managed fields (not validated)."""
-    from lightrag.constants import GRAPH_FIELD_SEP
-
     props = record.get("properties", {})
     if not isinstance(props, dict):
         raise ImportRefused(f"line {number}: 'properties' must be a JSON object")
     props = dict(props)
-    source_ids = props.get("source_ids")
-    # A legacy row may hold its provenance in source_ids alone: keep it.
-    if (
-        "source_id" not in props
-        and isinstance(source_ids, list)
-        and source_ids
-        and all(isinstance(sid, str) for sid in source_ids)
-    ):
-        props["source_id"] = GRAPH_FIELD_SEP.join(source_ids)
     for key in BACKEND_MANAGED_KEYS:
         props.pop(key, None)
     return props
@@ -409,7 +371,11 @@ def _scan(
                 if len(report.weight_floor_repaired) < MAX_REPORTED_EXAMPLES:
                     report.weight_floor_repaired.append((source, target, repaired_from))
             if not spool.add_pair(source, target):
-                report.duplicate_edge_pairs += 1
+                raise ImportRefused(
+                    f"line {number}: a second edge for the pair {source!r} / "
+                    f"{target!r}; a graph is undirected and holds one edge per "
+                    "pair, so merge the two records into one"
+                )
         elif kind == "header":
             raise ImportRefused(f"line {number}: a second header")
         else:
@@ -421,7 +387,6 @@ def _batched(
 ) -> Iterator[list[Any]]:
     """Re-read the validated file, yielding batches of one record kind."""
     batch: list[Any] = []
-    pairs: set[tuple[str, str]] = set()
     for number, record in _records(path):
         if record.get("type") != kind:
             continue
@@ -432,19 +397,10 @@ def _batched(
             source, target, props, _ = _edge(number, record)
             if not (spool.has_node(source) and spool.has_node(target)):
                 continue  # dangling, counted by _scan
-            # Some backends keep only the last update per pair in a batch.
-            # Flush first so partial updates apply in file order.
-            pair = (min(source, target), max(source, target))
-            if pair in pairs:
-                yield batch
-                batch = []
-                pairs.clear()
-            pairs.add(pair)
             batch.append((source, target, props))
         if len(batch) >= batch_size:
             yield batch
             batch = []
-            pairs.clear()
     if batch:
         yield batch
 
@@ -454,28 +410,34 @@ def _batched(
 # --------------------------------------------------------------------------
 
 
-async def _target_is_empty(storage: Any) -> bool:
+async def _foreign_target_node(
+    storage: Any, spool: _IdSpool, batch_size: int
+) -> tuple[bool, str | None]:
+    """``(target is empty, first target node that is not a node in the file)``."""
     from lightrag.exceptions import StorageCapabilityError
 
-    labels = storage.iter_labels(1)
+    empty = True
+    labels = storage.iter_labels(batch_size)
     try:
-        first = await anext(labels)
-    except StopAsyncIteration:
-        return True
+        async for batch in labels:
+            for label in batch:
+                empty = False
+                if not spool.has_node(label):
+                    return False, label
     except StorageCapabilityError as exc:
         raise ImportRefused(
             f"{exc}; this tool needs iter_labels() to check the target"
         ) from exc
     finally:
         await labels.aclose()
-    return not first
+    return empty, None
 
 
 async def import_graph(
     storage: Any,
     path: str,
     *,
-    merge: str | None = None,
+    resume: bool = False,
     batch_size: int = DEFAULT_BATCH_SIZE,
     dry_run: bool = False,
     skip_dangling_edges: bool = False,
@@ -485,9 +447,10 @@ async def import_graph(
     """Import the ``graph.jsonl`` at ``path`` into ``storage``.
 
     Raises :class:`ImportRefused` before any write when the file does not
-    validate or the target is not empty and ``merge`` is ``None``. With
-    ``dry_run`` the same checks run and nothing is written. A storage error
-    during the write propagates; re-run with ``merge="overwrite"`` to finish.
+    validate or the target graph is not empty. With ``dry_run`` the same
+    checks run and nothing is written. A storage error during the write
+    propagates; re-run the same file with ``resume`` to finish, which accepts
+    a target whose every node is a node in the file and refuses any other.
 
     Pass the logical workspace the caller selected as ``workspace_name``: the
     report and its rebuild hint name it, and ``storage.workspace`` is not it on
@@ -495,8 +458,6 @@ async def import_graph(
     """
     from lightrag.utils_graph import _commit_graph_or_raise
 
-    if merge not in (None, *MERGE_MODES):
-        raise ImportRefused(f"unknown merge mode {merge!r}")
     if batch_size < 1:
         raise ImportRefused("batch size must be >= 1")
     if not os.path.isfile(path):
@@ -510,50 +471,34 @@ async def import_graph(
             else getattr(storage, "workspace", "") or ""
         ),
         input=path,
-        merge=merge,
+        resume=resume,
         dry_run=dry_run,
     )
     spool = _IdSpool()
     try:
         _scan(path, spool, report, skip_dangling_edges)
-        report.target_was_empty = await _target_is_empty(storage)
-        if not report.target_was_empty and merge is None:
+        report.target_was_empty, foreign = await _foreign_target_node(
+            storage, spool, batch_size
+        )
+        if not report.target_was_empty and not resume:
             raise ImportRefused(
-                "the target graph is not empty; pass --merge skip to keep existing "
-                "nodes and edges or --merge overwrite to replace them"
+                "the target graph is not empty; this tool restores into an empty "
+                "graph and does not merge. If the target holds the partial result "
+                "of an earlier failed run of this same file, pass --resume"
+            )
+        if foreign is not None:
+            raise ImportRefused(
+                f"the target graph holds node {foreign!r}, which is not a node in "
+                "the file; --resume only finishes an import of the same file"
             )
         if dry_run:
             return report
 
-        skip = merge == "skip" and not report.target_was_empty
         for nodes in _batched(path, "node", batch_size, spool):
-            if skip:
-                existing = await storage.has_nodes_batch([n for n, _ in nodes])
-                report.nodes_skipped_existing += len(existing)
-                nodes = [(n, p) for n, p in nodes if n not in existing]
-            if nodes:
-                await storage.upsert_nodes_batch(nodes)
+            await storage.upsert_nodes_batch(nodes)
             report.nodes_written += len(nodes)
-
         for edges in _batched(path, "edge", batch_size, spool):
-            if skip:
-                found = await storage.get_edges_batch(
-                    [{"src": s, "tgt": t} for s, t, _ in edges]
-                )
-                # An edge this run already wrote is not target data: a later
-                # record for the same pair still wins, whatever the batching.
-                kept = [
-                    (s, t, p)
-                    for s, t, p in edges
-                    if (s, t) not in found or spool.was_written(s, t)
-                ]
-                report.edges_skipped_existing += len(edges) - len(kept)
-                edges = kept
-            if edges:
-                await storage.upsert_edges_batch(edges)
-                if skip:
-                    for s, t, _ in edges:
-                        spool.mark_written(s, t)
+            await storage.upsert_edges_batch(edges)
             report.edges_written += len(edges)
 
         await _commit_graph_or_raise(storage, "graph import")
@@ -594,7 +539,7 @@ async def _async_main(args: argparse.Namespace) -> int:
         report = await import_graph(
             storage,
             args.input,
-            merge=args.merge,
+            resume=args.resume,
             batch_size=args.batch_size,
             dry_run=args.dry_run,
             skip_dangling_edges=args.skip_dangling_edges,
@@ -655,11 +600,11 @@ def main(argv: list[str] | None = None) -> None:
         help="Graph storage class (default: LIGHTRAG_GRAPH_STORAGE, else NetworkXStorage)",
     )
     parser.add_argument(
-        "--merge",
-        choices=MERGE_MODES,
-        default=None,
-        help="Allow a non-empty target: 'skip' keeps existing nodes and edges, "
-        "'overwrite' replaces them (default: refuse a non-empty target)",
+        "--resume",
+        action="store_true",
+        help="Finish an import of the same file that failed part-way: accept a "
+        "non-empty target whose every node is in the file (default: refuse a "
+        "non-empty target)",
     )
     parser.add_argument(
         "--skip-dangling-edges",

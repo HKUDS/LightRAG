@@ -160,6 +160,12 @@ def _bad_header(header, message, id):
             [_node("a"), _edge("a", "ghost")], "--skip-dangling-edges", "dangling"
         ),
         _bad_body([{"type": "comment"}], "unknown record type", "unknown-type"),
+        # One edge per undirected pair: every object is written exactly once.
+        _bad_body(
+            [_node("a"), _edge("first", "a"), _edge("a", "first")],
+            "line 5: a second edge for the pair 'a' / 'first'",
+            "second-edge-for-a-pair",
+        ),
         # The filled-in entity_id is validated too: NetworkX cannot store \x01.
         _bad_body([_node("bad\x01id")], "line 3:", "unstorable-filled-entity-id"),
         # Reserved fields need the type backends parse (MongoDB splits source_id).
@@ -204,11 +210,12 @@ async def test_an_invalid_file_is_refused_before_any_write(
 async def test_dangling_edges_are_skipped_and_counted_on_request(tmp_path):
     path = _write(
         tmp_path,
-        # Backend-managed fields of a MongoDB / OpenSearch export are dropped;
-        # provenance held only in source_ids survives as source_id.
-        _node("a", entity_type="t", _id="a", source_ids=["c1", "c2"]),
+        # Backend-managed fields of a MongoDB / OpenSearch export are dropped.
+        _node("a", entity_type="t", _id="a", source_id="c1", source_ids=["c1"]),
         # A stale entity_id would rename the node on Neo4j and orphan its edges.
+        # A cleared source_id stays cleared, whatever source_ids still lists.
         _node("b", entity_id="stale", source_id="", source_ids=["old"]),
+        _node("c"),
         _edge("a", "ghost"),
         _edge(
             "a",
@@ -221,7 +228,7 @@ async def test_dangling_edges_are_skipped_and_counted_on_request(tmp_path):
         ),
         # A numeric-string weight is stored as a number: ingestion sums them.
         # 0.5 is below its two distinct sources, so it is raised to 2.0.
-        _edge("b", "a", weight="0.5", source_id="c1<SEP>c2<SEP>c1"),
+        _edge("b", "c", weight="0.5", source_id="c1<SEP>c2<SEP>c1"),
     )
     storage = RecordingGraph()
 
@@ -236,12 +243,18 @@ async def test_dangling_edges_are_skipped_and_counted_on_request(tmp_path):
         (
             "nodes",
             [
-                ("a", {"entity_type": "t", "source_id": "c1<SEP>c2", "entity_id": "a"}),
+                ("a", {"entity_type": "t", "source_id": "c1", "entity_id": "a"}),
                 ("b", {"entity_id": "b", "source_id": ""}),
+                ("c", {"entity_id": "c"}),
             ],
         ),
-        ("edges", [("a", "b", {"weight": 1.0, "description": "first"})]),
-        ("edges", [("b", "a", {"weight": 2.0, "source_id": "c1<SEP>c2<SEP>c1"})]),
+        (
+            "edges",
+            [
+                ("a", "b", {"weight": 1.0, "description": "first"}),
+                ("b", "c", {"weight": 2.0, "source_id": "c1<SEP>c2<SEP>c1"}),
+            ],
+        ),
         ("commit", None),
     ]
     out = report.as_dict()
@@ -249,10 +262,9 @@ async def test_dangling_edges_are_skipped_and_counted_on_request(tmp_path):
         1,
         [["a", "ghost"]],
     )
-    assert out["duplicate_edge_pairs"] == 1
     assert (out["weight_floor_repaired"], out["weight_floor_repaired_examples"]) == (
         1,
-        [["b", "a", 0.5]],
+        [["b", "c", 0.5]],
     )
     assert out["workspace"] == ""
     # The rebuild tool takes its graph backend from the environment only.
@@ -268,64 +280,18 @@ async def test_dangling_edges_are_skipped_and_counted_on_request(tmp_path):
 
 async def test_dry_run_and_a_non_empty_target_write_nothing(tmp_path):
     path = _write(tmp_path, _node("a"))
-    empty, busy = RecordingGraph(), RecordingGraph(labels=["existing"])
+    empty, busy = RecordingGraph(), RecordingGraph(labels=["a", "existing"])
 
     report = await ig.import_graph(empty, path, dry_run=True)
     with pytest.raises(ig.ImportRefused, match="target graph is not empty"):
         await ig.import_graph(busy, path)
+    # resume finishes a run of the same file; it is not a merge into other data.
+    with pytest.raises(ig.ImportRefused, match="holds node 'existing'"):
+        await ig.import_graph(busy, path, resume=True, batch_size=1)
 
     assert (empty.writes, busy.writes) == ([], [])
     assert (report.nodes_in_file, report.nodes_written) == (1, 0)
     assert "next_step" not in report.as_dict()
-
-
-@pytest.mark.parametrize("merge", ["skip", "overwrite"])
-async def test_merge_into_a_non_empty_target(tmp_path, merge):
-    path = await _exported(tmp_path)
-    kept = {"entity_id": "bob", "entity_type": "person", "description": "target bob"}
-    target = await _networkx(
-        tmp_path,
-        "dst",
-        {"bob": kept, "carol": {"entity_id": "carol", "entity_type": "person"}},
-        [("bob", "alice", {"weight": 9.0, "description": "target edge"})],
-    )
-    await target.upsert_node("alice", dict(_NODES["alice"]))
-
-    report = await ig.import_graph(target, path, merge=merge)
-
-    nodes, edges = await _graph(target)
-    assert set(nodes) == {*_NODES, "carol"}
-    if merge == "skip":
-        assert nodes["bob"]["description"] == "target bob"
-        assert edges[_pair("bob", "alice")]["weight"] == 9.0
-        assert (report.nodes_skipped_existing, report.edges_skipped_existing) == (2, 1)
-        assert (report.nodes_written, report.edges_written) == (2, 1)
-    else:
-        assert nodes["bob"]["description"] == "file bob"
-        assert edges[_pair("bob", "alice")]["weight"] == 2.0
-        assert (report.nodes_written, report.edges_written) == (4, 2)
-    assert report.target_was_empty is False
-
-
-async def test_skip_merge_lets_a_later_record_win_across_batches(tmp_path):
-    # test_merge_into_a_non_empty_target builds its file with export_graph,
-    # which cannot hold two records for one pair; this file can.
-    path = _write(
-        tmp_path,
-        _node("a"),
-        _node("b"),
-        _edge("a", "b", weight=1.0),
-        _edge("b", "a", weight=3.0),
-    )
-    target = await _networkx(tmp_path, "dst", {"other": {"entity_id": "other"}})
-
-    # batch_size 1 puts the two records in different batches: the second must
-    # not read the first one's write as an edge the target already had.
-    report = await ig.import_graph(target, path, merge="skip", batch_size=1)
-
-    _, edges = await _graph(target)
-    assert edges[_pair("a", "b")]["weight"] == 3.0
-    assert (report.edges_written, report.edges_skipped_existing) == (2, 0)
 
 
 async def test_cli_imports_into_the_configured_networkx_workspace(
@@ -338,7 +304,7 @@ async def test_cli_imports_into_the_configured_networkx_workspace(
         input=path,
         workspace="cli",
         graph_storage=None,
-        merge=None,
+        resume=False,
         skip_dangling_edges=False,
         batch_size=ig.DEFAULT_BATCH_SIZE,
         dry_run=False,
@@ -350,4 +316,15 @@ async def test_cli_imports_into_the_configured_networkx_workspace(
 
     assert (first_code, first["nodes_written"], first["workspace"]) == (0, 4, "cli")
     assert second_code == 2
-    assert "not empty" in json.loads(capsys.readouterr().out)["error"]
+    assert "--resume" in json.loads(capsys.readouterr().out)["error"]
+
+    # The refused target holds only this file's nodes: --resume re-runs it.
+    args.resume = True
+    resumed_code = await ig._async_main(args)
+    resumed = json.loads(capsys.readouterr().out)
+    assert (resumed_code, resumed["nodes_written"], resumed["edges_written"]) == (
+        0,
+        4,
+        2,
+    )
+    assert resumed["target_was_empty"] is False

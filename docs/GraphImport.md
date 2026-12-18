@@ -2,9 +2,10 @@
 
 `lightrag-import-graph` reads a `graph.jsonl` written by
 [`lightrag-export-graph`](../lightrag/tools/README_EXPORT_GRAPH.md) and writes its entities and
-relations into a workspace's graph storage. Use it to restore a backup, move a
-graph to another host, workspace or graph backend, or load a graph that was
-edited offline.
+relations into a workspace's **empty** graph storage. Use it to restore a
+backup, move a graph to another host, workspace or graph backend, or load a
+graph that was edited offline. It does not merge a file into a graph that
+already holds data (see [The target must be empty](#the-target-must-be-empty)).
 
 Like the exporter, it works on **graph storage only**. It does not write
 vectors, documents, chunks or the LLM cache. After an import, rebuild the
@@ -24,9 +25,8 @@ lightrag-import-graph --input ./graph_export/graph.jsonl --workspace space1
 # Validate the file and check the target, without writing
 lightrag-import-graph --input graph.jsonl --dry-run
 
-# Import into a workspace that already has data
-lightrag-import-graph --input graph.jsonl --merge skip       # keep what is there
-lightrag-import-graph --input graph.jsonl --merge overwrite  # the file wins
+# Finish an import of the same file that failed part-way
+lightrag-import-graph --input ./graph_export/graph.jsonl --workspace space1 --resume
 
 # Then rebuild the entity and relation vectors of the same workspace
 lightrag-rebuild-vdb --workspace space1
@@ -47,7 +47,7 @@ the full command.
 | `--input` | (required) | the `graph.jsonl` to import |
 | `--workspace` | `WORKSPACE` | exact workspace name |
 | `--graph-storage` | `LIGHTRAG_GRAPH_STORAGE` | graph storage class |
-| `--merge` | off | `skip` or `overwrite`; allows a non-empty target |
+| `--resume` | off | finish a failed run of the same file; allows a target whose every node is in the file |
 | `--skip-dangling-edges` | off | drop edges whose endpoint is not in the file |
 | `--batch-size` | `500` | nodes or edges per storage call |
 | `--dry-run` | off | validate and check the target, write nothing |
@@ -68,6 +68,7 @@ refuses the import (exit code `2`), names the line, and writes nothing:
 | Records come in the exporter's order: header, nodes, edges | the dangling-edge check needs every node before the first edge |
 | Node ids are unique and every id, `source` and `target` is a non-empty string | a duplicate would silently replace the earlier node |
 | No edge has the same source and target | a graph must not contain a self-loop |
+| Each undirected pair has one edge (`A->B` beside `B->A` is refused) | a graph holds one edge per pair, and backends disagree on how a second write to it combines with the first |
 | Every property passes `validate_graph_attributes` | the shared rule for values every graph backend can store |
 | The reserved fields have the type the graph edit API requires: `entity_type`, `description`, `keywords`, `source_id` and `file_path` are strings, `weight` is a number (a numeric string such as `"2.5"` is stored as `2.5`, as the edit API stores it) | backends parse them on write (MongoDB and OpenSearch split `source_id`), so a wrong type would fail part-way through the import |
 | Every edge endpoint is a node in the file | most backends would create a bare endpoint node without properties |
@@ -89,11 +90,10 @@ counts the rewritten nodes under `entity_id_rewritten` and lists up to 20
 Fields a backend adds to its own records are dropped before validation:
 `_id` and `source_ids` (MongoDB and OpenSearch) and `source_node_id` /
 `target_node_id` (MongoDB edges). The target backend derives its own from
-`source_id` and the endpoints. A record with `source_ids` but no `source_id`
-key gets a `source_id` joined from it first; an explicit empty `source_id` (a
-cleared provenance) is kept as it is. The validation then checks the
-properties exactly as they will be written, the filled-in `entity_id`
-included.
+`source_id` and the endpoints, so `source_id` alone carries the provenance
+(an empty one stays empty, whatever `source_ids` still listed). The validation
+then checks the properties exactly as they will be written, the filled-in
+`entity_id` included.
 
 An edge `weight` below the relation's evidence count (the number of distinct
 real ids in its `source_id`) is raised to that count, the same repair an edit,
@@ -111,27 +111,22 @@ Values the exporter wrote as the strings `"NaN"`, `"Infinity"` and
 export README), except in `weight`, which must be a finite number: such an
 edge is refused.
 
-## Non-empty targets
+## The target must be empty
 
-By default a target workspace that already holds any node is refused, so an
-import never mixes into existing data by accident.
+A target graph that already holds any node is refused. This is what makes the
+checks above sufficient: every node and edge is written exactly once, so what
+a backend stores is the record that was validated. Writing a record over an
+existing object would combine the two in a backend-specific way (some merge
+properties, some replace the object), and neither the checks nor the weight
+repair could vouch for the result. To combine two graphs, load both into a
+workspace through the application (`insert_custom_kg`, the entity and
+relation edit API), which writes the vectors along with the graph.
 
-- `--merge skip` keeps every node and edge that already exists in the target
-  (`has_nodes_batch` / `get_edges_batch`) and writes only the new ones. The
-  summary counts them under `nodes_skipped_existing` and
-  `edges_skipped_existing`.
-- `--merge overwrite` upserts every node and edge in the file. Every property
-  the file names replaces the stored value. What happens to a stored property
-  the file does not name depends on the backend: NetworkX, Neo4j, Memgraph,
-  MongoDB and PostgreSQL nodes keep it, while OpenSearch (nodes and edges) and
-  PostgreSQL edges replace the whole stored object, so the property is
-  dropped. Treat `overwrite` as
-  "the file's record replaces the object" unless you know the backend merges.
-
-Two edges in the file for the same undirected pair (`A->B` beside `B->A`) are
-both upserted; the later one wins, in every mode and whatever `--batch-size`
-is (with `--merge skip`, an edge this run wrote does not count as one the
-target already had). The summary counts them under `duplicate_edge_pairs`.
+An export of a directed edge table (the deprecated Apache AGE backend) can
+hold both `A->B` and `B->A`; the exporter reports them as
+`duplicate_edge_pairs_kept`. Merge each such pair into one record before
+importing, or move that graph with
+[`lightrag-migrate-graph-storage`](../lightrag/tools/README_MIGRATE_GRAPH_STORAGE.md).
 
 ## Imported objects have no document provenance
 
@@ -151,14 +146,6 @@ inserted with `insert_custom_kg`:
   that document **deletes the imported object** as well, exactly as for an
   entity created by hand without a source. Give objects that must survive a
   `source_id` before importing, or re-import them after the deletion.
-- With `--merge` into a workspace that holds documents, an existing object
-  that already has tracking rows keeps them. With `overwrite`, its `source_id`
-  and description now come from the file while its tracking still names the
-  target's chunks; tracking wins, so the next extraction or deletion rebuild
-  of that object recomputes `source_id` from tracking and the file's
-  provenance is gone. Use `skip` when the target's documents must stay the
-  source of truth.
-
 When deletions must stay exact, move or restore the whole workspace (its KV,
 document-status and vector stores along with the graph) instead of importing
 the graph alone.
@@ -180,4 +167,11 @@ the graph alone.
 There is no transaction across the batches. If a storage error stops the run
 after some batches were written, the error is printed and the exit code is not
 `0`. The target then holds part of the graph. Upserts are idempotent, so
-re-running the same command with `--merge overwrite` completes the import.
+re-running the same command with `--resume` completes the import: it writes
+every record of the file again, over what the failed run left.
+
+`--resume` is not a merge. It first checks that every node in the target is a
+node in the file and refuses the run otherwise, so it cannot be pointed at a
+graph that holds other data. It cannot tell an edge the failed run wrote from
+one that was already there between two of the file's nodes; since the target
+was empty when the first run started, there is none.
