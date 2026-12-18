@@ -8,10 +8,14 @@ graph failure leaves the object alive degrades that object's provenance to the
 truncated graph `source_id`, from which `_purge_kg_contributions` can conclude
 "no remaining sources" and delete an entity other documents still reference.
 
-`TestFailureLeavesProvenanceIntact` are the fix proofs: they inject a vector-store
-failure at the point where the pre-fix code had already deleted the tracking rows
-and assert the rows survive alongside the object. They fail behaviourally on the
-pre-fix ordering (the row is gone), not by importing a symbol the fix adds.
+`TestFailureLeavesProvenanceIntact` are the fix proofs: they inject a graph
+deletion or graph-commit failure at the point where the pre-fix code had already
+deleted the tracking rows and assert the rows survive alongside the object. They
+fail behaviourally on the pre-fix ordering (the row is gone), not by importing a
+symbol the fix adds. Its Phase 3 cases pin the other half of the staging: once
+the graph removal and tracking cleanup are durable, a vector-store failure still
+reports `fail` but keeps the pending vector deletes queued -- discarding them
+would leave a stale vector record with nothing left to flush it.
 
 `TestOrphanRowsConverge` covers the residue of the chosen order -- a row whose
 object is already gone -- and pins that a repeat deletion sweeps it, which is what
@@ -44,7 +48,11 @@ from lightrag.constants import GRAPH_FIELD_SEP
 from lightrag.exceptions import CommitBookkeepingError
 from lightrag.kg.networkx_impl import NetworkXStorage
 from lightrag.kg.shared_storage import finalize_share_data, initialize_share_data
-from lightrag.utils import VectorStorageConsistencyError, make_relation_chunk_key
+from lightrag.utils import (
+    VectorStorageConsistencyError,
+    compute_mdhash_id,
+    make_relation_chunk_key,
+)
 
 pytestmark = pytest.mark.offline
 
@@ -99,11 +107,23 @@ class _KVStorage:
 
 
 class _VectorStorage:
+    """Deferred vector double: deletes buffer until `index_done_callback`.
+
+    The buffer is what makes the deletion-path contract observable: a vector
+    failure must never discard queued deletes for an object whose graph removal
+    is already durable. File/DB buffering is modelled separately from the
+    injected `fail` flag, which raises before buffering, mirroring a backend
+    whose write call itself fails.
+    """
+
     def __init__(self, global_config):
         self.global_config = global_config
         self.fail = False
         self.fail_flush = False
         self.flushes = 0
+        self.pending_upserts: dict = {}
+        self.pending_deletes: set[str] = set()
+        self.discard_calls: list[set[str] | None] = []
 
     def _check(self):
         if self.fail:
@@ -111,23 +131,46 @@ class _VectorStorage:
 
     async def delete(self, ids):
         self._check()
+        self.pending_deletes.update(ids)
 
     async def upsert(self, data):
-        # Creation paths write through the vector store before the commit; the
-        # deletion cases never reach this, so it stays a bare success stub.
         self._check()
+        self.pending_upserts.update(deepcopy(data))
 
     async def delete_entity(self, entity_name):
         self._check()
+        self.pending_deletes.add(entity_name)
 
     async def delete_entity_relation(self, entity_name):
         self._check()
+        self.pending_deletes.add(entity_name)
+
+    def discard_buffered_writes(self, *, ids=None):
+        self.discard_calls.append(None if ids is None else set(ids))
+        if ids is None:
+            dropped = len(self.pending_upserts) + len(self.pending_deletes)
+            self.pending_upserts.clear()
+            self.pending_deletes.clear()
+            return dropped
+        id_set = set(ids)
+        dropped = 0
+        for key in list(self.pending_upserts):
+            if key in id_set:
+                self.pending_upserts.pop(key)
+                dropped += 1
+        for key in list(self.pending_deletes):
+            if key in id_set:
+                self.pending_deletes.remove(key)
+                dropped += 1
+        return dropped
 
     async def index_done_callback(self):
         await asyncio.sleep(0)
         self.flushes += 1
         if self.fail_flush:
             raise _Boom("vector flush failed")
+        self.pending_upserts.clear()
+        self.pending_deletes.clear()
 
 
 class _Fixture:
@@ -199,8 +242,13 @@ class TestFailureLeavesProvenanceIntact:
     """Fix proofs: a live object must never be left without its tracking row."""
 
     @pytest.mark.asyncio
-    async def test_entity_vector_failure_keeps_all_tracking_rows(self, rag):
-        rag.entities_vdb.fail = True
+    async def test_entity_graph_delete_failure_keeps_tracking_rows(
+        self, rag, monkeypatch
+    ):
+        async def _fail_delete_node(node_id):
+            raise _Boom("graph delete failed")
+
+        monkeypatch.setattr(rag.graph, "delete_node", _fail_delete_node)
 
         result = await rag.delete_entity()
 
@@ -209,16 +257,104 @@ class TestFailureLeavesProvenanceIntact:
         assert await rag.graph.has_node(ENTITY)
         assert rag.entity_chunks.records[ENTITY] == CHUNKS
         assert rag.relation_chunks.records[RELATION_KEY] == CHUNKS
+        # Vector deletes are Phase 3 work; a graph failure must not leave any
+        # buffered delete behind in either vector store.
+        assert rag.entities_vdb.pending_deletes == set()
+        assert rag.relationships_vdb.pending_deletes == set()
+        assert rag.entities_vdb.discard_calls == []
+        assert rag.relationships_vdb.discard_calls == []
 
     @pytest.mark.asyncio
-    async def test_relation_vector_failure_keeps_tracking_row(self, rag):
-        rag.relationships_vdb.fail = True
+    async def test_relation_graph_delete_failure_keeps_tracking_row(
+        self, rag, monkeypatch
+    ):
+        async def _fail_remove_edges(pairs):
+            raise _Boom("graph delete failed")
+
+        monkeypatch.setattr(rag.graph, "remove_edges", _fail_remove_edges)
 
         result = await rag.delete_relation()
 
         assert result.status == "fail"
         assert await rag.graph.has_edge(ENTITY, OTHER)
         assert rag.relation_chunks.records[RELATION_KEY] == CHUNKS
+        assert rag.relationships_vdb.pending_deletes == set()
+        assert rag.relationships_vdb.discard_calls == []
+
+    @pytest.mark.parametrize(
+        ("fail_attr", "expect_pending"),
+        [
+            pytest.param("fail", False, id="delete-call-fails"),
+            pytest.param("fail_flush", True, id="flush-fails-after-buffering"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_entity_vector_failure_in_phase_three_reports_fail_after_removal(
+        self, rag, fail_attr, expect_pending
+    ):
+        setattr(rag.entities_vdb, fail_attr, True)
+
+        result = await rag.delete_entity()
+
+        assert result.status == "fail"
+        # Phase 2 is durable before Phase 3 runs, so the node and its tracking
+        # rows are already gone; the vector failure is the rebuildable window.
+        assert not rag.persisted_graph().has_node(ENTITY)
+        assert ENTITY not in rag.entity_chunks.records
+        assert RELATION_KEY not in rag.relation_chunks.records
+        assert rag.entity_chunks.records[OTHER] == CHUNKS
+        # The deletion-path contract: pending vector deletes are never
+        # discarded on failure -- the node is already gone.
+        assert rag.entities_vdb.discard_calls == []
+        assert rag.relationships_vdb.discard_calls == []
+        assert rag.entities_vdb.pending_deletes == (
+            {ENTITY} if expect_pending else set()
+        )
+
+    @pytest.mark.asyncio
+    async def test_entity_vector_call_failure_keeps_an_earlier_buffered_delete(
+        self, rag
+    ):
+        # `entities_vdb.delete_entity` buffers its delete before the second
+        # vector call blows up. That delete is owed -- the node is durably gone
+        # -- and must stay queued instead of being discarded with the failure.
+        rag.relationships_vdb.fail = True
+
+        result = await rag.delete_entity()
+
+        assert result.status == "fail"
+        assert not rag.persisted_graph().has_node(ENTITY)
+        assert ENTITY not in rag.entity_chunks.records
+        assert rag.entities_vdb.pending_deletes == {ENTITY}
+        assert rag.entities_vdb.discard_calls == []
+        assert rag.relationships_vdb.discard_calls == []
+
+    @pytest.mark.parametrize(
+        ("fail_attr", "expect_pending"),
+        [
+            pytest.param("fail", False, id="delete-call-fails"),
+            pytest.param("fail_flush", True, id="flush-fails-after-buffering"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_relation_vector_failure_in_phase_three_reports_fail_after_removal(
+        self, rag, fail_attr, expect_pending
+    ):
+        setattr(rag.relationships_vdb, fail_attr, True)
+        expected_ids = {
+            compute_mdhash_id(ENTITY + OTHER, prefix="rel-"),
+            compute_mdhash_id(OTHER + ENTITY, prefix="rel-"),
+        }
+
+        result = await rag.delete_relation()
+
+        assert result.status == "fail"
+        assert not rag.persisted_graph().has_edge(ENTITY, OTHER)
+        assert RELATION_KEY not in rag.relation_chunks.records
+        assert rag.relationships_vdb.discard_calls == []
+        assert rag.relationships_vdb.pending_deletes == (
+            expected_ids if expect_pending else set()
+        )
 
 
 class TestOrphanRowsConverge:
@@ -566,6 +702,10 @@ class TestDeclinedGraphCommitIsAFailure:
         assert "discarded" in result.message
         assert rag.entity_chunks.records[ENTITY] == CHUNKS
         assert rag.relation_chunks.records[RELATION_KEY] == CHUNKS
+        # A declined commit stops before Phase 3, so no vector delete may be
+        # buffered in either store.
+        assert rag.entities_vdb.pending_deletes == set()
+        assert rag.relationships_vdb.pending_deletes == set()
 
     @pytest.mark.asyncio
     async def test_relation_delete_fails_when_the_graph_declines_to_commit(
@@ -577,6 +717,7 @@ class TestDeclinedGraphCommitIsAFailure:
 
         assert result.status == "fail"
         assert rag.relation_chunks.records[RELATION_KEY] == CHUNKS
+        assert rag.relationships_vdb.pending_deletes == set()
 
     @pytest.mark.asyncio
     async def test_a_backend_returning_none_is_not_treated_as_a_refusal(

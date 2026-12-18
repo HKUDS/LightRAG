@@ -6,7 +6,7 @@ import re
 import zlib
 from functools import partial
 from hashlib import md5
-from typing import Any, Awaitable, Callable, Collection, final
+from typing import Any, Awaitable, Callable, Collection, Iterable, final
 from dataclasses import dataclass
 import numpy as np
 import time
@@ -1283,6 +1283,30 @@ class NanoVectorDBStorage(BaseVectorStorage):
                 f"[{self.workspace}] Error deleting relations for {entity_name}: {e}"
             )
             raise
+
+    def discard_buffered_writes(self, *, ids: Iterable[str] | None = None) -> int:
+        """Synchronous drop of buffered upserts/deletes only.
+
+        Drops ``_pending_upserts`` / ``_pending_deletes`` and leaves the
+        ``_unsaved_upserts`` / ``_unsaved_deletes`` redo logs intact — rows
+        already materialized into ``self._client`` are kept, as in
+        ``drop_pending_index_ops``. No await, so cancellation cannot interrupt
+        it; ``ids=None`` clears both pending buffers, while ``ids`` drops only
+        those record IDs.
+        """
+        if ids is None:
+            dropped = len(self._pending_upserts) + len(self._pending_deletes)
+            self._pending_upserts.clear()
+            self._pending_deletes.clear()
+            return dropped
+        dropped = 0
+        for doc_id in set(ids):
+            if self._pending_upserts.pop(doc_id, None) is not None:
+                dropped += 1
+            if doc_id in self._pending_deletes:
+                self._pending_deletes.discard(doc_id)
+                dropped += 1
+        return dropped
 
     async def drop_pending_index_ops(self) -> None:
         """Discard buffered upserts on an aborting batch.

@@ -439,6 +439,20 @@ that reload removes it again, so the reload stays lossless for deletes. Upserts
 carry the mirror log, so a materialized-but-unsaved upsert is replayed after the
 same reload.
 
+#### Synchronous discard (`discard_buffered_writes`)
+
+All seven buffered vector backends implement the synchronous
+`BaseVectorStorage.discard_buffered_writes(*, ids=None) -> int` contract, the
+no-await counterpart of `drop_pending_index_ops` used while a failure or
+cancellation is propagating. `ids=None` drops every queued upsert and delete and
+is only safe under exclusive writer ownership (the exclusive
+`LightRAG._admin_write_gate` path). `ids` drops only the matching record IDs, so
+unrelated concurrent writers keep their buffers. On Nano and Faiss this drops
+only `_pending_upserts` / `_pending_deletes`; like `drop_pending_index_ops`, it
+**never** touches the `_unsaved_upserts` / `_unsaved_deletes` redo logs — those
+records already reached the client, so the next save/reload still replays them.
+The base default has nothing buffered and returns `0`.
+
 #### Replay matches on the row, not on the id alone
 
 Ids are content hashes, so another writer can publish a *new* row under an id we

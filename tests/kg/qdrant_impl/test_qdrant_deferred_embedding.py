@@ -565,6 +565,69 @@ async def test_drop_pending_index_ops_clears_buffers():
 
 
 @pytest.mark.asyncio
+async def test_discard_buffered_writes_all_clears_buffers_without_flush():
+    """Synchronous discard_buffered_writes() clears all pending upserts and
+    deletes, returns the dropped count, and leaves index_done_callback a no-op."""
+    embed = CountingEmbeddingFunc()
+    s = _make_storage(embed)
+    await s.upsert({"u1": {"content": "one"}, "u2": {"content": "two"}})
+    await s.delete(["d1", "d2"])
+    assert len(s._pending_vector_docs) == 2
+    assert len(s._pending_vector_deletes) == 2
+
+    dropped = s.discard_buffered_writes()
+    assert dropped == 4
+    assert s._pending_vector_docs == {}
+    assert s._pending_vector_deletes == set()
+    assert s.discard_buffered_writes() == 0
+
+    await s.index_done_callback()
+    assert embed.call_count == 0
+    s._client.upsert.assert_not_called()
+    s._client.delete.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_discard_buffered_writes_scoped_ids_preserves_unrelated_entries():
+    """Scoped discard_buffered_writes(ids=...) drops only matching pending
+    upserts/deletes (idempotently) and flushes only the surviving entries."""
+    embed = CountingEmbeddingFunc()
+    s = _make_storage(embed)
+    await s.upsert(
+        {
+            "u_drop": {"content": "drop-me"},
+            "u_keep": {"content": "keep-me"},
+        }
+    )
+    await s.delete(["d_drop", "d_keep"])
+
+    dropped = s.discard_buffered_writes(
+        ids=["u_drop", "d_drop", "u_drop", "nonexistent"]
+    )
+    assert dropped == 2
+    assert set(s._pending_vector_docs.keys()) == {"u_keep"}
+    assert s._pending_vector_deletes == {"d_keep"}
+    # Calling again with the same IDs is a no-op.
+    assert s.discard_buffered_writes(ids=["u_drop", "d_drop"]) == 0
+
+    await s.index_done_callback()
+    assert embed.call_count == 1
+    assert embed.texts == ["keep-me"]
+    s._client.upsert.assert_called_once()
+    points = s._client.upsert.call_args.kwargs["points"]
+    assert [p.id for p in points] == [
+        compute_mdhash_id_for_qdrant("u_keep", prefix=s.effective_workspace)
+    ]
+    s._client.delete.assert_called_once()
+    qdrant_delete_ids = s._client.delete.call_args.kwargs["points_selector"].points
+    assert qdrant_delete_ids == [
+        compute_mdhash_id_for_qdrant("d_keep", prefix=s.effective_workspace)
+    ]
+    assert s._pending_vector_docs == {}
+    assert s._pending_vector_deletes == set()
+
+
+@pytest.mark.asyncio
 async def test_finalize_closes_qdrant_client():
     """finalize() must release the Qdrant client transport instead of leaving
     it for GC — mirroring the close-on-release pattern of the other

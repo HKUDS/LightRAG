@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from enum import Enum
 import os
 from dotenv import load_dotenv
@@ -606,6 +606,26 @@ class BaseVectorStorage(StorageNameSpace, ABC):
                 "message": f"active model cleared; {sibling_result.get('message')}",
             }
         return result
+
+    def discard_buffered_writes(self, *, ids: Iterable[str] | None = None) -> int:
+        """Drop buffered, uncommitted vector writes; return how many were dropped.
+
+        The synchronous counterpart of ``drop_pending_index_ops`` for
+        ``LightRAG._admin_write_gate`` and operation-scoped failure cleanup in
+        ``utils_graph``: it runs while a cancellation or error is propagating,
+        where an ``await`` could be interrupted and leave the buffer in place.
+        With ``ids=None`` every buffered upsert and delete is dropped, which is
+        only safe when the caller holds exclusive writer ownership (the
+        exclusive ``_admin_write_gate`` path under
+        ``_admin_write_gate_required()``). With ``ids`` provided only buffered
+        upserts and deletes matching those record IDs are dropped, leaving
+        unrelated concurrent writers untouched. File-backed stores
+        (``NanoVectorDBStorage``, ``FaissVectorDBStorage``) drop only
+        ``_pending_upserts`` / ``_pending_deletes`` and keep their
+        ``_unsaved_upserts`` / ``_unsaved_deletes`` redo logs intact; the
+        default has nothing buffered and returns ``0``.
+        """
+        return 0
 
     @abstractmethod
     async def query(

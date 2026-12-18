@@ -1790,3 +1790,129 @@ async def test_a_broken_sink_cannot_turn_a_landed_save_into_a_failure(
     assert os.path.exists(storage._meta_file)
     assert "idA" in storage._unsaved_upserts
     _assert_consistent(storage)
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_discard_buffered_writes_clears_pending_and_preserves_redo_logs(tmp_path):
+    """``discard_buffered_writes()`` with ``ids=None`` clears only the pending
+    buffers and leaves ``_unsaved_upserts`` / ``_unsaved_deletes`` untouched."""
+    embed = _CountingEmbed()
+    storage = _make_storage(tmp_path, embed)
+    await storage.initialize()
+
+    # Commit a row so a later deferred delete populates _unsaved_deletes.
+    await storage.upsert({"del_redo": {"content": "to-remove"}})
+    assert await storage.index_done_callback() is True
+
+    # Materialize one upsert and one delete, then fail the save so both sit in
+    # the redo logs while pending buffers become empty.
+    await storage.upsert({"upsert_redo": {"content": "redo-v1"}})
+    await storage.delete(["del_redo"])
+    restore = _make_save_fail(storage)
+    with pytest.raises(OSError, match="disk full"):
+        await storage.index_done_callback()
+    restore()
+
+    assert set(storage._unsaved_upserts) == {"upsert_redo"}
+    assert set(storage._unsaved_deletes) == {"del_redo"}
+    unsaved_upserts_before = dict(storage._unsaved_upserts)
+    unsaved_deletes_before = {k: set(v) for k, v in storage._unsaved_deletes.items()}
+
+    # Queue fresh pending writes that should be discarded.
+    await storage.upsert({"pending_up": {"content": "unflushed"}})
+    await storage.delete(["pending_del"])
+    assert set(storage._pending_upserts) == {"pending_up"}
+    assert storage._pending_deletes == {"pending_del"}
+
+    dropped = storage.discard_buffered_writes()
+
+    assert dropped == 2
+    assert storage._pending_upserts == {}
+    assert storage._pending_deletes == set()
+    assert storage._unsaved_upserts == unsaved_upserts_before
+    assert storage._unsaved_deletes == unsaved_deletes_before
+    _assert_consistent(storage)
+
+    # The preserved redo logs still persist on the next flush while the
+    # discarded pending writes never materialize.
+    assert await storage.index_done_callback() is True
+    reader = _make_storage(tmp_path, _CountingEmbed())
+    await reader.initialize()
+    assert (await reader.get_by_id("upsert_redo"))["content"] == "redo-v1"
+    assert await reader.get_by_id("del_redo") is None
+    assert await reader.get_by_id("pending_up") is None
+    _assert_consistent(reader)
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_discard_buffered_writes_scoped_ids_preserves_unrelated_and_redo_logs(
+    tmp_path,
+):
+    """``discard_buffered_writes(ids=...)`` drops only matching pending entries,
+    preserves unrelated pending entries, and leaves ``_unsaved_upserts`` and
+    ``_unsaved_deletes`` completely untouched even when IDs overlap."""
+    embed = _CountingEmbed()
+    storage = _make_storage(tmp_path, embed)
+    await storage.initialize()
+
+    # Commit two rows: one to populate _unsaved_deletes, one for an unrelated
+    # pending delete that must survive the scoped discard.
+    await storage.upsert(
+        {
+            "del_redo": {"content": "redo-removed"},
+            "keep_del": {"content": "pending-removed"},
+        }
+    )
+    assert await storage.index_done_callback() is True
+
+    # Populate both redo logs via a flush whose save fails.
+    await storage.upsert({"upsert_redo": {"content": "redo-v1"}})
+    await storage.delete(["del_redo"])
+    restore = _make_save_fail(storage)
+    with pytest.raises(OSError, match="disk full"):
+        await storage.index_done_callback()
+    restore()
+
+    assert set(storage._unsaved_upserts) == {"upsert_redo"}
+    assert set(storage._unsaved_deletes) == {"del_redo"}
+
+    # Buffer new pending operations using both the SAME IDs present in the redo
+    # logs and unrelated IDs that must survive.
+    await storage.upsert(
+        {
+            "upsert_redo": {"content": "pending-v2"},
+            "keep_up": {"content": "unrelated-up"},
+        }
+    )
+    await storage.delete(["del_redo", "keep_del"])
+    assert set(storage._pending_upserts) == {"upsert_redo", "keep_up"}
+    assert storage._pending_deletes == {"del_redo", "keep_del"}
+    assert set(storage._unsaved_upserts) == {"upsert_redo"}
+    assert set(storage._unsaved_deletes) == {"del_redo"}
+    unsaved_upserts_before = dict(storage._unsaved_upserts)
+    unsaved_deletes_before = {k: set(v) for k, v in storage._unsaved_deletes.items()}
+
+    dropped = storage.discard_buffered_writes(
+        ids=["upsert_redo", "del_redo", "nonexistent", "upsert_redo"]
+    )
+
+    assert dropped == 2
+    assert set(storage._pending_upserts) == {"keep_up"}
+    assert storage._pending_deletes == {"keep_del"}
+    assert storage._unsaved_upserts == unsaved_upserts_before
+    assert storage._unsaved_upserts["upsert_redo"].record["content"] == "redo-v1"
+    assert storage._unsaved_deletes == unsaved_deletes_before
+    _assert_consistent(storage)
+
+    # Flush commits the preserved unrelated pending ops and intact redo logs,
+    # without applying the discarded pending-v2 overwrite.
+    assert await storage.index_done_callback() is True
+    reader = _make_storage(tmp_path, _CountingEmbed())
+    await reader.initialize()
+    assert (await reader.get_by_id("upsert_redo"))["content"] == "redo-v1"
+    assert (await reader.get_by_id("keep_up"))["content"] == "unrelated-up"
+    assert await reader.get_by_id("del_redo") is None
+    assert await reader.get_by_id("keep_del") is None
+    _assert_consistent(reader)

@@ -62,6 +62,7 @@ class _FakeServer:
         self.docs: dict[str, dict] = {}
         self.rate_limited = rate_limited
         self.bulk_calls = 0
+        self.actions_seen: list[tuple[str, str]] = []
         self.client = AsyncMock()
         self.client.indices = AsyncMock()
         self.client.indices.exists = AsyncMock(return_value=True)
@@ -72,6 +73,9 @@ class _FakeServer:
     async def bulk(self, client, actions, **_):
         self.bulk_calls += 1
         actions = list(actions)
+        self.actions_seen.extend(
+            (action["_op_type"], action["_id"]) for action in actions
+        )
         if self.rate_limited:
             return 0, [
                 {
@@ -163,3 +167,87 @@ async def test_a_retained_delete_is_counted_only_when_asked_for():
 
         assert await storage.has_pending_index_ops() is False
         assert await storage.has_pending_index_ops(include_deletes=True) is True
+
+
+async def test_discard_buffered_writes_clears_all_pending_and_skips_bulk():
+    """``discard_buffered_writes()`` with ``ids=None`` clears both buffered
+    upserts and deletes synchronously, returns the exact dropped count, and
+    leaves nothing for a subsequent ``index_done_callback()`` to send."""
+    server = _FakeServer(rate_limited=False)
+    storage = await _storage(server)
+
+    with patch("lightrag.kg.opensearch_impl.helpers.async_bulk", new=server.bulk):
+        await storage.upsert(
+            {"ent-del": {"content": "Existing", "entity_name": "Existing"}}
+        )
+        await storage.index_done_callback()
+        assert server.docs == {"ent-del": {"_id": "ent-del"}}
+        server.bulk_calls = 0
+
+        await storage.upsert(
+            {"ent-up": {"content": "Pending", "entity_name": "Pending"}}
+        )
+        await storage.delete(["ent-del"])
+        assert set(storage._pending_vector_docs) == {"ent-up"}
+        assert storage._pending_vector_deletes == {"ent-del"}
+
+        dropped = storage.discard_buffered_writes()
+
+        assert dropped == 2
+        assert storage._pending_vector_docs == {}
+        assert storage._pending_vector_deletes == set()
+        assert await storage.has_pending_index_ops(include_deletes=True) is False
+
+        await storage.index_done_callback()
+        assert server.bulk_calls == 0
+        assert server.docs == {"ent-del": {"_id": "ent-del"}}
+
+
+async def test_discard_buffered_writes_scoped_ids_flushes_only_unrelated():
+    """``discard_buffered_writes(ids=...)`` drops only matching buffered
+    upserts and deletes, preserves unrelated IDs, and lets the next
+    ``index_done_callback()`` flush only the surviving unrelated entries."""
+    server = _FakeServer(rate_limited=False)
+    storage = await _storage(server)
+
+    with patch("lightrag.kg.opensearch_impl.helpers.async_bulk", new=server.bulk):
+        await storage.upsert(
+            {
+                "del-drop": {"content": "KeepOnServer", "entity_name": "KeepOnServer"},
+                "del-keep": {
+                    "content": "RemoveOnServer",
+                    "entity_name": "RemoveOnServer",
+                },
+            }
+        )
+        await storage.index_done_callback()
+        assert set(server.docs) == {"del-drop", "del-keep"}
+        server.bulk_calls = 0
+        server.actions_seen.clear()
+
+        await storage.upsert(
+            {
+                "up-drop": {"content": "DropMe", "entity_name": "DropMe"},
+                "up-keep": {"content": "FlushMe", "entity_name": "FlushMe"},
+            }
+        )
+        await storage.delete(["del-drop", "del-keep"])
+        assert set(storage._pending_vector_docs) == {"up-drop", "up-keep"}
+        assert storage._pending_vector_deletes == {"del-drop", "del-keep"}
+
+        dropped = storage.discard_buffered_writes(
+            ids=["up-drop", "del-drop", "missing-id", "up-drop"]
+        )
+
+        assert dropped == 2
+        assert set(storage._pending_vector_docs) == {"up-keep"}
+        assert storage._pending_vector_deletes == {"del-keep"}
+
+        await storage.index_done_callback()
+        assert server.bulk_calls == 2
+        assert set(server.actions_seen) == {
+            ("delete", "del-keep"),
+            ("index", "up-keep"),
+        }
+        assert set(server.docs) == {"del-drop", "up-keep"}
+        assert await storage.has_pending_index_ops(include_deletes=True) is False
