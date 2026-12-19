@@ -324,7 +324,7 @@ def test_analyze_entrypoint_backfills_surrounding_for_all_sidecars(
                 _block(
                     'alpha <drawing id="1" format="png" '
                     'path="all_modalities.blocks.assets/pic.png" /> beta\n'
-                    '<table>[["A"]]</table> gamma\n'
+                    '<table>[["A"]]</table>\ngamma\n'
                     "<equation>E=mc^2</equation>\n"
                     "delta"
                 )

@@ -246,8 +246,6 @@ def test_v_post_processing_does_not_hold_the_loop(monkeypatch):
             "_semantic_groups_with_spans",
             lambda splitter, content: [(content, 0, len(content))],
         )
-        monkeypatch.setattr(sv_mod, "SemanticChunker", lambda **kwargs: object())
-        monkeypatch.setattr(sv_mod, "_LANGCHAIN_EXPERIMENTAL_AVAILABLE", True)
 
         original = rc_mod.chunking_by_recursive_character
 

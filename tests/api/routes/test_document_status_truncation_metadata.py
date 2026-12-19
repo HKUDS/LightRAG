@@ -49,9 +49,15 @@ def test_truncation_summary_survives_the_internal_metadata_strip():
             },
             # Stripped for contrast: a purge-time bookkeeping list.
             "smartheading_llm_cache_ids": ["default:smartheading:abc"],
+            # Stripped too: the exact on-disk locator of the source.
+            "source_location": "__parsed__/report_001.pdf",
+            # Kept: the public source digest.
+            "source_sha256": "d" * 64,
         }
     )
 
     assert response.metadata[LLM_TRUNCATION_METADATA_KEY]["events"] == 2
     assert response.metadata[LLM_TRUNCATION_METADATA_KEY]["samples"] == ["chunk-001"]
     assert "smartheading_llm_cache_ids" not in response.metadata
+    assert "source_location" not in response.metadata
+    assert response.metadata["source_sha256"] == "d" * 64

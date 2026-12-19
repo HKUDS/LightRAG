@@ -124,7 +124,10 @@ def extract(
     reader = PdfReader(io.BytesIO(data))
     if reader.is_encrypted:
         # Try empty password first (covers permission-only encrypted PDFs)
-        if reader.decrypt(password or "") == 0:
+        decrypt_result = reader.decrypt("")
+        if decrypt_result == 0 and password:
+            decrypt_result = reader.decrypt(password)
+        if decrypt_result == 0:
             raise PdfRefusal(
                 KIND_PASSWORD,
                 "Incorrect PDF password"

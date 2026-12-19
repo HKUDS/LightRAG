@@ -52,10 +52,14 @@ import secrets
 import sqlite3
 import sys
 import tempfile
+from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, AsyncIterator, Iterable, TextIO
 from xml.sax.saxutils import escape, quoteattr
+
+from lightrag.tools._json_stdout import print_json
 
 FORMAT_NAME = "lightrag-graph"
 FORMAT_VERSION = 1
@@ -158,10 +162,8 @@ class LabelSpool:
     growth this tool exists to avoid.
     """
 
-    def __init__(self) -> None:
-        self._dir = tempfile.mkdtemp(prefix="lightrag-export-")
-        self._path = os.path.join(self._dir, "labels.sqlite")
-        self._db = sqlite3.connect(self._path)
+    def __init__(self, db: sqlite3.Connection) -> None:
+        self._db = db
         self._db.execute(
             "CREATE TABLE labels (seq INTEGER PRIMARY KEY, label TEXT UNIQUE NOT NULL,"
             " exported INTEGER NOT NULL DEFAULT 0)"
@@ -227,12 +229,6 @@ class LabelSpool:
         before = self._db.total_changes
         self._db.executemany("INSERT OR IGNORE INTO pairs (a, b) VALUES (?, ?)", pairs)
         return len(pairs) - (self._db.total_changes - before)
-
-    def close(self) -> None:
-        self._db.close()
-        for name in os.listdir(self._dir):
-            os.remove(os.path.join(self._dir, name))
-        os.rmdir(self._dir)
 
 
 # --------------------------------------------------------------------------
@@ -469,9 +465,10 @@ class GraphmlWriter(_Writer):
                     extra = {**extra, "weight": value}
                     continue
                 value = repr(numeric)
-            parts.append(
-                f'<data key="{prefix}_{name}">{escape(self._text(self._cell(value)))}</data>'
-            )
+            # XML readers normalize literal CR and CRLF to LF. A character
+            # reference preserves the stored CR without changing literal text.
+            text = escape(self._text(self._cell(value)), {"\r": "&#13;"})
+            parts.append(f'<data key="{prefix}_{name}">{text}</data>')
         if extra:
             blob = self._json(extra)
             parts.append(
@@ -635,15 +632,26 @@ async def _export_claimed(
     token = f"{os.getpid()}.{secrets.token_hex(4)}"
     partials = [f"{p}.{token}.partial" for p in finals]
     streams: list[TextIO] = []
-    spool = LabelSpool()
-    try:
+    # A full disk can make multiple closes fail. Still close every stream,
+    # remove this run's staging files and release the spool.
+    with (
+        tempfile.TemporaryDirectory(prefix="lightrag-export-") as tmp,
+        closing(sqlite3.connect(os.path.join(tmp, "labels.sqlite"))) as db,
+        ExitStack() as cleanup,
+        ExitStack() as files,
+    ):
+        spool = LabelSpool(db)
         # Phase 1: drain labels, closing the backend cursor before node reads.
         async for labels in _drain(storage.iter_labels(batch_size)):
             report.duplicate_labels += spool.add(labels)
 
         newline = "" if fmt == "csv" else None
         for p in partials:
-            streams.append(open(p, "x", encoding="utf-8", newline=newline))
+            stream = files.enter_context(
+                open(p, "x", encoding="utf-8", newline=newline)
+            )
+            cleanup.callback(Path(p).unlink, missing_ok=True)
+            streams.append(stream)
         writer = WRITERS[fmt](streams, header)
 
         # Phase 2: node details, one get_nodes_batch per spooled batch.
@@ -678,8 +686,7 @@ async def _export_claimed(
         writer.close()
         report.replaced_xml_chars = writer.replaced
         report.non_finite_floats = writer.non_finite
-        for stream in streams:
-            stream.close()
+        files.close()
         # Each file is replaced on its own; there is no atomic rename of a
         # pair. If a later rename of a csv export fails, nodes.csv is new and
         # edges.csv still the previous run's -- an accepted residue, healed by
@@ -689,13 +696,6 @@ async def _export_claimed(
             os.replace(partial, final)
         report.files = finals
         return report
-    finally:
-        for stream in streams:
-            stream.close()
-        for partial in partials:
-            if os.path.exists(partial):
-                os.remove(partial)
-        spool.close()
 
 
 # --------------------------------------------------------------------------
@@ -796,7 +796,7 @@ async def _async_main(args: argparse.Namespace) -> int:
         return 2
     finally:
         await storage.finalize()
-    print(json.dumps(report.as_dict(), ensure_ascii=False, indent=2))
+    print_json(report.as_dict(), indent=2)
     if not report.consistent:
         print(
             "warning: the graph changed during the export (see vanished_nodes / "

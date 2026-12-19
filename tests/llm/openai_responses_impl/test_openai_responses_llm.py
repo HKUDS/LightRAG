@@ -471,41 +471,180 @@ async def _collect(agen) -> str:
     return "".join([chunk async for chunk in agen])
 
 
+def _text_event(event_type: str, **fields: Any) -> SimpleNamespace:
+    return SimpleNamespace(type=event_type, output_index=0, content_index=0, **fields)
+
+
+def _terminal(
+    event_type: str = "response.completed", text: str = "hello", **kwargs: Any
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        type=event_type,
+        response=_response(output=[_message(text)], usage=_usage(3, 2), **kwargs),
+    )
+
+
+_DELTAS = [
+    _delta("response.output_text.delta", "hel"),
+    _delta("response.output_text.delta", "lo"),
+    _completed(),
+]
+
+
 @pytest.mark.parametrize(
-    ("client_configs", "stream_cls", "client_closed"),
+    ("events", "client_configs", "enable_cot", "expected", "truncated"),
     [
-        pytest.param({}, _FakeStream, True, id="sdk-owned"),
+        pytest.param(_DELTAS, {}, False, ["hel", "lo"], False, id="sdk-owned"),
         # A caller-shared httpx client outlives the call, so the stream itself
         # must be released even when it has close() only (openai 2.x).
         pytest.param(
+            _DELTAS,
             {"http_client": object()},
-            _CloseOnlyStream,
+            False,
+            ["hel", "lo"],
             False,
             id="caller-http-client-close-only-stream",
         ),
+        # The rows below are servers that omit the deltas: the body arrives
+        # only in `response.output_text.done` or only in the terminal payload.
+        pytest.param(
+            [_terminal(text=r"hello\u0021")],
+            {},
+            False,
+            ["hello!"],
+            False,
+            id="terminal-only-unicode-escape",
+        ),
+        pytest.param(
+            [
+                _text_event("response.output_text.done", text=r"hello\u0021"),
+                SimpleNamespace(
+                    type="response.completed", response=_response(usage=_usage(3, 2))
+                ),
+            ],
+            {},
+            False,
+            ["hello!"],
+            False,
+            id="done-only-unicode-escape",
+        ),
+        # Unindexed `.done` parts with no deltas at all are each a part of
+        # their own; an earlier fallback must not suppress the next one.
+        pytest.param(
+            [
+                SimpleNamespace(type="response.output_text.done", text="first "),
+                SimpleNamespace(type="response.output_text.done", text="second"),
+                _terminal(text="first second"),
+            ],
+            {},
+            False,
+            ["first ", "second"],
+            False,
+            id="unindexed-done-parts-without-deltas",
+        ),
+        # The normal OpenAI stream carries the text three times; it must be
+        # emitted once.
+        pytest.param(
+            [
+                _text_event("response.output_text.delta", delta="hel"),
+                _text_event("response.output_text.delta", delta="lo"),
+                _text_event("response.output_text.done", text="hello"),
+                _terminal(),
+            ],
+            {},
+            False,
+            ["hel", "lo"],
+            False,
+            id="deltas-plus-done-plus-terminal-no-dup",
+        ),
+        pytest.param(
+            [
+                _delta("response.output_text.delta", "hel"),
+                _delta("response.output_text.delta", "lo"),
+                _text_event("response.output_text.done", text="hello"),
+                _terminal(),
+            ],
+            {},
+            False,
+            ["hel", "lo"],
+            False,
+            id="unindexed-deltas-plus-indexed-done-no-dup",
+        ),
+        pytest.param(
+            [
+                _text_event("response.output_text.delta", delta="hel"),
+                _text_event("response.output_text.delta", delta="lo"),
+                SimpleNamespace(type="response.output_text.done", text="hello"),
+                _terminal(),
+            ],
+            {},
+            False,
+            ["hel", "lo"],
+            False,
+            id="indexed-deltas-plus-unindexed-done-no-dup",
+        ),
+        pytest.param(
+            [
+                _delta("response.reasoning_summary_text.delta", "trace"),
+                _text_event("response.output_text.done", text="hello"),
+                _terminal(),
+            ],
+            {},
+            True,
+            ["<think>", "trace", "</think>", "hello"],
+            False,
+            id="reasoning-deltas-then-done",
+        ),
+        pytest.param(
+            [_delta("response.reasoning_summary_text.delta", "trace"), _terminal()],
+            {},
+            True,
+            ["<think>", "trace", "</think>", "hello"],
+            False,
+            id="reasoning-deltas-then-terminal",
+        ),
+        pytest.param(
+            [
+                _terminal(
+                    "response.incomplete",
+                    "partial",
+                    status="incomplete",
+                    incomplete_reason="max_output_tokens",
+                )
+            ],
+            {},
+            False,
+            ["partial", ""],
+            True,
+            id="incomplete-max-tokens-terminal-only",
+        ),
     ],
 )
-async def test_streaming_yields_output_text_deltas(
-    monkeypatch, client_configs, stream_cls, client_closed
+async def test_streaming_yields_body_text(
+    monkeypatch, events, client_configs, enable_cot, expected, truncated
 ):
-    stream = stream_cls(
-        [
-            _delta("response.output_text.delta", "hel"),
-            _delta("response.output_text.delta", "lo"),
-            _completed(),
-        ]
-    )
+    """Body text is yielded once, from the deltas or, for a server that omits
+    them, from `response.output_text.done` or the terminal payload (mirroring
+    `_extract_text`); the stream is released either way."""
+    stream_cls = _CloseOnlyStream if "http_client" in client_configs else _FakeStream
+    stream = stream_cls(events)
     client = _patch_client(monkeypatch, stream)
 
     result = await openai_responses_complete_if_cache(
-        "gpt-5.6", "hi", stream=True, openai_client_configs=client_configs
+        "gpt-5.6",
+        "hi",
+        stream=True,
+        enable_cot=enable_cot,
+        openai_client_configs=client_configs,
     )
     chunks = [chunk async for chunk in result]
 
-    assert chunks == ["hel", "lo"]
-    assert not any(is_truncated_response(chunk) for chunk in chunks)
+    assert chunks == expected
+    assert [i for i, c in enumerate(chunks) if is_truncated_response(c)] == (
+        [len(chunks) - 1] if truncated else []
+    )
     assert stream.aclosed
-    assert client.closed is client_closed
+    assert client.closed is ("http_client" not in client_configs)
 
 
 async def test_streaming_wraps_reasoning_in_think_tags(monkeypatch):
@@ -661,13 +800,16 @@ async def test_streaming_empty_truncation_raises_non_retryable(monkeypatch):
         await _collect(result)
 
 
-def _incomplete(reason: str, usage: Any = None) -> SimpleNamespace:
+def _incomplete(
+    reason: str, usage: Any = None, output: list[Any] | None = None
+) -> SimpleNamespace:
     return SimpleNamespace(
         type="response.incomplete",
         response=SimpleNamespace(
             status="incomplete",
             incomplete_details=SimpleNamespace(reason=reason),
             usage=usage,
+            output=output or [],
         ),
     )
 
@@ -676,16 +818,24 @@ async def test_streaming_non_budget_incomplete_terminal_raises(monkeypatch):
     """`response.incomplete` also covers stops that are not token-limit
     truncation. Without a branch of its own, a content-filtered stream with no
     text ends successfully and empty. A content_filter stop is a provider
-    moderation verdict, so it raises the non-retryable typed error."""
+    moderation verdict, so it raises the non-retryable typed error. The text
+    the terminal carries must not be yielded through the terminal fallback
+    before the raise."""
     _patch_client(
-        monkeypatch, _FakeStream([_incomplete("content_filter", _usage(3, 0))])
+        monkeypatch,
+        _FakeStream(
+            [_incomplete("content_filter", _usage(3, 0), [_message("blocked")])]
+        ),
     )
 
     result = await openai_responses_complete_if_cache("gpt-5.6", "hi", stream=True)
 
+    chunks: list[str] = []
     with pytest.raises(ContentPolicyViolationError) as excinfo:
-        await _collect(result)
+        async for chunk in result:
+            chunks.append(chunk)
     assert "content_filter" in str(excinfo.value)
+    assert chunks == []
 
 
 async def test_streaming_non_budget_incomplete_is_not_masked_by_partial_text(
@@ -732,14 +882,16 @@ async def test_streaming_non_budget_incomplete_still_counts_usage(monkeypatch):
 
 async def test_streaming_refusal_deltas_raise_with_the_refusal_text(monkeypatch):
     """A refusal streams on its own event type and can still end with
-    `response.completed`, so an unhandled one ends the iterator empty."""
+    `response.completed`, so an unhandled one ends the iterator empty. Text in
+    the terminal payload must not be yielded through the terminal fallback
+    before the raise."""
     stream = _FakeStream(
         [
             _delta("response.refusal.delta", "I cannot "),
             _delta("response.refusal.delta", "help with that"),
             SimpleNamespace(
                 type="response.completed",
-                response=SimpleNamespace(status="completed", usage=_usage(6, 4)),
+                response=_response(output=[_message("leaked")], usage=_usage(6, 4)),
             ),
         ]
     )
@@ -747,9 +899,12 @@ async def test_streaming_refusal_deltas_raise_with_the_refusal_text(monkeypatch)
 
     result = await openai_responses_complete_if_cache("gpt-5.6", "hi", stream=True)
 
+    chunks: list[str] = []
     with pytest.raises(ResponseRefusedError) as excinfo:
-        await _collect(result)
+        async for chunk in result:
+            chunks.append(chunk)
     assert "I cannot help with that" in str(excinfo.value)
+    assert chunks == []
 
 
 async def test_streaming_refusal_done_event_is_used_when_no_deltas_arrived(

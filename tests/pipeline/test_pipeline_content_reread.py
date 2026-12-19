@@ -30,6 +30,7 @@ from lightrag import LightRAG, ROLES, RoleLLMConfig
 from lightrag.base import DocProcessingStatus, DocStatus
 from lightrag.constants import (
     FULL_DOCS_FORMAT_LIGHTRAG,
+    FULL_DOCS_FORMAT_PENDING_PARSE,
     FULL_DOCS_FORMAT_RAW,
 )
 from lightrag.kg.shared_storage import get_namespace_data, get_namespace_lock
@@ -329,10 +330,66 @@ async def test_parse_cache_flush_error_does_not_block_handoff(tmp_path, monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("full_docs_format", "archived_path", "seeded_location", "expected_location"),
+    [
+        pytest.param(
+            FULL_DOCS_FORMAT_RAW,
+            "/in/__parsed__/report_001.pdf",
+            "report.pdf",
+            "__parsed__/report_001.pdf",
+            id="archived-into-parsed",
+        ),
+        # A path the location cannot express drops the stale enqueue value.
+        pytest.param(
+            FULL_DOCS_FORMAT_RAW,
+            "/in/elsewhere/report.pdf",
+            "report.pdf",
+            None,
+            id="unexpressible",
+        ),
+        # Resume of an already persisted parse without an archive move: where
+        # the earlier move put the file is unknown, so the enqueue value goes.
+        pytest.param(
+            FULL_DOCS_FORMAT_RAW, None, "report.pdf", None, id="resume-unknown"
+        ),
+        # ... but a location that run already recorded stays.
+        pytest.param(
+            FULL_DOCS_FORMAT_RAW,
+            None,
+            "__parsed__/report_001.pdf",
+            "__parsed__/report_001.pdf",
+            id="resume-recorded",
+        ),
+        # A row without a location (no source digest at enqueue) gets none
+        # from the archive move either.
+        pytest.param(
+            FULL_DOCS_FORMAT_PENDING_PARSE,
+            "/in/__parsed__/report.pdf",
+            None,
+            None,
+            id="untracked-source",
+        ),
+        # A first parse whose move was skipped: the file has not moved.
+        pytest.param(
+            FULL_DOCS_FORMAT_PENDING_PARSE,
+            None,
+            "report.pdf",
+            "report.pdf",
+            id="first-parse-move-skipped",
+        ),
+    ],
+)
 async def test_post_parse_cancellation_preserves_smart_heading_cache_ids(
-    tmp_path, monkeypatch
+    tmp_path,
+    monkeypatch,
+    full_docs_format,
+    archived_path,
+    seeded_location,
+    expected_location,
 ):
-    """A cancellation after parse still leaves cache IDs deletable on FAILED."""
+    """A cancellation after parse still leaves cache IDs deletable on FAILED,
+    and the row records where the parser's archive move put the source."""
     rag = _build_rag(tmp_path)
     await rag.initialize_storages()
     try:
@@ -344,14 +401,26 @@ async def test_post_parse_cancellation_preserves_smart_heading_cache_ids(
                 doc_id: {
                     "content": "source body",
                     "file_path": f"{doc_id}.txt",
-                    "parse_format": FULL_DOCS_FORMAT_RAW,
+                    "parse_format": full_docs_format,
                 }
             }
         )
         await _seed_doc_status(rag, doc_id)
 
+        archive_calls: list[str] = []
+
+        async def _fake_archive(source_path):
+            archive_calls.append(source_path)
+            return archived_path
+
+        monkeypatch.setattr(
+            "lightrag.pipeline.archive_docx_source_after_full_docs_sync",
+            _fake_archive,
+        )
+
         class _Parser:
             async def parse(self, _ctx):
+                await _ctx.archive_source("/in/report.pdf")
                 async with ctx.pipeline_status_lock:
                     ctx.pipeline_status["cancellation_requested"] = True
                 return ParseResult(
@@ -372,9 +441,12 @@ async def test_post_parse_cancellation_preserves_smart_heading_cache_ids(
         cache_spy = _CacheSpy()
         rag.llm_response_cache = cache_spy
         monkeypatch.setattr("lightrag.pipeline.get_parser", lambda *_a, **_k: _Parser())
-        await ctx.parse_queues["native"].put(
-            (doc_id, _make_status_doc(doc_id, content_hash="hash-smart-cancel"))
+        status_doc = _make_status_doc(doc_id, content_hash="hash-smart-cancel")
+        # The enqueue-time location, which the archive move makes stale.
+        status_doc.metadata = (
+            {"source_location": seeded_location} if seeded_location else {}
         )
+        await ctx.parse_queues["native"].put((doc_id, status_doc))
 
         worker = asyncio.create_task(
             rag._parse_worker("native", ctx.parse_queues["native"], ctx)
@@ -390,6 +462,8 @@ async def test_post_parse_cancellation_preserves_smart_heading_cache_ids(
         assert row is not None
         assert row["status"] == DocStatus.FAILED.value
         assert row["metadata"]["smartheading_llm_cache_ids"] == cache_ids
+        assert archive_calls == ["/in/report.pdf"]
+        assert row["metadata"].get("source_location") == expected_location
         assert cache_spy.calls == 1
         assert ctx.q_analyze.empty()
     finally:

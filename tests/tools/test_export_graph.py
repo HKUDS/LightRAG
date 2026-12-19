@@ -6,7 +6,10 @@ behaviors a healthy NetworkX graph cannot produce on demand.
 """
 
 import csv
+import errno
+import io
 import json
+import sqlite3
 
 import networkx as nx
 import pytest
@@ -169,8 +172,9 @@ async def test_graphml_reads_back_and_reports_replaced_chars(tmp_path):
     # A fake, because NetworkXStorage refuses such characters on write while
     # Neo4j, for one, stores them.
     nodes = dict(_NODES)
-    nodes["ctrl"] = {"entity_id": "ctrl", "description": "bell\x07here"}
+    nodes["ctrl"] = {"entity_id": "ctrl", "description": "bell\x07here\rnext"}
     edges = [{"source": s, "target": t, **p} for s, t, p in _EDGES]
+    edges[0]["description"] = "first\r\nsecond & literal &#13;"
     # Weights a double-typed key cannot carry move to extra.
     bad_weights = {
         ("alice", "isolated"): True,  # a bool is an int to float()
@@ -192,7 +196,8 @@ async def test_graphml_reads_back_and_reports_replaced_chars(tmp_path):
     assert set(graph.nodes) == set(nodes)
     assert graph.nodes["alice"]["entity_type"] == "person"
     assert json.loads(graph.nodes["alice"]["extra"]) == {"rank_hint": "7"}
-    assert graph.nodes["ctrl"]["description"] == "bell\ufffdhere"
+    assert graph.nodes["ctrl"]["description"] == "bell\ufffdhere\rnext"
+    assert graph.edges["한국", "alice"]["description"] == edges[0]["description"]
     assert graph.edges["한국", "alice"]["weight"] == 1.5
     assert "extra" not in graph.edges["한국", "alice"]
     moved = {pair: graph.edges[pair] for pair in bad_weights}
@@ -247,7 +252,7 @@ async def test_a_second_export_into_the_same_directory_is_refused(tmp_path):
 
 async def test_concurrent_changes_are_reported(tmp_path, monkeypatch, capsys):
     fake = FakeGraph(
-        ["a", "b", "gone", "a"],  # "a" listed twice; "gone" deleted mid-export
+        ["a", "b", "消失", "a"],  # "a" listed twice; "消失" deleted mid-export
         {"a": {"entity_id": "a"}, "b": {"entity_id": "b"}},
         [
             {"source": "a", "target": "b", "weight": 1.0},
@@ -262,9 +267,12 @@ async def test_concurrent_changes_are_reported(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(eg, "_build_graph_storage", _build)
 
     # Through the CLI: the summary must stay parseable JSON on stdout, with
-    # the inconsistency warning on stderr only.
+    # the inconsistency warning on stderr only, even on a cp1252 pipe that
+    # cannot encode the vanished node's name.
     # batch_size 2 drives several label and node batches; FakeGraph's
     # get_nodes_batch fails while the label cursor is open (a pool of one).
+    stdout = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", write_through=True)
+    monkeypatch.setattr("sys.stdout", stdout)
     code = await eg._async_main(
         _args(output=str(tmp_path / "out"), graph_storage="FakeGraph", batch_size=2)
     )
@@ -273,7 +281,7 @@ async def test_concurrent_changes_are_reported(tmp_path, monkeypatch, capsys):
     assert code == 0
     assert fake.reads_with_cursor_open == 0
     assert "graph changed during the export" in captured.err
-    assert json.loads(captured.out) | {"files": []} == {
+    assert json.loads(stdout.buffer.getvalue()) | {"files": []} == {
         "graph_storage": "FakeGraph",
         "workspace": "fake",
         "format": "jsonl",
@@ -284,7 +292,7 @@ async def test_concurrent_changes_are_reported(tmp_path, monkeypatch, capsys):
         "duplicate_labels_skipped": 1,
         "duplicate_edge_pairs_kept": 1,
         "vanished_nodes": 1,
-        "vanished_node_examples": ["gone"],
+        "vanished_node_examples": ["消失"],
         "dangling_edges": 1,
         "dangling_edge_examples": [["a", "new"]],
     }
@@ -302,19 +310,67 @@ async def test_backend_without_iteration_is_refused(tmp_path):
     assert _outputs(out) == []
 
 
-async def test_failed_export_keeps_the_previous_output(tmp_path):
+class _FullDisk(io.FileIO):
+    def write(self, data):
+        raise OSError(errno.ENOSPC, "disk full")
+
+
+def _open_on_full_disk(path, mode, **kwargs):
+    if mode != "x":
+        return open(path, mode, **kwargs)
+    buffer = io.BufferedWriter(
+        _FullDisk(path, mode), buffer_size=io.DEFAULT_BUFFER_SIZE
+    )
+    return io.TextIOWrapper(buffer, write_through=True, **kwargs)
+
+
+def _limit_spool_to_one_page(monkeypatch):
+    # Leave room for SQLite's schema page but not the first table.
+    connect = sqlite3.connect
+
+    def limited_connect(path):
+        db = connect(path)
+        db.execute("PRAGMA max_page_count = 1")
+        return db
+
+    monkeypatch.setattr(sqlite3, "connect", limited_connect)
+
+
+@pytest.mark.parametrize(
+    "fmt,previous,error,message",
+    [
+        ("jsonl", "graph.jsonl", RuntimeError, "edge read failed"),
+        ("csv", "nodes.csv", OSError, "disk full"),
+        (
+            "graphml",
+            "graph.graphml",
+            sqlite3.OperationalError,
+            "database or disk is full",
+        ),
+    ],
+)
+async def test_failed_export_keeps_the_previous_output(
+    tmp_path, monkeypatch, fmt, previous, error, message
+):
     out = tmp_path / "out"
     out.mkdir()
-    (out / "graph.jsonl").write_text("previous\n", encoding="utf-8")
-    fake = FakeGraph(["a"], {"a": {"entity_id": "a"}}, [], fail_edges=True)
+    (out / previous).write_text("previous\n", encoding="utf-8")
+    fake = FakeGraph(["a"], {"a": {"entity_id": "a"}}, [], fail_edges=fmt == "jsonl")
 
     with pytest.raises(eg.ExportError, match="already exists"):
-        await eg.export_graph(fake, str(out))
-    with pytest.raises(RuntimeError, match="edge read failed"):
-        await eg.export_graph(fake, str(out), overwrite=True)
+        await eg.export_graph(fake, str(out), fmt=fmt)
+    monkeypatch.setattr(eg.tempfile, "tempdir", str(tmp_path))
+    if fmt == "csv":
+        # Both CSV streams fail to flush on close.
+        monkeypatch.setattr(eg, "open", _open_on_full_disk, raising=False)
+    elif fmt == "graphml":
+        _limit_spool_to_one_page(monkeypatch)
+    with pytest.raises(error, match=message):
+        await eg.export_graph(fake, str(out), fmt=fmt, overwrite=True)
 
-    assert _outputs(out) == ["graph.jsonl"]
-    assert (out / "graph.jsonl").read_text(encoding="utf-8") == "previous\n"
+    assert (out / previous).read_text(encoding="utf-8") == "previous\n"
+    assert _outputs(out) == [previous]
+    assert not list(tmp_path.glob("lightrag-export-*"))
 
 
 async def test_cli_exports_the_configured_networkx_graph(tmp_path, monkeypatch, capsys):

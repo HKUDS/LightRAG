@@ -13,16 +13,17 @@
  * Normalize an API path prefix used as `axios.baseURL` and as a string-concat
  * prefix in `fetch(`${prefix}/path`)` and iframe `src`.
  *
- * - Empty / undefined / "/" → "" (avoids producing `//path` which fetch
- *   interprets as a protocol-relative URL pointing at host "path").
- * - Always returns either "" or a string with a leading "/" and no trailing "/".
+ * - Empty / undefined / all-slashes → "" (avoids producing `//path` which
+ *   fetch interprets as a protocol-relative URL pointing at host "path").
+ * - Repeated leading slashes collapse to one for the same reason:
+ *   `//site01` is already protocol-relative before anything is appended.
+ * - Always returns either "" or a string with exactly one leading "/" and
+ *   no trailing "/".
  */
 export function normalizeApiPrefix(value: string | undefined | null): string {
   if (!value) return ''
-  const trimmed = value.trim()
-  if (!trimmed || trimmed === '/') return ''
-  const withLeading = trimmed.startsWith('/') ? trimmed : '/' + trimmed
-  return withLeading.replace(/\/+$/, '')
+  const core = value.trim().replace(/^\/+|\/+$/g, '')
+  return core ? '/' + core : ''
 }
 
 /**
@@ -31,21 +32,19 @@ export function normalizeApiPrefix(value: string | undefined | null): string {
  * Vite requires `base` to end with "/", and serving via `<a href={prefix}>`
  * also avoids a 307 redirect when the value already ends with "/".
  *
- * - Empty / undefined / "/" → fallback (default `/webui`) with trailing "/".
- * - Always returns a value with a leading "/" and exactly one trailing "/".
+ * - Empty / undefined / all-slashes → fallback (default `/webui`) with
+ *   trailing "/".
+ * - Always returns a value with exactly one leading "/" (a repeated
+ *   leading slash would make an `<a href>` protocol-relative) and exactly
+ *   one trailing "/".
  */
 export function normalizeWebuiPrefix(
   value: string | undefined | null,
   fallback = '/webui'
 ): string {
-  const trimmed = (value ?? '').trim()
-  const candidate =
-    !trimmed || trimmed === '/'
-      ? fallback
-      : trimmed.startsWith('/')
-        ? trimmed
-        : '/' + trimmed
-  return candidate.replace(/\/+$/, '') + '/'
+  const core = (value ?? '').trim().replace(/^\/+|\/+$/g, '')
+  const candidate = core || fallback.trim().replace(/^\/+|\/+$/g, '')
+  return candidate ? '/' + candidate + '/' : '/'
 }
 
 

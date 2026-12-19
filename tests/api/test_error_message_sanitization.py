@@ -41,7 +41,15 @@ pytestmark = pytest.mark.offline
 _SECRET = (
     "connect failed host=db.corp port=5432 user=lightrag key=/etc/lightrag/tls.key"
 )
-_SECRET_NEEDLES = ("db.corp", "5432", "lightrag", "/etc/lightrag/tls.key", _SECRET)
+# Every needle must contain a non-hex character: the sanitized body carries a
+# random hex ``error_id``, so a bare "5432" would match it by chance.
+_SECRET_NEEDLES = (
+    "db.corp",
+    "port=5432",
+    "lightrag",
+    "/etc/lightrag/tls.key",
+    _SECRET,
+)
 
 _ENV_VARS_TO_ISOLATE = (
     "LLM_BINDING",

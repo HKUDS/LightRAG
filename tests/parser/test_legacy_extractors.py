@@ -22,6 +22,7 @@ from pptx.opc.constants import RELATIONSHIP_TYPE as RT
 from pptx.util import Inches
 
 from lightrag.parser.legacy.extractors import LegacyExtractionError, extract_text
+from tests.parser.docx._alternate_content import add_alternate_blocks, wrap_alternate
 
 
 _NS_URI = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -482,6 +483,43 @@ def test_extract_text_pptx_preserves_grouped_text_and_order(group_depth):
     shapes.add_connector(MSO_CONNECTOR.STRAIGHT, 0, 0, Inches(1), Inches(1))
     shapes.add_group_shape()  # Empty groups must not add spurious newlines.
     add_text(shapes, "")  # Keep the existing empty-textbox newline behavior.
+    # PowerPoint saves a shape whose text holds an equation in
+    # mc:AlternateContent: the shape in mc:Choice, a picture of it in
+    # mc:Fallback. The shape's text is read once; the equation is not.
+    equation = add_text(shapes, "Energy:\nat rest")
+    equation.element.xpath("./p:txBody/a:p/a:r")[0].addnext(
+        parse_xml(
+            '<a14:m xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main">'
+            '<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument'
+            '/2006/math"><m:r><m:t>E=mc</m:t></m:r></m:oMath></a14:m>'
+        )
+    )
+    picture = add_text(shapes, "Picture of the shape")
+    wrap_alternate(equation.element, fallback=picture.element, requires="a14")
+    # A group in the chosen branch is read, here from a wrapper inside another
+    # wrapper's mc:Choice, and so is a lone mc:Fallback. An empty wrapper adds
+    # nothing.
+    wrapped_group = shapes.add_group_shape()
+    add_text(wrapped_group.shapes, "Wrapped group")
+    wrap_alternate(
+        wrap_alternate(wrapped_group.element, requires="p14"), requires="a14"
+    )
+    wrap_alternate(fallback=add_text(shapes, "Only fallback").element)
+    shapes.element.append(
+        parse_xml(
+            '<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org'
+            '/markup-compatibility/2006"/>'
+        )
+    )
+    # Ink is a p:contentPart in mc:Choice. python-pptx fails on one at the top
+    # of a slide, so it stays out, as when the wrapper was skipped.
+    ink = parse_xml(
+        '<p:contentPart xmlns:p="http://schemas.openxmlformats.org/presentationml'
+        '/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument'
+        '/2006/relationships" r:id="rId99"/>'
+    )
+    shapes.element.append(ink)
+    wrap_alternate(ink, requires="p14")
     add_text(shapes, "Group sibling")
     # A text shape that is neither a text box nor has a geometry: python-pptx
     # cannot classify it, but its text must still be extracted. If the guard
@@ -500,6 +538,7 @@ def test_extract_text_pptx_preserves_grouped_text_and_order(group_depth):
     # The soft break comes out as "\n": the pipeline's sanitizer deletes "\v".
     assert extract_text(file_bytes.getvalue(), "pptx") == (
         "Before\nGrouped paragraph\nSecond paragraph\nSoft break\n\n"
+        "Energy:\nat rest\nWrapped group\nOnly fallback\n"
         "Group sibling\nUnclassified shape\nAfter\nNext slide\n"
     )
 
@@ -522,6 +561,13 @@ def test_extract_text_pptx_reads_tables_and_chart_titles_in_shape_order():
     table.cell(1, 1).text = "12\tms"
     table.cell(1, 2).text = "p95\np99\vtail\\ref"
     # All-empty trailing row must not emit blank tab lines.
+
+    # PowerPoint wraps a frame in mc:AlternateContent as well (a SmartArt
+    # diagram that holds an equation, a chart of a newer kind); a table in the
+    # chosen branch is read like any other.
+    wrapped = slide.shapes.add_table(1, 1, Inches(0), Inches(3), Inches(2), Inches(1))
+    wrapped.table.cell(0, 0).text = "Wrapped table"
+    wrap_alternate(wrapped.element, requires="a14")
 
     empty_table = slide.shapes.add_table(
         1, 2, Inches(0), Inches(3), Inches(2), Inches(1)
@@ -575,6 +621,7 @@ def test_extract_text_pptx_reads_tables_and_chart_titles_in_shape_order():
         "Heading\n"
         "Metric\t\tNotes\n"
         "Latency\t12&emsp;&emsp;ms\tp95<br>p99<br>tail\\\\ref\n"
+        "Wrapped table\n"
         "Units sold\nQuarterly\nProjected units\nFooter\n"
     )
 
@@ -632,15 +679,21 @@ def test_extract_text_docx_keeps_horizontally_merged_cell_text_once():
 
 
 @pytest.mark.offline
-def test_extract_text_docx_repeats_vertically_merged_cell_text_per_row():
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_extract_text_docx_repeats_vertically_merged_cell_text_per_row(wrapped):
     document = Document()
-    table = document.add_table(rows=2, cols=2)
-    table.cell(0, 0).merge(table.cell(1, 0)).text = "Region"
+    table = document.add_table(rows=3, cols=2)
+    table.cell(0, 0).merge(table.cell(2, 0)).text = "Region"
     table.cell(0, 1).text = "North"
     table.cell(1, 1).text = "South"
+    table.cell(2, 1).text = "East"
+    if wrapped:
+        row = table.rows[1]._tr
+        wrap_alternate(row.tc_lst[0])
+        wrap_alternate(row)
 
     assert extract_text(_docx_bytes(document), "docx") == (
-        "Region\tNorth\nRegion\tSouth"
+        "Region\tNorth\nRegion\tSouth\nRegion\tEast"
     )
 
 
@@ -818,12 +871,36 @@ def test_extract_text_docx_leaves_out_runs_that_are_not_the_paragraph_text():
         f'<mc:AlternateContent xmlns:mc="{mc}"><mc:Choice Requires="w14">'
         f"{_run('CHOICE')}</mc:Choice><mc:Fallback>{_run('FALLBACK')}</mc:Fallback>"
         "</mc:AlternateContent>"
+        # A nested complex field inside the IF's code: its cached PAGE result
+        # (1) is code, not paragraph text; Word shows only the outer result.
+        # The nested field sits under a generic inline container and an
+        # AlternateContent choice, so the hidden set must be threaded through
+        # both recursive walks; the trailing run stays after the outer result.
+        '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+        "<w:r><w:instrText> IF </w:instrText></w:r>"
+        '<w:ins w:id="5" w:author="a">'
+        f'<mc:AlternateContent xmlns:mc="{mc}"><mc:Choice Requires="w14">'
+        '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+        "<w:r><w:instrText> PAGE </w:instrText></w:r>"
+        '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+        f"{_run('1')}"
+        '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+        f"</mc:Choice><mc:Fallback>{_run('fallback')}</mc:Fallback>"
+        "</mc:AlternateContent>"
+        "</w:ins>"
+        '<w:r><w:instrText> = 1 "one" "many" </w:instrText></w:r>'
+        '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+        f"{_run('one')}"
+        '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+        f"{_run(' tail')}"
     )
 
     def build(document):
         _append_xml(document, f"<w:p {_W_DECL}>{content}</w:p>")
 
-    assert extract_text(_built_docx_bytes(build), "docx") == "NEW PLACE漢CHOICE"
+    assert extract_text(_built_docx_bytes(build), "docx") == (
+        "NEW PLACE漢CHOICEone tail"
+    )
 
 
 @pytest.mark.offline
@@ -852,8 +929,10 @@ def test_extract_text_docx_keeps_document_order_and_reads_one_alternate_branch()
         for content in paragraphs:
             _append_xml(document, f"<w:p {_W_DECL}>{content}</w:p>")
 
+        add_alternate_blocks(document)
+
     assert extract_text(_built_docx_bytes(build), "docx") == (
-        "before漢after\n5\nonly fallback"
+        "before漢after\n5\nonly fallback\nService every 500 hours\n\n35 kg\n\nFallback only"
     )
 
 
@@ -977,6 +1056,8 @@ def test_extract_text_docx_hidden_cells_keep_their_grid_columns():
 
     def build(document):
         _append_xml(document, table)
+        placeholder_cell = document.tables[0]._tbl.find(".//" + qn("w:sdtContent"))[0]
+        wrap_alternate(fallback=placeholder_cell)
 
     # Both hidden cells span Qty and Price. The notes keep their column.
     assert extract_text(_built_docx_bytes(build), "docx") == (
@@ -1032,7 +1113,9 @@ def test_extract_text_docx_leaves_out_controls_showing_their_placeholder():
     assert extract_text(_built_docx_bytes(build), "docx") == "Name: \nDate: 2024-05-01"
 
 
-def _make_encrypted_pdf_bytes(text: str, *, password: str, algorithm: str) -> bytes:
+def _make_encrypted_pdf_bytes(
+    text: str, *, password: str, algorithm: str, owner_password: str | None = None
+) -> bytes:
     """Build a one-page PDF showing ``text`` and encrypt it with pypdf."""
     from pypdf import PdfReader, PdfWriter
 
@@ -1063,24 +1146,44 @@ def _make_encrypted_pdf_bytes(text: str, *, password: str, algorithm: str) -> by
     )
 
     writer = PdfWriter(clone_from=PdfReader(BytesIO(out.getvalue())))
-    writer.encrypt(user_password=password, algorithm=algorithm)
+    writer.encrypt(
+        user_password=password, owner_password=owner_password, algorithm=algorithm
+    )
     encrypted = BytesIO()
     writer.write(encrypted)
     return encrypted.getvalue()
 
 
 @pytest.mark.offline
-@pytest.mark.parametrize("algorithm", ["AES-128", "AES-256"])
-def test_extract_text_pdf_decrypts_aes_encrypted_pdf(algorithm):
+@pytest.mark.parametrize(
+    ("algorithm", "user_password", "owner_password", "supplied", "in_subprocess"),
+    [
+        pytest.param("AES-128", "secret", None, "secret", True, id="AES-128"),
+        pytest.param("AES-256", "secret", None, "secret", True, id="AES-256"),
+        # Permission-only PDF: the empty user password opens it, and a
+        # configured password that matches neither must not displace it. The
+        # password logic lives in pdf_worker.extract, so no child is needed.
+        pytest.param(
+            "AES-128", "", "owner", "unrelated", False, id="empty-user-password"
+        ),
+    ],
+)
+def test_extract_text_pdf_decrypts_aes_encrypted_pdf(
+    algorithm, user_password, owner_password, supplied, in_subprocess, monkeypatch
+):
     # pypdf decrypts AES only through an installed crypto backend
     # (``cryptography``, else ``pycryptodome``); its pure-Python fallback raises
     # DependencyError. LightRAG ships ``cryptography`` for this, so this pins
     # that dropping it breaks encrypted-PDF uploads loudly here, not in prod.
+    monkeypatch.setenv("PDF_EXTRACT_IN_SUBPROCESS", str(in_subprocess).lower())
     file_bytes = _make_encrypted_pdf_bytes(
-        "Encrypted hello", password="secret", algorithm=algorithm
+        "Encrypted hello",
+        password=user_password,
+        owner_password=owner_password,
+        algorithm=algorithm,
     )
 
-    assert "Encrypted hello" in extract_text(file_bytes, "pdf", pdf_password="secret")
+    assert "Encrypted hello" in extract_text(file_bytes, "pdf", pdf_password=supplied)
 
 
 @pytest.mark.offline

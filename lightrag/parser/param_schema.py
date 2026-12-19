@@ -637,7 +637,12 @@ def normalize_engine_params(
     text parsing.  Returns a **coerced** dict (e.g. ``force_ocr`` becomes a real
     ``bool``, ``page_range`` a validated comma-joined string) so what gets
     persisted is exactly what the engine override seam consumes.  Accepts a
-    ``page_range`` value as either a list or a comma-joined string.
+    ``page_range`` value as either a list of strings or a comma-joined string.
+
+    Same rules as the text path: a list parameter given under both its alias
+    and its canonical name is combined in input order, any other parameter
+    given twice is an error, and ``None`` or a non-string value for a string
+    parameter is rejected rather than stringified.
     """
     if not params:
         return {}, []
@@ -647,6 +652,8 @@ def normalize_engine_params(
 
     result: dict[str, Any] = {}
     errors: list[str] = []
+    seen: set[str] = set()
+    list_values: dict[str, list[str]] = {}
     for key, value in params.items():
         spec = by_name.get(str(key))
         if spec is None:
@@ -655,10 +662,34 @@ def normalize_engine_params(
                 f"parameters: {supported_engine_param_names(engine)}"
             )
             continue
-        if spec.is_list and isinstance(value, (list, tuple)):
-            value = ",".join(str(v).strip() for v in value)
-        else:
-            value = str(value).strip()
+        if spec.is_list:
+            # A list parameter may repeat across its alias and canonical name,
+            # matching parse_engine_params: collect every segment in input order.
+            values = value if isinstance(value, (list, tuple)) else [value]
+            if not all(isinstance(item, str) for item in values):
+                errors.append(
+                    f"engine parameter {spec.canonical!r} must be a string or "
+                    f"a list of strings, got {type(value).__name__}"
+                )
+                continue
+            list_values.setdefault(spec.canonical, []).extend(
+                item.strip() for item in values
+            )
+            continue
+        if spec.canonical in seen:
+            errors.append(f"engine parameter {spec.canonical!r} may not be repeated")
+            continue
+        seen.add(spec.canonical)
+        if value is None or (
+            spec.kind in {"str", "enum"} and not isinstance(value, str)
+        ):
+            expected = "a boolean" if spec.kind == "bool" else "a string"
+            errors.append(
+                f"engine parameter {spec.canonical!r} must be {expected}, "
+                f"got {type(value).__name__}"
+            )
+            continue
+        value = str(value).strip()
         coerced, error = _coerce_engine_value(
             spec, value, label=f"engine parameter {spec.canonical!r}"
         )
@@ -666,6 +697,18 @@ def normalize_engine_params(
             errors.append(error)
             continue
         result[spec.canonical] = coerced
+
+    for canonical, values in list_values.items():
+        spec = by_name[canonical]
+        coerced, error = _coerce_engine_value(
+            spec,
+            ",".join(values),
+            label=f"engine parameter {spec.canonical!r}",
+        )
+        if error is not None:
+            errors.append(error)
+            continue
+        result[canonical] = coerced
     return result, errors
 
 

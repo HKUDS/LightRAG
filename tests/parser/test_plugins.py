@@ -133,3 +133,35 @@ def test_cli_sees_entry_point_engine(monkeypatch, third_party_cleanup):
     # (an unknown engine would exit 2 from argparse instead).
     rc = cli.main(["/nonexistent/x.baz", "--engine", "cli-plug-engine"])
     assert rc == 1
+
+
+def test_failed_entry_point_enumeration_can_be_retried(
+    monkeypatch, third_party_cleanup
+):
+    calls = []
+
+    def _register():
+        registry.register_parser(
+            registry.ParserSpec(
+                engine_name="retry-engine",
+                impl="x:Y",
+                suffixes=frozenset({"rty"}),
+                queue_group="retry-engine",
+                concurrency=1,
+            )
+        )
+
+    def _discover(*, group):
+        assert group == plugins.ENTRY_POINT_GROUP
+        calls.append(group)
+        if len(calls) == 1:
+            raise RuntimeError("broken distribution metadata")
+        return [_FakeEntryPoint("retryplug", "pkg.mod:register", _register)]
+
+    monkeypatch.setattr(plugins, "entry_points", _discover)
+    third_party_cleanup.append("retry-engine")
+
+    with pytest.raises(RuntimeError, match="broken distribution metadata"):
+        plugins.load_third_party_parsers()
+    assert plugins.load_third_party_parsers() == ["retryplug"]
+    assert "retry-engine" in registry.supported_parser_engines()

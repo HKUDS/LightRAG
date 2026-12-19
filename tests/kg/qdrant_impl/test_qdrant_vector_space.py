@@ -58,10 +58,21 @@ _GLOBAL_CONFIG = {
 
 class TestQdrantVectorSpaceRefusal:
     @staticmethod
-    def _client(*, legacy_name, legacy_dim, legacy_total, workspace_count=None):
-        """A Qdrant client holding only ``legacy_name``, at ``legacy_dim``."""
+    def _client(
+        *,
+        legacy_name,
+        legacy_dim,
+        legacy_total,
+        workspace_count=None,
+        new_name=None,
+        new_workspace_count=0,
+    ):
+        """A Qdrant client holding ``legacy_name`` (at ``legacy_dim``) and, when
+        ``new_name`` is given, an already-existing target collection."""
         client = MagicMock()
-        client.collection_exists.side_effect = lambda name: name == legacy_name
+        client.collection_exists.side_effect = lambda name: (
+            name in (legacy_name, new_name)
+        )
 
         legacy_info = MagicMock()
         legacy_info.config.params.vectors.size = legacy_dim
@@ -76,7 +87,9 @@ class TestQdrantVectorSpaceRefusal:
 
         def count(collection_name, exact=True, count_filter=None):
             result = MagicMock()
-            if collection_name != legacy_name:
+            if collection_name == new_name:
+                result.count = new_workspace_count
+            elif collection_name != legacy_name:
                 result.count = 0
             elif count_filter is not None and workspace_count is not None:
                 result.count = workspace_count
@@ -167,6 +180,57 @@ class TestQdrantVectorSpaceRefusal:
             self._setup(client, dim=768)
 
         assert "7 record(s)" in str(excinfo.value)
+
+    @pytest.mark.parametrize(
+        ("workspace_count", "new_workspace_count", "refuses"),
+        [
+            pytest.param(7, 0, True, id="tagged-rows-for-workspace"),
+            pytest.param(None, 0, True, id="untagged"),
+            pytest.param(7, 5, False, id="already-migrated"),
+        ],
+    )
+    def test_an_existing_target_still_refuses_what_it_would_migrate(
+        self, workspace_count, new_workspace_count, refuses
+    ):
+        """The refusal does not depend on the target collection being new.
+
+        A target that already exists but holds nothing for this workspace
+        migrates the legacy rows into it just the same, so a legacy collection in
+        another embedding space must be refused there too. A workspace the
+        target already serves migrates nothing and is not refused.
+        """
+        client = self._client(
+            legacy_name="lightrag_vdb_chunks",
+            legacy_dim=1536,
+            legacy_total=100,
+            workspace_count=workspace_count,
+            new_name="lightrag_vdb_chunks_test_model_768d",
+            new_workspace_count=new_workspace_count,
+        )
+
+        if refuses:
+            with pytest.raises(VectorSpaceMismatchError) as excinfo:
+                self._setup(client, dim=768)
+
+            error = excinfo.value
+            assert not isinstance(error, DataMigrationError)
+            assert error.container == "lightrag_vdb_chunks"
+            assert (error.stored_dim, error.expected_dim) == (1536, 768)
+            assert f"{workspace_count or 100} record(s)" in str(error)
+            # No migration read: the only scroll allowed is the tagging probe.
+            assert all(
+                call.kwargs.get("with_vectors") is False
+                for call in client.scroll.call_args_list
+            )
+        else:
+            self._setup(client, dim=768)
+
+            # An already-migrated workspace returns before reading legacy.
+            client.scroll.assert_not_called()
+
+        client.create_collection.assert_not_called()
+        client.upsert.assert_not_called()
+        client.delete_collection.assert_not_called()
 
     async def test_a_refused_instance_can_still_be_dropped(self):
         """drop() then initialize() is the recovery, so the refusal may not

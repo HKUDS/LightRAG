@@ -362,23 +362,40 @@ def test_public_chunking_adds_part_suffixes_to_all_table_split_fragments(tmp_pat
 
 @pytest.mark.offline
 @pytest.mark.parametrize(
-    "table_text",
+    ("table_text", "markers"),
     [
         # One row: there is no row boundary to cut at.
         pytest.param(
             '<table id="tb-1" format="json">'
             + json.dumps([[{"col": "x" * 2000}]])
             + "</table>",
+            (),
             id="single-row",
         ),
         # No format attribute and a body that is neither JSON nor HTML.
         pytest.param(
             '<table id="weird">' + ("plain row text " * 300) + "</table>",
+            (),
             id="unknown-format",
+        ),
+        # The table tag match ends the body at the inner ``</table>``, and
+        # its two inner rows still split into two rows; before the
+        # nested-table guard the chunker serialized that truncated table
+        # (one 119-token piece) and dropped "after"/"tail".
+        pytest.param(
+            '<table id="tb-nested" format="html">'
+            "<tr><td>before<table><tr><td>inner one</td></tr>"
+            "<tr><td>inner two</td></tr></table>after</td><td>tail</td><td>"
+            + "P" * 400
+            + "</td></tr></table>",
+            ("before", "inner", "after", "tail"),
+            id="nested-table",
         ),
     ],
 )
-def test_split_table_text_without_row_boundary_falls_to_character_split(table_text):
+def test_split_table_text_without_row_boundary_falls_to_character_split(
+    table_text, markers
+):
     # The table cannot be reduced at a row boundary, so it is character-split
     # and every piece still honors target_max.
     tokenizer = _make_tokenizer()
@@ -393,6 +410,9 @@ def test_split_table_text_without_row_boundary_falls_to_character_split(table_te
 
     assert len(pieces) >= 2
     assert all(_count_tokens(tokenizer, p) <= 500 for p in pieces)
+    joined = "".join(pieces)
+    for marker in markers:
+        assert marker in joined
 
 
 @pytest.mark.offline

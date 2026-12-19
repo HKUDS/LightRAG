@@ -710,40 +710,60 @@ class JsonDocStatusStorage(DocStatusStorage):
     async def resolve_doc_source_strict(
         self, canonical_source_key: str
     ) -> SourceResolution:
-        """Typed source resolution (see base contract).
+        """Resolve one exact spelling with the same primary rules as a batch."""
+        return (await self.resolve_doc_sources_strict([canonical_source_key]))[
+            canonical_source_key
+        ]
 
-        Collects up to two PRIMARY (``metadata.is_duplicate != true``) rows for
-        the canonical basename and maps 0/1/≥2 → Absent/Unique/Conflict. The
-        in-memory scan has no transport failure surface, so a returned
-        ``SourceAbsent`` IS confirmed absence (uninitialized storage raises).
+    async def resolve_doc_sources_strict(
+        self, canonical_source_keys: Sequence[str]
+    ) -> dict[str, SourceResolution]:
+        """Resolve exact spellings in one pass over the shared status map.
+
+        A manager proxy copies the whole table for each items() call. Keep
+        at most two primary candidates per requested name, as a third cannot
+        change a conflict. Only a unique match needs a scheduling record.
         """
         if self._storage_lock is None:
             raise StorageNotInitializedError("JsonDocStatusStorage")
-        if not canonical_source_key or canonical_source_key == "unknown_source":
-            return SourceAbsent()
-        candidates: list[tuple[str, dict[str, Any]]] = []
+        matches: dict[str, list[tuple[str, dict[str, Any]]]] = {
+            key: [] for key in canonical_source_keys if key and key != "unknown_source"
+        }
+        result: dict[str, SourceResolution] = dict.fromkeys(
+            canonical_source_keys, SourceAbsent()
+        )
+        if not matches:
+            return result
+        outstanding = len(matches)
         async with self._storage_lock:
             for doc_id, row in self._data.items():
                 if not isinstance(row, dict):
                     continue
-                if row.get("file_path") == canonical_source_key and not (
-                    self._is_duplicate_row(row)
-                ):
-                    candidates.append((doc_id, dict(row)))
-                    if len(candidates) >= 2:
+                key = row.get("file_path")
+                if not isinstance(key, str) or key not in matches:
+                    continue
+                candidates = matches[key]
+                if len(candidates) == 2 or self._is_duplicate_row(row):
+                    continue
+                candidates.append((doc_id, dict(row)))
+                if len(candidates) == 2:
+                    outstanding -= 1
+                    if not outstanding:
                         break
-        if not candidates:
-            return SourceAbsent()
-        if len(candidates) == 1:
-            doc_id, row = candidates[0]
-            return SourceUnique(
-                doc_id=doc_id,
-                doc=self._scheduling_record_from_raw(doc_id, row),
-            )
-        return SourceConflict(
-            candidate_count=None,
-            sample_doc_ids=tuple(sorted(doc_id for doc_id, _ in candidates)),
-        )
+
+        for key, candidates in matches.items():
+            if len(candidates) == 1:
+                doc_id, row = candidates[0]
+                result[key] = SourceUnique(
+                    doc_id=doc_id,
+                    doc=self._scheduling_record_from_raw(doc_id, row),
+                )
+            elif candidates:
+                result[key] = SourceConflict(
+                    candidate_count=None,
+                    sample_doc_ids=tuple(sorted(doc_id for doc_id, _ in candidates)),
+                )
+        return result
 
     async def get_by_id_strict(self, id: str) -> Union[dict[str, Any], None]:
         """Strict point read: complete-or-raise (base contract).
