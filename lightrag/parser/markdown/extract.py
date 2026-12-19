@@ -213,10 +213,6 @@ class MarkdownExtraction:
     assets: dict[str, dict] = field(default_factory=dict)
 
 
-def _clean_heading(text: str) -> str:
-    return _HEADING_TRAILING_HASHES_RE.sub("", text).strip()
-
-
 def _iter_row_cells(s: str) -> Iterator[str]:
     """Yield ``s`` split on its column separators, unescaping as it goes.
 
@@ -851,6 +847,17 @@ def extract_markdown(
             }
         return drawing_marker(ref)
 
+    def _parse_heading(source: str) -> tuple[str, str]:
+        # A skipped image can expose a literal # at the end of the heading.
+        closing = _HEADING_TRAILING_HASHES_RE.search(source)
+        raw = _replace_inline_images(source, _resolve_image)
+        text = raw.removesuffix(closing[0]) if closing else raw
+        # Keep author-written marker examples, removing only generated drawings.
+        clean = DRAWING_MARKER_RE.sub(
+            lambda m: "" if m.group(1) in out.drawings else m.group(0), text
+        ).strip()
+        return raw, clean
+
     def _emit_inline(line: str) -> None:
         nonlocal has_block_payload
         before = len(out.drawings)
@@ -951,8 +958,7 @@ def extract_markdown(
                 i += 1
                 continue
             level = len(heading_match.group(1))
-            raw = heading_match.group(2)
-            clean = _clean_heading(raw)
+            raw, clean = _parse_heading(heading_match.group(2))
             while heading_stack and heading_stack[-1][0] >= level:
                 heading_stack.pop()
             parents = [h for _, h in heading_stack if h]
