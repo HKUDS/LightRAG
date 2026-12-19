@@ -1874,10 +1874,20 @@ an existing relationship endpoint gains the relationship's chunk, as a document
 merge does. Deleting a document that contributed to the object therefore keeps
 it, attributed to the custom chunk.
 
+Keys beyond the fixed entity/relation schema are preserved as **custom graph
+fields**, in the same validation phase as the rest of the payload (before any
+write): scalars must satisfy the portable attribute rule every graph backend
+enforces (`str`, `int`, finite `float`, `bool`), and lists/dicts are stored as
+their JSON text, because GraphML cannot carry a nested value. The same applies
+to the `create_entity` / `create_relation` operations below. Custom fields
+reach the graph storage only — the vector payloads keep their fixed schema —
+and the edit operations still reject unknown keys, so a custom field is set at
+creation and preserved by later edits rather than updated through them.
+
 * Other Entity and Relation Operations
-  - **create_entity**: Creates a new entity with specified attributes
+  - **create_entity**: Creates a new entity with specified attributes; extra keys become custom graph fields
   - **edit_entity**: Updates an existing entity's attributes or renames it
-  - **create_relation**: Creates a new relation between existing entities
+  - **create_relation**: Creates a new relation between existing entities; extra keys become custom graph fields
   - **edit_relation**: Updates an existing relation's attributes
 
 These operations maintain data consistency across both the graph database and vector database components.

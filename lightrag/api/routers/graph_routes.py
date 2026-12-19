@@ -149,7 +149,12 @@ class EntityCreateRequest(BaseModel):
     )
     entity_data: Dict[str, Any] = Field(
         ...,
-        description="Dictionary containing entity properties. Common fields include 'description' and 'entity_type'.",
+        description=(
+            "Dictionary containing entity properties. Common fields include "
+            "'description' and 'entity_type'. Additional keys are preserved "
+            "as custom graph fields: scalars must be str/int/float/bool, and "
+            "lists/dicts are stored as their JSON text."
+        ),
         examples=[
             {
                 "description": "Electric vehicle manufacturer",
@@ -202,7 +207,9 @@ class RelationCreateRequest(BaseModel):
             "Relationship properties. Weight is the distinct-source evidence "
             "floor plus an optional boost and cannot be below the number of "
             "distinct real source_id values. Omit source_id for a source-less "
-            "non-negative fractional weight."
+            "non-negative fractional weight. Additional keys are preserved "
+            "as custom graph fields: scalars must be str/int/float/bool, and "
+            "lists/dicts are stored as their JSON text."
         ),
         examples=[
             {
