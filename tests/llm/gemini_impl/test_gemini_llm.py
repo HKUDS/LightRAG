@@ -348,11 +348,17 @@ def test_gemini_vertexai_env_off_uses_api_key(monkeypatch, request, value):
     gemini_module = _load_gemini_module(monkeypatch, request)
     gemini_module._get_gemini_client.cache_clear()
     monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", value)
+    # A cross-provider Gemini embedding: LLM_BINDING_API_KEY is the OpenAI
+    # key and must not win over the Gemini key.
+    monkeypatch.setenv("LLM_BINDING_API_KEY", "sk-other-provider")
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-env-key")
 
     client = gemini_module._get_gemini_client("test-key", None)
 
     assert client.kwargs["api_key"] == "test-key"
     assert client.kwargs["vertexai"] is False
+    assert gemini_module._ensure_api_key("") == "gemini-env-key"
+    assert gemini_module._ensure_api_key("explicit-key") == "explicit-key"
 
 
 @pytest.mark.offline
