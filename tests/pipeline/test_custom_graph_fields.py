@@ -161,9 +161,7 @@ async def test_acreate_entity_without_custom_fields_is_unchanged(rag):
     ],
     ids=["none", "dot-name", "dollar-name", "set-value", "nan", "int64"],
 )
-async def test_acreate_entity_rejects_unstorable_custom_field(
-    rag, extra, match
-):
+async def test_acreate_entity_rejects_unstorable_custom_field(rag, extra, match):
     with pytest.raises(ValueError, match=match):
         await rag.acreate_entity("Foo", {"description": "Curated Foo", **extra})
 

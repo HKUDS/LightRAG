@@ -6055,9 +6055,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
                 # Keyed by the sorted normalized endpoint pair; a repeated
                 # pair keeps the last value, matching the dedup below.
-                relationship_custom_fields: dict[
-                    tuple[str, str], dict[str, Any]
-                ] = {}
+                relationship_custom_fields: dict[tuple[str, str], dict[str, Any]] = {}
                 normalized_relationships: list[dict[str, Any]] = []
                 for index, relationship_data in enumerate(
                     custom_kg.get("relationships", [])
