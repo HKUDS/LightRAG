@@ -1559,3 +1559,29 @@ def test_extract_text_ipynb_without_any_source_extracts_nothing():
 def test_extract_text_ipynb_rejects_malformed(file_bytes, match):
     with pytest.raises(LegacyExtractionError, match=match):
         extract_text(file_bytes, "ipynb")
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize("suffix", ["html", "htm"])
+def test_extract_text_html_keeps_only_page_text(suffix):
+    page = (
+        b"<html><head><title>Leave policy</title>"
+        b"<style>.a{color:red}</style>"
+        b"<script>var tracker = 'x1';</script></head>"
+        b"<body><p>Staff get <b>24</b> days &amp; 2 floating holidays.</p>"
+        b"<ul><li>First</li><li>Second</li></ul></body></html>"
+    )
+
+    assert extract_text(page, suffix) == (
+        "Leave policy\n"
+        "Staff get 24 days & 2 floating holidays.\n"
+        "First\n"
+        "Second"
+    )
+
+
+@pytest.mark.offline
+def test_extract_text_html_without_text_extracts_nothing():
+    page = b"<html><head><script>var x = 1;</script></head><body></body></html>"
+
+    assert extract_text(page, "html") == ""
