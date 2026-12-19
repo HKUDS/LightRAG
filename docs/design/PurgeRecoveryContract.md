@@ -336,7 +336,7 @@ Accepted residue: an object whose sources `aedit_entity` / `aedit_relation` clea
 
 ### Endpoints kept by their edges
 
-A relation's chunks support both of its endpoints. `_merge_edges_then_upsert` therefore records every chunk of the incoming relation records on both endpoints' `entity_chunks` rows, including a chunk the relation's own source limit left out of the edge's `source_id` and a batch that the KEEP limit skips entirely. Each endpoint applies its own limit to its `source_id`.
+A relation's chunks support both of its endpoints. `_merge_edges_then_upsert` therefore records every chunk of the incoming relation records on both endpoints' `entity_chunks` rows, including a chunk the relation's own source limit left out of the edge's `source_id` and a batch that the KEEP limit skips entirely. Each endpoint applies its own limit to its `source_id`, and the files of the chunks that enter it are added to the endpoint's `file_path`. A rebuild keeps them: a surviving chunk that names the entity only as an endpoint has no entity record, so its file is read from the chunk row.
 
 Versions before this rule recorded an over-limit chunk on the relation row alone. The endpoint's row can then lack a chunk of a surviving document, so deleting the documents it does name would remove the entity and, with it, an edge that the surviving document still supports. Nothing rewrites those rows, so the purge checks at the point of loss: before it deletes an entity, it reads the tracking rows of the entity's incident edges (the edge's `source_id` only when a row is absent). If one still names a chunk that is stored in `text_chunks` and is not being deleted, the entity is kept and rebuilt from those chunks, which also become its tracking row.
 
