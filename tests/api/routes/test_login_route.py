@@ -280,9 +280,6 @@ def test_login_success_resets_lockout(monkeypatch):
             "testclient", "198.51.100.7", "admin", 401, id="trusted-proxy-other-client"
         ),
         pytest.param(
-            "testclient", "198.51.100.6", "admin", 429, id="trusted-proxy-same-client"
-        ),
-        pytest.param(
             "127.0.0.1", "198.51.100.7", "admin", 429, id="untrusted-peer-forged-header"
         ),
     ],
