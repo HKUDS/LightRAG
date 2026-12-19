@@ -7004,6 +7004,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             enable_rerank=param.enable_rerank,
             include_retrieval_diagnostics=param.include_retrieval_diagnostics,
             doc_ids=list(doc_ids) if doc_ids is not None else None,
+            rewrite_query_with_history=param.rewrite_query_with_history,
         )
 
         # Both retrieval paths return None when all evidence is lost. Keep

@@ -278,7 +278,8 @@ class QueryParam:
     max_total_tokens: int = int(os.getenv("MAX_TOTAL_TOKENS", "30000"))
     """Maximum total tokens budget for the entire query context (entities + relations + chunks + system prompt)."""
 
-    # History messages are only sent to LLM for context, not used for retrieval
+    # History messages are sent to the LLM for context; retrieval ignores them
+    # unless rewrite_query_with_history is set
     conversation_history: list[dict[str, str]] = field(default_factory=list)
     """Stores past conversation history to maintain context.
     Format: [{"role": "user/assistant", "content": "message"}].
@@ -300,6 +301,9 @@ class QueryParam:
 
     doc_ids: list[str] | None = None
     """Restrict retrieval to these documents. Every mode except bypass; see below."""
+
+    rewrite_query_with_history: bool = os.getenv("QUERY_REWRITE_WITH_HISTORY", "false") == "true"
+    """Retrieve with a standalone rewrite of a follow-up question. See docs/QueryRewrite.md."""
 ```
 
 > The default value of `top_k` can be changed by the environment variable `TOP_K`.

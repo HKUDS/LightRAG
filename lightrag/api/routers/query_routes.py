@@ -123,7 +123,21 @@ class QueryRequest(BaseModel):
 
     conversation_history: Optional[List[Dict[str, Any]]] = Field(
         default=None,
-        description="History messages are only sent to LLM for context, not used for retrieval. Format: [{'role': 'user/assistant', 'content': 'message'}].",
+        description="History messages are sent to the LLM for context. They are not used for retrieval unless rewrite_query_with_history is enabled. Format: [{'role': 'user/assistant', 'content': 'message'}].",
+    )
+
+    rewrite_query_with_history: Optional[bool] = Field(
+        default=None,
+        description=(
+            "If True and conversation_history is not empty, the keyword LLM "
+            "first rewrites the query into a standalone query (resolving "
+            "pronouns and references such as 'it' or 'that company' from the "
+            "history), and retrieval uses the rewrite. The answer is still "
+            "generated for the original query. Costs one extra LLM call. "
+            "/query/data reports the rewrite in metadata.query_rewrite. "
+            "Ignored in bypass mode. Default: the server's "
+            "QUERY_REWRITE_WITH_HISTORY setting (False unless set)."
+        ),
     )
 
     user_prompt: Optional[str] = Field(
@@ -608,7 +622,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
         - **mix**: Integrates knowledge graph retrieval with vector search (recommended)
         - **bypass**: Direct LLM query without knowledge retrieval
 
-        conversation_history parameteris sent to LLM only, does not affect retrieval results.
+        conversation_history is sent to the LLM only and does not affect retrieval, unless rewrite_query_with_history is set.
 
         **Usage Examples:**
 
@@ -947,7 +961,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
         - **mix**: Integrated knowledge graph + vector retrieval (recommended)
         - **bypass**: Direct LLM query without knowledge retrieval
 
-        conversation_history parameteris sent to LLM only, does not affect retrieval results.
+        conversation_history is sent to the LLM only and does not affect retrieval, unless rewrite_query_with_history is set.
 
         **Usage Examples**
 
