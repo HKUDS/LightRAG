@@ -605,6 +605,18 @@ class TestKVStorage:
             mock_client.indices.create.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_initialize_creates_index_without_date_detection(
+        self, global_config, embed_func, mock_client
+    ):
+        """Date detection would type ``entity_names`` from an entity named
+        like a date; the server behavior is pinned in
+        test_opensearch_kv_create_time_integration.py."""
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            await self._make(global_config, embed_func).initialize()
+        mappings = mock_client.indices.create.call_args.kwargs["body"]["mappings"]
+        assert (mappings["dynamic"], mappings["date_detection"]) == (True, False)
+
+    @pytest.mark.asyncio
     async def test_get_by_id(self, global_config, embed_func, mock_client):
         mock_client.mget = AsyncMock(
             return_value={
