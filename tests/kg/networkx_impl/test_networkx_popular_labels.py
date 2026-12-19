@@ -1,4 +1,4 @@
-"""NetworkXStorage.get_popular_labels ranking contract.
+"""NetworkX label ranking.
 
 NetworkX is the default backend and the reference implementation the
 BaseGraphStorage contract points at, so the two things the other backends were
@@ -27,6 +27,16 @@ def _make_storage(graph: nx.Graph) -> NetworkXStorage:
 
     storage._get_graph = _get_graph
     return storage
+
+
+@pytest.mark.asyncio
+async def test_search_keeps_the_exact_node_when_case_variants_tie():
+    graph = nx.Graph()
+    graph.add_nodes_from(["GO", "Go", "Go Board"])
+    storage = _make_storage(graph)
+
+    assert await storage.search_labels("Go", limit=1) == ["Go"]
+    assert await storage.search_labels("go") == ["GO", "Go", "Go Board"]
 
 
 @pytest.mark.asyncio
