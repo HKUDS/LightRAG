@@ -158,7 +158,7 @@ uv sync --extra api
 uv sync --extra test --extra offline
 ```
 
-`uv sync` creates the virtual environment in `.venv/`. Activate it with `source .venv/bin/activate` (Windows: `.venv\Scripts\activate`). With pip instead of uv: `python -m venv .venv`, activate it, then `pip install -e ./lightrag-cli -e ".[api]"` (or `pip install -e ./lightrag-cli -e ".[test,offline]"`). `./lightrag-cli` installs the `lightrag` command from the checkout; without it pip looks for the pinned `lightrag-cli` on PyPI.
+`uv sync` creates the virtual environment in `.venv/`, on the Python 3.12 that `.python-version` pins (the version CI and the Docker images use); uv downloads it when it is missing, and `--python 3.13` or `UV_PYTHON` selects another version (3.11 or newer). Activate it with `source .venv/bin/activate` (Windows: `.venv\Scripts\activate`). With pip instead of uv: `python -m venv .venv`, activate it, then `pip install -e ./lightrag-cli -e ".[api]"` (or `pip install -e ./lightrag-cli -e ".[test,offline]"`). `./lightrag-cli` installs the `lightrag` command from the checkout; without it pip looks for the pinned `lightrag-cli` on PyPI.
 
 **Step 3 — Build the WebUI**
 

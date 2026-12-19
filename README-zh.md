@@ -158,7 +158,7 @@ uv sync --extra api
 uv sync --extra test --extra offline
 ```
 
-`uv sync` 会在 `.venv/` 中创建虚拟环境，用 `source .venv/bin/activate` 激活（Windows：`.venv\Scripts\activate`）。使用 pip 而非 uv 时：`python -m venv .venv`，激活后执行 `pip install -e ./lightrag-cli -e ".[api]"`（或 `pip install -e ./lightrag-cli -e ".[test,offline]"`）。`./lightrag-cli` 从当前检出安装 `lightrag` 命令；省略它时 pip 会到 PyPI 查找固定版本的 `lightrag-cli`。
+`uv sync` 会在 `.venv/` 中创建虚拟环境，使用 `.python-version` 固定的 Python 3.12（CI 和 Docker 镜像使用的版本），本机没有时 uv 会自动下载；用 `--python 3.13` 或 `UV_PYTHON` 可选用其他版本（3.11 及以上）。用 `source .venv/bin/activate` 激活（Windows：`.venv\Scripts\activate`）。使用 pip 而非 uv 时：`python -m venv .venv`，激活后执行 `pip install -e ./lightrag-cli -e ".[api]"`（或 `pip install -e ./lightrag-cli -e ".[test,offline]"`）。`./lightrag-cli` 从当前检出安装 `lightrag` 命令；省略它时 pip 会到 PyPI 查找固定版本的 `lightrag-cli`。
 
 **第 3 步：构建 WebUI**
 
