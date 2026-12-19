@@ -165,6 +165,31 @@ def test_cell_markup_does_not_capture_a_later_real_tag() -> None:
             "Equations are written as <equation> tags.\n\n"
             '<equation format="latex">E=mc^2</equation>',
         ),
+        # The same for tables and cites.
+        (
+            "Use <table tags.\n\nRevenue grew 12%.\n\n"
+            '<table id="tb-doc-0001" format="json">[[1]]</table>',
+            "Use <table tags.\n\nRevenue grew 12%.\n\n"
+            '<table format="json">[[1]]</table>',
+        ),
+        (
+            "HTML uses <table> tags.\n\n"
+            '<table id="tb-doc-0001" format="json">[[1]]</table>',
+            'HTML uses <table> tags.\n\n<table format="json">[[1]]</table>',
+        ),
+        (
+            'HTML uses <cite> tags.\n\nSee <cite type="table" refid="tb-1">'
+            "Table 1</cite>.",
+            "HTML uses <cite> tags.\n\nSee Table 1.",
+        ),
+        # A nested table in an HTML body has no id and still belongs to the
+        # outer table, whose id is stripped.
+        (
+            '<table id="tb-doc-0001" format="html"><tr><td>'
+            "<table><tr><td>x</td></tr></table></td></tr></table>",
+            '<table format="html"><tr><td>'
+            "<table><tr><td>x</td></tr></table></td></tr></table>",
+        ),
     ],
 )
 def test_literal_tag_opener_does_not_capture_a_later_real_tag(
