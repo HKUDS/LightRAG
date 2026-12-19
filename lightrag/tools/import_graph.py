@@ -181,14 +181,30 @@ class _IdSpool:
 
 def _records(path: str) -> Iterator[tuple[int, dict[str, Any]]]:
     """Yield ``(line_number, record)`` for every non-blank line."""
-    with open(path, encoding="utf-8") as stream:
-        for number, line in enumerate(stream, start=1):
+    # Read as lightrag-diff-graph reads it: decoded line by line, so a byte
+    # that is not UTF-8 is refused with its line number like any other
+    # malformed input instead of ending the run with a traceback.
+    with open(path, "rb") as stream:
+        for number, data in enumerate(stream, start=1):
+            try:
+                line = data.decode("utf-8")
+            except UnicodeDecodeError:
+                raise ImportRefused(f"line {number}: not UTF-8 text") from None
             if not line.strip():
                 continue
             try:
                 record = json.loads(line)
+                # The record must also write back as strict UTF-8 JSON: this
+                # refuses bare NaN / Infinity and a lone surrogate escape
+                # (\ud800), which the SQLite spool cannot store.
+                json.dumps(record, ensure_ascii=False, allow_nan=False).encode()
             except json.JSONDecodeError as exc:
                 raise ImportRefused(f"line {number}: not valid JSON ({exc.msg})")
+            except (ValueError, RecursionError) as exc:
+                # ValueError covers an integer past Python's digit limit and
+                # UnicodeEncodeError; RecursionError is nesting deeper than
+                # the interpreter's limit.
+                raise ImportRefused(f"line {number}: not valid JSON ({exc})") from None
             if not isinstance(record, dict):
                 raise ImportRefused(f"line {number}: expected a JSON object")
             yield number, record
