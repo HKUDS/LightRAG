@@ -514,6 +514,34 @@ async def test_a_duplicate_marked_row_is_not_a_primary_candidate(doc_status):
     assert isinstance(resolution, SourceUnique)
     assert resolution.doc_id == "doc-keep"
 
+    # Batch lookups must filter markers per name. Include a tie at the
+    # sample boundary and a newer id that sorts before all the older ids.
+    batch = getattr(doc_status, "resolve_doc_sources_strict", None)
+    if batch is not None:
+        await _seed(
+            doc_status,
+            {
+                doc_id: _row(
+                    status=DocStatus.PROCESSED,
+                    created_at=_stamp(t),
+                    file_path="same.md",
+                )
+                for doc_id, t in [
+                    ("doc-z", 1),
+                    ("doc-c", 2),
+                    ("doc-b", 2),
+                    ("doc-a", 3),
+                ]
+            },
+        )
+        conflict = await doc_status.resolve_doc_source_strict("same.md")
+        assert isinstance(conflict, SourceConflict)
+        assert await batch(["dup.md", "same.md", "missing.md"]) == {
+            "dup.md": resolution,
+            "same.md": conflict,
+            "missing.md": SourceAbsent(),
+        }
+
 
 # ---------------------------------------------------------------------------
 # Derived-index consistency across the mutating paths.
