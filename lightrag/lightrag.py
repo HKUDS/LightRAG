@@ -5937,6 +5937,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         A relationship weight is bounded below by its number of distinct real
         evidence sources. Explicit weights may boost that baseline; omit the
         relationship ``source_id`` to use a fractional source-less weight.
+        Keys beyond the fixed entity/relation schema are preserved as custom
+        graph fields in the same validation phase, before any write: scalars
+        must satisfy the portable attribute rule, and lists/dicts are stored
+        as their JSON text (see ``lightrag.utils_graph``'s field contract).
 
         Writing an entity or relation that already exists replaces its
         description, type and keywords but MERGES its provenance: the custom
@@ -5977,6 +5981,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             interrupted: BaseException | None = None
             try:
                 from lightrag.utils_graph import (
+                    _ENTITY_CUSTOM_FIELD_RESERVED_KEYS,
+                    _RELATION_CUSTOM_FIELD_RESERVED_KEYS,
+                    _extract_custom_graph_fields,
                     _persist_graph_updates,
                     apply_relation_weight_floor,
                     relation_evidence_source_ids,
@@ -6017,6 +6024,12 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                         field=f"chunks[{index}].file_path",
                     )
 
+                # Custom fields (keys outside the fixed schema) are extracted
+                # and validated here, in the same phase as the identifier
+                # checks, so an unusable one fails before any write. Keyed by
+                # the normalized name; a repeated declaration keeps the last
+                # value, matching the entity dedup below.
+                entity_custom_fields: dict[str, dict[str, Any]] = {}
                 normalized_entities: list[dict[str, Any]] = []
                 for index, entity_data in enumerate(custom_kg.get("entities", [])):
                     _validate_custom_kg_file_path(
@@ -6030,8 +6043,21 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                             field=f"entities[{index}].entity_name",
                         )
                     )
+                    entity_custom_fields[normalized_entity_data["entity_name"]] = (
+                        _extract_custom_graph_fields(
+                            entity_data,
+                            reserved_keys=_ENTITY_CUSTOM_FIELD_RESERVED_KEYS,
+                            object_type="entity",
+                            context=f"Custom KG entities[{index}]",
+                        )
+                    )
                     normalized_entities.append(normalized_entity_data)
 
+                # Keyed by the sorted normalized endpoint pair; a repeated
+                # pair keeps the last value, matching the dedup below.
+                relationship_custom_fields: dict[
+                    tuple[str, str], dict[str, Any]
+                ] = {}
                 normalized_relationships: list[dict[str, Any]] = []
                 for index, relationship_data in enumerate(
                     custom_kg.get("relationships", [])
@@ -6085,6 +6111,21 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     normalized_relationship_data["weight"] = validate_relation_weight(
                         relationship_data.get("weight", 1.0),
                         "",
+                        context=f"Custom KG relationships[{index}]",
+                    )
+                    relationship_custom_fields[
+                        tuple(
+                            sorted(
+                                (
+                                    normalized_relationship_data["src_id"],
+                                    normalized_relationship_data["tgt_id"],
+                                )
+                            )
+                        )
+                    ] = _extract_custom_graph_fields(
+                        relationship_data,
+                        reserved_keys=_RELATION_CUSTOM_FIELD_RESERVED_KEYS,
+                        object_type="relation",
                         context=f"Custom KG relationships[{index}]",
                     )
                     normalized_relationships.append(normalized_relationship_data)
@@ -6200,6 +6241,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                         "file_path": file_path,
                         "created_at": int(time.time()),
                     }
+                    # Custom fields validated in the payload phase above.
+                    node_data.update(entity_custom_fields.get(entity_name, {}))
                     entity_nodes.append((entity_name, node_data))
                     node_data_copy = dict(node_data)
                     node_data_copy["entity_name"] = entity_name
@@ -6629,6 +6672,13 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                             "file_path": edge_file_path,
                             "created_at": int(time.time()),
                         }
+                        # Custom fields validated in the payload phase above;
+                        # keyed by the same sorted normalized endpoint pair.
+                        edge_data.update(
+                            relationship_custom_fields.get(
+                                tuple(sorted((src_id, tgt_id))), {}
+                            )
+                        )
                         edge_list.append((src_id, tgt_id, edge_data))
 
                         all_relationships_data.append(

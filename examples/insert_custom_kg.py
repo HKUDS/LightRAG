@@ -37,6 +37,9 @@ custom_kg = {
             "entity_type": "Person",
             "description": "A renowned researcher in AI",
             "source_id": "Source2",
+            # Keys beyond the fixed schema are preserved as custom graph
+            # fields: scalars as-is, lists/dicts as their JSON text.
+            "research_areas": ["machine learning", "NLP"],
         },
         {
             "entity_name": "UniversityB",

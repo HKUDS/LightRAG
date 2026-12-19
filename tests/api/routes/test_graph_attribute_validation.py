@@ -24,6 +24,7 @@ perfectly legal and must keep working).
 
 from __future__ import annotations
 
+import json
 from copy import deepcopy
 
 import pytest
@@ -479,17 +480,18 @@ class TestEntityCreateWritePathStaysHealthy:
         assert "AFTER" in rag.graphml_text()
 
     @pytest.mark.asyncio
-    async def test_unknown_key_is_still_ignored_not_rejected(self, rag):
-        """Create keeps dropping unknown keys.
+    async def test_unknown_key_is_preserved_as_a_custom_field(self, rag):
+        """Create keeps unknown keys, as validated custom fields.
 
-        It never wrote them (the named-field copy is a structural allowlist), so
-        turning them into a 400 would break working payloads for no gain. Only
-        the merging paths need reject-unknown.
+        The named-field copy is no longer the whole story: the remaining keys
+        are stored as custom graph fields (a dict as its JSON text), so they
+        must pass the same value rules that broke the write path before the
+        allowlist landed. Only the merging (edit) paths reject unknown keys.
         """
         await rag.create_entity("CREATE_EXTRA", poc_nested=NESTED)
 
         node = await rag.graph.get_node("CREATE_EXTRA")
-        assert "poc_nested" not in node
+        assert node["poc_nested"] == json.dumps(NESTED)
         assert "CREATE_EXTRA" in rag.graphml_text()
 
 

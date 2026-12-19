@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import time
 import asyncio
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, cast
@@ -20,6 +21,7 @@ from .utils import (
     make_relation_vdb_ids,
     normalize_entity_name,
     safe_vdb_operation_with_exception,
+    validate_graph_attributes,
 )
 from .base import (
     BaseGraphStorage,
@@ -37,7 +39,9 @@ if TYPE_CHECKING:
 # These are an allowlist, not documentation. `updated_data` used to be merged
 # into the stored object wholesale (`{**node_data, **updated_data}`), so any key
 # a caller invented was written with whatever value it carried -- including
-# values no graph backend can store. See `_sanitize_graph_fields`.
+# values no graph backend can store. See `_sanitize_graph_fields`. The create
+# paths no longer drop what is outside the allowlist: `_extract_custom_graph_fields`
+# validates the remaining keys and preserves them as custom graph fields.
 _TEXT_FIELD = "text"
 _NUMBER_FIELD = "number"
 
@@ -62,6 +66,21 @@ _RELATION_DATA_FIELDS: dict[str, str] = {
     "weight": _NUMBER_FIELD,
 }
 
+# Keys the create paths take as their own arguments or compute themselves. A
+# payload key with one of these names is a schema field (or an endpoint
+# identifier), never a custom field: `_extract_custom_graph_fields` skips it
+# and the path's own value wins.
+_ENTITY_CUSTOM_FIELD_RESERVED_KEYS = frozenset(_ENTITY_DATA_FIELDS) | {
+    "entity_name",
+    "entity_id",
+    "created_at",
+}
+_RELATION_CUSTOM_FIELD_RESERVED_KEYS = frozenset(_RELATION_DATA_FIELDS) | {
+    "src_id",
+    "tgt_id",
+    "created_at",
+}
+
 
 def _sanitize_graph_fields(
     data: dict[str, Any],
@@ -79,11 +98,12 @@ def _sanitize_graph_fields(
       mapping into the stored object, so an unrecognised key *is written*. It
       has to be refused, and refused loudly: silently dropping it on an edit
       endpoint would report success for a change that never happened.
-    * ``reject_unknown=False`` (the create paths) -- these already copy a fixed
-      set of named fields out of the mapping, so an unrecognised key is
-      structurally incapable of reaching storage. Only the values of the
-      recognised keys need checking, and refusing extra keys here would break
-      payloads that work today for no security gain.
+    * ``reject_unknown=False`` (the create paths) -- these copy a fixed set of
+      named fields out of the mapping, and the caller preserves the remaining
+      keys as custom graph fields through
+      ``_extract_custom_graph_fields``, which validates them separately. Only
+      the values of the recognised keys need checking here, and refusing extra
+      keys would break payloads that work today for no security gain.
 
     Per-field types matter as much as the allowlist. A value can be a perfectly
     storable scalar and still be wrong: ``{"source_id": 123}`` serializes fine
@@ -168,6 +188,59 @@ def _sanitize_graph_fields(
             sanitized[key] = value
 
     return sanitized
+
+
+def _extract_custom_graph_fields(
+    data: dict[str, Any],
+    *,
+    reserved_keys: frozenset[str],
+    object_type: str,
+    context: str,
+) -> dict[str, Any]:
+    """Return *data*'s keys outside *reserved_keys* as storable graph attributes.
+
+    The manual and custom-KG create paths write a fixed set of named fields;
+    every other key the caller supplied is a custom field and is preserved.
+    The value rules are the ones every graph backend already enforces for
+    caller input (see ``graph_attribute_value_rejection`` and
+    ``validate_graph_attributes``): a scalar must be a portable str/int/float/
+    bool, and a name must be XML-encodable and not read as a field path or an
+    update operator by a backend. Lists and dicts are stored as their JSON
+    text, because GraphML cannot carry a nested value and the Cypher backends
+    would store one as a non-portable type.
+
+    Args:
+        data: The caller-supplied entity/relation mapping.
+        reserved_keys: Names the path computes or takes as its own arguments.
+        object_type: ``"entity"`` or ``"relation"``, for error messages.
+        context: Prefix identifying the object being written.
+
+    Returns:
+        The custom fields, ready to merge into the node/edge payload. Empty
+        when the caller supplied none.
+
+    Raises:
+        ValueError: On a name or value no graph backend can store, or a
+            list/dict that is not JSON-serializable.
+    """
+    custom: dict[str, Any] = {}
+    for key, value in data.items():
+        if key in reserved_keys:
+            continue
+        if isinstance(value, (list, dict)):
+            try:
+                value = json.dumps(value, ensure_ascii=True, allow_nan=False)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"{context}: custom {object_type} field {key!r} must hold "
+                    f"JSON-serializable values: {exc}"
+                ) from exc
+        custom[key] = value
+    if custom:
+        # Names and values together: the portable rule owns both, so the
+        # custom fields are held to exactly what a schema field is held to.
+        validate_graph_attributes(custom, context=context)
+    return custom
 
 
 def relation_evidence_source_ids(source_id: str) -> list[str]:
@@ -2654,7 +2727,10 @@ async def acreate_entity(
         entities_vdb: Vector database storage for entities
         relationships_vdb: Vector database storage for relationships
         entity_name: Name of the new entity
-        entity_data: Dictionary containing entity attributes, e.g. {"description": "description", "entity_type": "type"}
+        entity_data: Dictionary containing entity attributes, e.g. {"description": "description", "entity_type": "type"}.
+            Keys outside the fixed schema are preserved as custom graph fields:
+            scalars must satisfy the portable attribute rule, and lists/dicts
+            are stored as their JSON text.
         entity_chunks_storage: Optional KV storage for tracking chunks that reference this entity
         relation_chunks_storage: Optional KV storage for tracking chunks that reference relations
         before_create: Optional migration hook, awaited after validation and before writes
@@ -2680,10 +2756,20 @@ async def acreate_entity(
         entity_data.get("description"), operation="create", object_type="entity"
     )
 
-    # The named-field copy below stops an unknown *key* from reaching storage,
-    # but not an unstorable *value* on a known one: a non-scalar `entity_type`
-    # reaches `upsert_node` unexamined. Type-check the recognised fields (extra
-    # keys stay ignored, as they always were -- see `_sanitize_graph_fields`).
+    # Custom fields are extracted and validated first, so an unusable key or
+    # value fails before the lock and before any storage is touched.
+    custom_fields = _extract_custom_graph_fields(
+        entity_data,
+        reserved_keys=_ENTITY_CUSTOM_FIELD_RESERVED_KEYS,
+        object_type="entity",
+        context=f"Entity '{entity_name}'",
+    )
+
+    # The named-field copy below type-checks the recognised fields: a
+    # non-scalar `entity_type` would otherwise reach `upsert_node` unexamined.
+    # The custom keys are not in its allowlist and stay ignored by it --
+    # `_extract_custom_graph_fields` above already validated them (extra keys
+    # would be refused here for no security gain; see `_sanitize_graph_fields`).
     entity_data = _sanitize_graph_fields(
         entity_data,
         allowed_fields=_ENTITY_DATA_FIELDS,
@@ -2726,6 +2812,9 @@ async def acreate_entity(
                 "file_path": entity_data.get("file_path", "manual_creation"),
                 "created_at": int(time.time()),
             }
+            # Custom fields validated above; reserved keys never reach here,
+            # so the computed entity_id/created_at are never overwritten.
+            node_data.update(custom_fields)
 
             # Prepare content for entity. Construct and verify the VDB
             # payload BEFORE the first graph mutation below: if truncation
@@ -2857,7 +2946,10 @@ async def acreate_relation(
         relation_data: Dictionary containing relation attributes. ``weight``
             defaults to 1.0 and must be at least the number of distinct real
             values in ``source_id``. An omitted ``source_id`` is stored as an
-            empty string and permits a non-negative fractional weight.
+            empty string and permits a non-negative fractional weight. Keys
+            outside the fixed schema are preserved as custom graph fields:
+            scalars must satisfy the portable attribute rule, and lists/dicts
+            are stored as their JSON text.
         relation_chunks_storage: Optional KV storage for tracking chunks that reference this relation
         before_create: Optional migration hook, awaited after validation and before writes
 
@@ -2886,8 +2978,14 @@ async def acreate_relation(
     # caught after resolution below.
     _reject_self_loop_relation(source_entity, target_entity, operation="create")
 
-    # Same reasoning as `acreate_entity`: values of the recognised fields are
-    # type-checked, unrecognised keys stay ignored.
+    # Same reasoning as `acreate_entity`: custom fields are extracted and
+    # validated first, and the recognised fields are type-checked below.
+    custom_fields = _extract_custom_graph_fields(
+        relation_data,
+        reserved_keys=_RELATION_CUSTOM_FIELD_RESERVED_KEYS,
+        object_type="relation",
+        context=f"Relation '{source_entity}'~'{target_entity}'",
+    )
     relation_data = _sanitize_graph_fields(
         relation_data,
         allowed_fields=_RELATION_DATA_FIELDS,
@@ -2963,6 +3061,9 @@ async def acreate_relation(
                 "file_path": relation_data.get("file_path", "manual_creation"),
                 "created_at": int(time.time()),
             }
+            # Custom fields validated above; reserved keys never reach here,
+            # so the computed created_at is never overwritten.
+            edge_data.update(custom_fields)
 
             # Normalize entity order for the VDB record's identity — kept
             # separate from source_entity/target_entity used for the graph
