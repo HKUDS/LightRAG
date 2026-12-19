@@ -658,6 +658,31 @@ def test_extract_text_pptx_counts_repeated_chart_titles_across_slides(monkeypatc
         extract_text(deck_bytes(3), "pptx")
 
 
+@pytest.mark.offline
+def test_extract_text_pptx_includes_speaker_notes_after_each_slide():
+    presentation = Presentation()
+    slide = presentation.slides.add_slide(presentation.slide_layouts[1])
+    slide.shapes.title.text = "Q3 results"
+    slide.placeholders[1].text = "Revenue up 12%"
+    slide.notes_slide.notes_text_frame.text = (
+        "Growth came from the Pune launch, not from pricing."
+    )
+    # A slide without notes (and one with an empty notes slide) adds nothing.
+    bare = presentation.slides.add_slide(presentation.slide_layouts[6])
+    bare.shapes.add_textbox(0, 0, Inches(2), Inches(1)).text = "No notes"
+    empty = presentation.slides.add_slide(presentation.slide_layouts[6])
+    empty.shapes.add_textbox(0, 0, Inches(2), Inches(1)).text = "Empty notes"
+    empty.notes_slide.notes_text_frame.text = ""
+    file_bytes = BytesIO()
+    presentation.save(file_bytes)
+
+    assert extract_text(file_bytes.getvalue(), "pptx") == (
+        "Q3 results\nRevenue up 12%\n"
+        "Growth came from the Pune launch, not from pricing.\n"
+        "No notes\nEmpty notes\n"
+    )
+
+
 def _docx_bytes(document) -> bytes:
     file_bytes = BytesIO()
     document.save(file_bytes)
