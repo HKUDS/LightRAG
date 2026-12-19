@@ -485,6 +485,28 @@ MINERU_IS_OCR=false
 
 使用 official 模式时，Docker 不需要访问宿主机上的 MinerU 回环地址；容器只需要能够访问 `MINERU_OFFICIAL_ENDPOINT`。
 
+如果改用自托管的 MinerU 4.0.x 服务，请选择 V1 协议。它复用 `MINERU_LOCAL_ENDPOINT`（基础 URL，不带 `/v1` 后缀）。`MINERU_API_TOKEN` 可选：只有服务以 `--api-key` 启动时才需要。MinerU 4.1+ 删除了 V1 的上传与解析任务路由，因此该模式仅面向 4.0.0 到 4.0.12。
+
+```bash
+MINERU_API_MODE=local_v1
+MINERU_LOCAL_ENDPOINT=http://your-mineru-host:8000
+# MINERU_V1_TIER=              # 留空 = 服务缺省；flash/basic/standard/advanced
+MINERU_V1_OCR_MODE=auto        # auto/txt/ocr
+# MINERU_API_TOKEN=optional-key # 仅 --api-key 服务需要
+```
+
+如果改用自托管的 MinerU 4.1+ 服务，请选择 tasks 协议。它复用 `MINERU_LOCAL_ENDPOINT`（基础 URL，不带 `/v1` 后缀）与可选的 `MINERU_API_TOKEN`，与 `local_v1` 共享 `MINERU_V1_TIER` / `MINERU_V1_OCR_MODE`，并始终请求固定的 `default` 输出产物包。MinerU 4.0.x 没有 `/v1/tasks` JSON manifest，请继续对这些服务使用 `local_v1`。
+
+```bash
+MINERU_API_MODE=local_tasks
+MINERU_LOCAL_ENDPOINT=http://your-mineru-host:8000
+# MINERU_V1_TIER=              # 留空 = 服务缺省；flash/basic/standard/advanced
+MINERU_V1_OCR_MODE=auto        # auto/txt/ocr
+# MINERU_API_TOKEN=optional-key # 仅 --api-key 服务需要
+```
+
+旧的 `local` 模式仍然只讲旧版 `mineru-api` 的 `/tasks` 协议；只有该服务才继续用它。
+
 #### 4. GPU All-In-One 风格部署
 
 对于本地 GPU 加速部署，建议使用 setup 向导生成 `.env` 和 `docker-compose.final.yml`，不要手写每个服务块：
@@ -1487,6 +1509,22 @@ MINERU_IS_OCR=false
 
 如果将文件路由到 `docling`，请配置 `DOCLING_ENDPOINT=http://localhost:5001`。
 
+对于自托管的 MinerU 4.0.x 服务，请把 official 配置块替换为 V1 模式（同一个端点变量，token 可选；MinerU 4.1+ 删除了 V1 路由，因此不受支持）：
+
+```bash
+MINERU_API_MODE=local_v1
+MINERU_LOCAL_ENDPOINT=http://localhost:8000
+MINERU_V1_OCR_MODE=auto
+```
+
+对于自托管的 MinerU 4.1+ 服务，请改用 tasks 模式（同一个端点变量，token 可选；4.0.x 没有 `/v1/tasks` manifest）：
+
+```bash
+MINERU_API_MODE=local_tasks
+MINERU_LOCAL_ENDPOINT=http://localhost:8000
+MINERU_V1_OCR_MODE=auto
+```
+
 ### 解析引擎和路由
 
 `LIGHTRAG_PARSER` 按文件扩展名定义默认抽取规则。规则从左到右匹配，可以用逗号或分号分隔：
@@ -1501,7 +1539,7 @@ LIGHTRAG_PARSER=pdf:mineru-R,docx:native-ietP,*:legacy-R
 | --- | --- |
 | `legacy` | 原有抽取行为，适合兼容旧部署和简单文本类文件。 |
 | `native` | 内置结构化解析器，支持 `.docx`、`.md` 和 `.textpack`，并产出 LightRAG Document sidecar。 |
-| `mineru` | 外部 MinerU 解析器，适用于 PDF、Office 文件和图片。需要配置 `MINERU_API_MODE` 以及 `MINERU_LOCAL_ENDPOINT` 或 `MINERU_API_TOKEN`。 |
+| `mineru` | 外部 MinerU 解析器，适用于 PDF、Office 文件和图片。需要配置 `MINERU_API_MODE` 以及 `MINERU_LOCAL_ENDPOINT` 或 `MINERU_API_TOKEN`；`local_v1` / `local_tasks` 只需要 `MINERU_LOCAL_ENDPOINT`（其 token 可选）。 |
 | `docling` | 外部 docling-serve 解析器，适用于 PDF、Office 文件、Markdown/HTML 和图片。需要配置 `DOCLING_ENDPOINT`。 |
 
 文件名 hint 可以覆盖单个上传文件的默认规则：
@@ -1563,7 +1601,7 @@ notes.[-R].md
 4. 使用查询端点查询系统
 5. 如果在输入目录中放入新文件，触发文档扫描
 
-`/health` 端点会返回运行状态和关键配置，包括角色 LLM 配置、LLM/embedding/rerank 队列状态、workspace/storage workspace 映射、VLM 是否启用、rerank 是否启用，以及流水线 busy/scanning/destructive 状态。该端点始终返回 HTTP 200 以便用作存活探针，但配置与运行诊断信息**仅返回给已认证调用方**（携带有效 JWT 或 `X-API-Key`）。未认证调用方只会收到存活信号（`status`、`auth_mode`、`core_version`、`api_version`、`pipeline_busy`/`pipeline_active`，以及 WebUI 标题/可用性等字段——这些要么同样由未认证的 `/auth-status` 端点公开，要么只是布尔值）。需携带凭证才能取得完整内容，例如 `curl -H "X-API-Key: <key>" http://localhost:9621/health`。
+`/health` 端点会返回运行状态和关键配置，包括角色 LLM 配置、LLM/embedding/rerank 队列状态、workspace/storage workspace 映射、VLM 是否启用、rerank 是否启用，以及流水线 busy/scanning/destructive 状态。它还会返回一个由当前 `MINERU_API_MODE` 投影出的 `mineru` 块：端点（`official` 或 `local`/`local_v1`/`local_tasks`）、模式，以及该模式实际发送的选项（`local_v1` 与 `local_tasks` 为 `v1_tier`、`v1_ocr_mode` 与 `page_ranges`）。该端点始终返回 HTTP 200 以便用作存活探针，但配置与运行诊断信息**仅返回给已认证调用方**（携带有效 JWT 或 `X-API-Key`）。未认证调用方只会收到存活信号（`status`、`auth_mode`、`core_version`、`api_version`、`pipeline_busy`/`pipeline_active`，以及 WebUI 标题/可用性等字段——这些要么同样由未认证的 `/auth-status` 端点公开，要么只是布尔值）。需携带凭证才能取得完整内容，例如 `curl -H "X-API-Key: <key>" http://localhost:9621/health`。
 
 ## 异步文档索引与进度跟踪
 

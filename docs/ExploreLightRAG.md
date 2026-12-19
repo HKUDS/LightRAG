@@ -273,10 +273,12 @@ On the test document (53 paragraphs, about 2400 tokens, headings as bold `Normal
 
 The `native` parser covers Markdown, `.textpack` and Word. Everything else (PDF, PPTX, XLSX, images) falls through to `legacy`, which extracts plain text only: no tables, no images, no layout. [MinerU](https://github.com/opendatalab/MinerU) does layout analysis, OCR, table and formula recognition, and returns the same structured sidecar the native parser produces, so the `i` / `t` / `e` analysis and `P` chunking work on its output too.
 
-MinerU can run in two ways:
+MinerU can run in four ways:
 
 - **`official`**: the hosted precision API at mineru.net. Create an API token on the site's API management page. Files are uploaded to MinerU's cloud, and the service has page and size limits (200 MB and 200 pages per file at the time of writing) and a daily quota.
 - **`local`**: a self-hosted `mineru-api`. It needs a GPU; see [ParserServiceDeployment.md](./ParserServiceDeployment.md). The test machine has no GPU, so this guide uses `official`.
+- **`local_v1`**: a self-hosted MinerU 4.0.x server speaking the V1 upload / parse-job / file HTTP API. It reuses the same endpoint variable as `local`, and its API key is optional. MinerU 4.1+ removed those routes, so this mode covers 4.0.0 through 4.0.12 only.
+- **`local_tasks`**: a self-hosted MinerU 4.1 through 4.4.6 server speaking the `/v1/tasks` JSON-manifest API. It reuses the same endpoint variable as `local`, its API key is optional, and it shares the `MINERU_V1_TIER` / `MINERU_V1_OCR_MODE` knobs with `local_v1`. The output format is fixed to the `default` bundle. MinerU 4.0.x has no `/v1/tasks` manifest, so it stays on `local_v1`.
 
 ```bash
 MINERU_API_MODE=official

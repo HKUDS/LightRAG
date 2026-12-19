@@ -515,28 +515,35 @@ def _build_mineru_status() -> dict[str, Any]:
     endpoint = ""
     if api_mode == "official":
         endpoint = os.getenv("MINERU_OFFICIAL_ENDPOINT", "").strip()
-    elif api_mode == "local":
+    elif api_mode in ("local", "local_v1", "local_tasks"):
         endpoint = os.getenv("MINERU_LOCAL_ENDPOINT", "").strip()
 
     options: dict[str, Any] = {}
-    if api_mode in ("official", "local"):
+    if api_mode in ("official", "local", "local_v1", "local_tasks"):
         try:
             opts = MinerUParserOptions.from_env(api_mode=api_mode)
         except Exception:
             opts = None
         if opts is not None:
-            options = {
-                "language": opts.language,
-                "enable_table": opts.enable_table,
-                "enable_formula": opts.enable_formula,
-            }
-            if opts.api_mode == "official":
-                options["model_version"] = opts.model_version
-                options["is_ocr"] = opts.is_ocr
+            if opts.api_mode in ("local_v1", "local_tasks"):
+                options = {
+                    "v1_tier": opts.v1_tier,
+                    "v1_ocr_mode": opts.v1_ocr_mode,
+                    "page_ranges": opts.page_ranges,
+                }
             else:
-                options["local_backend"] = opts.local_backend
-                options["local_parse_method"] = opts.local_parse_method
-                options["local_image_analysis"] = opts.local_image_analysis
+                options = {
+                    "language": opts.language,
+                    "enable_table": opts.enable_table,
+                    "enable_formula": opts.enable_formula,
+                }
+                if opts.api_mode == "official":
+                    options["model_version"] = opts.model_version
+                    options["is_ocr"] = opts.is_ocr
+                else:
+                    options["local_backend"] = opts.local_backend
+                    options["local_parse_method"] = opts.local_parse_method
+                    options["local_image_analysis"] = opts.local_image_analysis
 
     return {"endpoint": endpoint, "api_mode": api_mode, "options": options}
 

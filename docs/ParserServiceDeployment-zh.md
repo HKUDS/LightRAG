@@ -23,6 +23,60 @@ docker compose -f compose.yaml --profile api up -d
 
 镜像构建细节、GPU 驱动准备、模型权重位置等请参考官方 README：<https://github.com/opendatalab/MinerU>。
 
+**MinerU 4.0.x 与 `MINERU_API_MODE=local_v1`。** 上面的 `mineru-api` 容器讲的是旧版 `/tasks` 协议，对应 `MINERU_API_MODE=local`。自托管的 MinerU 4.0.x 暴露的是另一套 HTTP API：V1 上传 / 解析任务 / 文件流程（`/v1/uploads`、`/v1/parse/jobs`、`/v1/files`）。用 4.0.x 发行版里的 `mineru-kit api-server` 启动该服务，并把 LightRAG 指向它监听的基础 URL：
+
+```bash
+mineru-kit api-server
+# 带密钥的服务，追加共享 Bearer 密钥：
+mineru-kit api-server --api-key <key>
+```
+
+```bash
+MINERU_API_MODE=local_v1
+MINERU_LOCAL_ENDPOINT=http://<your_mineru_local_server_ip>:8000
+# MINERU_API_TOKEN=<key>   # 仅当服务以 --api-key 启动时需要
+```
+
+在仅提供 flash 档位的 4.0.x 服务上（`mineru-kit api-server --tier flash`），请显式设置 `MINERU_V1_TIER=flash`：4.0.x 在 `tier` 留空时不会回退到 flash，而是返回 `503 quality_tier_unavailable`；MinerU 4.1+ 会自动选择唯一可用的档位。
+
+该模式仅面向 **MinerU 4.0.0 到 4.0.12**。MinerU 4.1 删除了 `/v1/uploads` 与 `/v1/parse/jobs`，因此 4.1+ 服务对该 V1 流程返回 404。LightRAG 侧的变量说明见 [FileProcessingPipeline-zh.md §3.4](./FileProcessingPipeline-zh.md#34-使用-mineru-文件解析引擎)。
+
+**MinerU 4.1+ 与 `MINERU_API_MODE=local_tasks`。** MinerU 4.1 用 `/v1/tasks` JSON manifest 协议取代了 V1 的上传 / 解析任务流程，该协议到 4.4.6 保持稳定。仍然用 `mineru-kit` CLI 启动该服务，`--tier` 选择服务档位：
+
+```bash
+mineru-kit api-server --host 127.0.0.1 --port 8000 --tier flash
+# 服务可被 localhost 之外的地址访问时，追加共享 Bearer 密钥：
+mineru-kit api-server --host 127.0.0.1 --port 8000 --tier flash --api-key <key>
+```
+
+`--tier flash` 是最便宜的档位：只用小模型应答，从不加载 VLM，对原生数字文本 PDF 已经够用。`--tier auto` 可能拉起 VLM，因此需要更大的模型集与 GPU。请在首次请求前预取模型：
+
+```bash
+mineru-kit models download --tier basic    # 小模型包，约 0.9 GB
+```
+
+Hugging Face 不可达时，在服务侧设置 `MINERU_MODEL_SOURCE=modelscope` 走 ModelScope 镜像；Hugging Face 的 Xet 传输卡住时设置 `HF_HUB_DISABLE_XET=1` 后重试。
+
+```bash
+MINERU_API_MODE=local_tasks
+MINERU_LOCAL_ENDPOINT=http://<your_mineru_local_server_ip>:8000
+# MINERU_V1_TIER=flash              # 留空 = 服务缺省；flash/basic/standard/advanced
+MINERU_V1_OCR_MODE=auto            # auto/txt/ocr
+# MINERU_API_TOKEN=<key>           # 仅当服务以 --api-key 启动时需要
+```
+
+版本范围：
+
+| `MINERU_API_MODE` | 服务 | 范围 |
+| --- | --- | --- |
+| `local` | 旧版 `mineru-api` | mineru-api 2.x / 3.x，旧版 `/tasks` 协议 |
+| `local_v1` | `mineru-kit api-server` | 4.0.0 到 4.0.12，V1 上传 / 解析任务 / 文件流程 |
+| `local_tasks` | `mineru-kit api-server` | 4.1 到 4.4.6，`/v1/tasks` JSON manifest |
+
+MinerU 4.1 删除了 `/v1/uploads` 与 `/v1/parse/jobs`（4.1+ 服务对该流程返回 404），而 4.0.x 没有 `/v1/tasks` JSON manifest。模式是显式选择的：LightRAG 不会探测服务版本自动挑选。tasks 协议的运行限制：单文件上传链接有效期为 3600 秒，轮询不会续期（上传停滞超过有效期后返回 `410 upload_expired`）；任务记录保存在服务内存中（服务重启后对进行中的任务返回 `404`）；Bearer 密钥只发送到服务端构造的 API 调用与同源的上传 / 结果 URL。结果 URL 上的 302 重定向不会被跟随。上传窗口与内存记录这两类失败都通过常规的文档重试恢复，重试会从头重跑整个流程。LightRAG 侧的变量说明见 [FileProcessingPipeline-zh.md §3.4](./FileProcessingPipeline-zh.md#34-使用-mineru-文件解析引擎)。
+
+同时运行 4.0.x 与 4.1+ 两个服务时，必须各自使用独立的 `--upload-dir`（共用缺省目录时，第二个服务会以 `Upload directory is already owned by another API service` 拒绝启动），模型目录则可以共享。
+
 **进阶配置：开启 vLLM 预加载与标题层级修正（可选）**
 
 在基础部署之上，建议为本地 MinerU 额外开启两项 MinerU **服务端**功能。这两项都改的是 MinerU 容器侧配置（容器内 `mineru.json` 与官方 `compose.yaml`），不涉及 LightRAG 的 env 变量；其中标题层级修正还需要一个可用的 LLM API。

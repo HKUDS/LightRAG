@@ -35,7 +35,7 @@ if TYPE_CHECKING:
 PARSER_ENGINE_REUSE = "reuse"
 PARSER_ENGINE_PASSTHROUGH = "passthrough"
 
-_VALID_MINERU_API_MODES = {"official", "local"}
+_VALID_MINERU_API_MODES = {"official", "local", "local_v1", "local_tasks"}
 
 
 # ---------------------------------------------------------------------------
@@ -46,7 +46,7 @@ def _mineru_endpoint_configured() -> bool:
     mode = os.getenv("MINERU_API_MODE", "local").strip().lower()
     if mode == "official":
         return bool(os.getenv("MINERU_API_TOKEN", "").strip())
-    if mode == "local":
+    if mode in ("local", "local_v1", "local_tasks"):
         return bool(os.getenv("MINERU_LOCAL_ENDPOINT", "").strip())
     return False
 
@@ -55,7 +55,7 @@ def _mineru_endpoint_requirement() -> str | None:
     mode = os.getenv("MINERU_API_MODE", "local").strip().lower()
     if mode == "official":
         return "MINERU_API_TOKEN"
-    if mode == "local":
+    if mode in ("local", "local_v1", "local_tasks"):
         return "MINERU_LOCAL_ENDPOINT"
     allowed = ", ".join(sorted(_VALID_MINERU_API_MODES))
     return f"valid MINERU_API_MODE ({allowed})"

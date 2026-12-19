@@ -354,6 +354,11 @@ _BOOL_FALSE = frozenset({"0", "false", "no", "off", "f", "n"})
 # A single page-range segment: ``N`` or ``N-M`` (validated for positivity /
 # ordering separately).
 _PAGE_SEGMENT_RE = re.compile(r"^\d+(?:-\d+)?$")
+# local_v1 (MinerU 4.0) additionally accepts reverse forms: ``rN``, ``rN-rM``
+# and ``N-rM`` (but NOT ``rN-M``). Positivity / leading-zero / numeric-ordering
+# checks run separately; r-order semantics are deferred to the server.
+_V1_PAGE_SEGMENT_RE = re.compile(r"^(?:\d+(?:-(?:\d+|r\d+))?|r\d+(?:-r\d+)?)$")
+_V1_POSITIVE_INT_RE = re.compile(r"^[1-9]\d*$")
 
 
 @dataclass(frozen=True)
@@ -432,23 +437,65 @@ def _parse_bool(value: str) -> bool | None:
     return None
 
 
-def _mineru_api_mode_is_local() -> bool:
-    """True when MinerU runs in local mode (the default when unset).
+def _mineru_api_mode() -> str:
+    """Effective MinerU API mode; unset/unknown normalizes to legacy ``local``.
 
     Read here (rather than importing ``mineru.cache``) to keep this module a
-    dependency-free leaf.  Mirrors ``cache._normalize_api_mode``: anything that
-    is not ``official`` is treated as local.
+    dependency-free leaf. Mirrors ``cache._normalize_api_mode`` so the param
+    rules and the cache signature agree on the mode.
     """
-    return (os.getenv("MINERU_API_MODE", "") or "").strip().lower() != "official"
+    mode = (os.getenv("MINERU_API_MODE", "") or "").strip().lower()
+    return mode if mode in {"official", "local", "local_v1", "local_tasks"} else "local"
+
+
+def _validate_v1_page_range(parts: list[str]) -> list[str]:
+    """/v1 self-hosted page_range grammar (local_v1 4.0 + local_tasks 4.1+).
+
+    Accepts ``N``, ``N-M``, ``rN``, ``rN-rM``, ``N-rM`` per segment and the
+    whole-value ``all``. Positive ints without leading zeros; numeric ``N-M``
+    keeps end >= start. r-order semantics (e.g. ``r1-r3``) are deferred to the
+    server 400 — the client validates structure only (planbook residue 2).
+    """
+    if parts == ["all"]:
+        return []
+    errors: list[str] = []
+    for seg in parts:
+        if seg == "all":
+            errors.append("page_range 'all' must be the only segment")
+            continue
+        if not _V1_PAGE_SEGMENT_RE.match(seg):
+            errors.append(
+                f"page_range segment {seg!r} must be N, N-M, rN, rN-rM or N-rM"
+            )
+            continue
+        left, sep, right = seg.partition("-")
+        tokens = (left, right) if sep else (left,)
+        if any(
+            not _V1_POSITIVE_INT_RE.match(tok[1:] if tok.startswith("r") else tok)
+            for tok in tokens
+        ):
+            errors.append(
+                f"page_range segment {seg!r} must use positive pages without "
+                "leading zeros"
+            )
+            continue
+        if sep and not left.startswith("r") and not right.startswith("r"):
+            if int(right) < int(left):
+                errors.append(f"page_range segment {seg!r} must have end >= start")
+    return errors
 
 
 def _validate_page_range_segments(parts: list[str]) -> list[str]:
-    """Validate page-range segment shape + the MinerU local single-segment rule.
+    """Validate page-range segment shape + the MinerU mode-specific list rule.
 
-    ``official`` mode forwards a multi-segment list verbatim; ``local`` accepts
-    only a single page / range (mirrors ``cache.local_page_bounds``).  The
-    download-time ``local_page_bounds`` remains the final backstop.
+    ``official``, ``local_v1`` and ``local_tasks`` forward a multi-segment list
+    verbatim; legacy ``local`` accepts only a single page / range (mirrors
+    ``cache.local_page_bounds``). The download-time ``local_page_bounds``
+    remains the final backstop for legacy local.
     """
+    mode = _mineru_api_mode()
+    if mode in ("local_v1", "local_tasks"):
+        return _validate_v1_page_range(parts)
     errors: list[str] = []
     for seg in parts:
         if not _PAGE_SEGMENT_RE.match(seg):
@@ -464,10 +511,11 @@ def _validate_page_range_segments(parts: list[str]) -> list[str]:
                 errors.append(f"page_range segment {seg!r} must have end >= start")
         elif int(seg) < 1:
             errors.append(f"page_range segment {seg!r} must be a positive page")
-    if not errors and len(parts) > 1 and _mineru_api_mode_is_local():
+    if not errors and len(parts) > 1 and mode == "local":
         errors.append(
             "page_range with MINERU_API_MODE=local supports only a single page "
-            "or range such as '1-10'; use MINERU_API_MODE=official for a "
+            "or range such as '1-10'; use MINERU_API_MODE=official, "
+            "MINERU_API_MODE=local_v1 or MINERU_API_MODE=local_tasks for a "
             "multi-segment list"
         )
     return errors
@@ -494,14 +542,30 @@ def _coerce_engine_value(
                 f"{label}: value for {spec.canonical!r} may not contain any of "
                 "',' '(' ')' ']'"
             )
-    # ``local_parse_method`` only feeds the local MinerU request + signature;
-    # the official API neither sends it nor folds it into the cache key, so
-    # accepting it under official mode would persist a directive that silently
-    # does nothing. Reject it here (mirrors the page_range mode rule).
-    if spec.canonical == "local_parse_method" and not _mineru_api_mode_is_local():
+    # ``local_parse_method`` only feeds the legacy local MinerU request +
+    # signature; the official, local_v1 and local_tasks APIs neither send it
+    # nor fold it into the cache key, so accepting it under those modes would
+    # persist a directive that silently does nothing. Reject it here (mirrors
+    # the page_range mode rule).
+    if spec.canonical == "local_parse_method" and _mineru_api_mode() != "local":
         return None, (
             f"{label}: 'local_parse_method' only applies to "
-            "MINERU_API_MODE=local (the default); the official API ignores it"
+            "MINERU_API_MODE=local (the default); the official, local_v1 and "
+            "local_tasks APIs ignore it"
+        )
+    # ``language`` feeds the legacy local and official MinerU requests only;
+    # the 4.x self-hosted APIs (local_v1, local_tasks) neither send it nor fold
+    # it into the cache key, so accepting it under those modes would persist a
+    # directive that silently does nothing (same defect class as the
+    # local_parse_method guard above).
+    if spec.canonical == "language" and _mineru_api_mode() in (
+        "local_v1",
+        "local_tasks",
+    ):
+        return None, (
+            f"{label}: 'language' only applies to MINERU_API_MODE=local and "
+            "MINERU_API_MODE=official; the local_v1 and local_tasks 4.x "
+            "self-hosted APIs do not carry language"
         )
     if spec.kind == "bool":
         parsed = _parse_bool(value)

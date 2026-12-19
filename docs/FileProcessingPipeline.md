@@ -258,7 +258,7 @@ For Server deployments, `CUSTOM_CHUNKER=<registered-name>` (or `--custom-chunker
 ### 2.7 Validation, Priority, and Fallback
 
 - `LIGHTRAG_PARSER` is strictly validated at startup: unknown content extraction engines, malformed extension syntax, explicitly using an unsupported extension, external engines missing endpoint, and illegal characters in processing options all cause startup to fail.
-- **When a wildcard rule matches a certain extension**, the engine must pass two usability checks (see `parser_routing._engine_is_usable`): (a) the engine's capability table supports that extension; (b) if it is an external engine (`mineru` / `docling`), the corresponding endpoint/token environment variable is configured. If either check fails, the rule is skipped and the next rule is matched. For example, in `*:mineru;html:docling`: MinerU does not support the `html` extension (condition a fails), so `html` continues to match `docling`; if `MINERU_API_MODE=local` but `MINERU_LOCAL_ENDPOINT` is not set, all PDFs also skip `*:mineru` and fall to the next rule (condition b fails). This behavior applies to both `LIGHTRAG_PARSER` rule matching and filename hint engine selection.
+- **When a wildcard rule matches a certain extension**, the engine must pass two usability checks (see `parser_routing._engine_is_usable`): (a) the engine's capability table supports that extension; (b) if it is an external engine (`mineru` / `docling`), the corresponding endpoint/token environment variable is configured. If either check fails, the rule is skipped and the next rule is matched. For example, in `*:mineru;html:docling`: MinerU does not support the `html` extension (condition a fails), so `html` continues to match `docling`; if `MINERU_API_MODE=local` but `MINERU_LOCAL_ENDPOINT` is not set, all PDFs also skip `*:mineru` and fall to the next rule (condition b fails). `local_v1` and `local_tasks` use the same gate: each is configured iff `MINERU_LOCAL_ENDPOINT` is set, and their token stays optional. This behavior applies to both `LIGHTRAG_PARSER` rule matching and filename hint engine selection.
 - Filename hints have higher priority than `LIGHTRAG_PARSER`. If the engine specified in a hint does not support that extension, the system falls back to the default rules to continue selecting an available engine.
 - If the filename hint provides a non-empty options string, the hint takes precedence; otherwise the default options of the matching item in `LIGHTRAG_PARSER` are used; if neither is provided, all defaults are used.
 - If no rule is available, the file content extraction falls back to `legacy`; if `legacy` also does not support the file extension, an error entry is added to the system and the uploaded file remains in the `INPUT` directory.
@@ -363,7 +363,7 @@ Downloaded external images are cached in `<file>.native_raw/` (beside `.parsed/`
 
 ### 3.4 Using the MinerU File Parsing Engine
 
-The LightRAG document processing pipeline supports MinerU as a document parser and offers two MinerU access modes:
+The LightRAG document processing pipeline supports MinerU as a document parser and offers four MinerU access modes:
 
 - `official` mode: uses MinerU's cloud API v4 service. You need to register an account at the [MinerU official website](https://mineru.net/) and create an API-KEY first. Then add the following configuration to LightRAG's `.env` file:
 
@@ -380,14 +380,36 @@ MINERU_API_MODE=local
 MINERU_LOCAL_ENDPOINT=http://<your_mineru_local_server_ip>:8000
 ```
 
-Shared parameters, honoured in both modes:
+* `local_v1` mode: uses the self-hosted MinerU 4.0.x V1 HTTP API (`mineru-kit api-server`), see [ParserServiceDeployment.md §1](./ParserServiceDeployment.md#1-local-deployment-of-the-mineru-service). It reuses `MINERU_LOCAL_ENDPOINT` (base URL without a `/v1` suffix) and runs the full V1 upload → parse job → file download cycle. `MINERU_API_TOKEN` is optional here: an anonymous server ignores it, a keyed server (started with `--api-key`) requires it. Add:
+
+```bash
+MINERU_API_MODE=local_v1
+MINERU_LOCAL_ENDPOINT=http://<your_mineru_local_server_ip>:8000
+# MINERU_V1_TIER=
+MINERU_V1_OCR_MODE=auto
+```
+
+> **Version scope:** `local_v1` targets MinerU **4.0.0 through 4.0.12**. MinerU 4.1+ removed `/v1/uploads` and `/v1/parse/jobs` (a 4.1 server answers 404 to this flow), so a 4.1 deployment cannot be reached through this mode.
+
+* `local_tasks` mode: uses the self-hosted MinerU 4.1+ `/v1/tasks` JSON-manifest protocol (`mineru-kit api-server`), see [ParserServiceDeployment.md §1](./ParserServiceDeployment.md#1-local-deployment-of-the-mineru-service). LightRAG creates one task with a JSON manifest, uploads the file bytes to the per-file URL the server returns, polls the task, then downloads the absolute `result_url`. It reuses `MINERU_LOCAL_ENDPOINT` (base URL without a `/v1` suffix; a URL ending in `/v1` or a `/v1/...` path, or in `/tasks`, `/file_parse` or `/health`, is rejected at startup) and the optional `MINERU_API_TOKEN`. Add:
+
+```bash
+MINERU_API_MODE=local_tasks
+MINERU_LOCAL_ENDPOINT=http://<your_mineru_local_server_ip>:8000
+# MINERU_V1_TIER=
+MINERU_V1_OCR_MODE=auto
+```
+
+> **Version scope:** `local_tasks` targets MinerU **4.1 through 4.4.6**; the contract is stable across that range (4.2 only tightened validation, and 4.4 added optional pagination artifacts). MinerU 4.0.x has no `/v1/tasks` JSON manifest, so keep those servers on `local_v1`.
+
+Shared parameters, honoured in `official` and `local` (`local_v1` and `local_tasks` reuse only `MINERU_PAGE_RANGES` and `MINERU_ADDITIONAL_SUFFIXES` from this table):
 
 | Env | Default | Meaning |
 | --- | --- | --- |
 | `MINERU_LANGUAGE` | `ch` | OCR / parsing language |
 | `MINERU_ENABLE_TABLE` | `true` | Table recognition. **This decides whether `tables.json` is written at all** — one stage earlier than the `t` option of §2.1, which only decides whether an existing sidecar is analyzed |
 | `MINERU_ENABLE_FORMULA` | `true` | Formula recognition; same relationship to the `e` option |
-| `MINERU_PAGE_RANGES` | (empty) | Page range. `official` forwards it verbatim and accepts `1-3,5,7-9`; `local` accepts only a single page or one simple range, and a comma list is rejected at startup |
+| `MINERU_PAGE_RANGES` | (empty) | Page range. `official` forwards it verbatim and accepts `1-3,5,7-9`; `local` accepts only a single page or one simple range, and a comma list is rejected at startup; `local_v1` and `local_tasks` accept the V1 grammar below |
 | `MINERU_ADDITIONAL_SUFFIXES` | (empty) | Extensions this deployment can handle beyond the baseline in §3.1 — see the note there on why declaring one is not enough on its own |
 
 `local` mode only:
@@ -400,6 +422,40 @@ Shared parameters, honoured in both modes:
 | `MINERU_LOCAL_IMAGE_ANALYSIS` | `false` | MinerU's *own* VLM pass for captions and footnotes — see §4.7, it is not related to the `i` option. The `pipeline` backend silently drops the flag |
 | `MINERU_LOCAL_START_PAGE_ID` | `0` | First page to parse |
 | `MINERU_LOCAL_END_PAGE_ID` | `99999` | Last page to parse |
+
+`local_v1` mode only:
+
+| Env | Default | Meaning |
+| --- | --- | --- |
+| `MINERU_LOCAL_ENDPOINT` | `http://127.0.0.1:8000` | MinerU 4.0.x V1 API base URL, **without** a `/v1` path suffix (the client appends `/v1/uploads`, `/v1/parse/jobs` and `/v1/files`) |
+| `MINERU_API_TOKEN` | (empty) | Optional shared key for a `--api-key` server. Anonymous servers ignore it; a missing or wrong key on a keyed server surfaces as HTTP 401 |
+| `MINERU_V1_TIER` | (empty) | Parse tier sent as `tier`: `flash` / `basic` / `standard` / `advanced`. Empty omits the field and lets the server choose its default (standard when available, else basic) |
+| `MINERU_V1_OCR_MODE` | `auto` | `auto` / `txt` / `ocr`, sent as `ocr_mode` |
+| `MINERU_PAGE_RANGES` | (empty) | Page range sent as `files[].page_range`; accepts multi-segment lists such as `1-5,8` |
+
+On a flash-only MinerU 4.0.x server, set `MINERU_V1_TIER=flash` explicitly: 4.0.x does not fall back to flash when the field is omitted and answers `503 quality_tier_unavailable` instead. MinerU 4.1+ (`local_tasks`) auto-selects the only available tier, so an empty value remains fine there.
+
+`local_tasks` mode only:
+
+| Env | Default | Meaning |
+| --- | --- | --- |
+| `MINERU_LOCAL_ENDPOINT` | `http://127.0.0.1:8000` | MinerU 4.1+ API base URL, **without** a `/v1` path suffix (the client appends `/v1/tasks`; a URL ending in `/v1` or a `/v1/...` path, or in `/tasks`, `/file_parse` or `/health`, is rejected at startup) |
+| `MINERU_API_TOKEN` | (empty) | Optional shared key for a `--api-key` server. Anonymous servers ignore it; a missing or wrong key on a keyed server surfaces as HTTP 401 |
+| `MINERU_V1_TIER` | (empty) | Shared with `local_v1`: sent as `tier` (`flash` / `basic` / `standard` / `advanced`). Empty omits the field and lets the server choose its default (standard when available, else basic) |
+| `MINERU_V1_OCR_MODE` | `auto` | Shared with `local_v1`: `auto` / `txt` / `ocr`, sent as `ocr_mode` |
+| `MINERU_PAGE_RANGES` | (empty) | Sent as `files[0].page_range`, with the same V1 grammar as `local_v1`; omitted when empty |
+
+`local_tasks` sends no output-format choice: `output_formats` is always `["default"]` and is not configurable, since that is the only format carrying `middle_json.json`. The server's ZIP (`markdown.md`, `middle_json.json`, `structured_content.json`, `images/`) is extracted into the bundle and rendered to `content_list.json` locally, exactly as for `local_v1`. MinerU 4.4.x adaptive pagination may add `pagination/source.pdf` and `pagination/plan.json` when a long page is split; they are bookkept in the manifest and ignored by the IR builder, and from that point `page_idx` values refer to output pages rather than source pages (§6.3).
+
+The upload link is valid for 3600 seconds and polling does not renew it, so an upload stalled past expiry fails with `410 upload_expired`. Task records live in the server's memory, so a server restart answers `404` for an in-flight task. Neither residue is retried automatically: the document retry path re-runs the flow from the beginning.
+
+Meaningless in `local_v1` and `local_tasks` (neither request sends them, nor folds them into its cache signature): `MINERU_LANGUAGE` / `MINERU_ENABLE_TABLE` / `MINERU_ENABLE_FORMULA` / `MINERU_MODEL_VERSION` / `MINERU_IS_OCR` / `MINERU_LOCAL_BACKEND` / `MINERU_LOCAL_PARSE_METHOD` / `MINERU_LOCAL_IMAGE_ANALYSIS` / `MINERU_LOCAL_START_PAGE_ID` / `MINERU_LOCAL_END_PAGE_ID`. Neither request has fields for them; `tier` replaces backend and model-version selection, and `ocr_mode` replaces the parse method.
+
+The V1 `page_range` grammar shared by `local_v1` and `local_tasks` is 1-based: a single page (`8`), a simple range (`1-5`), a multi-segment list (`1-5,8`), `all`, `r1` (last page), `r3-r1` (last three pages), or `1-r1` (first page through the last). Open-ended (`1-`, `-5`), leading-zero (`01`) and reversed numeric (`5-1`) forms are rejected at startup; the server sorts, merges and deduplicates multi-segment lists. `r`-order forms are validated by the server, so a form such as `r1-r3` fails with a clear error from the service rather than at startup.
+
+Credential forwarding: the Bearer token is sent only on API requests LightRAG builds against the configured endpoint (upload create/complete, job create/poll, file download). The server-returned `upload_url` is called with the headers it returned; the Authorization header is added only when the upload URL's origin (scheme, host and port) matches the endpoint's. For `local_tasks` the same rule covers the per-file upload URL and the absolute `result_url` returned with a completed task. A cross-origin URL never receives the token, and the token is never logged or written to the bundle manifest.
+
+`local_v1` and `local_tasks` are self-hosted-only: a file download that the server answers with a 302 redirect (the cloud CDN path) is not followed and surfaces as a clear error. Use `official` mode against the cloud service.
 
 `official` mode only:
 
@@ -491,12 +547,12 @@ Currently supported engine parameters (canonical / alias):
 | --- | --- | --- | --- | --- |
 | `mineru` | `page_range` | `pr` | list | One or more page ranges; **see the list note below** |
 | `mineru` | `language` | — | str | OCR / model language (e.g. `en`, `ch`) |
-| `mineru` | `local_parse_method` | `local_pm` | enum | `auto` / `txt` / `ocr` (local mode) |
+| `mineru` | `local_parse_method` | `local_pm` | enum | `auto` / `txt` / `ocr` (legacy `local` mode only) |
 | `docling` | `force_ocr` | `ocr` | bool | `true` / `false`; may be written bare: `docling(ocr)` means `docling(force_ocr=true)` |
 | `native` | `smart_heading` | — | bool | Opt-in docx smart heading discovery (see [§3.3](#33-using-the-native-file-parsing-engine)); may be written bare (`native(smart_heading)` means `=true`); the markdown path warns and ignores it |
 
-- **`page_range` may contain multiple page segments — write one `page_range=...` item per segment.** Inside `(...)` a comma only separates parameters, so a multi-segment list should be written as `page_range=1-3,page_range=5,page_range=7-9`, not as the env-var single-string form `MINERU_PAGE_RANGES="1-3,5,7-9"`. A **multi-segment** `page_range` requires `MINERU_API_MODE=official`; `local` mode accepts only a single page/range (for example, `page_range=1-3`).
-- **`local_parse_method` is local-only.** It only affects the local MinerU request, so it is **rejected** under `MINERU_API_MODE=official` (the official API neither sends it nor folds it into the cache key — accepting it would silently do nothing).
+- **`page_range` may contain multiple page segments, so write one `page_range=...` item per segment.** Inside `(...)` a comma only separates parameters, so a multi-segment list should be written as `page_range=1-3,page_range=5,page_range=7-9`, not as the env-var single-string form `MINERU_PAGE_RANGES="1-3,5,7-9"`. A **multi-segment** `page_range` is accepted by `MINERU_API_MODE=official`, `local_v1` and `local_tasks`; legacy `local` mode accepts only a single page/range (for example, `page_range=1-3`). For `local_v1` and `local_tasks` each segment follows the V1 grammar: `N`, `N-M`, `rN`, `rN-rM`, `N-rM`, or the whole-value `all`; open-ended forms, leading zeros and reversed numeric ranges are rejected, while `r`-order semantics are validated by the server.
+- **`local_parse_method` is legacy-local only.** It only affects the legacy `mineru-api` request (the `local` mode), so it is **rejected** under `MINERU_API_MODE=official`, `local_v1` and `local_tasks` (none of those APIs sends it or folds it into the cache key; accepting it would silently do nothing).
 - **A boolean engine parameter may be written bare as a flag** to keep rules and filenames short: `native(smart_heading)` means `native(smart_heading=true)`, and `docling(ocr)` means `docling(force_ocr=true)`. Only booleans may be bare (`mineru(language)` is a friendly error), and the persisted `parse_engine` is always re-encoded in the canonical `key=value` form (`native(smart_heading=true)`), so the shorthand never changes a cache signature. To turn a boolean off you still write it explicitly (`native(smart_heading=false)`).
 - Engine parameters are only accepted by engines that declare them (`mineru` / `docling` / `native`); attaching a parameter to `legacy`, or an unknown parameter to any engine, is a friendly error. Validation runs at startup (`LIGHTRAG_PARSER`) and at upload.
 - Merge priority: engine parameters resolve for the **final engine** — a rule's engine parameters are dropped when a filename hint selects a different (usable) engine.
@@ -514,6 +570,8 @@ The `native`, `mineru` and `docling` engines each keep a raw-artifact cache next
 | `legacy` | — | no cache | not applicable |
 
 Each bundle records the engine version and the effective parameter signature in its manifest, so changing the endpoint, an extraction parameter, or `MINERU_ENGINE_VERSION` / `DOCLING_ENGINE_VERSION` invalidates the cache on its own. The force flags exist for the case the manifest cannot detect: the *service* changed while its version string did not. Deleting a document with "also delete file" removes the cache directory along with `.parsed/`.
+
+For `local_v1` the signature partition covers the tier, the OCR mode and the page ranges, while `MINERU_LANGUAGE` / `MINERU_ENABLE_TABLE` / `MINERU_ENABLE_FORMULA` are excluded (the V1 request cannot carry them, so changing them must not invalidate a bundle). `local_tasks` has its own partition over the same three fields. Switching `MINERU_API_MODE` between `local`, `local_v1` and `local_tasks` invalidates the bundle through the recorded `api_mode`.
 
 ## 4. Multimodal Analysis (VLM)
 
@@ -816,6 +874,10 @@ Three engines keep a raw-artifact bundle beside `<canonical filename>.parsed/`, 
 | `<base>.mineru_raw/` | `mineru` | the upload / poll / download round trip to the MinerU service | `content_list.json`, plus optional `full.md` / `middle.json` / `layout.pdf` / `images/` |
 | `<base>.docling_raw/` | `docling` | the upload / poll / download round trip to docling-serve | `<base>.json` (DoclingDocument, with `pages[].image` base64), `<base>.md` for human inspection, and `artifacts/image_*.png` referenced by `pictures[*].image.uri` |
 
+For `local_v1` the bundle layout differs: the V1 job returns a self-contained ZIP with `markdown.md`, `middle_json.json`, `structured_content.json` and `images/` (MinerU 4.0 emits no `content_list.json`), and that ZIP is extracted into the bundle unchanged. LightRAG then renders `middle_json.json` (`docvortex.middle` schema 2.0) into a root `content_list.json`, the vocabulary the unchanged IR builder consumes. `markdown.md` / `structured_content.json` (and `model_output.json` when present) are kept and bookkept but never read. A remote-only image keeps its URL without local bytes; the IR builder then maps it to `images/<basename>` without downloading it.
+
+For `local_tasks` the bundle is populated the same way: the task's fixed `default` ZIP (`markdown.md`, `middle_json.json`, `structured_content.json`, `images/`) is extracted unchanged and `middle_json.json` is rendered into the root `content_list.json`. MinerU 4.4.x adaptive pagination can add `pagination/source.pdf` and `pagination/plan.json` beside those files. Both are bookkept in the manifest and ignored by the IR builder; `plan.json` maps source pages to output pages, so when it is present the `page_idx` values in `content_list.json` refer to output pages, not source pages. That is the accepted residue: the original source pages stay recoverable from the pair kept in the bundle, while the IR output is unaffected for documents that do not trigger pagination.
+
 The bundle is a **sibling** of `.parsed/`, not a child, so it survives the directory wipe performed before every re-extraction.
 
 Design goals:
@@ -865,7 +927,7 @@ Engine-specific conditions on top of that:
 | Engine | Additional invalidation conditions |
 | --- | --- |
 | `native` | the download-options signature changed — the size / SVG-pixel / CIDR options of §3.3 |
-| `mineru` | `MINERU_ENGINE_VERSION` differs from the recorded `engine_version`; `MINERU_API_MODE` differs from the recorded `api_mode`; the endpoint for the current mode (`MINERU_OFFICIAL_ENDPOINT` / `MINERU_LOCAL_ENDPOINT`) differs from the recorded `endpoint_signature`; `content_list.json` size or sha256 mismatch; a recorded non-critical file (images, `middle.json`, …) has a different size |
+| `mineru` | `MINERU_ENGINE_VERSION` differs from the recorded `engine_version`; `MINERU_API_MODE` differs from the recorded `api_mode`; the endpoint for the current mode (`MINERU_OFFICIAL_ENDPOINT` / `MINERU_LOCAL_ENDPOINT`) differs from the recorded `endpoint_signature`; `content_list.json` size or sha256 mismatch; a recorded non-critical file (images, `middle.json`, …) has a different size. For `local_v1` and `local_tasks` the options signature covers `v1_tier` / `v1_ocr_mode` / `page_ranges` and excludes language / table / formula, so any mode switch among `local`, `local_v1` and `local_tasks` is a miss |
 | `docling` | `DOCLING_ENDPOINT` differs from the recorded `endpoint_signature`; `DOCLING_ENGINE_VERSION` is set and differs from the recorded `engine_version`; `options_signature` differs — covering the tunable env (`DOCLING_DO_OCR` / `DOCLING_FORCE_OCR` / `DOCLING_OCR_ENGINE` / `DOCLING_OCR_PRESET` / `DOCLING_OCR_LANG` / `DOCLING_DO_FORMULA_ENRICHMENT`) **and** the hard-coded constants `pipeline` / `target_type` / `to_formats` / `image_export_mode`, which are written into the signature so that changing them later cannot silently reuse an old bundle; main JSON missing or size / sha256 mismatch; any `artifacts/` image missing or size mismatch |
 
 > **"Either side empty means skip"** applies to `engine_version` and `endpoint_signature` on both external engines. If the field was empty when the manifest was written (for example `MINERU_ENGINE_VERSION` was unset at first parse), or if the current environment variable is unset, that particular check is skipped. Consequently, setting a version variable *after* a bundle already exists does not retroactively invalidate it — use the matching `LIGHTRAG_FORCE_REPARSE_*` flag for that.
@@ -1230,7 +1292,7 @@ Go through the full pipeline (registry-dispatched parsing `get_parser(engine).pa
 | Changed the engine or the options, but the output is unchanged | Both the engine and `process_options` are frozen into the doc-status record at enqueue. Resume and `/documents/reprocess_failed` reuse the stored values; editing `LIGHTRAG_PARSER` or a hint affects new uploads only (§8.3, §9.3) | Delete the document (with "also delete file") and upload it again |
 | An external engine keeps returning stale output after fixing its service config | The raw-artifact bundle cache was hit (§6.3) | Set the matching `LIGHTRAG_FORCE_REPARSE_*` flag (§3.7), or delete the document with "also delete file" |
 | A scanned PDF fails with "extracted no usable text" | `legacy` cannot read a PDF with no text layer (§3.2) | Route it to `mineru` or `docling` with OCR enabled |
-| MinerU rejects a multi-segment page range | Multi-segment ranges require `official` mode; `local` accepts a single page or one simple range (§3.6) | Use a single range under `local`, or switch modes |
+| MinerU rejects a multi-segment page range | Multi-segment ranges require `official`, `local_v1` or `local_tasks`; `local` accepts a single page or one simple range (§3.6) | Use a single range under `local`, or switch modes |
 | Startup fails asking for spaCy models | `DOCX_SMART_HEADING=true`, or a rule carrying `native(smart_heading=true)`, triggers a fail-fast model check (§3.3) | Run `lightrag-download-cache --spacy-install`, or use the main Docker image, which bundles them |
 
 ## 11. Python SDK Invocation
