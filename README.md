@@ -134,7 +134,7 @@ lightrag-server
 | Tool | Used for | How to install |
 |---|---|---|
 | git | Cloning the repository | Your system package manager |
-| [uv](https://docs.astral.sh/uv/) | Virtual environment and Python dependencies. Downloads a suitable Python (3.11+) if the system has none | See the uv note above |
+| [uv](https://docs.astral.sh/uv/) | Virtual environment and Python dependencies. Downloads a suitable Python (3.11–3.14) if the system has none | See the uv note above |
 | [bun](https://bun.sh/docs/installation) | Building the WebUI | `curl -fsSL https://bun.sh/install \| bash` (Windows: `powershell -c "irm bun.sh/install.ps1 \| iex"`). The Linux script needs `unzip`, which minimal Debian / Ubuntu images lack: `sudo apt-get install -y unzip` |
 | make | Optional: the `make dev` shortcut and the `make env-*` setup wizard | Your system package manager |
 
@@ -158,7 +158,7 @@ uv sync --extra api
 uv sync --extra test --extra offline
 ```
 
-`uv sync` creates the virtual environment in `.venv/`, on the Python 3.12 that `.python-version` pins (the version CI and the Docker images use); uv downloads it when it is missing, and `--python 3.13` or `UV_PYTHON` selects another version (3.11 or newer). Activate it with `source .venv/bin/activate` (Windows: `.venv\Scripts\activate`). With pip instead of uv: `python -m venv .venv`, activate it, then `pip install -e ./lightrag-cli -e ".[api]"` (or `pip install -e ./lightrag-cli -e ".[test,offline]"`). `./lightrag-cli` installs the `lightrag` command from the checkout; without it pip looks for the pinned `lightrag-cli` on PyPI.
+`uv sync` creates the virtual environment in `.venv/`, on the Python 3.12 that `.python-version` pins (the version CI and the Docker images use); uv downloads it when it is missing, and `--python 3.13` or `UV_PYTHON` selects another version (3.11 to 3.14; CI tests 3.11, 3.12 and 3.14, and newer releases are untested: spaCy 3.8 fails to load its models on 3.15). Activate it with `source .venv/bin/activate` (Windows: `.venv\Scripts\activate`). With pip instead of uv: `python -m venv .venv`, activate it, then `pip install -e ./lightrag-cli -e ".[api]"` (or `pip install -e ./lightrag-cli -e ".[test,offline]"`). `./lightrag-cli` installs the `lightrag` command from the checkout; without it pip looks for the pinned `lightrag-cli` on PyPI.
 
 **Step 3 — Build the WebUI**
 

@@ -134,7 +134,7 @@ lightrag-server
 | Tool | Kegunaan | Cara instal |
 |---|---|---|
 | git | Clone repository | Package manager sistem |
-| [uv](https://docs.astral.sh/uv/) | Virtual environment dan dependency Python. Mengunduh Python yang sesuai (3.11+) bila sistem tidak memilikinya | Lihat catatan uv di atas |
+| [uv](https://docs.astral.sh/uv/) | Virtual environment dan dependency Python. Mengunduh Python yang sesuai (3.11–3.14) bila sistem tidak memilikinya | Lihat catatan uv di atas |
 | [bun](https://bun.sh/docs/installation) | Build WebUI | `curl -fsSL https://bun.sh/install \| bash` (Windows: `powershell -c "irm bun.sh/install.ps1 \| iex"`). Script Linux memerlukan `unzip`, yang tidak ada di image Debian / Ubuntu minimal: `sudo apt-get install -y unzip` |
 | make | Opsional: shortcut `make dev` dan setup wizard `make env-*` | Package manager sistem |
 
@@ -158,7 +158,7 @@ uv sync --extra api
 uv sync --extra test --extra offline
 ```
 
-`uv sync` membuat virtual environment di `.venv/` dengan Python 3.12 yang dipatok oleh `.python-version` (versi yang dipakai CI dan image Docker); uv mengunduhnya bila belum ada, dan `--python 3.13` atau `UV_PYTHON` memilih versi lain (3.11 atau lebih baru). Aktifkan dengan `source .venv/bin/activate` (Windows: `.venv\Scripts\activate`). Dengan pip alih-alih uv: `python -m venv .venv`, aktifkan, lalu `pip install -e ./lightrag-cli -e ".[api]"` (atau `pip install -e ./lightrag-cli -e ".[test,offline]"`). `./lightrag-cli` memasang perintah `lightrag` dari checkout; tanpanya pip mencari `lightrag-cli` versi yang dipatok di PyPI.
+`uv sync` membuat virtual environment di `.venv/` dengan Python 3.12 yang dipatok oleh `.python-version` (versi yang dipakai CI dan image Docker); uv mengunduhnya bila belum ada, dan `--python 3.13` atau `UV_PYTHON` memilih versi lain (3.11 sampai 3.14; CI menguji 3.11, 3.12 dan 3.14, dan rilis yang lebih baru belum diuji: spaCy 3.8 gagal memuat modelnya di 3.15). Aktifkan dengan `source .venv/bin/activate` (Windows: `.venv\Scripts\activate`). Dengan pip alih-alih uv: `python -m venv .venv`, aktifkan, lalu `pip install -e ./lightrag-cli -e ".[api]"` (atau `pip install -e ./lightrag-cli -e ".[test,offline]"`). `./lightrag-cli` memasang perintah `lightrag` dari checkout; tanpanya pip mencari `lightrag-cli` versi yang dipatok di PyPI.
 
 **Langkah 3 — Build WebUI**
 
