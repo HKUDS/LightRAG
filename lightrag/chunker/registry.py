@@ -135,6 +135,9 @@ def accepts_chunking_context(callback: Callable[..., Any]) -> Callable[..., Any]
     This is an explicit opt-in so legacy six-argument callbacks remain
     indistinguishable from their historical invocation.  The marker is read
     at dispatch time and is not inferred from a callback failure.
+
+    Always use the returned callable: a bound method cannot hold the marker,
+    so it is wrapped, and only that binding opts in.
     """
 
     if not callable(callback):

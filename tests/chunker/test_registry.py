@@ -284,8 +284,7 @@ def test_context_opt_in_marker_decorates_bound_methods():
     )
     args, kwargs = registry.invoke_chunker(marked, *range(6), context=context)
     assert args == tuple(range(6))
-    assert kwargs == {"context": context}
-    assert kwargs["context"] is context
+    assert kwargs["context"] is context and kwargs.keys() == {"context"}
     assert registry.invoke_chunker(second.chunk, *range(6), context=context) == (
         tuple(range(6)),
         {},
