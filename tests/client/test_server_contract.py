@@ -16,6 +16,7 @@ from lightrag.base import DocStatus
 from lightrag_cli.views import ACTIVE_DOC_STATUSES
 from lightrag_cli.client import (
     DOC_STATUSES,
+    MAX_QUERY_DOC_IDS,
     QUERY_MODES,
     RETRIEVE_MODES,
     SORT_DIRECTIONS,
@@ -36,6 +37,10 @@ def test_client_enums_match_server_models(monkeypatch):
     server_query_modes = set(get_args(QueryRequest.model_fields["mode"].annotation))
     assert set(QUERY_MODES) == server_query_modes
     assert set(RETRIEVE_MODES) == server_query_modes - {"bypass"}
+
+    doc_ids = QueryRequest.model_json_schema()["properties"]["doc_ids"]
+    array = next(option for option in doc_ids["anyOf"] if option["type"] == "array")
+    assert array["maxItems"] == MAX_QUERY_DOC_IDS
 
     server_doc_statuses = {status.value for status in DocStatus}
     # Ensure the deliberate exclusion stays accurate rather than going stale.

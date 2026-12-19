@@ -52,6 +52,16 @@ All tools delegate directly to `lightrag_cli.LightRAGClient` and mirror the CLI 
 | `lightrag_documents_insert_text` | Yes (`--allow-write`) | Enqueue text with a required `file_source` for indexing |
 | `lightrag_documents_upload` | Yes (`--allow-write`) | Upload a local file via `POST /documents/upload` |
 
+### Search selected documents
+
+Use `lightrag_documents_list` to find processed document IDs. Both
+`lightrag_query` and `lightrag_retrieve` accept the same filter, for example
+`{"query": "What changed?", "mode": "naive", "doc_ids": ["doc-a", "doc-b"]}`.
+Omit `doc_ids` to search all documents. An empty list or a filter in another
+mode is an error. Use a [matching server version](ClientCLI.md#search-selected-documents)
+that supports `doc_ids`. Older servers may ignore the filter. It narrows
+retrieval and does not enforce access control.
+
 ## Configuration
 
 `lightrag-mcp` uses the same connection settings as the `lightrag` CLI. CLI flags override environment variables.
