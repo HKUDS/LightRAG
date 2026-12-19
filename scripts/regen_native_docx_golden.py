@@ -51,9 +51,6 @@ async def _regen() -> None:
 
     for scenario in SCENARIOS:
         scenario_dir = fixtures_root / scenario.name
-        if scenario_dir.exists():
-            shutil.rmtree(scenario_dir)
-        scenario_dir.mkdir(parents=True, exist_ok=True)
 
         def _stub_extract(
             file_path,
@@ -105,15 +102,77 @@ async def _regen() -> None:
                     )
                 )
 
-            produced_dir = input_dir / PARSED_DIR_NAME / f"{scenario.file_path}.parsed"
-            for item in produced_dir.rglob("*"):
-                rel = item.relative_to(produced_dir)
-                target = scenario_dir / rel
-                target.parent.mkdir(parents=True, exist_ok=True)
-                if item.is_dir():
-                    target.mkdir(exist_ok=True)
-                else:
-                    shutil.copyfile(item, target)
+            # Stage on the same filesystem as the committed fixtures so the
+            # final swap is a pair of atomic renames (not a cross-device copy)
+            # and a failed swap can be rolled back from a same-filesystem backup.
+            staging_root = Path(
+                tempfile.mkdtemp(dir=fixtures_root, prefix=".regen_stage_")
+            )
+            staged_dir = staging_root / "golden"
+            backup_dir = staging_root / "backup"
+            # Cleanup depends on whether a backup was made and on whether the
+            # new fixtures were installed or the originals were restored.
+            backed_up = False
+            installed = False
+            restored = False
+            try:
+                staged_dir.mkdir()
+                produced_dir = (
+                    input_dir / PARSED_DIR_NAME / f"{scenario.file_path}.parsed"
+                )
+                produced_files = [p for p in produced_dir.rglob("*") if p.is_file()]
+                if not produced_files or not any(
+                    p.stat().st_size for p in produced_files
+                ):
+                    raise RuntimeError(
+                        f"[regen] {scenario.name}: produced no non-empty "
+                        "artifacts; keeping existing golden fixtures"
+                    )
+                for item in produced_dir.rglob("*"):
+                    rel = item.relative_to(produced_dir)
+                    target = staged_dir / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    if item.is_dir():
+                        target.mkdir(exist_ok=True)
+                    else:
+                        shutil.copyfile(item, target)
+
+                had_existing = scenario_dir.exists()
+                try:
+                    if had_existing:
+                        scenario_dir.rename(backup_dir)
+                        backed_up = True
+                    staged_dir.rename(scenario_dir)
+                    installed = True
+                except BaseException as original:
+                    if backed_up and not installed:
+                        # Only restore when the target is free; never overwrite
+                        # a directory created by another process.
+                        if scenario_dir.exists():
+                            print(
+                                f"[regen] {scenario.name}: target {scenario_dir} "
+                                f"is occupied; original fixtures kept at "
+                                f"{backup_dir}",
+                                file=sys.stderr,
+                            )
+                        else:
+                            try:
+                                backup_dir.rename(scenario_dir)
+                                restored = True
+                            except BaseException as recovery_error:
+                                print(
+                                    f"[regen] {scenario.name}: could not restore "
+                                    f"the original fixtures; backup kept at "
+                                    f"{backup_dir}",
+                                    file=sys.stderr,
+                                )
+                                raise original from recovery_error
+                    raise
+                if backed_up:
+                    shutil.rmtree(backup_dir)
+            finally:
+                if not backed_up or installed or restored:
+                    shutil.rmtree(staging_root, ignore_errors=True)
         print(f"[regen] {scenario.name}: wrote {scenario_dir}")
 
 
