@@ -29,6 +29,7 @@ from lightrag.constants import (
     DEFAULT_DOCX_SMART_TOC_MIN_LINES,
     MAX_HEADING_LENGTH,
 )
+from lightrag.parser._markdown import strip_heading_markdown_prefix
 
 from . import nlp
 from .features import effective_font_size_pt
@@ -782,6 +783,27 @@ def canonicalize_paragraph_text(text: str) -> str:
     return re.sub(r"\s+", "", stripped)
 
 
+_HASH_RUN_RE = re.compile(r"#{1,6}")
+
+
+def _canonicalize_i1_line(text: str) -> str:
+    """Canonical form of one line for the I1 comparison.
+
+    I1 compares source paragraphs with the lines pass 3 rendered, so it strips
+    exactly the prefix ``render_heading_line`` recognizes (``#`` run, then a
+    space) and not :func:`canonicalize_paragraph_text`'s looser one. A heading
+    whose own text starts ``#1`` is rendered ``# #1 ...``; stripping ``#`` with
+    no space after it would take the author's ``#`` off the source line alone
+    and report it lost. A source line that is only a ``#`` run still goes: as
+    the first line of a soft-break heading it is joined into ``# Safety``,
+    which the renderer takes for its own prefix.
+    """
+    stripped = (text or "").strip()
+    if _HASH_RUN_RE.fullmatch(stripped):
+        return ""
+    return re.sub(r"\s+", "", strip_heading_markdown_prefix(stripped))
+
+
 def _visible_text_lines(text: str | None) -> list[str]:
     return [ln.strip() for ln in (text or "").split("\n") if ln.strip()]
 
@@ -1099,14 +1121,14 @@ def verify_content_preservation(
             if not piece:
                 continue
             for line in piece.split("\n"):
-                canon = canonicalize_paragraph_text(line)
+                canon = _canonicalize_i1_line(line)
                 if canon:
                     source.append(canon)
 
     out_lines: dict[str, int] = {}
     for block in blocks:
         for line in (block.get("content") or "").split("\n"):
-            canon = canonicalize_paragraph_text(line)
+            canon = _canonicalize_i1_line(line)
             if canon:
                 out_lines[canon] = out_lines.get(canon, 0) + 1
 
@@ -1115,7 +1137,7 @@ def verify_content_preservation(
     # satisfy a source line the assembler actually lost.
     for text in ignored_output_texts:
         for line in (text or "").split("\n"):
-            canon = canonicalize_paragraph_text(line)
+            canon = _canonicalize_i1_line(line)
             if canon and out_lines.get(canon, 0) > 0:
                 out_lines[canon] -= 1
 

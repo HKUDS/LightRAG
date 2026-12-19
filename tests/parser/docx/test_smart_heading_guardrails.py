@@ -645,6 +645,24 @@ def test_i1_detects_injected_loss() -> None:
     assert missing == [canonicalize_paragraph_text("被丢失的段落。")]
 
 
+@pytest.mark.parametrize(
+    "source,rendered",
+    [
+        # The author's "#" stays; only the rendered prefix goes.
+        ("#1 Safety procedures", "# #1 Safety procedures"),
+        # A soft-break heading whose first line is a "#" run is joined into
+        # "# Safety procedures", which the renderer keeps as its own prefix.
+        ("#\nSafety procedures", "# Safety procedures"),
+    ],
+)
+def test_i1_matches_heading_text_starting_with_hash(source: str, rendered: str) -> None:
+    """test_i1_passes_on_faithful_output covers headings without a "#" of their
+    own; these differ in how the rendered prefix meets the author's text."""
+    records = [_para(source), _para("Body.")]
+    blocks = _blocks(f"{rendered}\nBody.")
+    assert verify_content_preservation(records, blocks) == []
+
+
 def test_i1_tolerates_heading_merge_and_oversize_rebuild() -> None:
     """Merged headings (two records → one line) and use_raw_text rebuilds
     (one line = first-line + demoted tail) both pass via the ordered
