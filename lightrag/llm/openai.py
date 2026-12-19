@@ -1495,8 +1495,13 @@ async def openai_embed(
         )
 
         rows = response.data
+        if rows is None:
+            raise ValueError(
+                f"OpenAI-compatible API returned no embeddings for {len(texts)} texts"
+            )
         # Some compatible endpoints omit indices entirely. Preserve their
-        # response order, but never accept an ambiguous partially indexed batch.
+        # response order, but never accept an ambiguous partially indexed batch
+        # or a batch whose length does not match the input texts.
         indices = [getattr(row, "index", None) for row in rows]
         if any(index is not None for index in indices):
             if (
@@ -1509,6 +1514,11 @@ async def openai_embed(
                     f"for {len(texts)} texts (first 10: {indices[:10]})"
                 )
             rows = sorted(rows, key=lambda row: row.index)
+        elif len(rows) != len(texts):
+            raise ValueError(
+                f"OpenAI-compatible API returned {len(rows)} embeddings "
+                f"for {len(texts)} texts"
+            )
 
         return np.array(
             [
