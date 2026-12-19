@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import codecs
 import json
+from html.parser import HTMLParser
 import re
 from collections.abc import Iterator
 from contextlib import ExitStack
@@ -1087,6 +1088,68 @@ def _extract_ipynb(file_bytes: bytes) -> str:
     return "\n\n".join(parts)
 
 
+
+_HTML_SKIP_TAGS = frozenset(
+    {"script", "style", "noscript", "template", "svg", "iframe", "object"}
+)
+_HTML_BLOCK_TAGS = frozenset(
+    {
+        "address", "article", "aside", "blockquote", "br", "dd", "div", "dl",
+        "dt", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2",
+        "h3", "h4", "h5", "h6", "header", "hr", "li", "main", "nav", "ol", "p",
+        "pre", "section", "table", "title", "tr", "ul",
+    }
+)
+
+
+class _HTMLTextParser(HTMLParser):
+    """Collect the visible text of an HTML page, one block per line."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._parts: list[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in _HTML_SKIP_TAGS:
+            self._skip_depth += 1
+        elif tag in _HTML_BLOCK_TAGS:
+            self._parts.append("\n")
+        elif tag in ("td", "th"):
+            self._parts.append(" ")
+
+    def handle_endtag(self, tag):
+        if tag in _HTML_SKIP_TAGS:
+            self._skip_depth = max(0, self._skip_depth - 1)
+        elif tag in _HTML_BLOCK_TAGS:
+            self._parts.append("\n")
+
+    def handle_data(self, data):
+        if not self._skip_depth:
+            self._parts.append(data)
+
+    def text(self) -> str:
+        lines = [" ".join(line.split()) for line in "".join(self._parts).splitlines()]
+        return "\n".join(line for line in lines if line)
+
+
+def _extract_html(file_bytes: bytes) -> str:
+    """Extract the text of an HTML page (suffixes ``html`` / ``htm``).
+
+    A saved web page is mostly markup: indexing the source verbatim chunks
+    tags, scripts and styles as if they were document text, so entity
+    extraction spends most of its tokens on markup and can pull names out
+    of scripts and attributes. Only the page's text (title included) is
+    kept, with block elements separated by newlines and entities decoded.
+    A page with no text extracts to ``""`` and the caller's empty-text
+    guard fails it, like an empty notebook.
+    """
+    parser = _HTMLTextParser()
+    parser.feed(_decode_text(file_bytes))
+    parser.close()
+    return parser.text()
+
+
 # Suffixes (without dot) routed to a dedicated extractor instead of the
 # plain-text decoder.
 _BINARY_EXTRACTORS = {
@@ -1096,6 +1159,8 @@ _BINARY_EXTRACTORS = {
     "xlsx": _extract_xlsx,
     "rtf": _extract_rtf,
     "ipynb": _extract_ipynb,
+    "html": _extract_html,
+    "htm": _extract_html,
 }
 
 # OPC/OOXML formats — all ZIP archives, all parsed locally by a library that
