@@ -155,6 +155,7 @@ from lightrag.base import (
 from lightrag.namespace import NameSpace
 from lightrag.query_validation import (
     validate_query_not_empty,
+    validate_query_mmr_lambda,
     validate_query_top_k,
     validate_rag_query,
 )
@@ -6976,6 +6977,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         if param.mode != "bypass":
             query = validate_rag_query(query)
             validate_query_top_k(param.top_k, param.chunk_top_k)
+            validate_query_mmr_lambda(param.mmr_lambda)
         doc_ids = (
             None
             if param.doc_ids is None
@@ -7004,6 +7006,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             enable_rerank=param.enable_rerank,
             include_retrieval_diagnostics=param.include_retrieval_diagnostics,
             doc_ids=list(doc_ids) if doc_ids is not None else None,
+            mmr_lambda=param.mmr_lambda,
         )
 
         # Both retrieval paths return None when all evidence is lost. Keep
@@ -7130,6 +7133,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         if param.mode != "bypass":
             query = validate_rag_query(query)
             validate_query_top_k(param.top_k, param.chunk_top_k)
+            validate_query_mmr_lambda(param.mmr_lambda)
         doc_ids = (
             None
             if param.doc_ids is None

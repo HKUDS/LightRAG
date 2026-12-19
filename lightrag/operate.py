@@ -105,6 +105,7 @@ from lightrag.constants import (
     DEFAULT_MAX_RELATION_TOKENS,
     DEFAULT_MAX_TOTAL_TOKENS,
     DEFAULT_QUERY_PRIORITY,
+    MMR_CANDIDATE_MULTIPLIER,
     DEFAULT_SUMMARY_PRIORITY,
     DEFAULT_RELATED_CHUNK_NUMBER,
     DEFAULT_ENABLE_RELATION_CANDIDATE_LIMIT,
@@ -5410,6 +5411,20 @@ def _rerank_cache_key(
     return ("\n<rerank>\n", config.get("min_rerank_score", 0.5), context)
 
 
+def _mmr_cache_key(mmr_applied: bool, mmr_lambda: float | None, context: str) -> tuple:
+    """Answer-cache key components for MMR chunk selection; empty when unused.
+
+    Same rules as ``_rerank_cache_key``: ``mmr_applied`` is what
+    ``process_chunks_unified`` reported for THIS request, so a request that
+    fell back to the relevance cut shares the no-MMR key, and a request
+    without ``mmr_lambda`` keeps its existing key. The rendered context is
+    included because the chosen chunks depend on the stored vectors.
+    """
+    if not mmr_applied:
+        return ()
+    return ("\n<mmr>\n", mmr_lambda, context)
+
+
 def _drop_reasoning_only_cache_hit(
     cached_result: tuple[str, int] | None,
 ) -> tuple[str, int] | None:
@@ -5753,6 +5768,13 @@ async def kg_query(
         # Present only with doc_ids, so every other key is unchanged.
         *(("\n<doc_ids>\n", *doc_ids) if doc_ids else ()),
         *evidence_key,
+        *_mmr_cache_key(
+            context_result.raw_data.get("metadata", {})
+            .get("processing_info", {})
+            .get("mmr_applied", False),
+            query_param.mmr_lambda,
+            context_result.context,
+        ),
         # The corpus version, so an answer computed against an older corpus is
         # never looked up again. Keywords stay unversioned: they depend on the
         # query text alone.
@@ -5807,6 +5829,7 @@ async def kg_query(
                 "ll_keywords": ll_keywords_str,
                 "user_prompt": query_param.user_prompt or "",
                 "enable_rerank": query_param.enable_rerank,
+                "mmr_lambda": query_param.mmr_lambda,
                 "enable_content_headings": enable_content_headings,
                 "related_chunk_number": related_chunk_number,
                 "kg_chunk_pick_method": kg_chunk_pick_method,
@@ -6327,6 +6350,10 @@ async def _get_vector_context(
     # answer instead of a retrieval failure (and, in mix mode, silently
     # dropped the vector-search branch while KG results kept flowing).
     search_top_k = query_param.chunk_top_k or query_param.top_k
+    if query_param.mmr_lambda is not None:
+        # MMR picks chunk_top_k from a wider pool; process_chunks_unified cuts
+        # the rest, so the context size is unchanged.
+        search_top_k *= MMR_CANDIDATE_MULTIPLIER
     cosine_threshold = chunks_vdb.cosine_better_than_threshold
 
     if doc_ids is None:
@@ -7255,6 +7282,8 @@ async def _build_context_str(
     system_prompt: str | None = None,
     token_memo: dict[str, int] | None = None,
     diagnostics: dict | None = None,
+    chunks_vdb: BaseVectorStorage | None = None,
+    query_embedding: list[float] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """
     Build the final LLM context string with token processing.
@@ -7407,6 +7436,8 @@ async def _build_context_str(
         progress_callback=progress_callback,
         rerank_outcome=rerank_outcome,
         diagnostics=diagnostics,
+        chunks_vdb=chunks_vdb,
+        query_embedding=query_embedding,
     )
 
     # The reference paths and repeated template slots are part of the total
@@ -7499,9 +7530,12 @@ async def _build_context_str(
         relation_id_to_original,
     )
     # kg_query keys the answer cache on this (see _rerank_cache_key).
-    final_data.setdefault("metadata", {}).setdefault("processing_info", {})[
-        "rerank_applied"
-    ] = rerank_outcome.get("applied", False)
+    processing_info = final_data.setdefault("metadata", {}).setdefault(
+        "processing_info", {}
+    )
+    processing_info["rerank_applied"] = rerank_outcome.get("applied", False)
+    # kg_query keys the answer cache on this too (see _mmr_cache_key).
+    processing_info["mmr_applied"] = rerank_outcome.get("mmr_applied", False)
     final_data_payload = final_data.get("data", {})
     logger.debug(
         f"[_build_context_str] Final data after conversion: {len(final_data_payload.get('entities', []))} entities, {len(final_data_payload.get('relationships', []))} relationships, {len(final_data_payload.get('chunks', []))} chunks"
@@ -7638,6 +7672,8 @@ async def _build_query_context(
         system_prompt=system_prompt,
         token_memo=token_memo,
         diagnostics=diagnostics,
+        chunks_vdb=chunks_vdb,
+        query_embedding=search_result["query_embedding"],
     )
 
     if not context:
@@ -7655,7 +7691,8 @@ async def _build_query_context(
     if diagnostics is not None:
         raw_data["metadata"]["retrieval_diagnostics"] = diagnostics
 
-    # update, not assign: _build_context_str already set "rerank_applied".
+    # update, not assign: _build_context_str already set "rerank_applied"
+    # and "mmr_applied".
     raw_data["metadata"].setdefault("processing_info", {}).update(
         {
             "total_entities_found": len(search_result.get("final_entities", [])),
@@ -8501,8 +8538,17 @@ async def naive_query(
     # Storage kwargs can override the top-level threshold.
     cosine_threshold = chunks_vdb.cosine_better_than_threshold
     doc_ids = normalize_query_doc_ids(query_param.doc_ids)
+    # MMR compares chunks with the query: embed it once and share it with the
+    # vector search instead of embedding it twice.
+    query_embedding = None
+    if query_param.mmr_lambda is not None and chunks_vdb.embedding_func:
+        query_embedding = (
+            await chunks_vdb.embedding_func(
+                [query], context="query", _priority=DEFAULT_QUERY_PRIORITY
+            )
+        )[0]
     chunks = await _get_vector_context(
-        query, chunks_vdb, query_param, None, doc_ids=doc_ids
+        query, chunks_vdb, query_param, query_embedding, doc_ids=doc_ids
     )
 
     diagnostics = _start_retrieval_diagnostics(query_param, diagnostics)
@@ -8576,8 +8622,11 @@ async def naive_query(
         progress_callback=progress_callback,
         rerank_outcome=rerank_outcome,
         diagnostics=diagnostics,
+        chunks_vdb=chunks_vdb,
+        query_embedding=query_embedding,
     )
     rerank_applied = rerank_outcome.get("applied", False)
+    mmr_applied = rerank_outcome.get("mmr_applied", False)
 
     if not processed_chunks:
         logger.info(
@@ -8640,6 +8689,7 @@ async def naive_query(
         "total_chunks_found": len(chunks),
         "final_chunks_count": len(processed_chunks_with_ref_ids),
         "rerank_applied": rerank_applied,
+        "mmr_applied": mmr_applied,
     }
     if diagnostics is not None:
         raw_data["metadata"]["retrieval_diagnostics"] = diagnostics
@@ -8698,6 +8748,7 @@ async def naive_query(
         *(("\n<naive_total_budget>\n",) if budget_dropped_chunks else ()),
         *(("\n<system_prompt>\n", system_prompt) if system_prompt else ()),
         *_rerank_cache_key(rerank_applied, global_config, context_content),
+        *_mmr_cache_key(mmr_applied, query_param.mmr_lambda, context_content),
         # Present only with doc_ids, so every other key is unchanged.
         *(("\n<doc_ids>\n", *doc_ids) if doc_ids else ()),
         # The corpus version -- see kg_query. Only the answer cache carries it.
@@ -8747,6 +8798,7 @@ async def naive_query(
                 "max_total_tokens": query_param.max_total_tokens,
                 "user_prompt": query_param.user_prompt or "",
                 "enable_rerank": query_param.enable_rerank,
+                "mmr_lambda": query_param.mmr_lambda,
                 "enable_content_headings": global_config.get(
                     "enable_content_headings", False
                 ),
