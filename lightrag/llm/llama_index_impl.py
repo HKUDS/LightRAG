@@ -16,11 +16,14 @@ from llama_index.core.llms import (
     ChatResponse,
 )
 from typing import Any, List, Optional
-from lightrag.utils import logger
+from lightrag.exceptions import EmptyTruncatedResponseError
 
 from llama_index.core.embeddings import BaseEmbedding
 from llama_index.core.settings import Settings as LlamaIndexSettings
 from lightrag.utils import (
+    TruncatedResponse,
+    empty_length_truncated_hint,
+    logger,
     wrap_embedding_func_with_attrs,
 )
 import numpy as np
@@ -120,8 +123,20 @@ async def llama_index_complete_if_cache(
             messages=formatted_messages, **chat_kwargs
         )
 
-        # In newer versions, the response is in message.content
         content = response.message.content
+        # LlamaIndex keeps the OpenAI chat completion on raw. Its first
+        # choice supplied the message, and only that choice signals truncation.
+        choices = getattr(getattr(response, "raw", None), "choices", None)
+        if (
+            isinstance(choices, list)
+            and choices
+            and getattr(choices[0], "finish_reason", None) == "length"
+        ):
+            if not content or not content.strip():
+                raise EmptyTruncatedResponseError(
+                    empty_length_truncated_hint("consider raising max_tokens")
+                )
+            return TruncatedResponse(content)
         return content
 
     except Exception as e:
