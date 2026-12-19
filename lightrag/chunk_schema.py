@@ -253,8 +253,16 @@ _CITE_REFID_ATTR_RE = re.compile(
 # Self-closing `<drawing ...>` placeholder.  We keep `caption` (visible) and
 # drop `id`, `path`, `src`, `format`, etc.  Tags without any caption are
 # removed entirely so they don't pollute extraction input.
+#
+# Prose is not escaped, so a literal ``<drawing`` or ``<equation`` that never
+# closes is ordinary input. As in the paragraph chunker's tag pattern,
+# attributes stop at the next ``<`` or ``>`` (writers escape both in attribute
+# values) and an equation body at the next ``<equation`` opener, so such an
+# opener fails there instead of pairing with a later real tag: that would drop
+# the prose in between with a caption-less drawing, or keep a real equation's
+# internal ``id``.
 _DRAWING_RE = re.compile(
-    r"<drawing\b([^>]*)/>",
+    r"<drawing\b([^<>]*)/>",
     flags=re.IGNORECASE,
 )
 
@@ -262,7 +270,7 @@ _DRAWING_RE = re.compile(
 # identifier attributes; preserve the body and the `format` attribute so
 # extraction still sees the equation is a structured element.
 _EQUATION_RE = re.compile(
-    r"<equation\b([^>]*)>(.*?)</equation>",
+    r"<equation\b([^<>]*)>((?:(?!<equation\b|</equation>).)*)</equation>",
     flags=re.IGNORECASE | re.DOTALL,
 )
 

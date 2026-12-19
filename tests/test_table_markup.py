@@ -147,6 +147,34 @@ def test_cell_markup_does_not_capture_a_later_real_tag() -> None:
     assert parse_table_tag(table_line) == ('format="json"', rows)
 
 
+@pytest.mark.parametrize(
+    ("chunk", "expected"),
+    [
+        # An unclosed opener must not pair with a later caption-less drawing,
+        # which would drop the prose between them.
+        (
+            "Figures use a <drawing tag.\n\nRevenue grew 12%.\n\n"
+            '<drawing id="im-doc-0001" path="a.png" />',
+            "Figures use a <drawing tag.\n\nRevenue grew 12%.\n\n",
+        ),
+        # A literal opener must not swallow a later real equation, which would
+        # keep that equation's internal id.
+        (
+            "Equations are written as <equation> tags.\n\n"
+            '<equation id="eq-doc-0001" format="latex">E=mc^2</equation>',
+            "Equations are written as <equation> tags.\n\n"
+            '<equation format="latex">E=mc^2</equation>',
+        ),
+    ],
+)
+def test_literal_tag_opener_does_not_capture_a_later_real_tag(
+    chunk: str, expected: str
+) -> None:
+    from lightrag.chunk_schema import strip_internal_multimodal_markup_for_extraction
+
+    assert strip_internal_multimodal_markup_for_extraction(chunk) == expected
+
+
 def test_detect_table_format_explicit_attr() -> None:
     assert detect_table_format('id="t1" format="json"', "[]") == "json"
     assert detect_table_format("format='html'", "<tr></tr>") == "html"
