@@ -82,11 +82,11 @@ DRAWING_MARKER_RE = re.compile(r'<mddrawing ref="([^"]+)"/>')
 # ``#`` run; four (or a tab) make an indented code line, which stays text.
 # Group 2 is the text with surrounding whitespace dropped: it ends at the last
 # non-space character, found by one backtrack of ``.*``.
-_HEADING_RE = re.compile(r"^ {0,3}(#{1,6})\s+((?:.*\S)?)\s*$")
+_HEADING_RE = re.compile(r"^ {0,3}(#{1,6})(?:\s+|$)((?:.*\S)?)\s*$")
 # Trailing closing-hash run of an ATX heading (``## Foo ##`` → ``Foo``). The
 # lookbehind starts a match only at the first space of a run, so a long run
 # that is not followed by ``#`` is scanned once rather than once per position.
-_HEADING_TRAILING_HASHES_RE = re.compile(r"(?<!\s)\s++#++\s*+$")
+_HEADING_TRAILING_HASHES_RE = re.compile(r"(?:^|(?<!\s)\s++)#++\s*+$")
 # A fence opener or closer, with its leading whitespace in group 1. As in
 # CommonMark, the info string after a backtick run may not contain a backtick: a
 # line holding only an inline code span such as ```pip install x``` is text, not
