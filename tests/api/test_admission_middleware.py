@@ -224,19 +224,30 @@ async def test_valid_api_key_is_admitted():
     assert downstream.calls == 1
 
 
-async def test_whitelisted_path_skips_pre_auth_like_the_route_does(monkeypatch):
-    """An operator who whitelists the ingestion paths must not start getting
-    401s from the middleware — the route itself waves those through."""
-    monkeypatch.setattr(_utils_api, "whitelist_patterns", [("", True)])  # "/*"
+@pytest.mark.parametrize(
+    "pattern, path",
+    [
+        (("", True), "/documents/upload"),
+        (("/documents/upload", False), "/documents/upload"),
+        (("/documents/upload", False), "/documents/upload/"),
+    ],
+)
+async def test_whitelisted_path_skips_pre_auth_like_the_route_does(
+    monkeypatch, pattern, path
+):
+    """Admission must let the canonical request and its redirect reach the router."""
+    monkeypatch.setattr(_utils_api, "auth_configured", True)
+    monkeypatch.setattr(_utils_api, "whitelist_patterns", [pattern])
     rag = await _rag(capacity=10)
     downstream = _Downstream()
     recorder = _Recorder()
 
     await _mw(rag, downstream, api_key="secret")(
-        _scope(), recorder.receive, recorder.send
+        _scope(path=path), recorder.receive, recorder.send
     )
 
     assert recorder.status == 200
+    assert downstream.calls == 1
 
 
 async def test_ticket_is_published_and_adopted_exactly_once():
@@ -301,6 +312,10 @@ async def test_fenced_pipeline_is_409_before_the_body():
         {"path": "/documents/scan"},  # no body, exempt from capacity by design
         {"path": "/query"},
         {"path": "/documents/upload", "method": "GET"},
+        # The router 307-redirects these forms to the canonical route; admission
+        # matches the raw path so the redirect, not this middleware, handles them.
+        {"path": "/documents/upload/"},
+        {"path": "/documents/text/"},
     ],
 )
 async def test_non_ingestion_requests_pass_through_untouched(scope_kwargs):
