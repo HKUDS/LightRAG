@@ -947,7 +947,12 @@ class JsonDocStatusStorage(DocStatusStorage):
         ever deep-copied.
         """
         try:
-            DocProcessingStatus.from_stored(self._normalize_status_row(dict(row)))
+            doc = DocProcessingStatus.from_stored(self._normalize_status_row(dict(row)))
+            # Dataclasses accept mixed timestamp types, but page sorting cannot.
+            if not isinstance(doc.created_at, str) or not isinstance(
+                doc.updated_at, str
+            ):
+                raise TypeError("created_at/updated_at must be strings")
             return True
         except (KeyError, TypeError) as e:
             logger.error(f"[{self.workspace}] Error processing document {doc_id}: {e}")
