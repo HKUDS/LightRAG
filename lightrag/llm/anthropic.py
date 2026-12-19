@@ -161,6 +161,12 @@ async def anthropic_complete_if_cache(
       the API, but its output is discarded: only ``text`` blocks (streaming:
       text deltas) reach the caller. ``enable_cot`` has no effect.
 
+    Endpoint note:
+    - ``base_url`` is passed to ``AsyncAnthropic``, which appends
+      ``/v1/messages`` to it. ``None``, a blank string,
+      ``DEFAULT_ANTHROPIC_ENDPOINT`` and ``https://api.anthropic.com`` all
+      mean "let the SDK choose its default endpoint".
+
     Structured output note:
     - This adapter does not support OpenAI-style ``response_format`` JSON mode.
     - If callers pass ``response_format``, it is stripped before the request.
@@ -175,6 +181,19 @@ async def anthropic_complete_if_cache(
         )
     if not api_key:
         api_key = os.environ.get("ANTHROPIC_API_KEY")
+    # AsyncAnthropic appends /v1/messages to base_url, so the server's SDK
+    # default sentinel and Anthropic's own service root must not be forwarded
+    # as URLs. None lets the SDK pick its default endpoint.
+    if base_url is not None:
+        normalized_base_url = base_url.strip()
+        if normalized_base_url.rstrip("/") in {
+            "",
+            "DEFAULT_ANTHROPIC_ENDPOINT",
+            "https://api.anthropic.com",
+        }:
+            base_url = None
+        else:
+            base_url = normalized_base_url
 
     default_headers = {
         "User-Agent": f"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_8) LightRAG/{__api_version__}",
@@ -212,6 +231,15 @@ async def anthropic_complete_if_cache(
     if max_retries is None:
         max_retries = _DEFAULT_MAX_RETRIES
 
+    # A None optional field means "unset", not "send null", and an empty
+    # stop_sequences array is rejected by the Messages API. Keeping them out of
+    # create_params also avoids sending both temperature and top_p when only
+    # one of the two was configured.
+    for name in ("max_tokens", "top_p", "top_k"):
+        if kwargs.get(name) is None:
+            kwargs.pop(name, None)
+    if not kwargs.get("stop_sequences"):
+        kwargs.pop("stop_sequences", None)
     # Require max_tokens; the Anthropic SDK errors if it's missing
     kwargs.setdefault("max_tokens", 8192)
     # Pop stream from kwargs so it doesn't leak into create_params;

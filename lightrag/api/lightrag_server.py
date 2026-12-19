@@ -597,6 +597,7 @@ class LLMConfigCache:
         self.ollama_embedding_options = None
         self.bedrock_llm_options = None
         self.openai_responses_llm_options = None
+        self.anthropic_llm_options = None
 
         # Only initialize and log OpenAI options when using OpenAI-related bindings
         if args.llm_binding in ["openai", "azure_openai"]:
@@ -616,6 +617,12 @@ class LLMConfigCache:
             logger.info(
                 f"OpenAI Responses LLM Options: {self.openai_responses_llm_options}"
             )
+
+        if args.llm_binding == "anthropic":
+            from lightrag.llm.binding_options import AnthropicLLMOptions
+
+            self.anthropic_llm_options = AnthropicLLMOptions.options_dict(args)
+            logger.info(f"Anthropic LLM Options: {self.anthropic_llm_options}")
 
         if args.llm_binding == "gemini":
             from lightrag.llm.binding_options import GeminiLLMOptions
@@ -678,6 +685,7 @@ class LLMConfigCache:
 
 
 _PROVIDER_LOG_LABELS = {
+    "anthropic": "Anthropic",
     "azure_openai": "Azure OpenAI",
     "bedrock": "Bedrock",
     "gemini": "Gemini",
@@ -1196,6 +1204,25 @@ def _provider_log_label(binding: Any) -> str:
     )
 
 
+def _anthropic_base_url(host: str | None) -> str | None:
+    """Resolve an Anthropic endpoint to the value AsyncAnthropic expects.
+
+    ``AsyncAnthropic`` appends ``/v1/messages`` to ``base_url``, so unset,
+    blank, the SDK-default sentinel and Anthropic's own service root all mean
+    "no override": pass ``None`` and let the SDK choose its default endpoint.
+    """
+    if not host:
+        return None
+    normalized = host.strip()
+    if normalized.rstrip("/") in {
+        "",
+        "DEFAULT_ANTHROPIC_ENDPOINT",
+        "https://api.anthropic.com",
+    }:
+        return None
+    return normalized
+
+
 def _log_role_provider_options(rag: Any) -> None:
     """Log sanitized provider options for every role LLM."""
     try:
@@ -1679,6 +1706,7 @@ def create_app(args):
         "openai",
         "openai_responses",
         "azure_openai",
+        "anthropic",
         "bedrock",
         "gemini",
     ]:
@@ -2093,6 +2121,40 @@ def create_app(args):
 
         return optimized_openai_responses_model_complete
 
+    def create_optimized_anthropic_llm_func(
+        config_cache: LLMConfigCache, args, llm_timeout: int
+    ):
+        """Create optimized Anthropic LLM function with cached configuration"""
+
+        async def optimized_anthropic_model_complete(
+            prompt,
+            system_prompt=None,
+            history_messages=None,
+            **kwargs,
+        ) -> str:
+            from lightrag.llm.anthropic import anthropic_complete_if_cache
+
+            if history_messages is None:
+                history_messages = []
+
+            # response_format and legacy extraction booleans flow through
+            # kwargs to anthropic_complete_if_cache, which drops them.
+            if config_cache.anthropic_llm_options:
+                kwargs = {**config_cache.anthropic_llm_options, **kwargs}
+            kwargs["timeout"] = llm_timeout
+
+            return await anthropic_complete_if_cache(
+                args.llm_model,
+                prompt,
+                system_prompt=system_prompt,
+                history_messages=history_messages,
+                base_url=_anthropic_base_url(args.llm_binding_host),
+                api_key=args.llm_binding_api_key or os.getenv("ANTHROPIC_API_KEY"),
+                **kwargs,
+            )
+
+        return optimized_anthropic_model_complete
+
     def create_optimized_gemini_llm_func(
         config_cache: LLMConfigCache, args, llm_timeout: int
     ):
@@ -2151,6 +2213,10 @@ def create_app(args):
                 return create_optimized_azure_openai_llm_func(
                     config_cache, args, llm_timeout
                 )
+            elif binding == "anthropic":
+                return create_optimized_anthropic_llm_func(
+                    config_cache, args, llm_timeout
+                )
             elif binding == "gemini":
                 return create_optimized_gemini_llm_func(config_cache, args, llm_timeout)
             elif binding == "openai_responses":
@@ -2190,6 +2256,7 @@ def create_app(args):
         explicit_role_apikey = override_meta.get("api_key") or getattr(
             args, f"{attr}_llm_binding_api_key", None
         )
+        is_cross_provider = role_binding != args.llm_binding
         if role_binding == "bedrock":
             if explicit_role_apikey:
                 raise ValueError(
@@ -2198,8 +2265,16 @@ def create_app(args):
                     "variables or process-level AWS_BEARER_TOKEN_BEDROCK."
                 )
             role_apikey = None
+        elif is_cross_provider:
+            # The base LLM_BINDING_API_KEY belongs to another provider and must
+            # not be sent to a cross-provider role. Anthropic falls back to its
+            # SDK's own ANTHROPIC_API_KEY instead.
+            role_apikey = explicit_role_apikey
+            if role_binding == "anthropic" and not role_apikey:
+                role_apikey = os.getenv("ANTHROPIC_API_KEY")
         else:
             role_apikey = explicit_role_apikey or args.llm_binding_api_key
+
         # ``is None`` rather than ``or``: an explicit 0 means "no timeout" and
         # must not fall through to the base LLM_TIMEOUT.
         role_timeout = override_meta.get("timeout")
@@ -2210,7 +2285,6 @@ def create_app(args):
         role_max_async = override_meta.get("max_async")
         if role_max_async is None:
             role_max_async = getattr(args, f"{attr}_llm_max_async", None)
-        is_cross_provider = role_binding != args.llm_binding
 
         role_provider_options = override_meta.get("provider_options")
         if role_provider_options is None:
@@ -2224,6 +2298,12 @@ def create_app(args):
                 from lightrag.llm.binding_options import OpenAIResponsesLLMOptions
 
                 role_provider_options = OpenAIResponsesLLMOptions.options_dict_for_role(
+                    args, role, is_cross_provider
+                )
+            elif role_binding == "anthropic":
+                from lightrag.llm.binding_options import AnthropicLLMOptions
+
+                role_provider_options = AnthropicLLMOptions.options_dict_for_role(
                     args, role, is_cross_provider
                 )
             elif role_binding == "gemini":
@@ -2446,6 +2526,31 @@ def create_app(args):
                     )
 
                 return role_openai_responses_complete
+            if role_binding == "anthropic":
+                from lightrag.llm.anthropic import anthropic_complete_if_cache
+
+                async def role_anthropic_complete(
+                    prompt,
+                    system_prompt=None,
+                    history_messages=None,
+                    **kwargs,
+                ) -> str:
+                    if history_messages is None:
+                        history_messages = []
+                    kwargs["timeout"] = role_timeout
+                    if role_provider_options:
+                        kwargs.update(role_provider_options)
+                    return await anthropic_complete_if_cache(
+                        role_model,
+                        prompt,
+                        system_prompt=system_prompt,
+                        history_messages=history_messages,
+                        base_url=_anthropic_base_url(role_host),
+                        api_key=role_apikey or os.getenv("ANTHROPIC_API_KEY"),
+                        **kwargs,
+                    )
+
+                return role_anthropic_complete
             if role_binding == "gemini":
                 from lightrag.llm.gemini import gemini_complete_if_cache
 
