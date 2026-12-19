@@ -886,6 +886,8 @@ Uploads, directory scans and the text endpoints all deduplicate. Ingesting the s
 | `lightrag` | MD5 of the normalized merged text when it references no local images. Otherwise, SHA-256 over a version tag, the normalized text digest and the digests of the sidecar drawings' local image files in drawing-ID order. |
 | `pending_parse` | Not computed yet; filled in once parsing actually completes (so empty content cannot cause a false match) |
 
+A document ingested with a `document_date` (see [Optional Document Date Context](LightRAG-API-Server.md#optional-document-date-context)) folds the date into its hash: SHA-256 over a version tag, the date and the value above. A date change means every entity and relation would be extracted differently, so the same text under another date, or with no date, is not a duplicate. The hash of an undated document is the value above, unchanged, and the `incomplete:<doc_id>` marker below is never folded.
+
 When native DOCX extraction skips an embedded image because of a byte limit or a read failure, the pipeline writes `incomplete:<doc_id>` and skips cross-filename content deduplication for that parse. Filename checks still apply.
 
 Images inside native DOCX table cells are not sidecar drawings, so their bytes are not hashed; the table body keeps their asset path, which still names the document. Such a document never matches a copy under another name: the renamed copy is ingested again instead of being rejected. Likewise, an image that MinerU or Docling did not deliver has no local file and contributes only its placeholder text.

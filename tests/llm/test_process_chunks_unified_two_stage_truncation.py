@@ -139,20 +139,37 @@ async def test_the_two_stage_flow_is_a_single_executor_submission(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_content_headings_are_preserved_in_the_final_render():
-    chunks = [
-        {
-            "content": "hello",
-            "content_headings": "Intro > Section 1",
-            "file_path": "a.txt",
-            "chunk_id": "c1",
-        },
-    ]
-    result = await _run(chunks, chunk_token_limit=1000, tokenizer=_tok())
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("content_headings", "Intro > Section 1"),
+        ("document_date", "2018-10-01"),
+    ],
+)
+async def test_optional_field_is_preserved_and_counted_in_the_final_render(
+    field, value
+):
+    """An optional chunk field reaches the final render and is charged to the
+    budget: a chunk that fits exactly without the field no longer fits with it."""
+    bare = {"content": "hello", "file_path": "a.txt", "chunk_id": "c1"}
+    with_field = {**bare, field: value}
+    tokenizer = _tok()
+
+    _, bare_rendered = generate_reference_list_from_chunks([dict(bare)])
+    bare_budget = len(tokenizer.encode(render_chunks_context_text(bare_rendered)))
+
+    fits = await _run([dict(bare)], chunk_token_limit=bare_budget, tokenizer=tokenizer)
+    too_big = await _run(
+        [dict(with_field)], chunk_token_limit=bare_budget, tokenizer=tokenizer
+    )
+    assert len(fits) == 1
+    assert too_big == []
+
+    result = await _run([dict(with_field)], chunk_token_limit=1000, tokenizer=tokenizer)
     _, rendered = generate_reference_list_from_chunks(result)
     text = render_chunks_context_text(rendered)
     parsed = [json.loads(line) for line in text.splitlines()]
-    assert parsed[0]["content_headings"] == "Intro > Section 1"
+    assert parsed[0][field] == value
 
 
 def _budget_warnings(records):

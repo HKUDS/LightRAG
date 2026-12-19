@@ -325,7 +325,11 @@ async def test_batch_read_returns_only_confirmed_ids(doc_status):
     await _seed(
         doc_status,
         {
-            "doc-1": _row(status=DocStatus.PENDING, created_at=_stamp(1)),
+            "doc-1": _row(
+                status=DocStatus.PENDING,
+                created_at=_stamp(1),
+                metadata={"document_date": "2018-10"},
+            ),
             "doc-2": _row(status=DocStatus.PENDING, created_at=_stamp(2)),
         },
     )
@@ -336,6 +340,10 @@ async def test_batch_read_returns_only_confirmed_ids(doc_status):
 
     assert set(found) == {"doc-1", "doc-2"}
     assert found["doc-1"].status is DocStatus.PENDING
+    # The one metadata value the projection carries besides the journal flag:
+    # query context and rebuilds batch-read document dates through it.
+    assert found["doc-1"].document_date == "2018-10"
+    assert found["doc-2"].document_date is None
 
 
 async def test_batch_read_of_nothing_is_not_an_error(doc_status):

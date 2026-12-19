@@ -276,7 +276,11 @@ async def test_page_full_page_returns_cursor_after_last_hit_sort(global_config):
     storage = await _make_doc_status(global_config, client)
     hits = [
         _hit("d1", _status_source("d1"), sort=[100, "d1"]),
-        _hit("d2", _status_source("d2"), sort=[200, "d2"]),
+        _hit(
+            "d2",
+            _status_source("d2", metadata={"document_date": "2018-10"}),
+            sort=[200, "d2"],
+        ),
     ]
     client.search = AsyncMock(return_value=_page(hits))
 
@@ -294,6 +298,8 @@ async def test_page_full_page_returns_cursor_after_last_hit_sort(global_config):
     assert record.created_at == "2026-01-01T00:00:00+00:00"
     assert record.file_path == "d1.txt"
     assert record.has_custom_chunk_journal is False
+    assert record.document_date is None
+    assert page.docs["d2"].document_date == "2018-10"
 
 
 async def test_page_short_page_terminates(global_config):

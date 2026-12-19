@@ -1578,6 +1578,72 @@ await rag.ainsert("Project overview", ids=["overview"])
 await rag.ainsert(["April report", "May report"], ids=["report-04", "report-05"])
 ```
 
+* Async Insert with Document Date
+
+For a single document, `ainsert` accepts an optional caller-supplied
+`document_date` in `YYYY-MM-DD` format, or the shorter `YYYY-MM` / `YYYY` when
+the source is only that precise:
+
+```python
+await rag.ainsert(
+    "Organization structure during October 2018...",
+    file_paths="organization-2018.txt",
+    document_date="2018-10",
+)
+```
+
+`document_date` describes when the facts in the document apply (the document's
+as-of date), not when LightRAG ingests the document. Supply the precision the
+source really has; a padded month or day would be read by the LLM as a fact.
+Omit it when the document has no meaningful fact date: `None` and `""` both
+mean undated, and an undated document is processed exactly as before, with
+unchanged prompts. A malformed value raises `ValueError`. The scalar argument
+applies when `ainsert` receives exactly one document. For batches, use the
+lower-level pipeline API with one date or `None` per input document, then run
+the processor:
+
+```python
+await rag.apipeline_enqueue_documents(
+    ["Document about 2018...", "Document without a fact date..."],
+    document_dates=["2018", None],
+)
+await rag.apipeline_process_enqueue_documents()
+```
+
+What the date does:
+
+- It is stored once, in the document's `doc_status` metadata
+  (`metadata["document_date"]`), and never copied into chunks, entities or
+  relations.
+- It is fixed for the document's life. A re-insert of an existing document is
+  deduplicated and keeps the stored date; to change or remove a date, delete
+  the document (`adelete_by_doc_id`) and insert it again.
+- It is part of the document's `content_hash`, so the same text under another
+  date is a different document rather than a duplicate. An undated document's
+  hash is unchanged. The document ID does not include the date: without `ids`
+  or `file_paths` the ID is derived from the text alone, so the same text
+  cannot be inserted twice under two dates unless each gets its own ID or
+  file path.
+- During extraction, every chunk of a dated document carries a short
+  `Document Context` block with the date.
+- At query time, retrieved chunks of dated documents carry `document_date` in
+  the LLM context, followed by one paragraph explaining the field; a context
+  with no dated chunk is rendered exactly as before. `aquery_data` exposes the
+  field on dated result chunks and omits it on undated ones:
+
+```python
+result = await rag.aquery_data(
+    "How did the organization change?",
+    param=QueryParam(mode="naive"),
+)
+print(result["data"]["chunks"][0].get("document_date"))
+```
+
+`document_date` provides temporal context only. It does not change chunk
+content or identifiers and is not used for embedding, retrieval, filtering,
+reranking, or retrieval ordering. Documents created through
+`ainsert_custom_chunks` or `ainsert_custom_kg` are undated.
+
 * Insert using Pipeline
 
 `ainsert` enqueues the documents and requests processing in one call. To

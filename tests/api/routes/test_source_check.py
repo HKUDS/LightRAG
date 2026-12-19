@@ -79,6 +79,14 @@ def _row(status: str, file_path: str = "report.pdf", **metadata) -> dict:
     }
 
 
+def _dated(document_date: str | None) -> dict:
+    """A processed row whose recorded bytes are the local ones."""
+    metadata = {"source_sha256": _LOCAL_SHA, "source_size": len(_LOCAL)}
+    if document_date is not None:
+        metadata["document_date"] = document_date
+    return _row("processed", **metadata)
+
+
 def _check(tmp_path, rows, files, *, storage=None):
     doc_manager = _document_routes.DocumentManager(str(tmp_path))
     app = FastAPI()
@@ -104,15 +112,16 @@ def _parsed(tmp_path, name: str, data: bytes = _LOCAL) -> None:
 
 
 @pytest.mark.parametrize(
-    ("row", "setup", "expected"),
+    ("row", "setup", "expected", "sent_date"),
     [
-        pytest.param(None, None, {"state": "new"}, id="new"),
+        pytest.param(None, None, {"state": "new"}, None, id="new"),
         pytest.param(
             None,
             # A hinted file waiting for a scan holds the canonical name, as
             # it does for the upload route's input-directory 409.
             lambda d: (d / "report.[native].pdf").write_bytes(b"x"),
             {"state": "pending_file"},
+            None,
             id="pending_file-hinted-on-disk",
         ),
         pytest.param(
@@ -121,6 +130,7 @@ def _parsed(tmp_path, name: str, data: bytes = _LOCAL) -> None:
             # the exact name, so it is not "new" either.
             lambda d: (d / "report.pdf").symlink_to(d / "elsewhere.pdf"),
             {"state": "pending_file"},
+            None,
             id="pending_file-dangling-symlink",
             marks=pytest.mark.skipif(sys.platform == "win32", reason="POSIX"),
         ),
@@ -128,14 +138,20 @@ def _parsed(tmp_path, name: str, data: bytes = _LOCAL) -> None:
             _row("failed", source_sha256=_LOCAL_SHA),
             None,
             {"state": "failed", "doc_id": "doc-1", "doc_status": "failed"},
+            None,
             id="failed-even-when-hash-equal",
         ),
-        pytest.param(_row("parsing"), None, {"state": "in_progress"}, id="in_progress"),
-        pytest.param(_row("deleting"), None, {"state": "in_progress"}, id="deleting"),
+        pytest.param(
+            _row("parsing"), None, {"state": "in_progress"}, None, id="in_progress"
+        ),
+        pytest.param(
+            _row("deleting"), None, {"state": "in_progress"}, None, id="deleting"
+        ),
         pytest.param(
             _row("processed", source_sha256=_LOCAL_SHA, source_size=len(_LOCAL)),
             None,
             {"state": "unchanged", "basis": "recorded", "track_id": "upload_1"},
+            None,
             id="recorded-unchanged",
         ),
         pytest.param(
@@ -143,6 +159,7 @@ def _parsed(tmp_path, name: str, data: bytes = _LOCAL) -> None:
             _row("processed", source_sha256=_OTHER_SHA, source_size=len(_LOCAL)),
             None,
             {"state": "changed", "basis": "recorded"},
+            None,
             id="recorded-changed",
         ),
         pytest.param(
@@ -150,18 +167,21 @@ def _parsed(tmp_path, name: str, data: bytes = _LOCAL) -> None:
             _row("processed", source_file="report.pdf", source_sha256=_OTHER_SHA),
             lambda d: _parsed(d, "report.pdf"),
             {"state": "changed", "basis": "recorded"},
+            None,
             id="recorded-outranks-archive",
         ),
         pytest.param(
             _row("processed", source_file="report.[native].pdf"),
             lambda d: _parsed(d, "report.[native].pdf"),
             {"state": "unchanged", "basis": "stored_file"},
+            None,
             id="legacy-archive-by-source_file",
         ),
         pytest.param(
             _row("processed", source_file="report.pdf"),
             lambda d: _parsed(d, "report.pdf", b"older bytes"),
             {"state": "changed", "basis": "stored_file"},
+            None,
             id="legacy-archive-differs",
         ),
         pytest.param(
@@ -170,12 +190,14 @@ def _parsed(tmp_path, name: str, data: bytes = _LOCAL) -> None:
             _row("processed"),
             lambda d: _parsed(d, "report.pdf"),
             {"state": "changed", "basis": "none"},
+            None,
             id="no-provenance-ignores-archive",
         ),
         pytest.param(
             _row("processed", source_file="report.pdf"),
             None,
             {"state": "changed", "basis": "none"},
+            None,
             id="legacy-no-archive",
         ),
         pytest.param(
@@ -188,6 +210,7 @@ def _parsed(tmp_path, name: str, data: bytes = _LOCAL) -> None:
                 "doc_id": None,
                 "conflict_doc_ids": ["doc-1", "doc-2"],
             },
+            None,
             id="source-conflict",
         ),
         pytest.param(
@@ -200,6 +223,7 @@ def _parsed(tmp_path, name: str, data: bytes = _LOCAL) -> None:
                 _parsed(d, "report_001.pdf"),
             ),
             {"state": "changed", "basis": "none", "warning": "cannot be told"},
+            None,
             id="legacy-several-copies",
         ),
         pytest.param(
@@ -208,12 +232,14 @@ def _parsed(tmp_path, name: str, data: bytes = _LOCAL) -> None:
             _row("processed", source_file="report.pdf"),
             lambda d: (_parsed(d, "report.pdf"), _parsed(d, "report_1700000000.pdf")),
             {"state": "changed", "basis": "none", "warning": "2 files"},
+            None,
             id="legacy-timestamp-copy",
         ),
         pytest.param(
             _row("processed", source_file="report.pdf"),
             lambda d: _parsed(d, "report_002.pdf"),
             {"state": "changed", "basis": "none", "warning": "cannot be told"},
+            None,
             id="legacy-only-a-numbered-copy",
         ),
         pytest.param(
@@ -222,20 +248,65 @@ def _parsed(tmp_path, name: str, data: bytes = _LOCAL) -> None:
             _row("processed", source_file="report.pdf"),
             lambda d: (_parsed(d, "report.pdf"), (d / "report.pdf").write_bytes(b"x")),
             {"state": "changed", "basis": "none", "warning": "input directory"},
+            None,
             id="legacy-source-still-in-input",
+        ),
+        # The bytes match in each case below, so only the date decides: it is
+        # part of what was extracted, and a sync must replace a document whose
+        # date changed. ``None`` omits the field; ``""`` asserts "no date".
+        pytest.param(
+            _dated("2018-10"),
+            None,
+            {"state": "unchanged", "basis": "recorded", "document_date": "2018-10"},
+            None,
+            id="date-omitted-compares-bytes-only",
+        ),
+        pytest.param(
+            _dated("2018-10"),
+            None,
+            {"state": "unchanged", "basis": "recorded", "document_date": "2018-10"},
+            "2018-10",
+            id="date-same",
+        ),
+        pytest.param(
+            _dated("2018-10"),
+            None,
+            {"state": "changed", "basis": "recorded", "document_date": "2018-10"},
+            "2018",
+            id="date-other-precision",
+        ),
+        pytest.param(
+            _dated("2018-10"),
+            None,
+            {"state": "changed", "basis": "recorded", "document_date": "2018-10"},
+            "",
+            id="date-client-has-none",
+        ),
+        pytest.param(
+            _dated(None),
+            None,
+            {"state": "unchanged", "basis": "recorded", "document_date": None},
+            "",
+            id="date-both-undated",
+        ),
+        pytest.param(
+            _dated(None),
+            None,
+            {"state": "changed", "basis": "recorded", "document_date": None},
+            "2018-10",
+            id="date-document-has-none",
         ),
     ],
 )
-def test_source_check_states(tmp_path, row, setup, expected):
+def test_source_check_states(tmp_path, row, setup, expected, sent_date):
     if setup is not None:
         setup(tmp_path)
     row_list = row if isinstance(row, list) else [row] if row is not None else []
     rows = {f"doc-{i}": r for i, r in enumerate(row_list, start=1)}
-    resp = _check(
-        tmp_path,
-        rows,
-        [{"name": "report.pdf", "sha256": _LOCAL_SHA, "size": len(_LOCAL)}],
-    )
+    entry = {"name": "report.pdf", "sha256": _LOCAL_SHA, "size": len(_LOCAL)}
+    if sent_date is not None:
+        entry["document_date"] = sent_date
+    resp = _check(tmp_path, rows, [entry])
     assert resp.status_code == 200, resp.text
     (result,) = resp.json()["files"]
     assert result["name"] == "report.pdf"
@@ -455,6 +526,11 @@ def test_source_check_hint_unicode_and_duplicates_resolve_to_one_record(tmp_path
     [
         pytest.param([{"name": "../x.pdf", "sha256": _LOCAL_SHA}], 400, id="path"),
         pytest.param([{"name": "x.pdf", "sha256": "zz"}], 422, id="bad-sha"),
+        pytest.param(
+            [{"name": "x.pdf", "sha256": _LOCAL_SHA, "document_date": "2018-13"}],
+            422,
+            id="bad-date",
+        ),
         pytest.param([], 422, id="empty"),
         pytest.param(
             [{"name": f"{i}.pdf", "sha256": _LOCAL_SHA} for i in range(1001)],

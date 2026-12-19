@@ -177,6 +177,7 @@ from lightrag.utils_pipeline import (
     KG_RECOVERY_WARNINGS_METADATA_KEY,
     build_custom_chunk_full_doc,
     compute_text_content_hash,
+    normalize_document_date,
     custom_chunk_token_size,
     doc_status_custom_chunk_patch,
     doc_status_field,
@@ -3373,6 +3374,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         ids: str | list[str] | None = None,
         file_paths: str | list[str] | None = None,
         track_id: str | None = None,
+        document_date: str | None = None,
     ) -> str:
         """Sync Insert documents with checkpoint support
 
@@ -3385,6 +3387,12 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             ids: single string of the document ID or list of unique document IDs, if not provided, MD5 hash IDs will be generated
             file_paths: single string of the file path or list of file paths, used for citation
             track_id: tracking ID for monitoring processing status, if not provided, will be generated
+            document_date: optional date the facts of ONE document apply to:
+                YYYY, YYYY-MM or YYYY-MM-DD, kept at the precision given; None
+                or "" inserts without a date. Set once at insertion and never
+                changed afterwards (a document that already exists keeps its
+                own): to change it, delete the document and insert it again.
+                For batches, use apipeline_enqueue_documents(document_dates=...).
 
         Returns:
             str: tracking ID for monitoring processing status
@@ -3397,6 +3405,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 ids,
                 file_paths,
                 track_id,
+                document_date,
             ),
             sync_name="insert",
             async_name="ainsert",
@@ -3411,6 +3420,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         ids: str | list[str] | None = None,
         file_paths: str | list[str] | None = None,
         track_id: str | None = None,
+        document_date: str | None = None,
     ) -> str:
         """Async insert documents with checkpoint support (fixed-token chunking only).
 
@@ -3441,6 +3451,12 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             ids: list of unique document IDs, if not provided, MD5 hash IDs will be generated
             file_paths: list of file paths corresponding to each document, used for citation
             track_id: tracking ID for monitoring processing status, if not provided, will be generated
+            document_date: optional date the facts of ONE document apply to:
+                YYYY, YYYY-MM or YYYY-MM-DD, kept at the precision given; None
+                or "" inserts without a date. Set once at insertion and never
+                changed afterwards (a document that already exists keeps its
+                own): to change it, delete the document and insert it again.
+                For batches, use apipeline_enqueue_documents(document_dates=...).
 
         Returns:
             str: tracking ID for monitoring processing status
@@ -3461,12 +3477,19 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             split_by_character=split_by_character,
             split_by_character_only=split_by_character_only,
         )
+        document_date = normalize_document_date(document_date)
+        document_count = 1 if isinstance(input, str) else len(input)
+        if document_date is not None and document_count != 1:
+            raise ValueError(
+                "document_date can only be used when ainsert receives exactly one document"
+            )
         await self.apipeline_enqueue_documents(
             input,
             ids,
             file_paths,
             track_id,
             chunk_options=chunk_opts,
+            document_dates=[document_date] if document_date is not None else None,
         )
         await self.apipeline_process_enqueue_documents()
 
@@ -5197,6 +5220,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         pipeline_status=None,
         pipeline_status_lock=None,
         truncation_tally: TokenLimitTruncationTally | None = None,
+        document_dates: Mapping[str, str] | None = None,
     ) -> list:
         try:
             chunk_results = await extract_entities(
@@ -5206,6 +5230,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 pipeline_status_lock=pipeline_status_lock,
                 llm_response_cache=self.llm_response_cache,
                 text_chunks_storage=self.text_chunks,
+                document_dates=document_dates,
                 truncation_tally=truncation_tally,
             )
             return chunk_results
@@ -6912,7 +6937,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                             "content": str,          # Document chunk content
                             "file_path": str,        # Origin file path
                             "chunk_id": str,         # Unique chunk identifier
-                            "reference_id": str      # Reference identifier for citations
+                            "reference_id": str,     # Reference identifier for citations
+                            "document_date": str     # Optional: date the document's facts apply to
                         }
                     ],
                     "references": [
@@ -6939,6 +6965,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 }
             }
             ```
+
+            ``data["chunks"][*]["document_date"]`` is the date supplied when
+            the chunk's document was inserted, at the precision given
+            (``YYYY``, ``YYYY-MM`` or ``YYYY-MM-DD``); it is omitted for an
+            undated document.
 
             **Query Mode Differences:**
             - **local**: Focuses on entities and their related chunks based on low-level keywords
@@ -7026,6 +7057,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 system_prompt=None,
                 diagnostics=diagnostics,
                 chunks_vdb=self.chunks_vdb,
+                doc_status_db=self.doc_status,
                 chunk_kg_refs=self.chunk_kg_refs,
             )
         elif data_param.mode == "naive":
@@ -7039,6 +7071,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 system_prompt=None,
                 diagnostics=diagnostics,
                 text_chunks_db=self.text_chunks,
+                doc_status_db=self.doc_status,
             )
         elif data_param.mode == "bypass":
             logger.debug("[aquery_data] Using bypass mode")
@@ -7158,6 +7191,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 system_prompt=system_prompt,
                 chunks_vdb=self.chunks_vdb,
                 progress_callback=progress_callback,
+                doc_status_db=self.doc_status,
                 chunk_kg_refs=self.chunk_kg_refs,
             )
         elif param.mode == "naive":
@@ -7170,6 +7204,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 system_prompt=system_prompt,
                 text_chunks_db=self.text_chunks,
                 progress_callback=progress_callback,
+                doc_status_db=self.doc_status,
             )
         elif param.mode == "bypass":
             # Bypass mode: directly use LLM without knowledge retrieval.

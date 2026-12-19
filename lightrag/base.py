@@ -30,6 +30,7 @@ from .exceptions import (
 )
 from .constants import (
     CUSTOM_CHUNK_PATCH_METADATA_KEY,
+    DOCUMENT_DATE_METADATA_KEY,
     DEFAULT_TOP_K,
     DEFAULT_CHUNK_TOP_K,
     DEFAULT_MAX_ENTITY_TOKENS,
@@ -1993,6 +1994,14 @@ class CursorAfter(CursorPosition):
     opaque: str
 
 
+def document_date_from_metadata(metadata: Any) -> str | None:
+    """``metadata["document_date"]`` when it is a non-empty string, else ``None``."""
+    if not isinstance(metadata, dict):
+        return None
+    value = metadata.get(DOCUMENT_DATE_METADATA_KEY)
+    return value if isinstance(value, str) and value else None
+
+
 @dataclass(frozen=True)
 class DocSchedulingRecord:
     """Lightweight scheduling projection of a doc_status row.
@@ -2012,6 +2021,11 @@ class DocSchedulingRecord:
     has_custom_chunk_journal: bool
     """True when doc_status.metadata carries the custom-chunk patch journal —
     such rows belong to scan/custom-chunk recovery, not ordinary routing."""
+    document_date: str | None = None
+    """``metadata["document_date"]``: the caller's date for the document's
+    facts (``YYYY``, ``YYYY-MM`` or ``YYYY-MM-DD``), ``None`` when undated.
+    Projected here so query context and rebuilds can batch-read it without
+    hydrating full rows."""
 
 
 @dataclass(frozen=True)
@@ -2316,6 +2330,7 @@ class DocStatusStorage(BaseKVStorage, ABC):
             has_custom_chunk_journal=isinstance(
                 metadata.get(CUSTOM_CHUNK_PATCH_METADATA_KEY), dict
             ),
+            document_date=document_date_from_metadata(metadata),
         )
 
     @abstractmethod

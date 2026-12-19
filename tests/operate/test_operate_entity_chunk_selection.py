@@ -9,9 +9,11 @@ Both paths also share the VECTOR -> WEIGHT fallback when VECTOR cannot run.
 The ``_merge_all_chunks`` tests here also pin heading backfill reuse:
 already-fetched entity and relation rows supply ``content_headings`` (even when
 a vector hit wins deduplication), so ``text_chunks_db`` is queried only for
-vector-only chunk IDs.
+vector-only chunk IDs. The same matrix pins that merged chunks are dated from
+their documents' status rows in one batched read.
 """
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, call, patch
 
 import pytest
@@ -45,6 +47,22 @@ def _text_chunks_db(
         {"content": f"content-{chunk_id}"} for chunk_id in chunk_ids
     ]
     return text_chunks_db
+
+
+class _DatedDocStatus:
+    """The one doc_status read a query makes: the batched date projection."""
+
+    def __init__(self, dates: dict[str, str | None]):
+        self.dates = dates
+        self.requests: list[list[str]] = []
+
+    async def get_docs_by_ids(self, doc_ids, *, strict: bool = False):
+        self.requests.append(list(doc_ids))
+        return {
+            doc_id: SimpleNamespace(document_date=self.dates[doc_id])
+            for doc_id in doc_ids
+            if doc_id in self.dates
+        }
 
 
 def _duplicate_entities() -> list[dict]:
@@ -164,6 +182,7 @@ async def test_vector_without_prerequisites_falls_back_to_weight(
         "vector_chunks",
         "expected_calls",
         "expected_merged",
+        "expected_date_reads",
     ),
     [
         pytest.param(
@@ -222,6 +241,7 @@ async def test_vector_without_prerequisites_falls_back_to_weight(
                     "chunk_id": "absent",
                 },
             ],
+            [],
             id="mix_reuses_graph_and_fetches_vector_only",
         ),
         pytest.param(
@@ -253,7 +273,65 @@ async def test_vector_without_prerequisites_falls_back_to_weight(
                     "chunk_id": "plain",
                 },
             ],
+            [],
             id="kg_only_skips_heading_lookup",
+        ),
+        pytest.param(
+            # Every retrieval source keeps its row's ``full_doc_id``, and the
+            # dates of the documents behind them are read from doc_status in
+            # one batch: a dated document dates its chunk, an undated one
+            # (and one doc_status does not know) leaves the field out.
+            [{"entity_name": "A", "source_id": "dated-entity"}],
+            [{"src_tgt": ("A", "B"), "source_id": "undated-link"}],
+            [
+                {
+                    "chunk_id": "dated-vector",
+                    "content": "vector hit",
+                    "file_path": "report-2024.md",
+                    "full_doc_id": "doc-2024",
+                },
+                {
+                    "chunk_id": "unknown-vector",
+                    "content": "no status row",
+                    "file_path": "gone.md",
+                    "full_doc_id": "doc-gone",
+                },
+            ],
+            [
+                call(["dated-entity"]),
+                call(["undated-link"]),
+                call(["dated-vector", "unknown-vector"]),
+            ],
+            [
+                {
+                    "content": "vector hit",
+                    "file_path": "report-2024.md",
+                    "chunk_id": "dated-vector",
+                    "full_doc_id": "doc-2024",
+                    "document_date": "2024-10-01",
+                },
+                {
+                    "content": "entity fact",
+                    "file_path": "report-2018.md",
+                    "chunk_id": "dated-entity",
+                    "full_doc_id": "doc-2018",
+                    "document_date": "2018-10",
+                },
+                {
+                    "content": "relation fact",
+                    "file_path": "notes.md",
+                    "chunk_id": "undated-link",
+                    "full_doc_id": "doc-undated",
+                },
+                {
+                    "content": "no status row",
+                    "file_path": "gone.md",
+                    "chunk_id": "unknown-vector",
+                    "full_doc_id": "doc-gone",
+                },
+            ],
+            [["doc-2024", "doc-2018", "doc-undated", "doc-gone"]],
+            id="dates_every_source_in_one_status_read",
         ),
     ],
 )
@@ -263,6 +341,7 @@ async def test_merge_reuses_graph_rows_for_headings(
     vector_chunks,
     expected_calls,
     expected_merged,
+    expected_date_reads,
 ):
     db = _text_chunks_db("WEIGHT")
     db.global_config["enable_content_headings"] = True
@@ -283,8 +362,21 @@ async def test_merge_reuses_graph_rows_for_headings(
             "file_path": "extra.md",
             "heading": {"parent_headings": ["More"]},
         },
+        "dated-entity": {
+            "content": "entity fact",
+            "file_path": "report-2018.md",
+            "full_doc_id": "doc-2018",
+        },
+        "undated-link": {
+            "content": "relation fact",
+            "file_path": "notes.md",
+            "full_doc_id": "doc-undated",
+        },
     }
     db.get_by_ids.side_effect = lambda ids: [rows.get(cid) for cid in ids]
+    doc_status = _DatedDocStatus(
+        {"doc-2018": "2018-10", "doc-2024": "2024-10-01", "doc-undated": None}
+    )
 
     merged = await _merge_all_chunks(
         filtered_entities=filtered_entities,
@@ -292,7 +384,9 @@ async def test_merge_reuses_graph_rows_for_headings(
         vector_chunks=vector_chunks,
         text_chunks_db=db,
         query_param=QueryParam(mode="mix"),
+        doc_status_db=doc_status,
     )
 
     assert db.get_by_ids.await_args_list == expected_calls
     assert merged == expected_merged
+    assert doc_status.requests == expected_date_reads

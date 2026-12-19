@@ -73,6 +73,9 @@ def query_setup(monkeypatch):
             cosine_better_than_threshold=0.0, query=AsyncMock(return_value=[chunk])
         ),
         llm_response_cache=cache,
+        # The query paths read document dates from doc_status; None means no
+        # chunk is dated.
+        doc_status=None,
     )
     return rag, search, model, cache, reranker
 

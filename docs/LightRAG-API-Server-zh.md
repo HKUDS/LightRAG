@@ -1565,6 +1565,92 @@ notes.[-R].md
 
 `/health` 端点会返回运行状态和关键配置，包括角色 LLM 配置、LLM/embedding/rerank 队列状态、workspace/storage workspace 映射、VLM 是否启用、rerank 是否启用，以及流水线 busy/scanning/destructive 状态。该端点始终返回 HTTP 200 以便用作存活探针，但配置与运行诊断信息**仅返回给已认证调用方**（携带有效 JWT 或 `X-API-Key`）。未认证调用方只会收到存活信号（`status`、`auth_mode`、`core_version`、`api_version`、`pipeline_busy`/`pipeline_active`，以及 WebUI 标题/可用性等字段——这些要么同样由未认证的 `/auth-status` 端点公开，要么只是布尔值）。需携带凭证才能取得完整内容，例如 `curl -H "X-API-Key: <key>" http://localhost:9621/health`。
 
+### 可选的文档日期上下文
+
+文档摄取可以携带由调用方提供的可选事实日期。该日期表示文档中的事实适用的
+时间（即文档的 as-of date），而不是 LightRAG 上传或索引文档的时间。格式为
+`YYYY-MM-DD`；来源只精确到月或年时使用更短的 `YYYY-MM` 或 `YYYY`：按来源的
+真实精度提供，不要补齐并不存在的月份或日期。如果文档没有有意义的事实日期，
+可以省略该字段；未提供该字段的请求行为与以前完全一致，发送给 LLM 的提示词
+也不变。
+
+省略字段、JSON `null` 和空字符串 `""`（JSON 请求体、multipart 表单字段或批量
+数组中的单个条目）都表示无日期文档。格式错误的日期在写入任何内容之前即以
+HTTP 422 拒绝。
+
+| 端点 | 可选字段 | 请求编码 |
+| --- | --- | --- |
+| `/documents/text` | `document_date` | JSON 字符串 |
+| `/documents/texts` | `document_dates` | 与 `texts` 一一对应的 JSON 数组 |
+| `/documents/upload` | `document_date` | multipart 表单字段 |
+
+批量请求提供 `document_dates` 时，其条目数必须与 `texts` 相同；每个位置的日期
+对应相同位置的文本。单篇文档没有日期时，在对应位置使用 `null`：
+
+```json
+{
+  "texts": [
+    "2018 年的组织结构……",
+    "没有单一有效日期的笔记……"
+  ],
+  "file_sources": ["organization-2018.txt", "notes.txt"],
+  "document_dates": ["2018", null]
+}
+```
+
+上传文件时，将日期与文件一起放入 multipart 请求体：
+
+```bash
+curl -X POST "http://localhost:9621/documents/upload" \
+  -H "X-API-Key: <key>" \
+  -F "file=@organization-2018.pdf" \
+  -F "document_date=2018-10-01"
+```
+
+#### 日期的存储与使用
+
+- **只在文档上保存一份。** 日期在入队时写入 `doc_status.metadata.document_date`，
+  并随文档元数据出现在 `/documents/paginated` 和 `/documents/track_status` 中，
+  不会复制到 chunk、实体或关系。
+- **在文档生命周期内固定不变。** 没有修改日期的端点。要更改或移除日期，
+  需删除文档后用新值重新摄取。日期是抽取提示词的一部分，因此新日期下的
+  抽取会重新调用 LLM，而不是由 LLM 缓存应答。
+- **参与内容哈希。** `content_hash` 同时覆盖日期和文本，因此同一文本配上
+  另一个日期是另一份文档，不会被判为前者的重复内容。无日期文档
+  的哈希保持不变。文档 ID 不包含日期：未提供 `file_source` 的文本，其 ID
+  仅由文本得出，因此以另一个日期再次插入同一文本会因文档已存在而被拒绝
+  （先删除原文档，或为两者提供不同的 `file_source`）。
+- **抽取。** 有日期文档的每个 chunk 在抽取时会附带一小段 `Document Context`，
+  说明日期及其格式。无日期文档的 chunk 使用与以前相同的提示词。
+- **查询。** 召回的有日期文档的 chunk 会在提供给 LLM 的上下文中带上
+  `document_date`，其后附一段对该字段的说明。上下文中没有带日期的 chunk
+  时，渲染结果与以前完全相同。日期不参与向量化、召回、过滤、重排或排序。
+- **扫描入库的文件没有日期。** `/documents/scan` 无处提供日期。**已接受的
+  残留：** 上传时如果服务在保存文件之后、入队之前停止，文件会留在输入目录，
+  下一次扫描会不带日期地摄取它。带 `document_date` 的 `source_check` 会把
+  这样的文档报告为 `changed`，因此发送日期的同步流程可以修复它；否则请删除
+  文档后重新上传。
+- **变更检测。** `POST /documents/source_check` 的条目可以携带
+  `document_date`：省略时只比较文件字节；提供日期时，字节相同但已记录日期
+  不同的文档返回 `changed`；`""` 表示客户端认定该文件无日期。`unchanged`
+  和 `changed` 的应答会带上文档已记录的 `document_date`。
+
+#### 查询响应
+
+`POST /query/data` 在 `data.chunks` 中返回召回的文本块：
+
+| 字段 | 是否存在 | 含义 |
+| --- | --- | --- |
+| `reference_id` | 始终存在 | 与 `data.references` 中条目对应的引用标识 |
+| `content` | 始终存在 | 召回的文本块内容 |
+| `file_path` | 始终存在 | 来源文档路径 |
+| `chunk_id` | 始终存在 | 召回文本块的标识 |
+| `document_date` | 可选 | 来源文档的事实日期，并保持摄取时提供的 `YYYY`、`YYYY-MM` 或 `YYYY-MM-DD` 精度 |
+
+来源文档没有事实日期时，响应会省略 `document_date`，而不是返回 `null`。
+查询时，LightRAG 通过一次批量查询从 `doc_status` 读取召回 chunk 所属文档的
+日期，仅附加到内存中的查询结果 chunk。
+
 ## 异步文档索引与进度跟踪
 
 LightRAG采用异步文档索引机制，便于前端监控和查询文档处理进度。用户通过指定端点上传文件或插入文本时，系统将返回唯一的跟踪ID，以便实时监控处理进度。
