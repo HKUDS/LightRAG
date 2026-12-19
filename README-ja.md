@@ -134,7 +134,7 @@ lightrag-server
 | ツール | 用途 | インストール方法 |
 |---|---|---|
 | git | リポジトリのクローン | システムのパッケージマネージャー |
-| [uv](https://docs.astral.sh/uv/) | 仮想環境と Python 依存関係。適切な Python（3.11+）がなければ自動でダウンロード | 上記の uv の説明を参照 |
+| [uv](https://docs.astral.sh/uv/) | 仮想環境と Python 依存関係。適切な Python（3.11–3.14）がなければ自動でダウンロード | 上記の uv の説明を参照 |
 | [bun](https://bun.sh/docs/installation) | WebUI のビルド | `curl -fsSL https://bun.sh/install \| bash`（Windows：`powershell -c "irm bun.sh/install.ps1 \| iex"`）。Linux 用スクリプトは `unzip` が必要で、最小構成の Debian / Ubuntu イメージには含まれていません：`sudo apt-get install -y unzip` |
 | make | 任意：`make dev` ショートカットと `make env-*` セットアップウィザード | システムのパッケージマネージャー |
 
@@ -158,7 +158,7 @@ uv sync --extra api
 uv sync --extra test --extra offline
 ```
 
-`uv sync` は `.python-version` で固定された Python 3.12（CI と Docker イメージが使うバージョン）で `.venv/` に仮想環境を作成します。見つからない場合は uv がダウンロードし、`--python 3.13` または `UV_PYTHON` で別のバージョン（3.11 以降）を選べます。`source .venv/bin/activate`（Windows：`.venv\Scripts\activate`）で有効化してください。uv の代わりに pip を使う場合：`python -m venv .venv` で作成して有効化し、`pip install -e ./lightrag-cli -e ".[api]"`（または `pip install -e ./lightrag-cli -e ".[test,offline]"`）を実行します。`./lightrag-cli` はチェックアウトから `lightrag` コマンドをインストールします。省略すると pip は固定バージョンの `lightrag-cli` を PyPI から探します。
+`uv sync` は `.python-version` で固定された Python 3.12（CI と Docker イメージが使うバージョン）で `.venv/` に仮想環境を作成します。見つからない場合は uv がダウンロードし、`--python 3.13` または `UV_PYTHON` で別のバージョン（3.11 から 3.14。CI は 3.11、3.12、3.14 をテストしており、それより新しいバージョンは未検証です。spaCy 3.8 は 3.15 ではモデルを読み込めません）を選べます。`source .venv/bin/activate`（Windows：`.venv\Scripts\activate`）で有効化してください。uv の代わりに pip を使う場合：`python -m venv .venv` で作成して有効化し、`pip install -e ./lightrag-cli -e ".[api]"`（または `pip install -e ./lightrag-cli -e ".[test,offline]"`）を実行します。`./lightrag-cli` はチェックアウトから `lightrag` コマンドをインストールします。省略すると pip は固定バージョンの `lightrag-cli` を PyPI から探します。
 
 **ステップ 3 — WebUI のビルド**
 
