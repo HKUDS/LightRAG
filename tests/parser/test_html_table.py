@@ -33,6 +33,11 @@ pytestmark = pytest.mark.offline
             '<table><tr><th colspan="3">Heading<tr><td>a<td>b<td>c</table>',
             (2, 3),
         ),
+        (
+            '<table><tbody><tr><td rowspan="0" colspan="2">A<tr><tr>'
+            "<tbody><tr><td>b<td>c</table>",
+            (4, 2),
+        ),
         ("<tr><td>a<td>b<tr><td>c<td>d", (2, 2)),
         (
             "<table><tr><td>outer<table><tr><td>nested-a<td>nested-b"
