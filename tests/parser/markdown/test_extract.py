@@ -1078,11 +1078,22 @@ def test_inline_dollar_not_recognized_as_equation():
     assert "$5" in ex.blocks[0]["content"]
 
 
-def test_display_math_followed_by_prose_does_not_open_a_block():
-    md = "# A\n$$E = mc^2$$ relates mass and energy.\n## B\n$$\np = mv\n$$\n"
+@pytest.mark.parametrize(
+    "line",
+    [
+        "$$E = mc^2$$ relates mass and energy.",
+        # Ends in ``$$`` like a one-line block, but closes the first span
+        # before that: the prose must not become LaTeX.
+        "$$E = mc^2$$ and $$p = mv$$",
+    ],
+    ids=["prose-after", "second-span-after"],
+)
+def test_display_math_followed_by_prose_does_not_open_a_block(line):
+    md = f"# A\n{line}\n## B\n$$\np = mv\n$$\n"
     ex = _extract(md)
     assert [b["heading"] for b in ex.blocks] == ["A", "B"]
     assert list(ex.equations.values()) == ["p = mv"]
+    assert ex.blocks[0]["content"] == f"# A\n{line}"
 
 
 @pytest.mark.parametrize(

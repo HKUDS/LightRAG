@@ -1284,6 +1284,10 @@ def _consume_block_equation(lines: list[str], start: int) -> tuple[int, str]:
     # Single-line ``$$ … $$``.
     if inner_first.rstrip().endswith("$$") and len(inner_first.rstrip()) >= 2:
         latex = inner_first.rstrip()[:-2].strip()
+        # ``$$a$$ and $$b$$`` closes its first ``$$`` before the line ends:
+        # two spans with prose between, not one block.
+        if "$$" in latex:
+            return 0, ""
         return 1, latex
     # ``$$ … $$`` followed by prose closes on its own line: not a block.
     if "$$" in inner_first:
