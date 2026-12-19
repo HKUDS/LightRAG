@@ -47,6 +47,7 @@ import shlex
 import sqlite3
 import sys
 import tempfile
+from contextlib import closing
 from dataclasses import dataclass, field
 from typing import Any, Iterator
 
@@ -132,9 +133,8 @@ class ImportReport:
 class _IdSpool:
     """Private on-disk set of node ids and undirected edge pairs."""
 
-    def __init__(self) -> None:
-        self._dir = tempfile.mkdtemp(prefix="lightrag-import-")
-        self._db = sqlite3.connect(os.path.join(self._dir, "ids.sqlite"))
+    def __init__(self, db: sqlite3.Connection) -> None:
+        self._db = db
         self._db.execute("CREATE TABLE nodes (id TEXT PRIMARY KEY) WITHOUT ROWID")
         self._db.execute(
             "CREATE TABLE pairs (a TEXT NOT NULL, b TEXT NOT NULL, PRIMARY KEY (a, b))"
@@ -166,12 +166,6 @@ class _IdSpool:
             (min(source, target), max(source, target)),
         )
         return row.fetchone() is not None
-
-    def close(self) -> None:
-        self._db.close()
-        for name in os.listdir(self._dir):
-            os.remove(os.path.join(self._dir, name))
-        os.rmdir(self._dir)
 
 
 # --------------------------------------------------------------------------
@@ -506,8 +500,11 @@ async def import_graph(
         resume=resume,
         dry_run=dry_run,
     )
-    spool = _IdSpool()
-    try:
+    with (
+        tempfile.TemporaryDirectory(prefix="lightrag-import-") as tmp,
+        closing(sqlite3.connect(os.path.join(tmp, "ids.sqlite"))) as db,
+    ):
+        spool = _IdSpool(db)
         _scan(path, spool, report, skip_dangling_edges)
         report.target_was_empty, foreign = await _foreign_target_object(
             storage, spool, batch_size, whole_target=resume
@@ -535,8 +532,6 @@ async def import_graph(
 
         await _commit_graph_or_raise(storage, "graph import")
         return report
-    finally:
-        spool.close()
 
 
 # --------------------------------------------------------------------------
