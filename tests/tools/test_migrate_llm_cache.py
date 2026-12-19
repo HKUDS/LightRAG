@@ -1,7 +1,10 @@
 """Regression tests for the LLM cache migration tool."""
 
+import builtins
+
 import pytest
 
+from lightrag.tools.clean_llm_query_cache import CleanupTool
 from lightrag.tools.migrate_llm_cache import MigrationTool
 
 pytestmark = pytest.mark.offline
@@ -60,3 +63,41 @@ async def test_json_migration_includes_multimodal_analysis_caches():
         "analysis": 1,
         "smartheading": 0,
     }
+
+
+@pytest.mark.parametrize("tool_class", [MigrationTool, CleanupTool])
+@pytest.mark.parametrize(
+    ("pg_workspace", "expected_workspace"),
+    [
+        # The server serves WORKSPACE=my-project as "my_project"; the tool
+        # must open the same namespace, not an empty one beside it.
+        ("", "my_project"),
+        # A storage-specific override still wins, as it does in the storage.
+        ("pg-space", "pg-space"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_setup_storage_opens_the_servers_workspace(
+    monkeypatch, tool_class, pg_workspace, expected_workspace
+):
+    """``CleanupTool`` (lightrag-clean-llmqc) keeps its own copy of the
+    migration tool's workspace selection, so both copies are driven here."""
+    opened = []
+
+    async def _initialize_storage(_self, storage_name, workspace):
+        opened.append((storage_name, workspace))
+        raise RuntimeError("stop after the workspace is chosen")
+
+    monkeypatch.setenv("WORKSPACE", "my-project")
+    monkeypatch.setenv("POSTGRES_WORKSPACE", pg_workspace)
+    monkeypatch.setattr(tool_class, "initialize_storage", _initialize_storage)
+    monkeypatch.setattr(builtins, "input", lambda _prompt="": "3")  # PGKVStorage
+
+    tool = tool_class()
+    setup = (
+        tool.setup_storage("Source")
+        if tool_class is MigrationTool
+        else tool.setup_storage()
+    )
+    assert (await setup)[0] is None
+    assert opened == [("PGKVStorage", expected_workspace)]

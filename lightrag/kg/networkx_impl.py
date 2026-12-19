@@ -1262,8 +1262,9 @@ class NetworkXStorage(BaseGraphStorage):
             # Store (node, depth, degree) in the queue
             queue = deque([(node_label, 0, graph.degree(node_label))])
 
-            # Flag to track if there are unexplored neighbors due to depth limit
-            has_unexplored_neighbors = False
+            # Nodes reached at max_depth; their neighbors are checked after the
+            # BFS, once every node at that depth has had its turn to be visited.
+            depth_frontier = []
             has_unprocessed_level_nodes = False
 
             # Modified breadth-first search with degree-based prioritization
@@ -1305,13 +1306,7 @@ class NetworkXStorage(BaseGraphStorage):
                                 neighbor_degree = graph.degree(neighbor)
                                 queue.append((neighbor, depth + 1, neighbor_degree))
                         else:
-                            # Check if there are unexplored neighbors (skipped due to depth limit)
-                            neighbors = list(graph.neighbors(current_node))
-                            unvisited_neighbors = [
-                                n for n in neighbors if n not in visited
-                            ]
-                            if unvisited_neighbors:
-                                has_unexplored_neighbors = True
+                            depth_frontier.append(current_node)
 
                     # Check if we've reached max_nodes
                     if len(bfs_nodes) >= max_nodes:
@@ -1321,6 +1316,15 @@ class NetworkXStorage(BaseGraphStorage):
                         ):
                             has_unprocessed_level_nodes = True
                         break
+
+            # A neighbor of a max_depth node was skipped only if it is still
+            # unvisited now. Checking during the BFS flagged a sibling at the
+            # same depth that the same level then visited.
+            has_unexplored_neighbors = any(
+                n not in visited
+                for node in depth_frontier
+                for n in graph.neighbors(node)
+            )
 
             # Check if graph is truncated - either due to max_nodes limit or depth limit
             has_unvisited_in_queue = any(n not in visited for n, _, _ in queue)

@@ -1,21 +1,21 @@
 """Semantic vector chunking — the ``"V"`` strategy.
 
-Wraps LangChain's :class:`SemanticChunker` (from ``langchain-experimental``)
-which splits text by sentence embeddings: it first segments the input into
-sentences, embeds each sentence (in adjacent windows of ``buffer_size``),
-and finds breakpoints where the cosine distance between consecutive
-windows crosses a threshold derived from the chosen distribution
-(``percentile`` / ``standard_deviation`` / ``interquartile`` /
-``gradient``).
+Implements the algorithm of LangChain's ``SemanticChunker`` (adapted from
+``langchain-experimental``, see :class:`_SemanticSplitter`), which splits
+text by sentence embeddings: it first segments the input into sentences,
+embeds each sentence (in adjacent windows of ``buffer_size``), and finds
+breakpoints where the cosine distance between consecutive windows crosses a
+threshold derived from the chosen distribution (``percentile`` /
+``standard_deviation`` / ``interquartile`` / ``gradient``).
 
 The chunker exposed here is ``async`` because LightRAG's
-:class:`EmbeddingFunc` is async.  Internally we call SemanticChunker
-synchronously inside :func:`asyncio.to_thread` and bridge the embedding
+:class:`EmbeddingFunc` is async.  Internally the grouping runs
+synchronously inside :func:`asyncio.to_thread` and bridges the embedding
 calls back to the main event loop via
 :func:`asyncio.run_coroutine_threadsafe`.
 
 Caveats:
-  - SemanticChunker does NOT enforce a maximum chunk size; the caller's
+  - The algorithm does NOT enforce a maximum chunk size; the caller's
     ``chunk_token_size`` is *advisory* here.  Oversized chunks will be
     hard-split before embedding by
     :func:`lightrag.utils.enforce_chunk_token_limit_before_embedding`.
@@ -28,7 +28,7 @@ Caveats:
     alternative.
 
 Embedding request bounding:
-    Upstream ``SemanticChunker`` embeds the *whole document* in a single
+    The algorithm embeds the *whole document* in a single
     ``embed_documents`` call — one item per sentence window, so the request
     carries ``N = sentence count`` items and roughly
     ``(2 * buffer_size + 1) x document`` tokens.  No provider binding in
@@ -61,7 +61,9 @@ import asyncio
 import concurrent.futures
 import re
 import threading
-from typing import TYPE_CHECKING, Any
+from typing import Any
+
+import numpy as np
 
 from lightrag.constants import (
     DEFAULT_EMBEDDING_BATCH_NUM,
@@ -76,27 +78,10 @@ from lightrag.utils import (
     run_in_chunking_executor,
 )
 
-if TYPE_CHECKING:
-    from langchain_experimental.text_splitter import (
-        SemanticChunker as SemanticChunkerType,
-    )
-else:
-    SemanticChunkerType = Any
 
-try:
-    from langchain_core.embeddings import Embeddings
-    from langchain_experimental.text_splitter import SemanticChunker
-
-    _LANGCHAIN_EXPERIMENTAL_AVAILABLE = True
-except ImportError:
-    _LANGCHAIN_EXPERIMENTAL_AVAILABLE = False
-    Embeddings = object  # type: ignore[assignment,misc]
-    SemanticChunker = None  # type: ignore[assignment]
-
-
-class _AsyncEmbeddingFuncAdapter(Embeddings):
-    """Bridge a LightRAG :class:`EmbeddingFunc` (async) to LangChain's
-    sync :class:`Embeddings` interface used by ``SemanticChunker``.
+class _AsyncEmbeddingFuncAdapter:
+    """Bridge a LightRAG :class:`EmbeddingFunc` (async) to the sync
+    ``embed_documents`` call that :class:`_SemanticSplitter` makes.
 
     The adapter must be constructed inside the running event loop so it
     can capture the loop reference; the blocking ``embed_documents`` /
@@ -376,6 +361,106 @@ class _AsyncEmbeddingFuncAdapter(Embeddings):
         return self._run([text], context="query")[0]
 
 
+# Threshold amount each breakpoint type uses when none is given, as LangChain's
+# SemanticChunker defines them. Its keys are the accepted threshold types.
+_BREAKPOINT_DEFAULTS: dict[str, float] = {
+    "percentile": 95,
+    "standard_deviation": 3,
+    "interquartile": 1.5,
+    "gradient": 95,
+}
+
+
+class _SemanticSplitter:
+    """Sentence-embedding breakpoint finder of the ``"V"`` strategy.
+
+    Adapted from ``SemanticChunker`` in ``langchain-experimental`` 0.4.2
+    (MIT License, Copyright (c) LangChain, Inc.), which LightRAG depended on
+    until that package was sunset. The distance and threshold arithmetic is
+    kept identical so existing deployments get the same chunks;
+    ``tests/chunker/test_chunker_semantic_vector.py`` pins spans generated
+    by the upstream class. Change the arithmetic only as a deliberate,
+    documented change of V's output.
+    """
+
+    def __init__(
+        self,
+        embeddings: _AsyncEmbeddingFuncAdapter,
+        *,
+        buffer_size: int = 1,
+        breakpoint_threshold_type: str = "percentile",
+        breakpoint_threshold_amount: float | None = None,
+        number_of_chunks: int | None = None,
+        sentence_split_regex: str = DEFAULT_SENTENCE_SPLIT_REGEX,
+        min_chunk_size: int | None = None,
+    ) -> None:
+        if breakpoint_threshold_type not in _BREAKPOINT_DEFAULTS:
+            raise ValueError(
+                "Got unexpected `breakpoint_threshold_type`: "
+                f"{breakpoint_threshold_type}"
+            )
+        self.embeddings = embeddings
+        self.buffer_size = buffer_size
+        self.breakpoint_threshold_type = breakpoint_threshold_type
+        self.breakpoint_threshold_amount = (
+            _BREAKPOINT_DEFAULTS[breakpoint_threshold_type]
+            if breakpoint_threshold_amount is None
+            else breakpoint_threshold_amount
+        )
+        self.number_of_chunks = number_of_chunks
+        self.sentence_split_regex = sentence_split_regex
+        self.min_chunk_size = min_chunk_size
+
+    def sentence_distances(self, sentences: list[str]) -> list[float]:
+        """Cosine distance between each sentence window and the next.
+
+        Window ``i`` is sentence ``i`` with ``buffer_size`` neighbours on
+        each side, joined by single spaces; a negative ``buffer_size`` acts
+        as 0. A zero-norm embedding counts as similarity 0 (distance 1)
+        instead of producing NaN.
+        """
+        size = max(self.buffer_size, 0)
+        windows = [
+            " ".join(sentences[max(0, i - size) : i + 1 + size])
+            for i in range(len(sentences))
+        ]
+        matrix = np.asarray(self.embeddings.embed_documents(windows), dtype=float)
+        current, following = matrix[:-1], matrix[1:]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            similarity = np.einsum("ij,ij->i", current, following) / (
+                np.linalg.norm(current, axis=1) * np.linalg.norm(following, axis=1)
+            )
+        similarity[~np.isfinite(similarity)] = 0.0
+        return (1.0 - similarity).tolist()
+
+    def breakpoint_threshold(self, distances: list[float]) -> tuple[float, list[float]]:
+        """The threshold, and the array compared with it, for the type."""
+        amount = self.breakpoint_threshold_amount
+        kind = self.breakpoint_threshold_type
+        if kind == "percentile":
+            return float(np.percentile(distances, amount)), distances
+        if kind == "standard_deviation":
+            return float(np.mean(distances) + amount * np.std(distances)), distances
+        if kind == "interquartile":
+            q1, q3 = np.percentile(distances, [25, 75])
+            return float(np.mean(distances) + amount * (q3 - q1)), distances
+        # gradient: percentile over the gradient of the distance array.
+        gradient = np.gradient(distances, range(len(distances)))
+        return float(np.percentile(gradient, amount)), gradient.tolist()
+
+    def threshold_from_chunk_count(self, distances: list[float]) -> float:
+        """Percentile threshold that yields about ``number_of_chunks`` groups.
+
+        Linear interpolation from (1 chunk, 100th percentile) to
+        (``len(distances)`` chunks, 0th percentile).
+        """
+        x1, y1 = len(distances), 0.0
+        x2, y2 = 1.0, 100.0
+        x = max(min(self.number_of_chunks, x1), x2)
+        y = y2 if x2 == x1 else y1 + ((y2 - y1) / (x2 - x1)) * (x - x1)
+        return float(np.percentile(distances, min(max(y, 0), 100)))
+
+
 def _sentence_spans(text: str, sentences: list[str]) -> list[tuple[int, int]]:
     spans: list[tuple[int, int]] = []
     cursor = 0
@@ -405,23 +490,15 @@ def _trim_span(text: str, start: int, end: int) -> tuple[int, int]:
 
 
 def _semantic_groups_with_spans(
-    splitter: SemanticChunkerType,
+    splitter: _SemanticSplitter,
     text: str,
 ) -> list[tuple[str, int, int]]:
-    """Mirror SemanticChunker grouping while keeping original source spans.
+    """Group ``text`` at the splitter's breakpoints, keeping source spans.
 
-    .. warning::
-        This re-implements the body of ``SemanticChunker.split_text`` so each group
-        carries its exact source span (``text[start:end]``) instead of the upstream
-        ``" ".join(sentences)`` reflow. It relies on **private** members
-        (``sentence_split_regex``, ``breakpoint_threshold_type``, ``min_chunk_size``,
-        ``number_of_chunks``, ``_calculate_sentence_distances``,
-        ``_threshold_from_clusters``, ``_calculate_breakpoint_threshold``). Verified
-        byte-for-byte against ``langchain-experimental`` 0.3.2–0.4.x (the range pinned
-        in ``pyproject.toml``: ``langchain-experimental>=0.3.2,<1``). If that pin is
-        widened, re-verify against the new upstream ``split_text`` —
-        ``tests/chunker/test_chunker_semantic_vector.py`` has a drift guard that
-        compares this mirror's grouping to the live ``splitter.split_text`` output.
+    Each group is the verbatim source slice ``text[start:end]`` (trimmed of
+    surrounding whitespace), not LangChain's ``" ".join(sentences)`` reflow;
+    groups left empty by the trim are dropped. An undersized group under
+    ``min_chunk_size`` is merged into the next one, never dropped.
     """
     single_sentences_list = re.split(splitter.sentence_split_regex, text)
     spans = _sentence_spans(text, single_sentences_list)
@@ -443,13 +520,14 @@ def _semantic_groups_with_spans(
     ):
         return [g for i in range(2) if (g := _group(i, i)) is not None]
 
-    distances, sentences = splitter._calculate_sentence_distances(single_sentences_list)
+    sentences = single_sentences_list
+    distances = splitter.sentence_distances(sentences)
     if splitter.number_of_chunks is not None:
-        breakpoint_distance_threshold = splitter._threshold_from_clusters(distances)
+        breakpoint_distance_threshold = splitter.threshold_from_chunk_count(distances)
         breakpoint_array = distances
     else:
-        breakpoint_distance_threshold, breakpoint_array = (
-            splitter._calculate_breakpoint_threshold(distances)
+        breakpoint_distance_threshold, breakpoint_array = splitter.breakpoint_threshold(
+            distances
         )
 
     indices_above_thresh = [
@@ -460,8 +538,7 @@ def _semantic_groups_with_spans(
     start_index = 0
     for index in indices_above_thresh:
         end_index = index
-        group_sentences = sentences[start_index : end_index + 1]
-        combined_text = " ".join([d["sentence"] for d in group_sentences])
+        combined_text = " ".join(sentences[start_index : end_index + 1])
         if (
             splitter.min_chunk_size is not None
             and len(combined_text) < splitter.min_chunk_size
@@ -501,26 +578,25 @@ async def chunking_by_semantic_vector(
             for the best-effort truncation of sentence windows before
             embedding).
         content: Text to split.
-        chunk_token_size: Hard upper bound (tokens). SemanticChunker does
-            NOT enforce a maximum natively, so any piece that exceeds
+        chunk_token_size: Hard upper bound (tokens). The semantic grouping
+            does NOT enforce a maximum natively, so any piece that exceeds
             this value is re-split via
             :func:`chunking_by_recursive_character` before being emitted.
         embedding_func: LightRAG :class:`EmbeddingFunc`. When ``None``
             this chunker logs a warning and falls back to
             :func:`chunking_by_recursive_character`.
         breakpoint_threshold_type: ``percentile`` | ``standard_deviation``
-            | ``interquartile`` | ``gradient`` (LangChain default:
-            ``percentile``).
-        breakpoint_threshold_amount: Threshold magnitude. ``None`` lets
-            LangChain pick the per-type default (e.g. 95 for percentile).
+            | ``interquartile`` | ``gradient`` (default: ``percentile``).
+            Any other value raises :class:`ValueError`.
+        breakpoint_threshold_amount: Threshold magnitude. ``None`` picks
+            LangChain's per-type default (e.g. 95 for percentile).
         buffer_size: Number of adjacent sentences combined when computing
-            distances (LangChain default: 1).
-        sentence_split_regex: Pattern fed to LangChain's
-            :class:`SemanticChunker` for the initial sentence split.
+            distances (default: 1).
+        sentence_split_regex: Pattern for the initial sentence split.
             Default extends the upstream English-only pattern with
             Chinese sentence terminators ``。？！`` so mixed-language and
             pure-Chinese inputs split correctly.
-        number_of_chunks: Optional target chunk count (LangChain SemanticChunker).
+        number_of_chunks: Optional target chunk count.
         min_chunk_size: Optional minimum character size for semantic groups.
         embedding_batch_num: Items per sentence-embedding provider request.
             ``None`` uses :data:`DEFAULT_EMBEDDING_BATCH_NUM`; ``<= 0``
@@ -578,12 +654,6 @@ async def chunking_by_semantic_vector(
             chunk_overlap_token_size=0,
         )
 
-    if not _LANGCHAIN_EXPERIMENTAL_AVAILABLE:
-        raise ImportError(
-            "langchain-experimental is required for the 'V' chunking "
-            "strategy; install with `pip install langchain-experimental>=0.3.2`."
-        )
-
     # Hoisted above the adapter: it is both R's re-split target below and
     # the fallback budget for sentence-window truncation.
     target_max = max(int(chunk_token_size), 1)
@@ -626,20 +696,19 @@ async def chunking_by_semantic_vector(
         budget_source=budget_source,
     )
 
-    chunker_kwargs: dict[str, Any] = {
-        "embeddings": adapter,
-        "buffer_size": int(buffer_size),
-        "breakpoint_threshold_type": breakpoint_threshold_type,
-        "sentence_split_regex": sentence_split_regex,
-        "number_of_chunks": number_of_chunks,
-        "min_chunk_size": min_chunk_size,
-    }
-    if breakpoint_threshold_amount is not None:
-        chunker_kwargs["breakpoint_threshold_amount"] = float(
-            breakpoint_threshold_amount
-        )
-
-    splitter = SemanticChunker(**chunker_kwargs)
+    splitter = _SemanticSplitter(
+        adapter,
+        buffer_size=int(buffer_size),
+        breakpoint_threshold_type=breakpoint_threshold_type,
+        breakpoint_threshold_amount=(
+            None
+            if breakpoint_threshold_amount is None
+            else float(breakpoint_threshold_amount)
+        ),
+        number_of_chunks=number_of_chunks,
+        sentence_split_regex=sentence_split_regex,
+        min_chunk_size=min_chunk_size,
+    )
     try:
         pieces = await asyncio.to_thread(_semantic_groups_with_spans, splitter, content)
     except asyncio.CancelledError:
@@ -652,7 +721,7 @@ async def chunking_by_semantic_vector(
         adapter.cancel_inflight()
         raise
 
-    # SemanticChunker has no internal size cap; oversized pieces here
+    # The semantic grouping has no internal size cap; oversized pieces here
     # would otherwise rely on the embedding-time hard fallback (which
     # uses ``embedding_token_limit``, not ``chunk_token_size``) to split
     # them.  Enforce ``chunk_token_size`` directly via R for any piece

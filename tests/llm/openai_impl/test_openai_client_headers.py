@@ -107,44 +107,84 @@ async def test_missing_custom_headers_keep_lightrag_defaults(monkeypatch, config
         )
 
 
+_ENV_BASE_URL = "https://environment.invalid/v1"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("explicit", "configs", "expected"),
+    ("explicit", "configs", "env_base_url", "expected"),
     [
         pytest.param(
             {},
             {"base_url": "http://localhost:8000/v1", "api_key": "configs-key"},
+            _ENV_BASE_URL,
             {"base_url": "http://localhost:8000/v1", "api_key": "configs-key"},
             id="configs-beat-defaults",
         ),
         pytest.param(
             {"base_url": "https://explicit.invalid/v1", "api_key": "explicit-key"},
             {"base_url": "http://localhost:8000/v1", "api_key": "configs-key"},
+            _ENV_BASE_URL,
             {"base_url": "https://explicit.invalid/v1", "api_key": "explicit-key"},
             id="explicit-beats-configs",
         ),
         pytest.param(
             {},
             {},
-            {"base_url": "https://environment.invalid/v1", "api_key": "env-key"},
+            _ENV_BASE_URL,
+            {"base_url": _ENV_BASE_URL, "api_key": "env-key"},
             id="environment-without-configs",
+        ),
+        pytest.param(
+            {"base_url": ""},
+            {},
+            _ENV_BASE_URL,
+            {"base_url": _ENV_BASE_URL, "api_key": "env-key"},
+            id="empty-explicit-base-url-uses-environment",
+        ),
+        pytest.param(
+            {"base_url": "   "},
+            {},
+            _ENV_BASE_URL,
+            {"base_url": _ENV_BASE_URL, "api_key": "env-key"},
+            id="whitespace-explicit-base-url-uses-environment",
+        ),
+        pytest.param(
+            {"base_url": ""},
+            {},
+            " ",
+            {"base_url": "https://api.openai.com/v1", "api_key": "env-key"},
+            id="blank-environment-base-url-uses-default",
         ),
     ],
 )
 async def test_client_configs_endpoint_and_key_precedence(
-    monkeypatch, explicit, configs, expected
+    monkeypatch, explicit, configs, env_base_url, expected
 ):
     """explicit params > client_configs > environment, as the docstring says.
 
     A ``base_url`` in ``client_configs`` used to be replaced by
     OPENAI_API_BASE (or api.openai.com), sending the request and its key to
-    another endpoint than the one configured.
+    another endpoint than the one configured. A blank explicit value or a
+    blank OPENAI_API_BASE is unset, not an empty endpoint.
     """
-    monkeypatch.setenv("OPENAI_API_BASE", "https://environment.invalid/v1")
+    monkeypatch.setenv("OPENAI_API_BASE", env_base_url)
     monkeypatch.setenv("OPENAI_API_KEY", "env-key")
     async with create_openai_async_client(client_configs=configs, **explicit) as client:
         assert str(client.base_url).rstrip("/") == expected["base_url"]
         assert client.api_key == expected["api_key"]
+
+
+@pytest.mark.asyncio
+async def test_empty_azure_base_url_uses_azure_endpoint_environment(monkeypatch):
+    """The env template's blank host must not become an empty Azure endpoint."""
+    monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://azure.invalid")
+    monkeypatch.setenv("AZURE_OPENAI_API_KEY", "azure-key")
+
+    async with create_openai_async_client(
+        base_url="", use_azure=True, api_version="2024-02-01"
+    ) as client:
+        assert str(client.base_url).startswith("https://azure.invalid")
 
 
 class _ClientBuilt(Exception):

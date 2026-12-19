@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import io
 from typing import Any
 
 import pytest
@@ -669,9 +670,47 @@ def test_cli_refuses_before_building_any_storage(
     ]
 
 
-def test_cli_reports_a_backend_failure_before_writing_as_json(
-    monkeypatch, tmp_path, capsys
+@pytest.mark.parametrize(
+    ("argv", "env_workspace", "expected"),
+    [
+        pytest.param([], "my-project", "my_project", id="env-default-sanitized"),
+        pytest.param(
+            ["--workspace", "my-project"],
+            "other-ws",
+            "my-project",
+            id="explicit-workspace-exact",
+        ),
+        pytest.param(["--workspace", ""], "my-project", "", id="explicit-empty"),
+    ],
+)
+def test_cli_workspace_default_matches_server_namespace(
+    monkeypatch, argv, env_workspace, expected
 ):
+    """The server sanitizes WORKSPACE (my-project -> my_project); env default
+    must use the same namespace. An explicit --workspace stays exact."""
+    seen: dict[str, str] = {}
+
+    async def capture(args):
+        seen["workspace"] = args.workspace
+        return 0
+
+    monkeypatch.setattr(mkv, "_async_main", capture)
+    monkeypatch.setenv("WORKSPACE", env_workspace)
+    mkv.main(argv)
+    assert seen == {"workspace": expected}
+
+
+def test_cli_reserved_env_workspace_reports_json(monkeypatch, capsys):
+    monkeypatch.setenv("WORKSPACE", "$meta")
+    with pytest.raises(SystemExit) as exit_info:
+        mkv.main([])
+    assert exit_info.value.code == 1
+    out = capsys.readouterr().out
+    assert "Invalid workspace name" in out
+    assert '"error"' in out
+
+
+def test_cli_reports_a_backend_failure_before_writing_as_json(monkeypatch, tmp_path):
     import json
 
     from lightrag.kg import working_dir_lock
@@ -684,7 +723,7 @@ def test_cli_reports_a_backend_failure_before_writing_as_json(
     sources, targets = full_source(), make_side(False)
 
     async def failing_rows(*, page_size=200):
-        raise ConnectionError("database went away")
+        raise ConnectionError("数据库 went away")
         yield  # pragma: no cover - makes this an async generator
 
     targets["full_docs"].iter_rows = failing_rows
@@ -694,13 +733,16 @@ def test_cli_reports_a_backend_failure_before_writing_as_json(
         return next(sides)
 
     monkeypatch.setattr(mkv, "_build_parts", build)
+    # A cp1252 pipe cannot encode the message; the report must still print.
+    stdout = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", write_through=True)
+    monkeypatch.setattr("sys.stdout", stdout)
     with pytest.raises(SystemExit) as exit_info:
         mkv.main(["--workspace", "ws", "--apply"])
     assert exit_info.value.code == 1
-    report = json.loads(capsys.readouterr().out)
+    report = json.loads(stdout.buffer.getvalue())
     assert report == {
         "mode": "apply",
-        "error": "ConnectionError: database went away",
+        "error": "ConnectionError: 数据库 went away",
     }
     assert all(t.writes == [] for t in targets.values())
 

@@ -10,5 +10,6 @@ warnings before the factories were converted to local routers.
 """
 
 from .ollama_api import OllamaAPI
+from .openai_api import OpenAIAPI
 
-__all__ = ["OllamaAPI"]
+__all__ = ["OllamaAPI", "OpenAIAPI"]

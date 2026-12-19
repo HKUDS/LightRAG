@@ -1,6 +1,8 @@
 """QueryParam.doc_ids in the query layer: validation before retrieval, and the
-graph modes' refusal. New because no test drove the validation: the tests of
-lightrag/query_validation.py check request fields with no storage behind them.
+graph modes' retrieval from the selected documents (the helpers themselves are
+pinned in tests/test_query_doc_scope.py). New because no test drove the
+validation: the tests of lightrag/query_validation.py check request fields
+with no storage behind them, and no graph-mode test could take a selection.
 The filter handed to the chunk search, and the check that drops a chunk from
 outside the selection, are pinned with the other _get_vector_context tests in
 test_operate_vector_context.py."""
@@ -72,11 +74,12 @@ async def test_doc_ids_that_name_nothing_are_refused(doc_ids, message):
         normalize_query_doc_ids(doc_ids)
 
 
-async def test_valid_doc_ids_are_returned_normalized():
+@pytest.mark.parametrize("mode", ["naive", "local", "global", "hybrid", "mix"])
+async def test_valid_doc_ids_are_returned_normalized(mode):
     doc_status = _doc_status()
 
     got = await validate_query_doc_ids(
-        QueryParam(mode="naive", doc_ids=["doc-b", "doc-a"]), doc_status, _chunks_vdb()
+        QueryParam(mode=mode, doc_ids=["doc-b", "doc-a"]), doc_status, _chunks_vdb()
     )
 
     assert got == ("doc-a", "doc-b")
@@ -86,10 +89,10 @@ async def test_valid_doc_ids_are_returned_normalized():
 @pytest.mark.parametrize(
     "mode, doc_ids, reason, message",
     [
-        pytest.param("mix", ["doc-a"], None, "mode='naive' only", id="kg-mode"),
         pytest.param("bypass", ["doc-a"], None, "mode='bypass'", id="bypass"),
+        # A KG mode gets as far as the storage check.
         pytest.param(
-            "naive", ["doc-a"], "X cannot filter", "X cannot filter", id="storage"
+            "mix", ["doc-a"], "X cannot filter", "X cannot filter", id="storage"
         ),
         pytest.param(
             "naive",
@@ -113,7 +116,7 @@ async def test_doc_ids_that_cannot_be_answered_are_refused_before_retrieval(
     assert message in str(info.value)
     # The mode and the storage are refused without reading doc_status.
     assert doc_status.get_docs_by_ids.await_count == (
-        0 if mode != "naive" or reason else 1
+        0 if mode == "bypass" or reason else 1
     )
 
 
@@ -139,10 +142,315 @@ async def test_unset_doc_ids_read_nothing():
     doc_status.get_docs_by_ids.assert_not_awaited()
 
 
-async def test_kg_query_refuses_doc_ids_before_touching_anything():
-    # The refusal does not depend on the graph mode.
-    # None storages and config: any retrieval step would fail differently.
-    with pytest.raises(QueryDocFilterError, match="mode='naive' only"):
+@pytest.mark.parametrize("missing", ["chunks_vdb", "chunk_kg_refs"])
+async def test_kg_query_without_the_scope_stores_refuses_doc_ids(missing):
+    # A direct caller that does not hand over both stores must not get an
+    # unfiltered answer. None storages and config: any retrieval step would
+    # fail differently.
+    stores = {"chunks_vdb": object(), "chunk_kg_refs": object(), missing: None}
+    with pytest.raises(QueryDocFilterError, match="chunk_kg_refs forward index"):
         await kg_query(
-            "q", None, None, None, None, QueryParam(mode="mix", doc_ids=["doc-a"]), {}
+            "q",
+            None,
+            None,
+            None,
+            None,
+            QueryParam(mode="mix", doc_ids=["doc-a"]),
+            {},
+            **stores,
         )
+
+
+# --------------------------------------------------------------------------- #
+# Local and global retrieval on the sub-graph (operate's call sites)
+# --------------------------------------------------------------------------- #
+
+
+class _Vdb:
+    cosine_better_than_threshold = 0.1
+
+    def __init__(self, rows):
+        self.rows = rows  # vector id -> (row, vector)
+        self.searched = False
+
+    async def query(self, *args, **kwargs):  # the unfiltered search
+        self.searched = True
+        return []
+
+    async def get_vectors_by_ids(self, ids):
+        return {i: self.rows[i][1] for i in ids if i in self.rows}
+
+    async def get_by_ids_strict(self, ids):
+        return [dict(self.rows[i][0]) if i in self.rows else None for i in ids]
+
+
+class _Chunks:
+    async def get_by_ids(self, ids):
+        docs = {"sel-2": "doc-a", "far-1": "doc-z"}
+        return [{"full_doc_id": docs[i]} if i in docs else None for i in ids]
+
+
+@pytest.fixture
+async def _graph(tmp_path):
+    from lightrag.kg.networkx_impl import NetworkXStorage
+    from lightrag.kg.shared_storage import finalize_share_data, initialize_share_data
+
+    finalize_share_data()
+    initialize_share_data()
+    graph = NetworkXStorage(
+        namespace="chunk_entity_relation",
+        workspace="ws",
+        global_config={"working_dir": str(tmp_path)},
+        embedding_func=None,
+    )
+    await graph.initialize()
+    for name in ("Alpha", "Beta", "Gamma", "Far"):
+        await graph.upsert_node(name, {"entity_id": name, "source_id": "pool-1"})
+    edges = {
+        ("Alpha", "Beta"): "far-1",  # in the sub-graph
+        ("Alpha", "Gamma"): "sel-2",  # a selected chunk outside the pool
+        ("Alpha", "Far"): "far-1",  # only another document names it
+        ("Beta", "Gamma"): "far-1",  # in the sub-graph; Gamma is not
+    }
+    for (a, b), source in edges.items():
+        await graph.upsert_edge(a, b, {"weight": 1.0, "source_id": source})
+    yield graph
+    finalize_share_data()
+
+
+async def test_local_and_global_retrieval_run_on_the_sub_graph(_graph):
+    from lightrag import query_doc_scope as scope
+    from lightrag.operate import _get_edge_data, _get_node_data
+    from lightrag.utils import compute_mdhash_id, make_relation_vdb_ids
+
+    sub = scope.SubGraph(
+        entities={"Alpha": ["pool-1"], "Beta": ["pool-1"]},
+        relations={("Alpha", "Beta"): ["pool-1"], ("Beta", "Gamma"): ["pool-1"]},
+    )
+    doc_scope = scope.DocScope(frozenset({"doc-a"}), ["pool-1"], sub)
+    entities_vdb = _Vdb(
+        {
+            compute_mdhash_id(n, prefix="ent-"): ({"entity_name": n}, [1.0, 0.0])
+            for n in ("Alpha", "Beta", "Gamma", "Far")
+        }
+    )
+    relationships_vdb = _Vdb(
+        {
+            make_relation_vdb_ids(a, b)[0]: ({"src_id": a, "tgt_id": b}, v)
+            for a, b, v in (
+                ("Alpha", "Beta", [1.0, 0.0]),
+                ("Beta", "Gamma", [1.0, 0.2]),
+                ("Alpha", "Gamma", [1.0, 0.0]),
+            )
+        }
+    )
+    param = QueryParam(top_k=10)
+
+    entities, relations = await _get_node_data(
+        "who", _graph, entities_vdb, param, [1.0, 0.0], doc_scope, _Chunks()
+    )
+    # Only the sub-graph's entities. Their edges are checked here, before the
+    # merge with global relations, so a dropped one takes no place in it: the
+    # edge to Far is named by another document only, the edge to Gamma by a
+    # selected chunk.
+    assert sorted(e["entity_name"] for e in entities) == ["Alpha", "Beta"]
+    assert sorted(r["src_tgt"] for r in relations) == [
+        ("Alpha", "Beta"),
+        ("Alpha", "Gamma"),
+        ("Beta", "Gamma"),
+    ]
+
+    relations, entities = await _get_edge_data(
+        "how", _graph, relationships_vdb, param, [1.0, 0.0], doc_scope
+    )
+    # Only the sub-graph's relations; Gamma is not in the sub-graph's entities.
+    assert [(r["src_id"], r["tgt_id"]) for r in relations] == [
+        ("Alpha", "Beta"),
+        ("Beta", "Gamma"),
+    ]
+    assert [e["entity_name"] for e in entities] == ["Alpha", "Beta"]
+    assert not entities_vdb.searched and not relationships_vdb.searched
+
+
+class _ChunkStore:
+    """text_chunks: doc-a is selected, doc-z is not."""
+
+    rows = {
+        "pool-1": {"content": "pool text", "full_doc_id": "doc-a", "file_path": "a.md"},
+        "sel-2": {
+            "content": "selected text",
+            "full_doc_id": "doc-a",
+            "file_path": "a.md",
+        },
+        "far-1": {"content": "far text", "full_doc_id": "doc-z", "file_path": "z.md"},
+        **{
+            f"extra-{i}": {
+                "content": f"extra text {i}",
+                "full_doc_id": "doc-a",
+                "file_path": "a.md",
+            }
+            for i in (1, 2, 3)
+        },
+    }
+
+    def __init__(self):
+        from lightrag.utils import Tokenizer
+
+        class _Characters:
+            def encode(self, content):
+                return [ord(c) for c in content]
+
+            def decode(self, tokens):
+                return "".join(chr(t) for t in tokens)
+
+        self.global_config = {
+            "tokenizer": Tokenizer("characters", _Characters()),
+            "kg_chunk_pick_method": "WEIGHT",
+        }
+
+    async def embedding_func(self, texts, **kwargs):
+        return [[1.0, 0.0] for _ in texts]
+
+    async def get_by_ids(self, ids):
+        return [dict(self.rows[i], id=i) if i in self.rows else None for i in ids]
+
+
+class _FilteredChunksVdb:
+    cosine_better_than_threshold = 0.1
+
+    def __init__(self):
+        self.calls = []
+
+    async def query(self, text, top_k, query_embedding=None, *, doc_ids=None):
+        self.calls.append((text, top_k, tuple(doc_ids), query_embedding is not None))
+        if "doc-a" not in doc_ids:
+            return []
+        # The question's search also finds chunks that name nothing.
+        ids = ["pool-1"] + (["extra-1", "extra-2", "extra-3"] if text == _Q else [])
+        return [dict(_ChunkStore.rows[i], id=i) for i in ids]
+
+
+class _Refs:
+    async def get_by_ids(self, ids):
+        rows = {
+            "pool-1": {
+                "entity_names": ["Alpha", "Beta"],
+                "relation_pairs": [["Alpha", "Beta"]],
+            }
+        }
+        return [rows.get(i) for i in ids]
+
+
+_Q = "what links them"
+
+
+async def _query_selection(graph, mode):
+    """A doc_ids=["doc-a"] context over a graph doc-z also contributed to."""
+    from lightrag.operate import _build_query_context
+    from lightrag.utils import compute_mdhash_id, make_relation_vdb_ids
+
+    _graph = graph
+
+    sep = "<SEP>"
+    # Alpha and its edge to Beta were also extracted from doc-z.
+    await _graph.upsert_node(
+        "Alpha",
+        {
+            "entity_id": "Alpha",
+            "source_id": f"pool-1{sep}far-1",
+            "file_path": f"a.md{sep}z.md",
+        },
+    )
+    await _graph.upsert_edge(
+        "Alpha", "Beta", {"weight": 1.0, "source_id": "far-1", "file_path": "z.md"}
+    )
+    entities_vdb = _Vdb(
+        {
+            compute_mdhash_id(n, prefix="ent-"): ({"entity_name": n}, [1.0, 0.0])
+            for n in ("Alpha", "Beta", "Gamma", "Far")
+        }
+    )
+    relationships_vdb = _Vdb(
+        {
+            make_relation_vdb_ids(a, b)[0]: ({"src_id": a, "tgt_id": b}, [1.0, 0.0])
+            for a, b in (("Alpha", "Beta"), ("Alpha", "Far"), ("Beta", "Gamma"))
+        }
+    )
+    chunks_vdb = _FilteredChunksVdb()
+    text_chunks = _ChunkStore()
+
+    result = await _build_query_context(
+        _Q,
+        "who",
+        "how",
+        _graph,
+        entities_vdb,
+        relationships_vdb,
+        text_chunks,
+        QueryParam(
+            mode=mode,
+            top_k=10,
+            chunk_top_k=3,
+            doc_ids=["doc-a"],
+            include_retrieval_diagnostics=True,
+        ),
+        chunks_vdb,
+        chunk_kg_refs=_Refs(),
+    )
+    assert not entities_vdb.searched and not relationships_vdb.searched
+    return result, chunks_vdb
+
+
+@pytest.mark.parametrize("mode", ["local", "global", "mix"])
+async def test_a_kg_query_answers_from_the_selected_documents_only(_graph, mode):
+    result, chunks_vdb = await _query_selection(_graph, mode)
+
+    data = result.raw_data["data"]
+    # Alpha~Beta keeps its place through the pool chunk that names it; local
+    # retrieval adds Alpha~Gamma, which a selected chunk names; doc-z's text,
+    # file and edges (Alpha~Far, Beta~Gamma) never show.
+    local = mode != "global"
+    assert "far text" not in result.context and "z.md" not in result.context
+    retrieved = result.raw_data["metadata"]["retrieval_diagnostics"]["retrieved"]
+    if mode == "mix":
+        # Its vector chunks: the question's own filtered search, cut to
+        # chunk_top_k (pool-1 is also an entity chunk, tracked as that).
+        ids = {r["chunk_id"] for r in retrieved}
+        assert {"pool-1", "extra-1", "extra-2"} <= ids and "extra-3" not in ids
+    else:
+        assert sorted(c["content"] for c in data["chunks"]) == (
+            ["pool text", "selected text"] if local else ["pool text"]
+        )
+    assert sorted((e["entity_name"], e["file_path"]) for e in data["entities"]) == [
+        ("Alpha", "a.md"),
+        ("Beta", "a.md"),
+    ]
+    assert sorted(
+        (r["src_id"], r["tgt_id"], r["file_path"]) for r in data["relationships"]
+    ) == [("Alpha", "Beta", "a.md")] + ([("Alpha", "Gamma", "a.md")] if local else [])
+    # The pool searches: the question plus each keyword list the mode uses,
+    # each widened, all filtered, all embedded in the query's one batch (the
+    # question too, though the WEIGHT pick alone would not embed it).
+    texts = {"local": [_Q, "who"], "global": [_Q, "how"]}
+    expected = texts.get(mode, [_Q, "who", "how"])
+    assert sorted(chunks_vdb.calls) == sorted(
+        (t, 15, ("doc-a",), True) for t in expected
+    )
+
+
+async def test_a_chunk_from_outside_the_selection_never_reaches_the_context(
+    _graph, monkeypatch, lightrag_log_records
+):
+    # An upstream defect: records keep every chunk of their source_id.
+    from lightrag import query_doc_scope as scope
+
+    async def keep_all(records, *_args):
+        return records
+
+    monkeypatch.setattr(scope, "scope_records", keep_all)
+
+    result, _ = await _query_selection(_graph, "local")
+
+    assert "far text" not in {c["content"] for c in result.raw_data["data"]["chunks"]}
+    errors = [r.getMessage() for r in lightrag_log_records if r.levelname == "ERROR"]
+    assert len(errors) == 1 and "'far-1'" in errors[0]

@@ -77,15 +77,17 @@ def _storage(driver: _FakeDriver) -> MemgraphStorage:
 @pytest.mark.asyncio
 async def test_get_nodes_batch_is_one_query_with_get_node_results():
     label = "test"
+    # The whole batch arrives as one record of [id, properties] rows.
     driver = _FakeDriver(
         [
             {
-                "entity_id": "A",
-                "n": {"entity_id": "A", "labels": [label, "concept"]},
-            },
-            # A duplicate keeps the first node, as get_node does.
-            {"entity_id": "A", "n": {"entity_id": "A", "description": "dup"}},
-            {"entity_id": "B", "n": {"entity_id": "B"}},
+                "rows": [
+                    ["A", {"entity_id": "A", "labels": [label, "concept"]}],
+                    # A duplicate keeps the first node, as get_node does.
+                    ["A", {"entity_id": "A", "description": "dup"}],
+                    ["B", {"entity_id": "B"}],
+                ]
+            }
         ]
     )
     storage = _storage(driver)
@@ -96,6 +98,7 @@ async def test_get_nodes_batch_is_one_query_with_get_node_results():
     assert len(driver.runs) == 1
     query, params = driver.runs[0]
     assert "UNWIND $ids" in query and f"`{label}`" in query
+    assert "RETURN collect([id, properties(n)]) AS rows" in query
     assert params == {"ids": ["A", "B", "Missing"]}
     assert nodes == {
         "A": {"entity_id": "A", "labels": ["concept"]},
@@ -236,7 +239,7 @@ async def test_get_ranked_edges_batch_cuts_in_the_query():
 @pytest.mark.asyncio
 async def test_degree_batches_are_one_query_answering_every_id():
     # The server answers for A only: B (no row) must still read 0.
-    driver = _FakeDriver([{"entity_id": "A", "degree": 3}])
+    driver = _FakeDriver([{"rows": [["A", 3]]}])
     storage = _storage(driver)
 
     assert await storage.node_degrees_batch(["A", "B", "A"]) == {"A": 3, "B": 0}
@@ -247,7 +250,8 @@ async def test_degree_batches_are_one_query_answering_every_id():
     # as node_degree sums them; OPTIONAL MATCH counts a self-loop once.
     assert " ".join(query.split()) == (
         "UNWIND $node_ids AS id MATCH (n:`test` {entity_id: id}) "
-        "OPTIONAL MATCH (n)-[r]-() RETURN id AS entity_id, count(r) AS degree"
+        "OPTIONAL MATCH (n)-[r]-() WITH id, count(r) AS degree "
+        "RETURN collect([id, degree]) AS rows"
     )
 
     driver.runs.clear()
@@ -264,17 +268,16 @@ async def test_degree_batches_are_one_query_answering_every_id():
 
 @pytest.mark.asyncio
 async def test_get_nodes_edges_batch_is_one_query_with_get_node_edges_results():
+    # One record: per seed, its [neighbour, start node] pairs. collect()
+    # drops the null an isolated node's OPTIONAL MATCH gives.
     driver = _FakeDriver(
         [
-            {"queried_id": "A", "connected_entity_id": "B", "start_entity_id": "A"},
-            {"queried_id": "A", "connected_entity_id": "C", "start_entity_id": "C"},
-            {"queried_id": "A", "connected_entity_id": "A", "start_entity_id": "A"},
-            # An isolated node: OPTIONAL MATCH yields one row without a neighbour.
             {
-                "queried_id": "Lonely",
-                "connected_entity_id": None,
-                "start_entity_id": None,
-            },
+                "rows": [
+                    ["A", [["B", "A"], ["C", "C"], ["A", "A"]]],
+                    ["Lonely", []],
+                ]
+            }
         ]
     )
 
@@ -294,3 +297,16 @@ async def test_get_nodes_edges_batch_is_one_query_with_get_node_edges_results():
         "MATCH (n:`test` {entity_id: id}) OPTIONAL MATCH (n)-[r]-(connected:`test`) "
         "WHERE connected.entity_id IS NOT NULL"
     ) in " ".join(query.split())
+    assert "RETURN collect([id, incident]) AS rows" in query
+
+
+@pytest.mark.asyncio
+async def test_has_nodes_batch_is_one_record_of_found_ids():
+    driver = _FakeDriver([{"ids": ["A", "B"]}])
+
+    assert await _storage(driver).has_nodes_batch(["A", "B", "ghost"]) == {"A", "B"}
+    assert len(driver.runs) == 1
+    query, params = driver.runs[0]
+    assert params == {"ids": ["A", "B", "ghost"]}
+    assert "RETURN collect(n.entity_id) AS ids" in query
+    assert driver.result.consumed

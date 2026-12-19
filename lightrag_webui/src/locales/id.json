@@ -413,7 +413,6 @@
       "copyEmpty": "Tidak ada konten untuk disalin",
       "copySuccess": "Konten berhasil disalin ke clipboard",
       "copySuccessLegacy": "Konten berhasil disalin (metode legacy)",
-      "copySuccessManual": "Konten berhasil disalin (metode manual)",
       "copyFailed": "Gagal menyalin konten",
       "copyManualInstruction": "Pilih dan salin teks secara manual",
       "thinking": "Sedang berpikir...",

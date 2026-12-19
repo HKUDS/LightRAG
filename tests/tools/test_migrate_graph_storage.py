@@ -1458,16 +1458,30 @@ class TestCli:
         source, target = self._fakes()
         ctor_kwargs = _patch_factory(monkeypatch, source, target)
         monkeypatch.setenv("WORKSPACE", "env-ws")
-        main(["--workspace", "cli-ws"])
-        assert ctor_kwargs["PGGraphStorage"]["workspace"] == "cli-ws"
-        assert ctor_kwargs["PGTableGraphStorage"]["workspace"] == "cli-ws"
+        # An explicit name keeps its exact spelling, even when it needs
+        # sanitization as a server WORKSPACE fallback.
+        main(["--workspace", "my-project"])
+        assert ctor_kwargs["PGGraphStorage"]["workspace"] == "my-project"
+        assert ctor_kwargs["PGTableGraphStorage"]["workspace"] == "my-project"
 
     def test_workspace_defaults_to_env(self, monkeypatch):
         source, target = self._fakes()
         ctor_kwargs = _patch_factory(monkeypatch, source, target)
-        monkeypatch.setenv("WORKSPACE", "env-ws")
+        # The server serves WORKSPACE=my-project under my_project; the CLI
+        # default must read the same namespace, not a raw empty slice.
+        monkeypatch.setenv("WORKSPACE", "my-project")
         main([])
-        assert ctor_kwargs["PGGraphStorage"]["workspace"] == "env-ws"
+        assert ctor_kwargs["PGGraphStorage"]["workspace"] == "my_project"
+        assert ctor_kwargs["PGTableGraphStorage"]["workspace"] == "my_project"
+
+    def test_reserved_env_workspace_reports_json(self, monkeypatch, capsys):
+        monkeypatch.setenv("WORKSPACE", "$meta")
+        with pytest.raises(SystemExit) as excinfo:
+            main([])
+        assert excinfo.value.code == 1
+        out = capsys.readouterr().out
+        assert "Invalid workspace name" in out
+        assert "'error':" in out
 
     def test_force_empty_target_defaults_false_and_dry_run_never_drops(
         self, monkeypatch, capsys

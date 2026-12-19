@@ -19,8 +19,10 @@ describe('normalizeApiPrefix', () => {
     expect(normalizeApiPrefix('/api/v1//')).toBe('/api/v1')
   })
 
-  test('adds leading slash if missing', () => {
+  test('ensures exactly one leading slash — `//site01` would be protocol-relative', () => {
     expect(normalizeApiPrefix('api/v1')).toBe('/api/v1')
+    expect(normalizeApiPrefix('//site01')).toBe('/site01')
+    expect(normalizeApiPrefix('///site01/')).toBe('/site01')
   })
 
   test('passes canonical form through unchanged', () => {
@@ -38,6 +40,7 @@ describe('normalizeWebuiPrefix', () => {
 
   test('"/" falls back to default — degenerate value rejected', () => {
     expect(normalizeWebuiPrefix('/')).toBe('/webui/')
+    expect(normalizeWebuiPrefix('////')).toBe('/webui/')
   })
 
   test('always ends with exactly one trailing slash (Vite `base` requirement)', () => {
@@ -46,14 +49,16 @@ describe('normalizeWebuiPrefix', () => {
     expect(normalizeWebuiPrefix('/admin/ui//')).toBe('/admin/ui/')
   })
 
-  test('adds leading slash if missing', () => {
+  test('ensures exactly one leading slash — `//admin/ui` would be protocol-relative', () => {
     expect(normalizeWebuiPrefix('admin/ui')).toBe('/admin/ui/')
+    expect(normalizeWebuiPrefix('//admin/ui')).toBe('/admin/ui/')
   })
 
   test('respects custom fallback', () => {
     expect(normalizeWebuiPrefix(undefined, '/custom')).toBe('/custom/')
     expect(normalizeWebuiPrefix('/', '/custom')).toBe('/custom/')
     expect(normalizeWebuiPrefix('', '/custom/')).toBe('/custom/')
+    expect(normalizeWebuiPrefix(undefined, '//custom')).toBe('/custom/')
   })
 })
 
