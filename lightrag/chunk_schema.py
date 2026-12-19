@@ -236,8 +236,10 @@ def normalize_chunk_sidecar(dp: dict[str, Any]) -> dict[str, Any] | None:
 
 
 # `<cite type="..." refid="...">visible text</cite>` → `visible text`.
+# Bounded like `_EQUATION_RE` below, so a literal ``<cite`` in prose does not
+# pair with a later real cite.
 _CITE_RE = re.compile(
-    r"<cite\b[^>]*>(.*?)</cite>",
+    r"<cite\b[^<>]*>((?:(?!<cite\b|</cite>).)*)</cite>",
     flags=re.IGNORECASE | re.DOTALL,
 )
 
@@ -253,8 +255,16 @@ _CITE_REFID_ATTR_RE = re.compile(
 # Self-closing `<drawing ...>` placeholder.  We keep `caption` (visible) and
 # drop `id`, `path`, `src`, `format`, etc.  Tags without any caption are
 # removed entirely so they don't pollute extraction input.
+#
+# Prose is not escaped, so a literal ``<drawing`` or ``<equation`` that never
+# closes is ordinary input. As in the paragraph chunker's tag pattern,
+# attributes stop at the next ``<`` or ``>`` (writers escape both in attribute
+# values) and an equation body at the next ``<equation`` opener, so such an
+# opener fails there instead of pairing with a later real tag: that would drop
+# the prose in between with a caption-less drawing, or keep a real equation's
+# internal ``id``.
 _DRAWING_RE = re.compile(
-    r"<drawing\b([^>]*)/>",
+    r"<drawing\b([^<>]*)/>",
     flags=re.IGNORECASE,
 )
 
@@ -262,7 +272,7 @@ _DRAWING_RE = re.compile(
 # identifier attributes; preserve the body and the `format` attribute so
 # extraction still sees the equation is a structured element.
 _EQUATION_RE = re.compile(
-    r"<equation\b([^>]*)>(.*?)</equation>",
+    r"<equation\b([^<>]*)>((?:(?!<equation\b|</equation>).)*)</equation>",
     flags=re.IGNORECASE | re.DOTALL,
 )
 
@@ -271,8 +281,12 @@ _EQUATION_RE = re.compile(
 # would otherwise leak into the entity-extraction prompt and become a noisy
 # entity. Strip ``id``; keep ``format`` / ``caption`` (and the body verbatim)
 # so the extractor still recognizes the element as a structured table.
+# Attributes are bounded like `_EQUATION_RE` below. The body stops only at
+# another table opener that carries an ``id``: an HTML body can hold a nested
+# table, which has none, while a literal ``<table>`` in prose must not pair
+# with a later real table and keep its internal ``id``.
 _TABLE_RE = re.compile(
-    r"<table\b([^>]*)>(.*?)</table>",
+    r"<table\b([^<>]*)>((?:(?!<table\b[^<>]*\bid\s*=|</table>).)*)</table>",
     flags=re.IGNORECASE | re.DOTALL,
 )
 
