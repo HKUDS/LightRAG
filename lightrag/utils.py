@@ -5863,12 +5863,14 @@ async def aexport_data(
             pd.DataFrame(relationships_data) if relationships_data else pd.DataFrame()
         )
 
-        # Entity names are text. xlsxwriter reads a string that starts with "="
-        # as a formula by default, so a name like "=> arrow" lost its text.
+        # Keep names literal. XlsxWriter treats "=> arrow" as a formula
+        # and writes "internal:ALICE" as a link labelled "ALICE".
         with pd.ExcelWriter(
             output_path,
             engine="xlsxwriter",
-            engine_kwargs={"options": {"strings_to_formulas": False}},
+            engine_kwargs={
+                "options": {"strings_to_formulas": False, "strings_to_urls": False}
+            },
         ) as writer:
             if not entities_df.empty:
                 entities_df.to_excel(writer, sheet_name="Entities", index=False)

@@ -70,13 +70,13 @@ async def test_excel_export_writes_one_sheet_per_non_empty_section(
     graph = _FakeGraph(
         nodes={
             "ALICE": {"entity_type": "person", "source_id": "chunk-1"},
-            "BOB": {"entity_type": "person", "source_id": "chunk-2"},
+            "internal:ALICE": {"entity_type": "person", "source_id": "chunk-2"},
             # Extracted from code or math text: a name that starts with "=".
             "=> arrow": {"entity_type": "operator", "source_id": "chunk-3"},
         },
         edges={
-            ("ALICE", "BOB"): {"weight": 1.0, "source_id": "chunk-1"},
-            ("BOB", "=> arrow"): {"weight": 1.0, "source_id": "chunk-3"},
+            ("ALICE", "internal:ALICE"): {"weight": 1.0, "source_id": "chunk-1"},
+            ("internal:ALICE", "=> arrow"): {"weight": 1.0, "source_id": "chunk-3"},
         },
     )
     relationships_vdb = _FakeVdb([{"__id__": "rel-1", "src_id": "ALICE"}])
@@ -96,7 +96,7 @@ async def test_excel_export_writes_one_sheet_per_non_empty_section(
     # index=False: the first column is a real field, not the DataFrame index.
     assert sheets["Entities"][0] == ["entity_name", "source_id", "graph_data"]
     assert sheets["Entities"][1][:2] == ["ALICE", "chunk-1"]
-    assert sheets["Entities"][2][:2] == ["BOB", "chunk-2"]
+    assert sheets["Entities"][2][:2] == ["internal:ALICE", "chunk-2"]
     assert sheets["Entities"][3][:2] == ["=> arrow", "chunk-3"]
 
     assert sheets["Relations"][0] == [
@@ -106,8 +106,8 @@ async def test_excel_export_writes_one_sheet_per_non_empty_section(
         "graph_data",
     ]
     assert len(sheets["Relations"]) == 3
-    assert sheets["Relations"][1][:3] == ["ALICE", "BOB", "chunk-1"]
-    assert sheets["Relations"][2][:3] == ["BOB", "=> arrow", "chunk-3"]
+    assert sheets["Relations"][1][:3] == ["ALICE", "internal:ALICE", "chunk-1"]
+    assert sheets["Relations"][2][:3] == ["internal:ALICE", "=> arrow", "chunk-3"]
 
     # A name starting with "=" is text. xlsxwriter turns it into a formula by
     # default, which loses the name (the cell shows 0) and is not even valid.
