@@ -46,32 +46,30 @@ _UNSET_TOKENIZER_MAX_LENGTH = 10**7
 def _resolve_tokenizer_max_length(tokenizer, model) -> int | None:
     """Resolve the real token limit for this model's forward pass.
 
-    `tokenizer.model_max_length` alone is unreliable: when the tokenizer's
-    own config never set one, transformers reports the huge unset sentinel
-    above instead of `None`, so checking it directly would treat an
-    unbounded-looking model as having no limit rather than falling back to
-    the model's own `config.max_position_embeddings`. Composite models
-    can instead keep that limit on `config.text_config`.
+    Use the smaller of the tokenizer's configured limit and the model's
+    `max_position_embeddings`. A finite tokenizer limit can still exceed
+    the model's position table. Ignore the tokenizer's unset sentinel.
+    Composite models can keep the position limit on `config.text_config`.
     `hf_embed` passes the result as `max_length` so truncation=True caps an embedding
     input; `hf_model_if_cache` never truncates a chat prompt and uses it to
     refuse a prompt that fills the context and to bound max_new_tokens.
     `model` is whichever model runs that pass. Returns None when neither
     source gives a limit; callers then apply none.
     """
-    model_max_length = getattr(tokenizer, "model_max_length", None)
-    if (
-        isinstance(model_max_length, int)
-        and 0 < model_max_length < _UNSET_TOKENIZER_MAX_LENGTH
+    tokenizer_limit = getattr(tokenizer, "model_max_length", None)
+    if not (
+        isinstance(tokenizer_limit, int)
+        and 0 < tokenizer_limit < _UNSET_TOKENIZER_MAX_LENGTH
     ):
-        return model_max_length
+        tokenizer_limit = None
 
     config = getattr(model, "config", None)
     for candidate in (config, getattr(config, "text_config", None)):
         limit = getattr(candidate, "max_position_embeddings", None)
         if isinstance(limit, int) and limit > 0:
-            return limit
+            return min(limit, tokenizer_limit) if tokenizer_limit is not None else limit
 
-    return None
+    return tokenizer_limit
 
 
 @lru_cache(maxsize=1)
