@@ -359,6 +359,71 @@ async def test_rebuild_single_entity_from_edges_takes_file_paths_from_surviving_
 
 
 @pytest.mark.asyncio
+async def test_rebuild_single_entity_keeps_file_paths_of_endpoint_only_chunks():
+    """A surviving chunk can name an entity only as a relation endpoint. It is
+    in the entity's source_id, so the rebuild keeps its file in file_path, in
+    chunk order, next to the files of the chunks whose records declare it.
+
+    New test: ``test_rebuild_single_entity_from_edges_takes_file_paths_from_surviving_chunks``
+    gives the entity no record at all, which takes the edge-summary branch,
+    and ``test_rebuild_single_entity_most_common_type`` passes no chunk data.
+    """
+    graph = DummyGraph()
+    entities_vdb = DummyVector()
+    global_config = {
+        "max_source_ids_per_entity": 10,
+        "max_file_paths": 10,
+        "source_ids_limit_method": "KEEP",
+        "tokenizer": Tokenizer("dummy", _DummyTokenizer()),
+        "summary_context_size": 1_000_000,
+        "summary_max_tokens": 1_000_000,
+        "force_llm_summary_on_merge": 6,
+    }
+    await graph.upsert_node(
+        "ALICE",
+        {
+            "description": "Alice is a person<SEP>Alice moved",
+            "entity_type": "PERSON",
+            "source_id": "c2<SEP>c1<SEP>c0",
+            "file_path": "f2.txt<SEP>f1.txt<SEP>deleted.txt",
+        },
+    )
+
+    await _rebuild_single_entity(
+        knowledge_graph_inst=graph,
+        entities_vdb=entities_vdb,
+        entity_name="ALICE",
+        chunk_ids=["c2", "c1"],
+        # c2's records name ALICE only as an endpoint of a relation.
+        chunk_entities={
+            "c1": {
+                "ALICE": [
+                    {
+                        "entity_type": "PERSON",
+                        "description": "Alice is a person",
+                        "file_path": "f1.txt",
+                    }
+                ]
+            },
+            "c2": {"BOB": [{"entity_type": "PERSON", "description": "Bob"}]},
+        },
+        llm_response_cache=DummyKV(),
+        global_config=global_config,
+        chunk_data_by_id={
+            "c1": {"file_path": "f1.txt"},
+            "c2": {"file_path": "f2.txt"},
+        },
+    )
+
+    node = await graph.get_node("ALICE")
+    assert node["description"] == "Alice is a person"
+    assert node["source_id"] == GRAPH_FIELD_SEP.join(["c2", "c1"])
+    assert node["file_path"] == GRAPH_FIELD_SEP.join(["f2.txt", "f1.txt"])
+    (row,) = entities_vdb.data.values()
+    assert row["file_path"] == node["file_path"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("limit_method", "record_chunks", "source_chunks"),
     [
