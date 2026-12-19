@@ -50,6 +50,7 @@ _DOCX_BLOCK_TAGS = frozenset({_W + "p", _W + "tbl"})
 # are such controls.
 _DOCX_BLOCK_WRAPPERS = frozenset({_W + "sdt", _W + "sdtContent", _W + "customXml"})
 _MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+_M = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
 # Content below these is not text of its paragraph: deleted and moved-away
 # revisions, the pronunciation guide of ruby text, and text boxes.
 _DOCX_SKIPPED_INLINE = frozenset(
@@ -131,7 +132,8 @@ def _docx_paragraph_text(paragraph) -> str:
     its own pieces. Of an ``mc:AlternateContent``, only the branch a reader
     shows is read: the first ``mc:Choice``, or the ``mc:Fallback`` without one.
     A field nested inside another field's code has its cached result hidden:
-    Word shows the outer result alone.
+    Word shows the outer result alone. An OMML equation is read as the LaTeX
+    the native walkers write, without their ``<equation>`` tag.
     """
     from lightrag.parser.docx.fields import nested_field_results
 
@@ -158,6 +160,23 @@ def _collect_docx_inline_text(
                 from lightrag.parser.docx.ooxml import sym_text
 
                 parts.append(sym_text(child))
+        elif tag in (_M + "oMath", _M + "oMathPara"):
+            # An equation, read as the LaTeX the native walkers write. It is
+            # left bare: an <equation> tag would be cut in two where a chunk
+            # ends inside it. Display equations go one per line.
+            from lightrag.parser.docx.omml import convert_omml_to_latex
+
+            omaths = [
+                omath
+                for omath in ([child] if tag == _M + "oMath" else child)
+                if omath.tag == _M + "oMath" and omath not in hidden
+            ]
+            equations = (convert_omml_to_latex(omath).strip() for omath in omaths)
+            parts.append("\n".join(latex for latex in equations if latex))
+            # Word runs inside an equation (a hyperlink, a tracked insertion)
+            # are not part of its LaTeX; they are read as before.
+            for omath in omaths:
+                _collect_docx_inline_text(omath, parts, hidden)
         elif tag == _MC + "AlternateContent":
             from lightrag.parser.docx.ooxml import select_alternate_content_branch
 
@@ -364,8 +383,7 @@ def _extract_pptx(file_bytes: bytes) -> str:
 
     A shape inside ``mc:AlternateContent``, where PowerPoint saves one whose
     text holds an equation, is read from the branch a reader shows (see
-    :func:`_unwrap_pptx_alternate_content`). The equation itself is not read,
-    as the DOCX extractor does not read one either.
+    :func:`_unwrap_pptx_alternate_content`). The equation itself is not read.
     """
     from pptx import Presentation  # type: ignore
     from pptx.exc import InvalidXmlError
