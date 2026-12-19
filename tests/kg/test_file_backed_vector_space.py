@@ -774,6 +774,24 @@ async def test_doc_ids_search_ranks_only_the_selected_documents_rows(
     assert all(r["full_doc_id"] == _DOC_ROWS[r["id"]][0] for r in rows)
 
 
+@pytest.mark.parametrize(
+    "query",
+    [
+        pytest.param([np.nan, 1.0, 0.0, 0.0], id="nan"),
+        pytest.param(np.full(4, 1e30, dtype=np.float32), id="norm-overflow"),
+        pytest.param(np.full(4, 1e-30, dtype=np.float32), id="norm-underflow"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_nano_skips_scoring_when_the_query_norm_is_unusable(tmp_path, query):
+    storage = await _doc_store(_Backend("nano"), tmp_path)
+
+    # Empty results alone would also pass after repeatedly widening the search.
+    with patch.object(storage._client, "query", wraps=storage._client.query) as score:
+        assert await storage.query("q", top_k=2, query_embedding=query) == []
+    score.assert_not_called()
+
+
 @pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.asyncio
 async def test_doc_ids_are_refused_outside_the_chunk_namespace(backend, tmp_path):

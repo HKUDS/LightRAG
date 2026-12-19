@@ -998,6 +998,13 @@ class NanoVectorDBStorage(BaseVectorStorage):
             )  # higher priority for query
             embedding = embedding[0]
 
+        # A finite float32 vector can still overflow or underflow during
+        # normalization. Widening the search cannot fix an unusable query.
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            norm = float(np.linalg.norm(embedding))
+        if not isfinite(norm) or norm == 0.0:
+            return []
+
         client = await self._get_client()
         filter_lambda = None
         if allowed is not None:
@@ -1011,11 +1018,6 @@ class NanoVectorDBStorage(BaseVectorStorage):
             rows = getattr(client, "_NanoVectorDB__storage")["data"]
             if not any(filter_lambda(row) for row in rows):
                 return []
-
-        # A zero query has no cosine direction. nano-vectordb would divide
-        # by zero and return only NaN scores, regardless of the threshold.
-        if not np.any(embedding):
-            return []
 
         # A zero row in an existing index normalizes to NaNs. NumPy sorts
         # them first in descending order, so dropping them after top_k alone
