@@ -19,6 +19,7 @@ from __future__ import annotations
 import html as _html
 import json
 import re
+from bisect import bisect_right
 from typing import Any
 
 # Strict regex for a post-rewrite table tag emitted by the sidecar
@@ -80,6 +81,10 @@ _HTML_TAIL_TAG_OPEN_RE = re.compile(
 HTML_WRAPPER_TAG_RE = re.compile(
     r"<(?P<slash>/?)(?P<name>thead|tbody|tfoot)\b", re.IGNORECASE
 )
+
+# A row end tag on its own, for finding the real end of a row whose first
+# ``</tr>`` sits inside a comment. Spelled as in ``HTML_ROW_PARTS_RE``.
+_HTML_TR_END_RE = re.compile(r"</tr>", re.IGNORECASE)
 
 
 def escape_json_table_body(body: str) -> str:
@@ -220,6 +225,57 @@ def _tail_tags(body: str, start: int):
         pos = end + 1
 
 
+def _comment_spans(body: str) -> list[tuple[int, int]]:
+    """Return the ``(start, end)`` span of each HTML comment in ``body``.
+
+    A ``<!--`` inside a tag (an attribute value) opens no comment, and a
+    comment with no ``-->`` is text, matching ``_tail_tags``. Spans are in
+    order and do not overlap.
+    """
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    while (lt := body.find("<", pos)) >= 0:
+        if body.startswith("<!--", lt):
+            end = body.find("-->", lt + 4)
+            if end < 0:
+                break
+            spans.append((lt, end + 3))
+            pos = end + 3
+            continue
+        nxt = body[lt + 1 : lt + 2]
+        if nxt.isalpha() or nxt in "/!?":
+            gt = body.find(">", lt + 1)
+            if gt < 0:
+                break
+            pos = gt + 1
+            continue
+        pos = lt + 1
+    return spans
+
+
+def _comment_span_at(
+    spans: list[tuple[int, int]], starts: list[int], pos: int
+) -> tuple[int, int] | None:
+    """Return the comment span holding ``pos``, or ``None``."""
+    idx = bisect_right(starts, pos) - 1
+    if idx >= 0 and pos < spans[idx][1]:
+        return spans[idx]
+    return None
+
+
+def _tr_end_outside_comments(
+    body: str, spans: list[tuple[int, int]], starts: list[int], pos: int
+) -> int | None:
+    """Return the end of the first ``</tr>`` at or after ``pos`` that no
+    comment holds, or ``None`` when there is none."""
+    while (match := _HTML_TR_END_RE.search(body, pos)) is not None:
+        span = _comment_span_at(spans, starts, match.start())
+        if span is None:
+            return match.end()
+        pos = span[1]
+    return None
+
+
 def split_html_rows(body: str) -> list[tuple[str, str]] | None:
     """Extract ``<tr>...</tr>`` rows tagged with their wrapper context.
 
@@ -242,7 +298,10 @@ def split_html_rows(body: str) -> list[tuple[str, str]] | None:
 
     Whitespace, captions, comments, ``<colgroup>`` and any other text
     outside the recognised row-wrappers is dropped — this is a regex
-    extractor, not a full DOM parser.  Wrapper attributes (e.g.
+    extractor, not a full DOM parser.  Markup inside a comment is not
+    read as rows or wrappers: a commented-out row stays dropped, a
+    commented wrapper tag switches nothing, and a row ends at its first
+    ``</tr>`` outside a comment.  Wrapper attributes (e.g.
     ``<thead class="…">``) are also dropped on re-emission; chunked
     output uses bare wrapper tags.
 
@@ -255,21 +314,42 @@ def split_html_rows(body: str) -> list[tuple[str, str]] | None:
     the inner ``</table>``.
     """
     body = body or ""
-    if _HTML_NESTED_TABLE_RE.search(body):
+    comments = _comment_spans(body)
+    comment_starts = [start for start, _ in comments]
+    if any(
+        _comment_span_at(comments, comment_starts, match.start()) is None
+        for match in _HTML_NESTED_TABLE_RE.finditer(body)
+    ):
         return None
     rows: list[tuple[str, str]] = []
     current_wrapper = ""
     # Where the last complete row ended, and the row group open at that point.
     tail_start = 0
     tail_wrapper = ""
-    for match in HTML_ROW_PARTS_RE.finditer(body):
+    pos = 0
+    while (match := HTML_ROW_PARTS_RE.search(body, pos)) is not None:
+        span = _comment_span_at(comments, comment_starts, match.start())
+        if span is not None:
+            pos = span[1]
+            continue
         wrap = match.group("wrap")
         if wrap is not None:
             current_wrapper = _wrapper_after(current_wrapper, wrap)
-        else:
-            rows.append((current_wrapper, match.group("tr")))
-            tail_start = match.end()
-            tail_wrapper = current_wrapper
+            pos = match.end()
+            continue
+        end = match.end()
+        span = _comment_span_at(comments, comment_starts, end - 1)
+        if span is not None:
+            # The row's first ``</tr>`` is commented out; the row runs to
+            # its first end tag outside a comment, or is not complete.
+            extended = _tr_end_outside_comments(body, comments, comment_starts, span[1])
+            if extended is None:
+                break
+            end = extended
+        rows.append((current_wrapper, body[match.start() : end]))
+        tail_start = end
+        tail_wrapper = current_wrapper
+        pos = end
 
     # No ``<tr>`` start tag in the tail is followed by a ``</tr>``, or the
     # scan above would have taken it as a complete row.

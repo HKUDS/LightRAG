@@ -263,6 +263,58 @@ _CLOSED = "<tr><td>A</td></tr>"
             id="comment-between-groups",
         ),
         pytest.param(
+            # A commented-out row is dropped, not resurrected as a live row.
+            f"<tbody>{_CLOSED}<!-- <tr><td>old</td></tr> -->"
+            "<tr><td>B</td></tr></tbody>",
+            [("tbody", _CLOSED), ("tbody", "<tr><td>B</td></tr>")],
+            id="commented-out-row",
+        ),
+        pytest.param(
+            # Commented wrapper tags switch nothing: the row after them
+            # keeps the group it sits in.
+            f"<tbody>{_CLOSED}<!-- </tbody><tfoot> --><tr><td>B</td></tr></tbody>",
+            [("tbody", _CLOSED), ("tbody", "<tr><td>B</td></tr>")],
+            id="commented-wrapper-tags",
+        ),
+        pytest.param(
+            # A row ends at its first ``</tr>`` outside a comment; the
+            # comment itself stays in the row.
+            "<tr><td>A<!-- </tr> --></td></tr><tr><td>B</td></tr>",
+            [
+                ("", "<tr><td>A<!-- </tr> --></td></tr>"),
+                ("", "<tr><td>B</td></tr>"),
+            ],
+            id="commented-end-tag",
+        ),
+        pytest.param(
+            # A commented-out nested table is not a nested table: the
+            # rows still split instead of falling back.
+            f"{_CLOSED}<!-- <table> -->",
+            [("", _CLOSED)],
+            id="commented-nested-table",
+        ),
+        pytest.param(
+            # Rows that exist only inside a comment are no rows at all.
+            "<!-- <tr><td>old</td></tr> -->",
+            None,
+            id="only-commented-rows",
+        ),
+        pytest.param(
+            # A ``<!--`` inside a tag is an attribute value, not a comment
+            # opener: the row it sits in is read whole, and the real
+            # comment after it still drops.
+            "<tr><td title='<!--'>A</td></tr><!-- c -->",
+            [("", "<tr><td title='<!--'>A</td></tr>")],
+            id="comment-opener-inside-a-tag",
+        ),
+        pytest.param(
+            # A comment with no ``-->`` is text, as in the tail scan: the
+            # rows after it are read normally.
+            f"{_CLOSED}<!-- <tr><td>B</td></tr>",
+            [("", _CLOSED), ("", "<tr><td>B</td></tr>")],
+            id="unterminated-comment-is-text",
+        ),
+        pytest.param(
             # Not recovered: an end tag omitted before a later ``</tr>``.
             f"<thead><tr><th>H</thead><tbody>{_CLOSED}</tbody>",
             [("thead", f"<tr><th>H</thead><tbody>{_CLOSED}")],
