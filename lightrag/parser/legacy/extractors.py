@@ -713,7 +713,12 @@ class _RtfGroup:
     dbch: bool = False  # a \dbch (double-byte) run is selected
     dbfont: int | None = None  # the \af font of that run
     deleted: bool = False  # \deleted marks a tracked deletion
+    hidden: bool = False  # \v hides text independently of tracked deletions
     closer: str = ""  # separator to emit when this group closes
+
+    @property
+    def suppress_text(self) -> bool:
+        return self.deleted or self.hidden
 
 
 class _RtfReader:
@@ -778,7 +783,7 @@ class _RtfReader:
     def _flush(self) -> None:
         """End the current run: decode it and restart the double-byte scan."""
         if self.pending:
-            if not self.group.deleted:
+            if not self.group.suppress_text:
                 self.out.append(self.pending.decode(self._codepage(), errors="replace"))
             self.pending.clear()
         self.scan = None
@@ -798,7 +803,13 @@ class _RtfReader:
         group = self.group
         self.stack.append(group)
         self.group = _RtfGroup(
-            group.dest, group.uc, group.font, group.dbch, group.dbfont, group.deleted
+            group.dest,
+            group.uc,
+            group.font,
+            group.dbch,
+            group.dbfont,
+            group.deleted,
+            group.hidden,
         )
         self.skip = 0
 
@@ -850,7 +861,7 @@ class _RtfReader:
             return
         if self.skip:
             self.skip -= 1
-        elif not self.group.deleted and symbol in _RTF_SYMBOLS:
+        elif not self.group.suppress_text and symbol in _RTF_SYMBOLS:
             self._flush()
             self.out.append(_RTF_SYMBOLS[symbol])
 
@@ -879,8 +890,8 @@ class _RtfReader:
             group.dest = "*" + word
         elif word in _RTF_SKIPPED_DESTINATIONS and not group.dest:
             group.dest = word
-        elif group.deleted and not self.skip and word in ("footnote", "shptxt"):
-            # A deleted note or text box can reset formatting inside its own flow.
+        elif group.suppress_text and not self.skip and word in ("footnote", "shptxt"):
+            # A hidden or deleted note or text box can reset its own formatting.
             group.dest = word
         elif word == "shptxt" and group.dest == "*shpinst":
             # A text box's text is body text, in a flow of its own.
@@ -902,6 +913,7 @@ class _RtfReader:
             elif word == "plain":
                 group.font, group.dbch, group.dbfont = None, False, None
                 group.deleted = False
+                group.hidden = False
             elif word == "af":
                 if group.dbch:
                     group.dbfont = n
@@ -912,12 +924,15 @@ class _RtfReader:
             return
         if self.skip:
             self.skip -= 1  # a control word is a fallback character too
+        elif word == "v":
+            self._flush()
+            group.hidden = n != 0
         elif word == "deleted":
             self._flush()
             group.deleted = n != 0
         elif word == "u" and n is not None:
             self._flush()
-            if not group.deleted:
+            if not group.suppress_text:
                 self.out.append(chr((n + 0x10000) % 0x10000))
             self.skip = group.uc
         elif word == "uc":
@@ -933,7 +948,7 @@ class _RtfReader:
             self.cocoa = True
         elif word in _RTF_DOCUMENT_CODEPAGES:
             self.doc_cp = _RTF_DOCUMENT_CODEPAGES[word]
-        elif group.deleted:
+        elif group.suppress_text:
             return
         elif word == "lbr":  # text-wrapping break; Word follows it with \line
             self._flush()
@@ -960,7 +975,9 @@ def _extract_rtf(file_bytes: bytes) -> str:
     trail byte that reads as ``\\``, ``{`` or ``}``.
     ``\\uN`` is a signed 16-bit code unit; the ``\\ucN`` fallback characters
     after it (default 1, scoped to the group) are dropped, control words
-    included. Tracked deletions (``\\deleted``) are omitted and insertions stay.
+    included. Tracked deletions (``\\deleted``) and hidden text (``\\v``) are
+    omitted. ``\\v0`` restores visibility without undoing a deletion, and
+    ``\\plain`` resets both properties. Visible insertions stay.
     The document ends where its root group closes; an unclosed group
     is read to the end of the file. Spec: RTF 1.9.1, "Unicode RTF" and "Font
     Table".
