@@ -582,3 +582,169 @@ async def test_case1_nonempty_legacy_warning(mock_qdrant_client, mock_embedding_
     print(
         f"✅ Case 1b: Legacy collection '{legacy_collection}' with data preserved (warning only)"
     )
+
+
+async def test_concurrent_create_collection_409_already_exists_recovers(
+    mock_qdrant_client, mock_embedding_func
+):
+    """Concurrent cold start across workers/workspaces: a 409 Already Exists from
+    create_collection recovers after verifying the collection now exists.
+
+    New test function because existing tests in this module exercise legacy
+    collection migration rather than concurrent creation races.
+    """
+    from qdrant_client.http.exceptions import UnexpectedResponse
+
+    config = {
+        "embedding_batch_num": 10,
+        "vector_db_storage_cls_kwargs": {"cosine_better_than_threshold": 0.8},
+    }
+    storage = QdrantVectorDBStorage(
+        namespace="entities",
+        global_config=config,
+        embedding_func=mock_embedding_func,
+        workspace="ws_b",
+    )
+    target = storage.final_namespace
+
+    # First check sees collection absent; after concurrent 409, re-probe sees it present.
+    exists_calls = {"n": 0}
+
+    def _exists(name):
+        if name != target:
+            return False
+        exists_calls["n"] += 1
+        return exists_calls["n"] > 1
+
+    mock_qdrant_client.collection_exists.side_effect = _exists
+    mock_qdrant_client.create_collection.side_effect = UnexpectedResponse(
+        status_code=409,
+        reason_phrase="Conflict",
+        content=(
+            f'{{"status":{{"error":"Wrong input: Collection `{target}` already exists!"}}}}'
+        ).encode(),
+        headers={},
+    )
+
+    await storage.initialize()
+
+    assert exists_calls["n"] >= 2
+    mock_qdrant_client.create_payload_index.assert_called()
+
+
+async def test_concurrent_create_collection_grpc_already_exists_recovers(
+    mock_qdrant_client, mock_embedding_func
+):
+    """Concurrent cold start over gRPC: StatusCode.ALREADY_EXISTS recovers after
+    re-probing collection_exists, while other gRPC codes still propagate.
+    """
+    grpc = pytest.importorskip("grpc")
+
+    class _FakeGrpcError(grpc.RpcError):
+        def __init__(self, status_code):
+            super().__init__()
+            self._status_code = status_code
+
+        def code(self):
+            return self._status_code
+
+    config = {
+        "embedding_batch_num": 10,
+        "vector_db_storage_cls_kwargs": {"cosine_better_than_threshold": 0.8},
+    }
+    storage = QdrantVectorDBStorage(
+        namespace="entities",
+        global_config=config,
+        embedding_func=mock_embedding_func,
+        workspace="ws_grpc",
+    )
+    target = storage.final_namespace
+
+    exists_calls = {"n": 0}
+
+    def _exists(name):
+        if name != target:
+            return False
+        exists_calls["n"] += 1
+        return exists_calls["n"] > 1
+
+    mock_qdrant_client.collection_exists.side_effect = _exists
+    mock_qdrant_client.create_collection.side_effect = _FakeGrpcError(
+        grpc.StatusCode.ALREADY_EXISTS
+    )
+
+    await storage.initialize()
+    assert exists_calls["n"] >= 2
+    mock_qdrant_client.create_payload_index.assert_called()
+
+    # Non-ALREADY_EXISTS gRPC error must still propagate.
+    exists_calls["n"] = 0
+    storage2 = QdrantVectorDBStorage(
+        namespace="entities",
+        global_config=config,
+        embedding_func=mock_embedding_func,
+        workspace="ws_grpc_err",
+    )
+    mock_qdrant_client.create_collection.side_effect = _FakeGrpcError(
+        grpc.StatusCode.INTERNAL
+    )
+    with pytest.raises(grpc.RpcError):
+        await storage2.initialize()
+
+
+@pytest.mark.parametrize(
+    "status_code,content,exists_after",
+    [
+        (
+            409,
+            b'{"status":{"error":"Conflict: collection is being deleted"}}',
+            True,
+        ),
+        (
+            409,
+            b'{"status":{"error":"Wrong input: Collection `x` already exists!"}}',
+            False,
+        ),
+        (
+            500,
+            b'{"status":{"error":"Internal server error"}}',
+            True,
+        ),
+    ],
+)
+async def test_concurrent_create_collection_non_race_errors_propagate(
+    mock_qdrant_client, mock_embedding_func, status_code, content, exists_after
+):
+    """Do not swallow non-already-exists 409s, 5xx errors, or unconfirmed 409s."""
+    from qdrant_client.http.exceptions import UnexpectedResponse
+
+    config = {
+        "embedding_batch_num": 10,
+        "vector_db_storage_cls_kwargs": {"cosine_better_than_threshold": 0.8},
+    }
+    storage = QdrantVectorDBStorage(
+        namespace="entities",
+        global_config=config,
+        embedding_func=mock_embedding_func,
+        workspace="ws_b",
+    )
+    target = storage.final_namespace
+
+    calls = {"n": 0}
+
+    def _exists(name):
+        if name != target:
+            return False
+        calls["n"] += 1
+        return exists_after if calls["n"] > 1 else False
+
+    mock_qdrant_client.collection_exists.side_effect = _exists
+    mock_qdrant_client.create_collection.side_effect = UnexpectedResponse(
+        status_code=status_code,
+        reason_phrase="Error",
+        content=content,
+        headers={},
+    )
+
+    with pytest.raises(UnexpectedResponse):
+        await storage.initialize()
