@@ -67,6 +67,11 @@ def chunk(tokenizer, content, split_by_character, split_by_character_only,
     ...
 ```
 
+若只想让某个 chunker 实例的方法接收上下文，请标记该绑定方法，并把返回值作为
+`chunking_func` 传入：`chunking_func=accepts_chunking_context(my_chunker.chunk)`。
+绑定方法无法携带标记，因此装饰器只为这一个绑定返回包装对象；该类的其它实例仍按
+六个参数调用。
+
 `sidecar_location` 是解析 sidecar 目录的持久 URI；文档没有 sidecar 时为
 `None`：缺失、为空或为 `unknown_source` 的位置都以 `None` 传入，其它值（包括
 `s3://` 等非本地 scheme）原样传入。请使用 `resolve_sidecar_location` 解析，

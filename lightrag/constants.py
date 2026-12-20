@@ -147,7 +147,7 @@ MAX_R_SEPARATORS = 64
 # Per-entry length. A single huge separator is re-escaped and re-scanned at every
 # level, so it is expensive for the same reason a long list is.
 MAX_R_SEPARATOR_CHARS = 256
-# DEFAULT_SENTENCE_SPLIT_REGEX: pattern fed to langchain SemanticChunker.
+# DEFAULT_SENTENCE_SPLIT_REGEX: sentence split of the V (semantic vector) chunker.
 # The English branch keeps its ``\s+`` requirement (avoiding ``0.95``
 # mid-token splits) and also ends a sentence at the Arabic question mark
 # ``؟`` and the Urdu full stop ``۔``, while the Chinese branches match bare

@@ -267,7 +267,7 @@ from lightrag.utils import (
     merge_truncation_metadata,
     reject_reasoning_only_answer,
 )
-from lightrag.types import KnowledgeGraph
+from lightrag.types import DocumentGraph, KnowledgeGraph
 from dotenv import load_dotenv
 from lightrag.pipeline import _PipelineMixin
 from lightrag.kg.factory import get_storage_class
@@ -3320,6 +3320,49 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         return await self.chunk_entity_relation_graph.get_knowledge_graph(
             node_label, max_depth, max_nodes
+        )
+
+    async def aget_document_graph(self, doc_id: str) -> DocumentGraph | None:
+        """List the entities and relations one document contributed, by name.
+
+        Read-only, and a point-in-time snapshot (reads are not locked against
+        a running pipeline). Each object the document's ``full_entities`` /
+        ``full_relations`` rows name is reported once: ``exclusive_*`` (what
+        deleting the document removes), ``shared_*`` (what it keeps) or
+        ``missing_*`` (no longer in the graph). Edges the rows do not name but
+        deletion removes with an exclusive endpoint are in
+        ``removed_with_endpoint_relations``. The known gap against deletion is
+        in ``docs/LightRAG-API-Server.md``.
+
+        Returns:
+            A :class:`DocumentGraph`, or ``None`` when ``doc_id`` is unknown.
+
+        Raises:
+            DocumentGraphTooLargeError: the anchors name more objects than
+                ``DOCUMENT_GRAPH_MAX_OBJECTS`` (nothing is read from the
+                graph), or do once the edges removed with an endpoint are
+                counted too.
+        """
+        from lightrag.utils_graph import get_document_graph
+
+        return await get_document_graph(
+            doc_id=doc_id,
+            surviving_endpoint_chunks=self._surviving_endpoint_chunks,
+            doc_status_storage=self.doc_status,
+            full_entities_storage=self.full_entities,
+            full_relations_storage=self.full_relations,
+            entity_chunks_storage=self.entity_chunks,
+            relation_chunks_storage=self.relation_chunks,
+            chunk_entity_relation_graph=self.chunk_entity_relation_graph,
+        )
+
+    def get_document_graph(self, doc_id: str) -> DocumentGraph | None:
+        """Sync wrapper of :meth:`aget_document_graph`."""
+        return _run_sync(
+            lambda: self.aget_document_graph(doc_id),
+            sync_name="get_document_graph",
+            async_name="aget_document_graph",
+            owning_loop=self._owning_loop,
         )
 
     def insert(

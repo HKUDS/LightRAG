@@ -748,8 +748,7 @@ class ParagraphSemanticChunkParams(_OverlapChunkParams):
 
 
 class SemanticVectorChunkParams(_StrictChunkParams):
-    # Enum verified against the installed langchain_experimental
-    # (text_splitter.py ``BreakpointThresholdType``), not from memory.
+    # Must match ``_BREAKPOINT_DEFAULTS`` in lightrag/chunker/semantic_vector.py.
     breakpoint_threshold_type: Optional[
         Literal["percentile", "standard_deviation", "interquartile", "gradient"]
     ] = None

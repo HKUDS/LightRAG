@@ -483,6 +483,43 @@ def test_extract_text_pptx_preserves_grouped_text_and_order(group_depth):
     shapes.add_connector(MSO_CONNECTOR.STRAIGHT, 0, 0, Inches(1), Inches(1))
     shapes.add_group_shape()  # Empty groups must not add spurious newlines.
     add_text(shapes, "")  # Keep the existing empty-textbox newline behavior.
+    # PowerPoint saves a shape whose text holds an equation in
+    # mc:AlternateContent: the shape in mc:Choice, a picture of it in
+    # mc:Fallback. The shape's text is read once; the equation is not.
+    equation = add_text(shapes, "Energy:\nat rest")
+    equation.element.xpath("./p:txBody/a:p/a:r")[0].addnext(
+        parse_xml(
+            '<a14:m xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main">'
+            '<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument'
+            '/2006/math"><m:r><m:t>E=mc</m:t></m:r></m:oMath></a14:m>'
+        )
+    )
+    picture = add_text(shapes, "Picture of the shape")
+    wrap_alternate(equation.element, fallback=picture.element, requires="a14")
+    # A group in the chosen branch is read, here from a wrapper inside another
+    # wrapper's mc:Choice, and so is a lone mc:Fallback. An empty wrapper adds
+    # nothing.
+    wrapped_group = shapes.add_group_shape()
+    add_text(wrapped_group.shapes, "Wrapped group")
+    wrap_alternate(
+        wrap_alternate(wrapped_group.element, requires="p14"), requires="a14"
+    )
+    wrap_alternate(fallback=add_text(shapes, "Only fallback").element)
+    shapes.element.append(
+        parse_xml(
+            '<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org'
+            '/markup-compatibility/2006"/>'
+        )
+    )
+    # Ink is a p:contentPart in mc:Choice. python-pptx fails on one at the top
+    # of a slide, so it stays out, as when the wrapper was skipped.
+    ink = parse_xml(
+        '<p:contentPart xmlns:p="http://schemas.openxmlformats.org/presentationml'
+        '/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument'
+        '/2006/relationships" r:id="rId99"/>'
+    )
+    shapes.element.append(ink)
+    wrap_alternate(ink, requires="p14")
     add_text(shapes, "Group sibling")
     # A text shape that is neither a text box nor has a geometry: python-pptx
     # cannot classify it, but its text must still be extracted. If the guard
@@ -501,6 +538,7 @@ def test_extract_text_pptx_preserves_grouped_text_and_order(group_depth):
     # The soft break comes out as "\n": the pipeline's sanitizer deletes "\v".
     assert extract_text(file_bytes.getvalue(), "pptx") == (
         "Before\nGrouped paragraph\nSecond paragraph\nSoft break\n\n"
+        "Energy:\nat rest\nWrapped group\nOnly fallback\n"
         "Group sibling\nUnclassified shape\nAfter\nNext slide\n"
     )
 
@@ -523,6 +561,13 @@ def test_extract_text_pptx_reads_tables_and_chart_titles_in_shape_order():
     table.cell(1, 1).text = "12\tms"
     table.cell(1, 2).text = "p95\np99\vtail\\ref"
     # All-empty trailing row must not emit blank tab lines.
+
+    # PowerPoint wraps a frame in mc:AlternateContent as well (a SmartArt
+    # diagram that holds an equation, a chart of a newer kind); a table in the
+    # chosen branch is read like any other.
+    wrapped = slide.shapes.add_table(1, 1, Inches(0), Inches(3), Inches(2), Inches(1))
+    wrapped.table.cell(0, 0).text = "Wrapped table"
+    wrap_alternate(wrapped.element, requires="a14")
 
     empty_table = slide.shapes.add_table(
         1, 2, Inches(0), Inches(3), Inches(2), Inches(1)
@@ -576,6 +621,7 @@ def test_extract_text_pptx_reads_tables_and_chart_titles_in_shape_order():
         "Heading\n"
         "Metric\t\tNotes\n"
         "Latency\t12&emsp;&emsp;ms\tp95<br>p99<br>tail\\\\ref\n"
+        "Wrapped table\n"
         "Units sold\nQuarterly\nProjected units\nFooter\n"
     )
 

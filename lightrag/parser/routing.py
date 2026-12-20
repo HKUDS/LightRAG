@@ -620,7 +620,7 @@ def default_chunker_config() -> dict[str, Any]:
             ),
             "buffer_size": get_env_value("CHUNK_V_BUFFER_SIZE", 1, int),
             # Default extends LangChain's English-only sentence splitter
-            # with CJK terminators so SemanticChunker can actually find
+            # with CJK terminators so the V chunker can actually find
             # sentence boundaries on Chinese input.  Override per
             # deployment if you need a different language mix.
             "sentence_split_regex": os.getenv(
