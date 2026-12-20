@@ -2259,7 +2259,24 @@ class RedisDocStatusStorage(DocStatusStorage):
                     raise StorageControlPlaneError(message)
                 logger.error(message)
                 continue  # consumed; the stale member self-heals on rewrite
-            row = json.loads(raw)
+            try:
+                row = json.loads(raw)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                if strict:
+                    raise
+                logger.error(
+                    f"[{self.workspace}] undecodable row for {doc_id} in "
+                    f"get_docs_by_statuses_page"
+                )
+                continue  # relaxed skip is still consumed
+            if not isinstance(row, dict):
+                if strict:
+                    raise TypeError(f"doc_status record {doc_id} is not a mapping")
+                logger.error(
+                    f"[{self.workspace}] doc_status record {doc_id} is not a mapping "
+                    f"({type(row).__name__}) in get_docs_by_statuses_page"
+                )
+                continue  # relaxed skip is still consumed
             record = self._scheduling_record_from_row(doc_id, row, strict=strict)
             if record is None:
                 continue  # relaxed skip is still consumed

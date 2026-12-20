@@ -183,7 +183,7 @@ async def test_status_counts_refuse_an_unpublished_sidecar(storage):
         await storage.get_status_counts()
 
 
-async def _sweep_ids(storage, statuses, *, limit):
+async def _sweep_ids(storage, statuses, *, limit, strict=True):
     ids: list[str] = []
     pages = 0
     position = CURSOR_START
@@ -192,7 +192,7 @@ async def _sweep_ids(storage, statuses, *, limit):
             statuses,
             limit=limit,
             position=position,
-            strict=True,
+            strict=strict,
         )
         pages += 1
         ids.extend(page.docs.keys())
@@ -310,6 +310,70 @@ async def test_page_kway_merge_and_consumed_position(storage):
     # Global (created_at, id) order across BOTH status streams.
     assert ids == ["doc-c", "doc-a", "doc-b"]
     assert pages >= 3
+
+
+async def _upsert_corrupted_page_rows(storage):
+    """Four docs in created_at order; the two middle primary rows corrupted."""
+    await storage.upsert(
+        {
+            "doc-1": _doc("pending", created_at="2026-01-01T00:00:00+00:00"),
+            "doc-bad-json": _doc("pending", created_at="2026-01-02T00:00:00+00:00"),
+            "doc-bad-type": _doc("pending", created_at="2026-01-03T00:00:00+00:00"),
+            "doc-2": _doc("pending", created_at="2026-01-04T00:00:00+00:00"),
+        }
+    )
+    ns = storage.final_namespace
+    storage._redis.store[f"{ns}:doc-bad-json"] = "{not json"
+    storage._redis.store[f"{ns}:doc-bad-type"] = "[]"
+
+
+@pytest.mark.asyncio
+async def test_page_relaxed_skips_corrupted_rows_and_still_advances(
+    storage, lightrag_caplog
+):
+    await _bootstrap(storage)
+    await _upsert_corrupted_page_rows(storage)
+
+    page = await storage.get_docs_by_statuses_page(
+        [DocStatus.PENDING], limit=10, strict=False
+    )
+    assert set(page.docs) == {"doc-1", "doc-2"}
+    assert page.next_position is CURSOR_END
+    # Each skip is logged by the page reader itself (a non-mapping row is
+    # named as such, not left to the generic unusable-row handler).
+    assert "undecodable row for doc-bad-json in get_docs_by_statuses_page" in (
+        lightrag_caplog.text
+    )
+    assert "doc_status record doc-bad-type is not a mapping (list)" in (
+        lightrag_caplog.text
+    )
+
+    # limit=1: each skipped row is consumed, so the cursor advances past it
+    # (4 consumed members + 1 final short-prefetch exhaustion page = 5 pages).
+    ids, pages = await _sweep_ids(storage, [DocStatus.PENDING], limit=1, strict=False)
+    assert ids == ["doc-1", "doc-2"]
+    assert pages == 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raw", "exc", "match"),
+    [
+        ("{not json", json.JSONDecodeError, "Expecting property name"),
+        ("123", TypeError, "doc-1 is not a mapping"),
+        ("[]", TypeError, "doc-1 is not a mapping"),
+        ("null", TypeError, "doc-1 is not a mapping"),
+        ('"str"', TypeError, "doc-1 is not a mapping"),
+    ],
+)
+async def test_page_strict_raises_on_corrupted_row(storage, raw, exc, match):
+    await _bootstrap(storage)
+    await storage.upsert({"doc-1": _doc("pending")})
+    storage._redis.store[f"{storage.final_namespace}:doc-1"] = raw
+    with pytest.raises(exc, match=match):
+        await storage.get_docs_by_statuses_page(
+            [DocStatus.PENDING], limit=10, strict=True
+        )
 
 
 @pytest.mark.asyncio
