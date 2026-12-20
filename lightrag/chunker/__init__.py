@@ -36,7 +36,7 @@ Two contracts coexist intentionally:
         Wraps LangChain ``RecursiveCharacterTextSplitter``; recursively
         splits on a separator cascade with token-aware sizing.
       - :func:`chunking_by_semantic_vector` — the ``"V"`` strategy.
-        Wraps LangChain ``SemanticChunker``; sentence-level embedding
+        LangChain's ``SemanticChunker`` algorithm; sentence-level embedding
         similarity finds breakpoints. Async; needs an
         :class:`~lightrag.utils.EmbeddingFunc`.
       - :func:`chunking_by_paragraph_semantic` — the ``"P"`` strategy.

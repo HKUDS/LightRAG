@@ -268,6 +268,17 @@ _CLOSED = "<tr><td>A</td></tr>"
             [("thead", f"<tr><th>H</thead><tbody>{_CLOSED}")],
             id="omitted-before-a-later-end-tag",
         ),
+        pytest.param(
+            # A nested table would make the non-greedy row match stop at the
+            # inner ``</tr>``, dropping the text after it. Return None so the
+            # caller falls back to the whole table. Upper case: the tag check
+            # must ignore case (the lower-case path is pinned by the chunker's
+            # ``nested-table`` case).
+            "<tr><td>before<TABLE><tr><td>inner</td></tr></TABLE>after</td>"
+            "<td>tail</td></tr>",
+            None,
+            id="nested-table-uppercase-falls-back",
+        ),
     ],
 )
 def test_split_html_rows_returns_each_row_with_its_wrapper(

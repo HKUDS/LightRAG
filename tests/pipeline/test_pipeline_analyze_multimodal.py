@@ -2082,10 +2082,11 @@ async def test_analyze_worker_stamps_truncation_on_the_failed_row(tmp_path, rais
 
 class _FakeCacheBackendError(RuntimeError):
     """Stand-in for a storage-backend failure raised by a multimodal cache
-    read — e.g. redis-py ``MaxConnectionsError`` surfacing through a retry
-    wrapper. Deliberately NOT a :class:`MultimodalAnalysisError`, so it
-    exercises the fail-fast pass's wrapping of an unexpected item error rather
-    than the existing hard-failure contract for model-contract violations."""
+    read or by the ``full_docs`` read of the modality opt-ins — e.g. redis-py
+    ``MaxConnectionsError`` surfacing through a retry wrapper. Deliberately
+    NOT a :class:`MultimodalAnalysisError`, so it exercises the fail-fast
+    pass's wrapping of an unexpected item error rather than the existing
+    hard-failure contract for model-contract violations."""
 
 
 async def _explode_on_cache_read(*_args, **_kwargs):
@@ -2094,14 +2095,29 @@ async def _explode_on_cache_read(*_args, **_kwargs):
     )
 
 
+async def _explode_on_options_read(*_args, **_kwargs):
+    raise _FakeCacheBackendError("Too many connections against the full_docs backend")
+
+
+@pytest.mark.parametrize(
+    ("failing_read", "expected_in_error"),
+    [
+        ("cache", ("drawings/im-001", "_FakeCacheBackendError")),
+        ("process_options", ()),
+    ],
+)
 @pytest.mark.asyncio
-async def test_analyze_worker_fails_document_with_original_cache_error(
-    tmp_path, monkeypatch
+async def test_analyze_worker_fails_document_with_original_backend_error(
+    tmp_path, monkeypatch, failing_read, expected_in_error
 ):
     """End-to-end worker view of the same defect: the document must be failed
     with the *original* backend error and must not be handed to the process
     stage, rather than advancing to extraction and reporting a cancelled
-    sibling."""
+    sibling.
+
+    ``process_options``: the full_docs read of the modality opt-ins failing
+    used to read as "no options", so analysis was skipped and the document
+    went on to be indexed without its images."""
     import asyncio
     from dataclasses import asdict
 
@@ -2137,7 +2153,10 @@ async def test_analyze_worker_fails_document_with_original_cache_error(
             {doc_id: {"content": "body", "process_options": "i"}}
         )
 
-        monkeypatch.setattr(pipeline_mod, "handle_cache", _explode_on_cache_read)
+        if failing_read == "cache":
+            monkeypatch.setattr(pipeline_mod, "handle_cache", _explode_on_cache_read)
+        else:
+            monkeypatch.setattr(rag.full_docs, "get_by_id", _explode_on_options_read)
 
         ctx = _BatchRunContext(
             pipeline_status={
@@ -2179,8 +2198,8 @@ async def test_analyze_worker_fails_document_with_original_cache_error(
         # it must name the failing item and the exception type, not only the
         # bare message (a tenacity RetryError or a KeyError says almost
         # nothing on its own).
-        assert "drawings/im-001" in error_msg, error_msg
-        assert "_FakeCacheBackendError" in error_msg, error_msg
+        for fragment in expected_in_error:
+            assert fragment in error_msg, error_msg
         assert "cancelled" not in error_msg.lower(), (
             "the reported error still names a cancelled sibling instead of "
             "the backend failure that actually occurred"

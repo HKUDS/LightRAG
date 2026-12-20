@@ -119,10 +119,18 @@ async def _build_rag(tmp_path, test_name: str) -> LightRAG:
 
 
 def test_reset_metadata_keeps_directives_drops_attempt_fields():
+    # The retry processes the same enqueued source, so its digest is kept,
+    # including a zero size, and so is where the last archive move left it.
+    digest = {
+        "source_sha256": "c" * 64,
+        "source_size": 0,
+        "source_location": "__parsed__/report_001.pdf",
+    }
     result = doc_status_reset_metadata(
         {
             "metadata": {
                 **_FULL_ATTEMPT_METADATA,
+                **digest,
                 # A retention deadline is a directive: a retry must not make
                 # the document permanent.
                 "expires_at": "2027-01-31T00:00:00+00:00",
@@ -132,6 +140,7 @@ def test_reset_metadata_keeps_directives_drops_attempt_fields():
     assert result == {
         "process_options": "iF",
         "source_file": "report.pdf",
+        **digest,
         "expires_at": "2027-01-31T00:00:00+00:00",
     }
 

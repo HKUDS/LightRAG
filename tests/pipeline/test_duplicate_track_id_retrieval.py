@@ -122,12 +122,14 @@ def test_filename_duplicate_is_retrievable_by_its_own_track_id(tmp_path):
                 input="the original body",
                 file_paths="report.txt",
                 track_id="track-original",
+                source_digests=[{"sha256": "a" * 64, "size": 11}],
             )
             # Same file_path again -> duplicate_kind == "filename".
             await rag.apipeline_enqueue_documents(
                 input="different body, same file name",
                 file_paths="report.txt",
                 track_id="track-dup-filename",
+                source_digests=[{"sha256": "b" * 64, "size": 0}],
             )
 
             await _assert_both_track_ids_resolve(
@@ -136,6 +138,13 @@ def test_filename_duplicate_is_retrievable_by_its_own_track_id(tmp_path):
                 dup_track_id="track-dup-filename",
                 dup_kind="filename",
             )
+            # Each record carries the source digest of its OWN upload.
+            (original,) = (await rag.aget_docs_by_track_id("track-original")).values()
+            (dup,) = (await rag.aget_docs_by_track_id("track-dup-filename")).values()
+            assert original.metadata["source_sha256"] == "a" * 64
+            assert original.metadata["source_size"] == 11
+            assert dup.metadata["source_sha256"] == "b" * 64
+            assert dup.metadata["source_size"] == 0
         finally:
             await rag.finalize_storages()
 

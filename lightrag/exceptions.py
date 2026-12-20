@@ -841,6 +841,27 @@ class DocumentTextTooLargeError(ValueError):
         self.limit_bytes = limit_bytes
 
 
+class DocumentGraphTooLargeError(ValueError):
+    """Raised when a document names more graph objects than one preview may list.
+
+    ``aget_document_graph`` checks the counts in the document's anchor rows
+    before it reads the graph, and again once the edges deletion removes with
+    an endpoint are added to ``relation_count``. It refuses rather than
+    truncating: a partial ``exclusive_*`` list reads as the full deletion
+    impact.
+    """
+
+    def __init__(self, entity_count: int, relation_count: int, limit: int) -> None:
+        super().__init__(
+            f"Document names {entity_count} entities and {relation_count} "
+            f"relations ({entity_count + relation_count} objects), over the "
+            f"limit of {limit} objects."
+        )
+        self.entity_count = entity_count
+        self.relation_count = relation_count
+        self.limit = limit
+
+
 class ChunkBlockMatchError(ValueError):
     """Raised when a chunk's provenance cannot be located in the source document.
 
@@ -1303,6 +1324,6 @@ class VectorStorageEmptyError(RuntimeError):
 
 class QueryDocFilterError(ValueError):
     """``QueryParam.doc_ids`` cannot be used for this query: empty, an unknown
-    or unprocessed document, a mode that does not support it, or a chunk
-    vector storage that cannot filter by document. Raised before any
-    retrieval; the API answers it with HTTP 400."""
+    or unprocessed document, ``bypass`` mode, or a chunk vector storage that
+    cannot filter by document. Raised before any retrieval; the API answers
+    it with HTTP 400."""

@@ -45,10 +45,11 @@ async def _error_server(status, body, content_type="application/json"):
         return web.Response(status=status, text=body, content_type=content_type)
 
     app = web.Application()
-    app.router.add_post("/lollms_generate", respond)
-    app.router.add_post("/lollms_embed", respond)
+    # Serve behind a path prefix ending in a slash, as with a reverse proxy.
+    app.router.add_post("/api/lollms_generate", respond)
+    app.router.add_post("/api/lollms_embed", respond)
     async with TestServer(app) as server:
-        yield str(server.make_url("")).rstrip("/"), auth_headers
+        yield str(server.make_url("/api/")), auth_headers
 
 
 @pytest.mark.parametrize(

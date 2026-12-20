@@ -221,6 +221,12 @@ async def lmdeploy_model_if_cache(
         response += getattr(res, "text", getattr(res, "response", ""))
         if getattr(res, "finish_reason", None) is not None:
             finish_reason = res.finish_reason
+    if finish_reason == "error":
+        # lmdeploy releases before 0.16 report an engine failure (prompt
+        # longer than session_len, a dead engine) in band: the error message
+        # arrives as the response text. Returned, it would be cached and used
+        # as the model's answer. 0.16+ raises RequestError instead.
+        raise RuntimeError(f"lmdeploy generation failed: {response}")
     if finish_reason == "length":
         return TruncatedResponse(response)
     return response

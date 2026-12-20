@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from lightrag.base import DeletionResult
 from lightrag.exceptions import (
     AdminWriteHoldExceededError,
+    DocumentGraphTooLargeError,
     PipelineReservationConflictError,
 )
 from lightrag.utils import logger
@@ -334,6 +335,52 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
             logger.error(f"Error getting knowledge graph for label '{label}': {str(e)}")
             logger.error(traceback.format_exc())
             raise internal_server_error(e)
+
+    @router.get("/graph/document", dependencies=[Depends(combined_auth)])
+    async def get_document_graph(
+        doc_id: str = Query(..., min_length=1, description="Document id"),
+    ):
+        """
+        List the entities and relations one document contributed, by name.
+
+        Read-only point-in-time snapshot. ``exclusive_*`` are the objects
+        deleting the document removes, ``shared_*`` the ones it keeps, and
+        ``missing_*`` names the document recorded that are no longer in the
+        graph; the three are disjoint. ``removed_with_endpoint_relations``
+        lists the edges the document's rows do not name that deletion removes
+        with an exclusive endpoint. ``exclusive_*`` / ``shared_*`` /
+        ``removed_with_endpoint_relations`` are null when the document has no
+        chunk list. ``anchors_found`` is false when
+        the document has no extraction rows yet.
+
+        Args:
+            doc_id (str): Document id
+
+        Returns:
+            DocumentGraph. 404 for an unknown doc_id; 413 when the document
+            names more objects than one response may list.
+        """
+        try:
+            result = await rag.aget_document_graph(doc_id)
+        except DocumentGraphTooLargeError as e:
+            raise HTTPException(
+                status_code=413,
+                detail={
+                    "message": str(e),
+                    "entity_count": e.entity_count,
+                    "relation_count": e.relation_count,
+                    "limit": e.limit,
+                },
+            ) from e
+        except Exception as e:
+            logger.error(f"Error getting document graph for '{doc_id}': {str(e)}")
+            logger.error(traceback.format_exc())
+            raise internal_server_error(e)
+        if result is None:
+            raise HTTPException(
+                status_code=404, detail=f"Document '{doc_id}' not found"
+            )
+        return result
 
     @router.get("/graph/entity/exists", dependencies=[Depends(combined_auth)])
     async def check_entity_exists(
