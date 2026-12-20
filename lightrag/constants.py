@@ -445,6 +445,14 @@ FULL_DOCS_FORMAT_PENDING_PARSE = (
 # CUSTOM_CHUNK_SEPARATOR plus the fixed-token options that split them back
 # exactly. Only documents in this format accept a custom-chunk patch.
 FULL_DOCS_FORMAT_CUSTOM_CHUNKS = "custom_chunks"
+# Legacy XLSX extraction text layout (see lightrag.parser.legacy.extractors).
+# Each sheet opens with a title line built from these two strings:
+#   "==================== Sheet: <title> ===================="
+# and the whole document ends with the bare separator line. The R chunker
+# recognizes this layout so a split sheet keeps its leading row (column names)
+# in every chunk.
+XLSX_SHEET_SEPARATOR = "=" * 20
+XLSX_SHEET_TITLE_PREFIX = "Sheet: "
 # Reserved separator between caller chunks in a custom-chunk document's
 # full_docs content. Chunk text containing it is rejected at ingress.
 CUSTOM_CHUNK_SEPARATOR = "<|CHUNK_SEP|>"

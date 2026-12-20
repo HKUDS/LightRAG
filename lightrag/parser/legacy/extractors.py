@@ -549,8 +549,10 @@ def _extract_xlsx(file_bytes: bytes) -> str:
             return None
         return text
 
+    from lightrag.constants import XLSX_SHEET_SEPARATOR, XLSX_SHEET_TITLE_PREFIX
+
     content_parts: list[str] = []
-    sheet_separator = "=" * 20
+    sheet_separator = XLSX_SHEET_SEPARATOR
     # Sheet titles, separators and whitespace-only cells are formatting, not
     # body text: a workbook with nothing else must reach LegacyParser's "no
     # usable text" guard rather than persist them.
@@ -568,7 +570,7 @@ def _extract_xlsx(file_bytes: bytes) -> str:
                 content_parts.append("")
             safe_title = escape_sheet_title(sheet.title)
             content_parts.append(
-                f"{sheet_separator} Sheet: {safe_title} {sheet_separator}"
+                f"{sheet_separator} {XLSX_SHEET_TITLE_PREFIX}{safe_title} {sheet_separator}"
             )
             formula_sheet = wb_formulas[sheet.title]
             sheet.reset_dimensions()

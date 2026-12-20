@@ -7,6 +7,7 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter  # noqa: E40
 
 from lightrag.chunker import chunking_by_recursive_character  # noqa: E402
 from lightrag.chunker.recursive_character import _split_text_with_spans  # noqa: E402
+from lightrag.constants import XLSX_SHEET_SEPARATOR, XLSX_SHEET_TITLE_PREFIX  # noqa: E402
 from lightrag.utils import Tokenizer, TokenizerInterface  # noqa: E402
 
 
@@ -285,3 +286,59 @@ def test_repeated_block_window_does_not_shift_to_previous_duplicate():
     ]
     assert chunks[0]["_source_span"] == {"start": 0, "end": 30}
     assert chunks[1]["_source_span"] == {"start": 32, "end": 62}
+
+
+def _xlsx_text(sheets: list[tuple[str, str, list[str]]]) -> str:
+    """Render the text layout ``_extract_xlsx`` produces for ``sheets``."""
+    parts: list[str] = []
+    for index, (title, header, rows) in enumerate(sheets):
+        if index:
+            parts.append("")
+        parts.append(
+            f"{XLSX_SHEET_SEPARATOR} {XLSX_SHEET_TITLE_PREFIX}{title} {XLSX_SHEET_SEPARATOR}"
+        )
+        parts.append(header)
+        parts.extend(rows)
+    parts.append(XLSX_SHEET_SEPARATOR)
+    return "\n".join(parts)
+
+
+@pytest.mark.offline
+def test_xlsx_each_sheet_repeats_only_its_own_header():
+    first = ("Alpha", "A\tB", [f"a{index}\t{index}" for index in range(60)])
+    second = ("Beta", "X\tY", [f"b{index}\t{index}" for index in range(60)])
+    text = _xlsx_text([first, second])
+
+    chunks = chunking_by_recursive_character(
+        _tok(), text, chunk_token_size=250, chunk_overlap_token_size=0
+    )
+
+    assert len(chunks) > 2
+    for chunk in chunks:
+        assert "A\tB" in chunk["content"] or "X\tY" in chunk["content"]
+    # No chunk may merge the two sheets (or one sheet's header into the other).
+    assert not any(
+        "A\tB" in chunk["content"] and "X\tY" in chunk["content"] for chunk in chunks
+    )
+
+
+@pytest.mark.offline
+def test_xlsx_single_row_sheet_header_is_not_duplicated():
+    """A sheet with no data row after its header needs no repetition."""
+    text = _xlsx_text([("Only", "A\tB", [])])
+
+    chunks = chunking_by_recursive_character(_tok(), text, chunk_token_size=200)
+
+    assert [chunk["content"] for chunk in chunks] == [text]
+
+
+@pytest.mark.offline
+def test_non_xlsx_text_is_not_treated_as_a_sheet():
+    """Only the legacy XLSX layout triggers header repetition."""
+    body = "Header line\n" + "\n".join(f"row {index}" for index in range(40))
+
+    chunks = chunking_by_recursive_character(
+        _tok(), body, chunk_token_size=40, chunk_overlap_token_size=0
+    )
+
+    assert sum(chunk["content"].count("Header line") for chunk in chunks) == 1

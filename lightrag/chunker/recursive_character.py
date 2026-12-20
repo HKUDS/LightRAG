@@ -25,7 +25,12 @@ from dataclasses import dataclass
 from itertools import groupby
 from typing import Any
 
-from lightrag.constants import MAX_R_SEPARATOR_CHARS, MAX_R_SEPARATORS
+from lightrag.constants import (
+    MAX_R_SEPARATOR_CHARS,
+    MAX_R_SEPARATORS,
+    XLSX_SHEET_SEPARATOR,
+    XLSX_SHEET_TITLE_PREFIX,
+)
 from lightrag.utils import Tokenizer, logger
 
 try:
@@ -39,6 +44,11 @@ except ImportError:
 
 _SpanPiece = tuple[str, int, int]
 _SizedSpanPiece = tuple[_SpanPiece, int]
+
+# Slack reserved beside a repeated XLSX sheet header so the merged chunk stays
+# within the token cap even when the tokenizer counts the header and body
+# together as a token or two more than their separate counts.
+_SHEET_HEADER_TOKEN_MARGIN = 2
 
 
 @dataclass(frozen=True)
@@ -435,6 +445,87 @@ def _split_text_with_spans(
     return final_chunks
 
 
+def _is_xlsx_sheet_title(line: str) -> bool:
+    """Whether ``line`` is a legacy XLSX sheet title line (see ``_extract_xlsx``)."""
+    return line.startswith(
+        f"{XLSX_SHEET_SEPARATOR} {XLSX_SHEET_TITLE_PREFIX}"
+    ) and line.endswith(f" {XLSX_SHEET_SEPARATOR}")
+
+
+def _xlsx_sheet_blocks(content: str) -> list[tuple[int, int, str | None]] | None:
+    """Return ``(start, end, header_line)`` for each sheet block, or ``None``.
+
+    Recognizes the text layout emitted by the legacy XLSX extractor
+    (:func:`lightrag.parser.legacy.extractors._extract_xlsx`): a
+    ``==================== Sheet: <title> ====================`` line opens
+    each sheet, its rows are tab-separated lines, and the document ends with
+    the bare ``====================`` separator. Any other content returns
+    ``None`` so the generic splitter path runs unchanged.
+
+    ``header_line`` is the sheet's first non-empty row when at least one later
+    non-empty row exists to repeat it into; otherwise ``None``. Legacy XLSX
+    text carries no header metadata, so the leading row is the only
+    column-name context available; repeating that existing row does not invent
+    content.
+    """
+    lines = content.split("\n")
+    if not lines or not _is_xlsx_sheet_title(lines[0]):
+        return None
+    non_empty_indices = [index for index, line in enumerate(lines) if line.strip()]
+    if (
+        not non_empty_indices
+        or lines[non_empty_indices[-1]].strip() != XLSX_SHEET_SEPARATOR
+    ):
+        return None
+    title_indices = [
+        index for index, line in enumerate(lines) if _is_xlsx_sheet_title(line)
+    ]
+    if title_indices[0] != 0:
+        return None
+
+    line_starts = [0]
+    for line in lines[:-1]:
+        line_starts.append(line_starts[-1] + len(line) + 1)
+    closing_index = non_empty_indices[-1]
+
+    blocks: list[tuple[int, int, str | None]] = []
+    for position, title_index in enumerate(title_indices):
+        next_title = (
+            title_indices[position + 1]
+            if position + 1 < len(title_indices)
+            else len(lines)
+        )
+        start = line_starts[title_index]
+        end = line_starts[next_title] if next_title < len(lines) else len(content)
+
+        header_index: int | None = None
+        has_data_after_header = False
+        for index in range(title_index + 1, next_title):
+            stripped = lines[index].strip()
+            if not stripped:
+                continue
+            if index == closing_index and stripped == XLSX_SHEET_SEPARATOR:
+                break
+            if header_index is None:
+                header_index = index
+            else:
+                has_data_after_header = True
+                break
+        header_line = (
+            lines[header_index]
+            if header_index is not None and has_data_after_header
+            else None
+        )
+        blocks.append((start, end, header_line))
+    return blocks
+
+
+def _piece_contains_line(body: str, line: str) -> bool:
+    """Whether ``body`` already holds a line matching ``line`` (outer space ignored)."""
+    target = line.strip()
+    return any(candidate.strip() == target for candidate in body.split("\n"))
+
+
 def chunking_by_recursive_character(
     tokenizer: Tokenizer,
     content: str,
@@ -476,7 +567,10 @@ def chunking_by_recursive_character(
 
     Returns:
         Ordered list of ``{"tokens", "content", "chunk_order_index"}``
-        dicts.
+        dicts. Every chunk normally also carries a private ``_source_span``
+        pointing at the slice of ``content`` it was cut from. Chunks that had
+        a repeated XLSX sheet header prepended omit it: their content is no
+        longer a contiguous slice of the source text.
     """
     if not _LANGCHAIN_TEXT_SPLITTERS_AVAILABLE:
         raise ImportError(
@@ -547,19 +641,14 @@ def chunking_by_recursive_character(
     # token-based ``length_function`` is in play, and text-search recovery is
     # ambiguous for repeated blocks. Instead we mirror LangChain's split/merge
     # control flow while carrying each split unit's source offsets through it.
-    pieces = _split_text_with_spans(
-        content,
-        base_offset=0,
-        separators=list(splitter._separators),
-        chunk_size=int(splitter._chunk_size),
-        chunk_overlap=int(splitter._chunk_overlap),
-        length_function=length_function,
-        keep_separator=splitter._keep_separator,
-        is_separator_regex=bool(splitter._is_separator_regex),
-        strip_whitespace=bool(splitter._strip_whitespace),
-    )
     results: list[dict[str, Any]] = []
-    for raw_body, start_index, end_index in pieces:
+
+    def record_piece(
+        raw_body: str,
+        start_index: int,
+        end_index: int,
+        header_line: str | None,
+    ) -> None:
         left = 0
         right = len(raw_body)
         while left < right and raw_body[left].isspace():
@@ -568,9 +657,26 @@ def chunking_by_recursive_character(
             right -= 1
         body = raw_body[left:right]
         if not body:
-            continue
+            return
         start_index += left
         end_index -= len(raw_body) - right
+        if header_line is not None and not _piece_contains_line(body, header_line):
+            # A continuation chunk of a split XLSX sheet: prepend the sheet's
+            # leading row so the chunk keeps its column names. Its content is
+            # no longer a contiguous source slice, so no ``_source_span``.
+            # Skip the injection when the piece alone already overflows the cap
+            # (a single unbreakable row): keep the baseline behavior there and
+            # let the pre-embedding hard fallback split it.
+            repeated = f"{header_line}\n{body}"
+            if len(tokenizer.encode(repeated)) <= resolved_chunk_size:
+                results.append(
+                    {
+                        "tokens": len(tokenizer.encode(repeated)),
+                        "content": repeated,
+                        "chunk_order_index": len(results),
+                    }
+                )
+                return
         results.append(
             {
                 "tokens": len(tokenizer.encode(body)),
@@ -579,6 +685,55 @@ def chunking_by_recursive_character(
                 "_source_span": {"start": start_index, "end": end_index},
             }
         )
+
+    sheet_blocks = _xlsx_sheet_blocks(content)
+    if sheet_blocks is not None and any(
+        header_line is not None for _, _, header_line in sheet_blocks
+    ):
+        # Split each sheet on its own and reserve the repeated header's tokens
+        # out of the chunk budget, so every chunk of a long sheet starts with
+        # the column names and still stays within ``chunk_token_size``.
+        for block_start, block_end, header_line in sheet_blocks:
+            block_chunk_size = resolved_chunk_size
+            if header_line is not None:
+                header_prefix = f"{header_line}\n"
+                header_cost = (
+                    length_function(header_prefix) + _SHEET_HEADER_TOKEN_MARGIN
+                )
+                candidate = resolved_chunk_size - header_cost
+                if candidate > resolved_chunk_overlap:
+                    block_chunk_size = candidate
+                else:
+                    # The header alone cannot fit beside any body chunk; leave
+                    # the sheet split as before rather than exceed the cap.
+                    header_line = None
+            block_pieces = _split_text_with_spans(
+                content[block_start:block_end],
+                base_offset=block_start,
+                separators=list(splitter._separators),
+                chunk_size=block_chunk_size,
+                chunk_overlap=int(splitter._chunk_overlap),
+                length_function=length_function,
+                keep_separator=splitter._keep_separator,
+                is_separator_regex=bool(splitter._is_separator_regex),
+                strip_whitespace=bool(splitter._strip_whitespace),
+            )
+            for raw_body, start_index, end_index in block_pieces:
+                record_piece(raw_body, start_index, end_index, header_line)
+    else:
+        pieces = _split_text_with_spans(
+            content,
+            base_offset=0,
+            separators=list(splitter._separators),
+            chunk_size=int(splitter._chunk_size),
+            chunk_overlap=int(splitter._chunk_overlap),
+            length_function=length_function,
+            keep_separator=splitter._keep_separator,
+            is_separator_regex=bool(splitter._is_separator_regex),
+            strip_whitespace=bool(splitter._strip_whitespace),
+        )
+        for raw_body, start_index, end_index in pieces:
+            record_piece(raw_body, start_index, end_index, None)
 
     if not results:
         # Defensive: splitter returned only whitespace fragments. Fall
