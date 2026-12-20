@@ -6,11 +6,19 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 
 pytestmark = pytest.mark.offline
 
-INSTALLERS = Path(__file__).resolve().parents[1] / "k8s-deploy"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+INSTALLERS = REPO_ROOT / "k8s-deploy"
 BASH = shutil.which("bash")
+# The chart and installers follow the OpenAI default env.example ships.
+DEFAULT_LLM_MODEL = next(
+    line.partition("=")[2]
+    for line in (REPO_ROOT / "env.example").read_text(encoding="utf-8").splitlines()
+    if line.startswith("LLM_MODEL=")
+)
 
 
 def _stub_command(directory: Path, name: str, body: str) -> None:
@@ -66,7 +74,11 @@ def test_installer_only_forwards_ready_release(
         "helm",
         """
 case "$*" in
-    upgrade\\ *) echo helm >> "$TRACE"; exit "$HELM_EXIT" ;;
+    upgrade\\ *)
+        printf '%s\\n' "$*" > "$HELM_ARGS"
+        echo helm >> "$TRACE"
+        exit "$HELM_EXIT"
+        ;;
     "get manifest $RELEASE --namespace rag")
         printf 'kind: Service\\n---\\nkind: %s\\n' "$KIND"
         exit "$MANIFEST_EXIT" ;;
@@ -94,6 +106,7 @@ esac
 """,
     )
     trace = tmp_path / "trace"
+    helm_args = tmp_path / "helm-args"
     result = subprocess.run(
         [BASH, str(INSTALLERS / script)],
         env={
@@ -107,6 +120,7 @@ esac
             "HELM_EXIT": str(helm_exit),
             "ROLLOUT_EXIT": str(rollout_exit),
             "TRACE": str(trace),
+            "HELM_ARGS": str(helm_args),
         },
         stdin=subprocess.DEVNULL,
         capture_output=True,
@@ -115,5 +129,14 @@ esac
     )
     assert result.returncode == expected_exit, (result.stdout, result.stderr)
     assert trace.read_text(encoding="utf-8").splitlines() == expected_steps
+    upgrade_args = helm_args.read_text(encoding="utf-8")
+    assert f"--set-string env.LLM_MODEL={DEFAULT_LLM_MODEL} " in upgrade_args
+    assert "--set-string env.OPENAI_LLM_REASONING_EFFORT=low" in upgrade_args
+
+    values = yaml.safe_load(
+        (INSTALLERS / "lightrag" / "values.yaml").read_text(encoding="utf-8")
+    )
+    assert values["env"]["LLM_MODEL"] == DEFAULT_LLM_MODEL
+    assert "OPENAI_LLM_REASONING_EFFORT" not in values["env"]
     assert (f"{release} pod is ready" in result.stdout) is (expected_exit == 0)
     assert ("You can visit LightRAG" in result.stdout) is (expected_exit == 0)
