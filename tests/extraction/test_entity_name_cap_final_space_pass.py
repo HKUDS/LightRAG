@@ -142,6 +142,7 @@ async def test_spellings_cut_to_one_key_still_share_it(parse):
         (["'\"12\"'", '“"12"'], '"12"'),
         (["مكتبة الكتـاب", "مكتبة الكتاب", '"مكتبة الكتـاب"'], "مكتبة الكتاب"),
         (["Sa\u0303o Paulo", "São Paulo", '"Sa\u0303o Paulo"'], "São Paulo"),
+        (["Open\u200bAI", "OpenAI", '"Open\u200bAI"', "\ufeffOpenAI\u200e"], "OpenAI"),
     ],
     ids=[
         "quotes",
@@ -154,6 +155,7 @@ async def test_spellings_cut_to_one_key_still_share_it(parse):
         "outer_quotes_around_filtered_number",
         "arabic_tatweel",
         "nfc",
+        "invisible_characters",
     ],
 )
 async def test_a_name_within_the_cap_still_gets_the_final_passes(
@@ -196,10 +198,16 @@ _TAIL_PIECES = ["A", "苹", " ", '"', "“", "ㆍ", "가", "ب", "\u0640"]
 # pieces: a combining mark (composes, shorter), a letter it composes with and
 # the letter that gives, and U+0958 (composes to two code points, longer).
 _NFC_TAIL_PIECES = ["e", "é", "\u0301", "\u0958"]
+# The invisible character rule runs after NFC on the cut key: the format
+# character next to a space (collapsed, stripped), a quote and a digit (the
+# numeric filters). One is enough: the rule removes them all alike.
+_INVISIBLE_TAIL_PIECES = ["A", "苹", " ", '"', "1", "\u200b"]
 
 
 @pytest.mark.parametrize(
-    "tail_pieces", [_TAIL_PIECES, _NFC_TAIL_PIECES], ids=["rules", "nfc"]
+    "tail_pieces",
+    [_TAIL_PIECES, _NFC_TAIL_PIECES, _INVISIBLE_TAIL_PIECES],
+    ids=["rules", "nfc", "invisible"],
 )
 def test_the_capped_key_only_merges_names(tail_pieces):
     new_key_by_old_key: dict[str, str] = {}

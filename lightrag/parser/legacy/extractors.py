@@ -308,6 +308,42 @@ def _docx_table_grid_rows(tbl, budget) -> Iterator[list[str]]:
         yield row
 
 
+# The shapes of a slide or group whose text the PPTX extractor reads: shapes
+# with a text body, groups, and the frames of tables and charts. python-pptx
+# also builds pictures and connectors, which hold no text, and fails on ink
+# (p:contentPart) at the top of a slide.
+_PPTX_TEXT_SHAPE_TAGS = frozenset(
+    "{http://schemas.openxmlformats.org/presentationml/2006/main}" + tag
+    for tag in ("sp", "grpSp", "graphicFrame")
+)
+
+
+def _unwrap_pptx_alternate_content(shape_tree) -> None:
+    """Put the shapes of each ``mc:AlternateContent`` in ``shape_tree`` (a
+    ``p:spTree`` or ``p:grpSp``) in the wrapper's place.
+
+    python-pptx skips the wrapper, and PowerPoint saves a shape whose text
+    holds an equation in one: the shape in ``mc:Choice``, a picture of it in
+    ``mc:Fallback``. As in a DOCX paragraph, only the branch a reader shows is
+    read: the first ``mc:Choice``, or the ``mc:Fallback`` without one. Of its
+    shapes, only those in ``_PPTX_TEXT_SHAPE_TAGS`` are kept. Edits the tree
+    in place, so call it on a deck loaded for this extraction only.
+    """
+    from lightrag.parser.docx.ooxml import (
+        MC_ALTERNATE_CONTENT,
+        iter_selected_children,
+        select_alternate_content_branch,
+    )
+
+    for alternate in shape_tree.findall(MC_ALTERNATE_CONTENT):
+        branch = select_alternate_content_branch(alternate)
+        if branch is not None:
+            for shape in list(iter_selected_children(branch)):
+                if shape.tag in _PPTX_TEXT_SHAPE_TAGS:
+                    alternate.addprevious(shape)
+        shape_tree.remove(alternate)
+
+
 def _extract_pptx(file_bytes: bytes) -> str:
     """Extract slide text, including tables and stored chart titles, in shape order.
 
@@ -325,6 +361,11 @@ def _extract_pptx(file_bytes: bytes) -> str:
     A chart frame that does not resolve to a chart part (no relationship, an
     external or non-chart target) contributes no text, as before charts were
     read: PowerPoint repairs such a frame rather than refusing the deck.
+
+    A shape inside ``mc:AlternateContent``, where PowerPoint saves one whose
+    text holds an equation, is read from the branch a reader shows (see
+    :func:`_unwrap_pptx_alternate_content`). The equation itself is not read,
+    as the DOCX extractor does not read one either.
     """
     from pptx import Presentation  # type: ignore
     from pptx.exc import InvalidXmlError
@@ -362,6 +403,7 @@ def _extract_pptx(file_bytes: bytes) -> str:
         return line
 
     def iter_text(shapes: SlideShapes | GroupShapes) -> Iterator[str]:
+        _unwrap_pptx_alternate_content(shapes.element)
         for shape in shapes:
             # Groups have no text of their own; their children can include groups.
             # Test the class, not ``shape_type``: python-pptx raises

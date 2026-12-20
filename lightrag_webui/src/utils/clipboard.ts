@@ -5,7 +5,7 @@
 
 export interface CopyResult {
   success: boolean;
-  method: 'clipboard-api' | 'execCommand' | 'manual-select' | 'fallback';
+  method: 'clipboard-api' | 'execCommand' | 'fallback';
   error?: string;
 }
 
@@ -48,17 +48,10 @@ export async function copyToClipboard(text: string): Promise<CopyResult> {
     // Continue to fallback methods
   }
 
-  // Strategy 3: Manual text selection (most compatible)
-  try {
-    const result = await copyWithManualSelection(text);
-    if (result.success) {
-      return result;
-    }
-  } catch (error) {
-    console.warn('Manual selection failed:', error);
-  }
-
-  // Strategy 4: Complete fallback - return error
+  // No further automatic strategy exists: dispatching a synthetic copy
+  // event does not write to the system clipboard, so reporting success
+  // here would tell the user the text was copied when it was not.
+  // Complete fallback - return error
   return {
     success: false,
     method: 'fallback',
@@ -112,67 +105,6 @@ async function copyWithExecCommand(text: string): Promise<CopyResult> {
 }
 
 /**
- * Copy using manual text selection method
- */
-async function copyWithManualSelection(text: string): Promise<CopyResult> {
-  return new Promise((resolve) => {
-    const textarea = document.createElement('textarea');
-    textarea.value = text;
-    textarea.style.position = 'absolute';
-    textarea.style.left = '-9999px';
-    textarea.style.top = '-9999px';
-    textarea.style.opacity = '0';
-    textarea.style.pointerEvents = 'none';
-    textarea.setAttribute('readonly', '');
-    textarea.setAttribute('tabindex', '-1');
-
-    document.body.appendChild(textarea);
-
-    try {
-      // Focus and select the text
-      textarea.focus();
-      textarea.select();
-      textarea.setSelectionRange(0, text.length);
-
-      // Try to trigger copy event
-      const copyEvent = new ClipboardEvent('copy', {
-        clipboardData: new DataTransfer()
-      });
-
-      if (copyEvent.clipboardData) {
-        copyEvent.clipboardData.setData('text/plain', text);
-        document.dispatchEvent(copyEvent);
-
-        resolve({
-          success: true,
-          method: 'manual-select'
-        });
-      } else {
-        // Fallback: keep text selected for manual copy
-        resolve({
-          success: false,
-          method: 'manual-select',
-          error: 'Manual selection prepared, but automatic copy failed'
-        });
-      }
-    } catch (error) {
-      resolve({
-        success: false,
-        method: 'manual-select',
-        error: error instanceof Error ? error.message : 'Manual selection failed'
-      });
-    } finally {
-      // Clean up after a short delay to allow copy operation
-      setTimeout(() => {
-        if (document.body.contains(textarea)) {
-          document.body.removeChild(textarea);
-        }
-      }, 100);
-    }
-  });
-}
-
-/**
  * Check if clipboard functionality is available
  */
 export function isClipboardSupported(): boolean {
@@ -185,7 +117,7 @@ export function isClipboardSupported(): boolean {
 /**
  * Get the best available clipboard method
  */
-export function getBestClipboardMethod(): 'clipboard-api' | 'execCommand' | 'manual-select' | 'none' {
+export function getBestClipboardMethod(): 'clipboard-api' | 'execCommand' | 'none' {
   if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
     return 'clipboard-api';
   }

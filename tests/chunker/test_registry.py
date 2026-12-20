@@ -262,6 +262,35 @@ def test_context_callback_type_error_is_not_retried(monkeypatch):
     assert len(calls) == 1
 
 
+def test_context_opt_in_marker_decorates_bound_methods():
+    """Marking one binding must not opt in another instance's method."""
+
+    class Chunker:
+        def chunk(self, *args, **kwargs):
+            return args, kwargs
+
+    first = Chunker()
+    second = Chunker()
+    marked = registry.accepts_chunking_context(first.chunk)
+    assert registry.callback_supports_context(marked) is True
+    assert registry.callback_supports_context(second.chunk) is False
+    context = registry.ChunkingContext(
+        doc_id="doc-1",
+        file_path="doc-1.txt",
+        sidecar_location=None,
+        parse_format="raw",
+        parse_engine=None,
+        process_options="C!",
+    )
+    args, kwargs = registry.invoke_chunker(marked, *range(6), context=context)
+    assert args == tuple(range(6))
+    assert kwargs["context"] is context and kwargs.keys() == {"context"}
+    assert registry.invoke_chunker(second.chunk, *range(6), context=context) == (
+        tuple(range(6)),
+        {},
+    )
+
+
 @pytest.mark.parametrize(
     "callback",
     [

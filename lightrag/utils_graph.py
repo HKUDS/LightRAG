@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import time
 import asyncio
-from typing import Any, Awaitable, Callable, cast
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, cast
 
 from .base import DeletionResult
 from .exceptions import CommitBookkeepingError
@@ -21,7 +21,15 @@ from .utils import (
     normalize_entity_name,
     safe_vdb_operation_with_exception,
 )
-from .base import StorageNameSpace
+from .base import (
+    BaseGraphStorage,
+    BaseKVStorage,
+    DocStatusStorage,
+    StorageNameSpace,
+)
+
+if TYPE_CHECKING:
+    from .types import DocumentGraph
 
 # Field specs for the manual entity/relation mutation APIs. The value is the
 # expected shape: "text" for a string attribute, "number" for a numeric one.
@@ -4131,3 +4139,233 @@ async def get_relation_info(
         result["vector_data"] = vector_data
 
     return result
+
+
+# A preview lists every name the document's anchors carry, so it is bounded
+# by the anchor counts, checked before any graph read. Objects are read and
+# classified in batches; only names are kept between batches.
+DOCUMENT_GRAPH_MAX_OBJECTS = 100_000
+DOCUMENT_GRAPH_BATCH_SIZE = 1000
+
+
+def _document_object_is_exclusive(
+    tracking_row: Any, graph_data: dict[str, Any], doc_chunk_ids: set[str]
+) -> bool:
+    """Whether the object loses all its own sources before endpoint checks.
+
+    Mirrors step 2 of ``LightRAG._purge_kg_contributions`` on purpose: a
+    non-empty tracking row, else the graph ``source_id`` (so an empty row
+    falls back too), empty ids dropped and nothing else; a source that
+    survives the subtraction, a ``manual_creation`` / ``UNKNOWN`` placeholder
+    included, keeps the object, and so does having no source at all.
+    """
+    sources: Any = None
+    if isinstance(tracking_row, dict) and tracking_row:
+        sources = tracking_row.get("chunk_ids")
+    if not (isinstance(sources, list) and any(sources)):
+        source_id = graph_data.get("source_id")
+        sources = source_id.split(GRAPH_FIELD_SEP) if source_id else []
+    found = False
+    for chunk_id in sources:
+        if not chunk_id:
+            continue
+        if chunk_id not in doc_chunk_ids:
+            return False
+        found = True
+    return found
+
+
+def _anchor_list(row: Any, key: str) -> list | None:
+    if isinstance(row, dict) and isinstance(row.get(key), list):
+        return row[key]
+    return None
+
+
+async def get_document_graph(
+    *,
+    surviving_endpoint_chunks: Callable[
+        [set[str], set[str]], Awaitable[dict[str, list[str]]]
+    ],
+    doc_id: str,
+    doc_status_storage: DocStatusStorage,
+    full_entities_storage: BaseKVStorage,
+    full_relations_storage: BaseKVStorage,
+    entity_chunks_storage: BaseKVStorage,
+    relation_chunks_storage: BaseKVStorage,
+    chunk_entity_relation_graph: BaseGraphStorage,
+) -> DocumentGraph | None:
+    """Build the :class:`~lightrag.types.DocumentGraph` of one document.
+
+    Read-only, and a point-in-time snapshot: nothing is locked against a
+    running pipeline. Names come from the document's ``full_entities`` /
+    ``full_relations`` rows (relation endpoints included); each is read from
+    the graph and classified as deletion would. Edges the rows do not name
+    but deletion removes with an endpoint are listed separately. Returns
+    ``None`` when ``doc_status`` does not know ``doc_id``.
+
+    Raises:
+        DocumentGraphTooLargeError: the anchors name more than
+            ``DOCUMENT_GRAPH_MAX_OBJECTS`` objects (raised before any graph
+            read), or do once the edges removed with an endpoint are added.
+    """
+    from .exceptions import DocumentGraphTooLargeError
+    from .types import DocumentGraph
+    from .utils import make_relation_chunk_key
+
+    status_row = await doc_status_storage.get_by_id(doc_id)
+    if status_row is None:
+        return None
+
+    status = status_row.get("status")
+    status = getattr(status, "value", status)
+    file_path = status_row.get("file_path")
+    chunks_list = status_row.get("chunks_list")
+    doc_chunk_ids = (
+        {chunk_id for chunk_id in chunks_list if isinstance(chunk_id, str)}
+        if isinstance(chunks_list, list)
+        else set()
+    )
+
+    entity_row, relation_row = await asyncio.gather(
+        full_entities_storage.get_by_id(doc_id),
+        full_relations_storage.get_by_id(doc_id),
+    )
+    raw_names = _anchor_list(entity_row, "entity_names")
+    raw_pairs = _anchor_list(relation_row, "relation_pairs")
+
+    relation_pairs: list[tuple[str, str]] = []
+    seen_pair_keys: set[tuple[str, str]] = set()
+    for pair in raw_pairs or []:
+        if (
+            not isinstance(pair, (list, tuple))
+            or len(pair) != 2
+            or not all(isinstance(part, str) and part for part in pair)
+        ):
+            # A self-loop pair is kept: migration preserves a legacy one, and
+            # deletion classifies it like any other relation.
+            continue
+        key = tuple(sorted(pair))
+        if key in seen_pair_keys:
+            continue
+        seen_pair_keys.add(key)
+        relation_pairs.append((pair[0], pair[1]))
+    # A relation's endpoints are candidates of the document even when an old
+    # row left them out of entity_names, as they are for deletion.
+    entity_names = sorted(
+        {name for name in raw_names or [] if isinstance(name, str) and name}
+        | {name for pair in relation_pairs for name in pair}
+    )
+
+    if len(entity_names) + len(relation_pairs) > DOCUMENT_GRAPH_MAX_OBJECTS:
+        raise DocumentGraphTooLargeError(
+            len(entity_names), len(relation_pairs), DOCUMENT_GRAPH_MAX_OBJECTS
+        )
+
+    classify = bool(doc_chunk_ids)
+    exclusive_entities: list[str] = []
+    shared_entities: list[str] = []
+    missing_entities: list[str] = []
+    for start in range(0, len(entity_names), DOCUMENT_GRAPH_BATCH_SIZE):
+        batch = entity_names[start : start + DOCUMENT_GRAPH_BATCH_SIZE]
+        nodes_data, rows = await asyncio.gather(
+            chunk_entity_relation_graph.get_nodes_batch(batch),
+            entity_chunks_storage.get_by_ids(batch)
+            if classify
+            else asyncio.sleep(0, result=[None] * len(batch)),
+        )
+        for name, row in zip(batch, rows):
+            node = nodes_data.get(name)
+            # An empty record is a stored node (a bare endpoint some backends
+            # create); deletion skips it and keeps it, like one without
+            # entity_id.
+            if node is None:
+                missing_entities.append(name)
+                continue
+            if classify:
+                # Deletion skips a node without entity_id: it is kept.
+                if node.get("entity_id") and _document_object_is_exclusive(
+                    row, node, doc_chunk_ids
+                ):
+                    exclusive_entities.append(name)
+                else:
+                    shared_entities.append(name)
+
+    # An edge with a live chunk outside this document can keep an endpoint
+    # even when the entity's own tracking row has lost that chunk.
+    removed_names = set(exclusive_entities)
+    for start in range(0, len(exclusive_entities), DOCUMENT_GRAPH_BATCH_SIZE):
+        batch = exclusive_entities[start : start + DOCUMENT_GRAPH_BATCH_SIZE]
+        rescued = await surviving_endpoint_chunks(set(batch), doc_chunk_ids)
+        removed_names.difference_update(rescued)
+        shared_entities.extend(rescued)
+    exclusive_entities = sorted(removed_names)
+    shared_entities.sort()
+
+    # Deletion removes every edge of an entity it removes, including edges the
+    # anchors never named (hand-made relations). Only their names are kept.
+    anchored_pair_keys = {tuple(sorted(pair)) for pair in relation_pairs}
+    endpoint_pair_keys: set[tuple[str, str]] = set()
+    for start in range(0, len(exclusive_entities), DOCUMENT_GRAPH_BATCH_SIZE):
+        batch = exclusive_entities[start : start + DOCUMENT_GRAPH_BATCH_SIZE]
+        incident = await chunk_entity_relation_graph.get_nodes_edges_batch(batch)
+        for edges in incident.values():
+            for src, tgt in edges or []:
+                key = tuple(sorted((src, tgt)))
+                if key not in anchored_pair_keys:
+                    endpoint_pair_keys.add(key)
+        object_count = len(entity_names) + len(relation_pairs) + len(endpoint_pair_keys)
+        if object_count > DOCUMENT_GRAPH_MAX_OBJECTS:
+            raise DocumentGraphTooLargeError(
+                len(entity_names),
+                len(relation_pairs) + len(endpoint_pair_keys),
+                DOCUMENT_GRAPH_MAX_OBJECTS,
+            )
+
+    exclusive_relations: list[list[str]] = []
+    shared_relations: list[list[str]] = []
+    missing_relations: list[list[str]] = []
+    # Every anchored pair is read, as deletion reads it: a legacy edge can
+    # outlive an endpoint node on some backends.
+    for start in range(0, len(relation_pairs), DOCUMENT_GRAPH_BATCH_SIZE):
+        batch_pairs = relation_pairs[start : start + DOCUMENT_GRAPH_BATCH_SIZE]
+        edges_data, rows = await asyncio.gather(
+            chunk_entity_relation_graph.get_edges_batch(
+                [{"src": src, "tgt": tgt} for src, tgt in batch_pairs]
+            ),
+            relation_chunks_storage.get_by_ids(
+                [make_relation_chunk_key(src, tgt) for src, tgt in batch_pairs]
+            )
+            if classify
+            else asyncio.sleep(0, result=[None] * len(batch_pairs)),
+        )
+        for pair, row in zip(batch_pairs, rows):
+            edge = edges_data.get(pair)
+            if edge is None:
+                missing_relations.append(list(pair))
+                continue
+            if not classify:
+                continue
+            # Removing either endpoint also removes the edge, regardless of sources.
+            if removed_names.intersection(pair) or (
+                "source_id" in edge
+                and _document_object_is_exclusive(row, edge, doc_chunk_ids)
+            ):
+                exclusive_relations.append(list(pair))
+            else:
+                shared_relations.append(list(pair))
+
+    return DocumentGraph(
+        doc_id=doc_id,
+        file_path=file_path if isinstance(file_path, str) else None,
+        status=str(status) if status is not None else None,
+        anchors_found=raw_names is not None or raw_pairs is not None,
+        exclusive_entities=exclusive_entities if classify else None,
+        shared_entities=shared_entities if classify else None,
+        exclusive_relations=sorted(exclusive_relations) if classify else None,
+        shared_relations=sorted(shared_relations) if classify else None,
+        removed_with_endpoint_relations=(
+            [list(key) for key in sorted(endpoint_pair_keys)] if classify else None
+        ),
+        missing_entities=missing_entities,
+        missing_relations=sorted(missing_relations),
+    )

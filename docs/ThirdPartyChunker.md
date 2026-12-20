@@ -70,6 +70,12 @@ def chunk(tokenizer, content, split_by_character, split_by_character_only,
     ...
 ```
 
+To opt in a method of one chunker instance, mark the bound method and pass
+the returned callable as `chunking_func`:
+`chunking_func=accepts_chunking_context(my_chunker.chunk)`. A bound method
+cannot carry the marker, so the decorator returns a wrapper for that binding
+only; other instances of the class stay on the six-argument call.
+
 `sidecar_location` is the durable URI for the parser sidecar directory, or
 `None` when the document has none: an absent, empty or `unknown_source`
 location arrives as `None`, and any other value, a non-local scheme such as
