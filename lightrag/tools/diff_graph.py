@@ -51,6 +51,7 @@ from lightrag.constants import (
     SOURCE_IDS_LIMIT_METHOD_KEEP,
 )
 from lightrag.tools._json_stdout import print_json
+from lightrag.tools.import_graph import BACKEND_EDGE_KEYS, BACKEND_NODE_KEYS
 
 FORMAT_NAME = "lightrag-graph"
 FORMAT_VERSION = 1
@@ -90,6 +91,7 @@ class DiffReport:
     old: dict[str, Any] = field(default_factory=dict)
     new: dict[str, Any] = field(default_factory=dict)
     ignored_fields: list[str] = field(default_factory=list)
+    ignore_backend_fields: bool = False
     nodes: dict[str, int] = field(default_factory=_side_counts)
     edges: dict[str, int] = field(default_factory=_side_counts)
     changed_fields: dict[str, Counter] = field(
@@ -128,7 +130,7 @@ class DiffReport:
         files = sorted(
             self.by_file.items(), key=lambda item: (-sum(item[1].values()), item[0])
         )
-        return {
+        out = {
             "identical": self.identical,
             "old": self.old,
             "new": self.new,
@@ -148,6 +150,9 @@ class DiffReport:
             "examples": self.examples,
             "output": self.output,
         }
+        if self.ignore_backend_fields:
+            out["ignore_backend_fields"] = True
+        return out
 
 
 # --------------------------------------------------------------------------
@@ -375,7 +380,12 @@ def _properties(path: str, lineno: int, record: dict) -> dict[str, Any]:
 
 
 def load(
-    spool: Spool, side: str, path: str, ignored: frozenset[str], report: DiffReport
+    spool: Spool,
+    side: str,
+    path: str,
+    node_ignored: frozenset[str],
+    edge_ignored: frozenset[str],
+    report: DiffReport,
 ) -> dict[str, Any]:
     """Stream one export into the spool and return its header metadata."""
     header: dict[str, Any] | None = None
@@ -399,7 +409,9 @@ def load(
             if not isinstance(node_id, str):
                 raise DiffError(f"{path}:{lineno}: node id must be a string")
             props = _properties(path, lineno, record)
-            nodes.append((node_id, _canon(props), _canon(normalize(props, ignored))))
+            nodes.append(
+                (node_id, _canon(props), _canon(normalize(props, node_ignored)))
+            )
         elif kind == "edge":
             source, target = record.get("source"), record.get("target")
             if not isinstance(source, str) or not isinstance(target, str):
@@ -412,7 +424,7 @@ def load(
                     source,
                     target,
                     _canon(props),
-                    _canon(normalize(props, ignored)),
+                    _canon(normalize(props, edge_ignored)),
                 )
             )
         elif kind == "header":
@@ -602,15 +614,34 @@ def diff_graph(
     output: str | None = None,
     ignore_fields: Iterable[str] = (),
     overwrite: bool = False,
+    *,
+    ignore_backend_fields: bool = False,
 ) -> DiffReport:
     """Compare two ``graph.jsonl`` exports.
 
     Raises ``DiffError`` when an input is refused or the output exists. When
     ``output`` is given, every change is written there as JSON lines; the file
-    appears only once the whole diff succeeded.
+    appears only once the whole diff succeeded. When ``ignore_backend_fields``
+    is true, backend-managed derived properties (``BACKEND_NODE_KEYS`` on nodes
+    and ``BACKEND_EDGE_KEYS`` on edges, matching ``lightrag-import-graph``) are
+    left out of the comparison so cross-backend migration exports compare only
+    logical graph properties.
     """
-    ignored = frozenset(ignore_fields)
-    report = DiffReport(ignored_fields=sorted(ignored))
+    base_ignored = frozenset(ignore_fields)
+    node_ignored = (
+        base_ignored | frozenset(BACKEND_NODE_KEYS)
+        if ignore_backend_fields
+        else base_ignored
+    )
+    edge_ignored = (
+        base_ignored | frozenset(BACKEND_EDGE_KEYS)
+        if ignore_backend_fields
+        else base_ignored
+    )
+    report = DiffReport(
+        ignored_fields=sorted(base_ignored),
+        ignore_backend_fields=ignore_backend_fields,
+    )
     if output is not None:
         for source in (old_path, new_path):
             if os.path.exists(output) and os.path.samefile(source, output):
@@ -621,8 +652,8 @@ def diff_graph(
         closing(sqlite3.connect(os.path.join(tmp, "diff.sqlite"))) as db,
     ):
         spool = Spool(db)
-        report.old = load(spool, "old", old_path, ignored, report)
-        report.new = load(spool, "new", new_path, ignored, report)
+        report.old = load(spool, "old", old_path, node_ignored, edge_ignored, report)
+        report.new = load(spool, "new", new_path, node_ignored, edge_ignored, report)
 
         stream: TextIO | None = None
         partial = None
@@ -630,7 +661,7 @@ def diff_graph(
             stream, partial = _open_output(output, overwrite)
         try:
             if stream is not None:
-                header = {
+                header: dict[str, Any] = {
                     "type": "header",
                     "format": DIFF_FORMAT_NAME,
                     "version": DIFF_FORMAT_VERSION,
@@ -638,11 +669,13 @@ def diff_graph(
                     "new": report.new,
                     "ignored_fields": report.ignored_fields,
                 }
+                if report.ignore_backend_fields:
+                    header["ignore_backend_fields"] = True
                 stream.write(_canon_line(header))
-            for record in _diff_nodes(spool, ignored, report):
+            for record in _diff_nodes(spool, node_ignored, report):
                 if stream is not None:
                     stream.write(_canon_line(record))
-            for record in _diff_edges(spool, ignored, report):
+            for record in _diff_edges(spool, edge_ignored, report):
                 if stream is not None:
                     stream.write(_canon_line(record))
             if stream is not None:
@@ -692,6 +725,15 @@ def main(argv: list[str] | None = None) -> None:
         help="property to leave out of the comparison (repeatable), e.g. created_at",
     )
     parser.add_argument(
+        "--ignore-backend-fields",
+        action="store_true",
+        help=(
+            "ignore backend-managed derived properties (MongoDB / OpenSearch "
+            "_id, source_ids, and edge endpoint/index keys) for cross-backend "
+            "migration verification"
+        ),
+    )
+    parser.add_argument(
         "--overwrite", action="store_true", help="replace an existing --output file"
     )
     args = parser.parse_args(argv)
@@ -703,6 +745,7 @@ def main(argv: list[str] | None = None) -> None:
             output=args.output,
             ignore_fields=args.ignore_field,
             overwrite=args.overwrite,
+            ignore_backend_fields=args.ignore_backend_fields,
         )
     except (DiffError, OSError, sqlite3.Error) as exc:
         # sqlite3.Error (a full disk under the temporary file) is not an

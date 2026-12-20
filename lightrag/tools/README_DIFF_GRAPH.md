@@ -27,6 +27,10 @@ lightrag-diff-graph ./before/graph.jsonl ./after/graph.jsonl
 # and write every change to a file
 lightrag-diff-graph before.jsonl after.jsonl \
   --ignore-field created_at --output changes.jsonl
+
+# Verify a cross-backend migration (e.g. NetworkX -> MongoDB or OpenSearch)
+lightrag-diff-graph before.jsonl after.jsonl \
+  --ignore-field created_at --ignore-backend-fields
 ```
 
 | Option | Default | Meaning |
@@ -34,6 +38,7 @@ lightrag-diff-graph before.jsonl after.jsonl \
 | `old`, `new` | required | the earlier and the later `graph.jsonl` |
 | `--output` | none | write every change to this file as JSON lines |
 | `--ignore-field` | none | property to leave out of the comparison; repeat for more |
+| `--ignore-backend-fields` | off | leave out backend-managed derived properties (`_id`, `source_ids` on nodes; plus `source_node_id`, `target_node_id`, `edge_lo`, `edge_hi`, `endpoints` on edges) for cross-backend diffs |
 | `--overwrite` | off | replace an existing `--output` file |
 
 The exit code follows `diff(1)`, so the tool can gate a script or a CI job:
@@ -69,7 +74,13 @@ print(report.identical, report.nodes, report.edges)
   list or object of the same parts: the type changed, and code that splits
   the string would break.
 - Every other property is compared by value. A property present on one side
-  only is a change. Numbers compare by value, at any depth inside a list or
+  only is a change. When comparing exports from different graph backends (for
+  example, after migrating to or from `MongoGraphStorage` or
+  `OpenSearchGraphStorage`), pass `--ignore-backend-fields` to leave out the
+  same backend-managed derived keys that `lightrag-import-graph` strips on
+  import (`_id` and `source_ids` on nodes; plus `source_node_id`,
+  `target_node_id`, `edge_lo`, `edge_hi`, and `endpoints` on edges). The flag
+  is opt-in so same-backend diffs still surface corrupted internal fields. Numbers compare by value, at any depth inside a list or
   object property too, because backends do not agree on their
   representation: an integer equals the float that holds it exactly (`1` and
   `1.0`), and `-0.0` equals `0`. A boolean is not a number. Everything else

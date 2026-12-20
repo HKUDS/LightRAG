@@ -383,3 +383,122 @@ def test_cli_exit_codes_and_output_overwrite(tmp_path, capsys, monkeypatch):
         assert failed.value.code == 2
         assert "database or disk is full" in capsys.readouterr().err
         assert not list(tmp_path.glob("lightrag-diff-*"))
+
+
+@pytest.mark.parametrize(
+    ("backend_name", "node_extra", "edge_extra"),
+    [
+        (
+            "MongoGraphStorage",
+            {"_id": "a", "source_ids": ["c1"]},
+            {
+                "_id": "a_b",
+                "source_ids": ["c1"],
+                "source_node_id": "a",
+                "target_node_id": "b",
+                "edge_lo": "a",
+                "edge_hi": "b",
+            },
+        ),
+        (
+            "OpenSearchGraphStorage",
+            {"_id": "a", "source_ids": ["c1"]},
+            {
+                "_id": "a_b",
+                "source_ids": ["c1"],
+                "source_node_id": "a",
+                "target_node_id": "b",
+                "endpoints": ["a", "b"],
+            },
+        ),
+    ],
+    ids=["mongodb", "opensearch"],
+)
+def test_ignore_backend_fields_for_cross_backend_exports(
+    tmp_path, capsys, backend_name, node_extra, edge_extra
+):
+    """Cross-backend exports carry backend-derived keys on MongoDB/OpenSearch.
+
+    New test function because existing tests compare single-backend or synthetic
+    records without backend-derived node/edge key sets.
+    """
+    old = _write(
+        tmp_path / "old.jsonl",
+        [
+            _node("a", entity_id="a", description="same", source_id="c1"),
+            _node("b", entity_id="b", source_id="c1"),
+            _edge("a", "b", weight=1.0, description="link", source_id="c1"),
+        ],
+        {**_HEADER, "graph_storage": "NetworkXStorage"},
+    )
+    new = _write(
+        tmp_path / "new.jsonl",
+        [
+            _node("a", entity_id="a", description="same", source_id="c1", **node_extra),
+            _node("b", entity_id="b", source_id="c1"),
+            _edge(
+                "a",
+                "b",
+                weight=1.0,
+                description="link",
+                source_id="c1",
+                **edge_extra,
+            ),
+        ],
+        {**_HEADER, "graph_storage": backend_name},
+    )
+
+    # Default remains strict so same-backend internal field corruption is visible.
+    strict = dg.diff_graph(old, new)
+    assert strict.identical is False
+    assert "ignore_backend_fields" not in strict.as_dict()
+
+    # Opt-in flag strips backend-derived keys on nodes and edges separately.
+    out = tmp_path / "changes.jsonl"
+    relaxed = dg.diff_graph(old, new, output=str(out), ignore_backend_fields=True)
+    assert relaxed.identical is True
+    assert relaxed.as_dict()["ignore_backend_fields"] is True
+    assert _read(out)[0]["ignore_backend_fields"] is True
+
+    # CLI flag exits 0 and reports ignore_backend_fields in summary JSON.
+    dg.main([old, new, "--ignore-backend-fields"])
+    cli_summary = json.loads(capsys.readouterr().out)
+    assert cli_summary["identical"] is True
+    assert cli_summary["ignore_backend_fields"] is True
+
+
+def test_ignore_backend_fields_keeps_semantic_and_node_edge_only_changes(tmp_path):
+    """Real property changes and edge-only backend keys on nodes still surface.
+
+    New test function paired with test_ignore_backend_fields_for_cross_backend_exports
+    to pin scope boundaries (node vs edge keys and semantic fields).
+    """
+    old = _write(
+        tmp_path / "old.jsonl",
+        [
+            _node("a", description="old", endpoints="custom-v1"),
+            _node("b"),
+            _edge("a", "b", weight=1.0, description="same"),
+        ],
+    )
+    new = _write(
+        tmp_path / "new.jsonl",
+        [
+            _node(
+                "a",
+                description="new",
+                endpoints="custom-v2",
+                _id="a",
+                source_ids=["c1"],
+            ),
+            _node("b"),
+            _edge("a", "b", weight=2.0, description="same", endpoints=["a", "b"]),
+        ],
+    )
+
+    report = dg.diff_graph(old, new, ignore_backend_fields=True)
+    assert report.identical is False
+    assert report.as_dict()["changed_fields"] == {
+        "nodes": {"description": 1, "endpoints": 1},
+        "edges": {"weight": 1},
+    }
