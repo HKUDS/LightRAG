@@ -1559,3 +1559,118 @@ def test_extract_text_ipynb_without_any_source_extracts_nothing():
 def test_extract_text_ipynb_rejects_malformed(file_bytes, match):
     with pytest.raises(LegacyExtractionError, match=match):
         extract_text(file_bytes, "ipynb")
+
+
+_HTML_CASES = {
+    # The reported page: the title is the head's only text, the style and
+    # script are left out, the inline <b> stays in its paragraph and &amp; is
+    # decoded.
+    "issue_page": (
+        b"<html><head><title>Leave policy</title><style>.a{color:red}</style>\n"
+        b"<script>var tracker = 'x1';</script></head>\n"
+        b"<body><p>Staff get <b>24</b> days &amp; 2 floating holidays.</p>"
+        b"</body></html>",
+        "Leave policy\nStaff get 24 days & 2 floating holidays.",
+    ),
+    # Head content other than <title> is metadata; </head> is optional, so
+    # the first body element ends the head.
+    "head_without_closing_tag": (
+        b'<html><head><title>T</title><meta name="x" content="HIDDEN-META">'
+        b'<link rel="stylesheet" href="s.css"><body><p>Body text</p>',
+        "T\nBody text",
+    ),
+    # <template> is never rendered, <noscript> repeats the scripted page, and
+    # a script may contain any markup without it becoming text.
+    "inert_and_scripted_content": (
+        b"<template><p>HIDDEN-TEMPLATE</p></template>"
+        b"<noscript><p>HIDDEN-FALLBACK</p></noscript>"
+        b"<script>var s = '<p>HIDDEN-SCRIPT</p>';</script><p>Shown</p>",
+        "Shown",
+    ),
+    # Block elements break the line and inline ones do not; a missing </li>
+    # still puts each item on its own line.
+    "blocks_and_inline": (
+        b"<div>alpha <b>beta </b> gamma</div><ul><li>one<li>two</ul>"
+        b"<p>para<br>break</p>",
+        "alpha beta gamma\none\ntwo\npara\nbreak",
+    ),
+    # Attributes and comments are not document text.
+    "attributes_and_comments": (
+        b'<!-- HIDDEN-COMMENT --><div data-token="HIDDEN-ATTR" '
+        b'title="HIDDEN-TITLE">Visible</div>',
+        "Visible",
+    ),
+    # Table rows are tab-separated lines; a block inside a cell becomes <br>
+    # so the row stays one line, as DOCX and PPTX escape their cells. A row
+    # with no text in any cell is left out.
+    "table_rows": (
+        b"<table><tr><th>Name</th><th>Days</th></tr>"
+        b"<tr><td>Ann</td><td>24</td></tr>"
+        b"<tr><td></td><td></td></tr>"
+        b"<tr><td><p>Bo</p><p>B</p></td><td>7</td></tr></table>",
+        "Name\tDays\nAnn\t24\nBo<br>B\t7",
+    ),
+    # RCDATA elements (<title>, <textarea>): HTMLParser does not resolve
+    # their character references, the extractor does.
+    "rcdata_entities": (
+        b"<head><title>A &amp; B &lt;x&gt;</title></head>"
+        b"<body><textarea>t &amp; u</textarea><p>&#8212; &quot;q&quot;</p></body>",
+        'A & B <x>\nt & u\n\u2014 "q"',
+    ),
+    # <pre> keeps its line breaks and indentation; the following block starts
+    # a line of its own.
+    "preformatted": (
+        b"<pre>  code\n    more</pre><p>after</p>",
+        "  code\n    more\nafter",
+    ),
+    # A non-breaking space collapses like source whitespace.
+    "nbsp_collapses": (b"<p>a&nbsp;b</p>", "a b"),
+}
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("file_bytes", "expected"), _HTML_CASES.values(), ids=_HTML_CASES.keys()
+)
+def test_extract_text_html_keeps_only_the_page_text(file_bytes, expected):
+    # No test of an html file existed: it was decoded as text, source and all
+    # (test_legacy_text_bom.py covers only the txt suffix).
+    assert extract_text(file_bytes, "html") == expected
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize("suffix", ["htm", "HTML"])
+def test_extract_text_html_dispatch_covers_both_suffixes(suffix):
+    # The html cases above route one suffix; no existing test pins that .htm
+    # and an upper-case suffix reach the same extractor.
+    assert extract_text(b"<p>Hello</p>", suffix) == "Hello"
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    "file_bytes",
+    [
+        pytest.param(
+            b"<html><head><script>var x=1;</script></head><body></body></html>",
+            id="scripts-only",
+        ),
+        pytest.param(
+            b"<html><body><style>p{}</style><!-- c --></body></html>",
+            id="styles-only",
+        ),
+        pytest.param(b"", id="empty"),
+    ],
+)
+def test_extract_text_html_without_text_extracts_nothing(file_bytes):
+    # The extractor returns ""; LegacyParser's "no usable text" guard then
+    # fails the document (pinned by its whitespace-only extraction test, which
+    # stubs extract_text). The ipynb test of an empty result is for notebooks.
+    assert extract_text(file_bytes, "html") == ""
+
+
+@pytest.mark.offline
+def test_extract_text_html_rejects_undecodable_bytes():
+    # test_legacy_text_bom.py pins this message for txt; the HTML extractor
+    # decodes bytes on its own path, which must keep raising the same error.
+    with pytest.raises(LegacyExtractionError, match="not valid UTF-8"):
+        extract_text(b"<p>\xff</p>", "html")

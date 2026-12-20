@@ -1,8 +1,8 @@
 """Legacy text extractors (moved from the API layer).
 
-``extract_text`` dispatches on file suffix: office/pdf/notebook formats use the
-dedicated ``_extract_*`` helpers; everything else is decoded as text (UTF-8,
-or UTF-16 / UTF-32 with a byte order mark; see
+``extract_text`` dispatches on file suffix: office/pdf/notebook/HTML formats
+use the dedicated ``_extract_*`` helpers; everything else is decoded as text
+(UTF-8, or UTF-16 / UTF-32 with a byte order mark; see
 :mod:`lightrag.parser.text_decoding`) with the same validation (empty /
 binary-looking / undecodable) the API upload path used to enforce — now
 raised as :class:`LegacyExtractionError` so a bad file fails the parse stage
@@ -17,6 +17,8 @@ import re
 from collections.abc import Iterator
 from contextlib import ExitStack
 from dataclasses import dataclass
+from html import unescape
+from html.parser import HTMLParser
 from io import BytesIO
 from itertools import zip_longest
 
@@ -1087,6 +1089,342 @@ def _extract_ipynb(file_bytes: bytes) -> str:
     return "\n\n".join(parts)
 
 
+# ---------------------------------------------------------------------------
+# HTML
+# ---------------------------------------------------------------------------
+
+# Elements whose content is never document prose: scripts and stylesheets, the
+# inert content of <template>, and the <noscript> fallback that repeats the
+# scripted page. Their end tags are required, so a counter tracks how deep
+# inside one the parser is.
+_HTML_SKIPPED_ELEMENTS = frozenset({"script", "style", "template", "noscript"})
+
+# Elements the HTML spec allows inside <head>; any other start tag ends the
+# head even when </head> was omitted (it is optional), as a browser does.
+_HTML_HEAD_ELEMENTS = frozenset(
+    {
+        "base",
+        "basefont",
+        "bgsound",
+        "link",
+        "meta",
+        "noframes",
+        "noscript",
+        "script",
+        "style",
+        "template",
+        "title",
+    }
+)
+
+# RCDATA elements: HTMLParser reads their content verbatim (no tags inside),
+# but does not resolve character references there, so the extractor does.
+_HTML_RCDATA_ELEMENTS = frozenset({"title", "textarea"})
+
+# Elements that open and close a line of text (paragraphs, headings, list
+# items, table structure, <br>). Everything else (a, b, span, ...) is inline
+# and stays on the line its block opened.
+_HTML_BLOCK_ELEMENTS = frozenset(
+    {
+        "address",
+        "article",
+        "aside",
+        "blockquote",
+        "br",
+        "caption",
+        "dd",
+        "details",
+        "div",
+        "dl",
+        "dt",
+        "fieldset",
+        "figcaption",
+        "figure",
+        "footer",
+        "form",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "header",
+        "hr",
+        "legend",
+        "li",
+        "main",
+        "nav",
+        "ol",
+        "option",
+        "p",
+        "pre",
+        "section",
+        "summary",
+        "table",
+        "tbody",
+        "tfoot",
+        "thead",
+        "title",
+        "ul",
+    }
+)
+_HTML_CELL_ELEMENTS = frozenset({"td", "th"})
+
+# Whitespace a browser collapses to one space in ordinary text; a non-breaking
+# space renders as one too.
+_HTML_WHITESPACE_RE = re.compile(r"[ \t\r\n\f\v\u00a0]+")
+
+# Markers in the extractor's token stream; text arrives as ``(text, raw)``
+# tuples, where ``raw`` text (from <pre>) keeps its whitespace.
+_HTML_BREAK = object()
+_HTML_ROW_START = object()
+_HTML_ROW_END = object()
+_HTML_CELL_START = object()
+_HTML_CELL_END = object()
+
+
+class _HtmlTextExtractor(HTMLParser):
+    """Collect the visible text of an HTML document as a token stream.
+
+    The standard library tokenizes the markup; this subclass decides which
+    tokens are document text:
+
+    - Everything inside <head> is dropped except <title>, which becomes its
+      own line. An omitted </head> ends at the first element that cannot
+      appear in a head.
+    - <script>, <style>, <template> and <noscript> content is dropped.
+    - Block elements break the line; <td>/<th> cells are joined by tabs on the
+      row's line, as the DOCX and PPTX extractors join table cells.
+    - Character references are decoded. HTMLParser resolves them in ordinary
+      text but not in RCDATA elements (<title>, <textarea>), so those are
+      unescaped here.
+    - Whitespace collapses to one space as a browser collapses it, except
+      inside <pre>, whose line breaks and indentation are kept.
+    - Attributes, comments and declarations are never read: they are not
+      document text.
+    """
+
+    # Without the RCDATA elements a literal ``<b>`` inside a title would be
+    # tokenized as markup and a ``</title>`` inside it would end it early.
+    CDATA_CONTENT_ELEMENTS = HTMLParser.CDATA_CONTENT_ELEMENTS + (
+        "title",
+        "textarea",
+    )
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.tokens: list[object] = []
+        self._skip_depth = 0
+        self._head_depth = 0
+        self._rcdata_element: str | None = None
+        self._pre_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag = tag.lower()
+        if tag in _HTML_SKIPPED_ELEMENTS:
+            self._skip_depth += 1
+            return
+        if self._skip_depth:
+            return
+        if tag == "head":
+            self._head_depth += 1
+            return
+        if self._head_depth and tag not in _HTML_HEAD_ELEMENTS:
+            # </head> is optional: the first body element ends the head.
+            self._head_depth = 0
+        if self._head_depth and tag != "title":
+            # <meta>, <link>, <base>, ... are metadata, not document text.
+            return
+        if tag in _HTML_RCDATA_ELEMENTS:
+            self._rcdata_element = tag
+        if tag == "pre":
+            self._pre_depth += 1
+        if tag == "tr":
+            self.tokens.append(_HTML_ROW_START)
+        elif tag in _HTML_CELL_ELEMENTS:
+            self.tokens.append(_HTML_CELL_START)
+        elif tag in _HTML_BLOCK_ELEMENTS:
+            self.tokens.append(_HTML_BREAK)
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if tag in _HTML_SKIPPED_ELEMENTS:
+            self._skip_depth = max(0, self._skip_depth - 1)
+            return
+        if self._skip_depth:
+            return
+        if tag == "head":
+            self._head_depth = max(0, self._head_depth - 1)
+            return
+        if self._head_depth and tag != "title":
+            return
+        if tag in _HTML_RCDATA_ELEMENTS and self._rcdata_element == tag:
+            self._rcdata_element = None
+        if tag == "pre":
+            self._pre_depth = max(0, self._pre_depth - 1)
+        if tag == "tr":
+            self.tokens.append(_HTML_ROW_END)
+        elif tag in _HTML_CELL_ELEMENTS:
+            self.tokens.append(_HTML_CELL_END)
+        elif tag in _HTML_BLOCK_ELEMENTS:
+            self.tokens.append(_HTML_BREAK)
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth:
+            return
+        if self._head_depth and self._rcdata_element != "title":
+            return
+        if not data:
+            return
+        if self._pre_depth:
+            # <pre> keeps its own line structure and indentation; block
+            # breaks still separate its lines in the token stream.
+            text = data.replace("\r\n", "\n").replace("\r", "\n")
+            for index, line in enumerate(text.split("\n")):
+                if index:
+                    self.tokens.append(_HTML_BREAK)
+                if line:
+                    self.tokens.append((line, True))
+            return
+        if self._rcdata_element is not None:
+            data = unescape(data)
+        self.tokens.append((data, False))
+
+
+def _render_html_pieces(pieces: list[tuple[str, bool]]) -> str:
+    """Render one line's pieces, collapsing whitespace across piece borders.
+
+    Ordinary text pieces collapse each whitespace run to one space, and a
+    space already emitted at the end of the previous piece is not repeated
+    (``<b>foo </b> bar`` is ``foo bar``, not ``foo  bar``). A raw piece
+    (from <pre>) is appended verbatim and keeps its leading indentation.
+    """
+    out: list[str] = []
+    raw_seen = False
+    after_space = False
+    for text, raw in pieces:
+        if raw:
+            raw_seen = True
+            after_space = False
+            out.append(text)
+            continue
+        collapsed = _HTML_WHITESPACE_RE.sub(" ", text)
+        if after_space and collapsed.startswith(" "):
+            collapsed = collapsed[1:]
+        if collapsed:
+            out.append(collapsed)
+            after_space = collapsed.endswith(" ")
+    rendered = "".join(out)
+    return rendered.rstrip() if raw_seen else rendered.strip()
+
+
+def _render_html_tokens(tokens: list[object]) -> str:
+    """Turn the token stream into lines: blocks on lines, rows tab-joined."""
+    lines: list[str] = []
+    pieces: list[tuple[str, bool]] = []
+    in_row = False
+    cell_open = False
+    row_cells: list[str] = []
+    cell_blocks: list[str] = []
+
+    def flush_line() -> None:
+        line = _render_html_pieces(pieces)
+        if line:
+            lines.append(line)
+        pieces.clear()
+
+    def flush_cell_block() -> None:
+        block = _render_html_pieces(pieces)
+        if block:
+            cell_blocks.append(block)
+        pieces.clear()
+
+    def close_cell() -> None:
+        nonlocal cell_open
+        flush_cell_block()
+        # A cell stays on its row's line: newlines inside it become <br> and
+        # tabs the DOCX/PPTX escaping, as those extractors do for a cell.
+        row_cells.append(_escape_table_cell("\n".join(cell_blocks)))
+        cell_blocks.clear()
+        cell_open = False
+
+    def close_row() -> None:
+        nonlocal in_row
+        if cell_open:
+            close_cell()
+        if any(row_cells):
+            lines.append("\t".join(row_cells))
+        row_cells.clear()
+        in_row = False
+
+    for token in tokens:
+        if isinstance(token, tuple):
+            pieces.append(token)
+        elif token is _HTML_BREAK:
+            if in_row and cell_open:
+                flush_cell_block()
+            elif not in_row:
+                flush_line()
+        elif token is _HTML_ROW_START:
+            if in_row:
+                close_row()
+            flush_line()
+            in_row = True
+            cell_open = False
+        elif token is _HTML_CELL_START:
+            if not in_row:
+                # A cell outside a row (its <tr> omitted): an implicit row.
+                flush_line()
+                in_row = True
+                row_cells.clear()
+                cell_open = False
+            if cell_open:
+                close_cell()
+            else:
+                flush_line()
+            cell_open = True
+        elif token is _HTML_CELL_END:
+            if in_row and cell_open:
+                close_cell()
+        elif token is _HTML_ROW_END:
+            if in_row:
+                close_row()
+    if in_row:
+        close_row()
+    flush_line()
+    return "\n".join(lines)
+
+
+def _extract_html(file_bytes: bytes) -> str:
+    """Extract the visible text of an HTML page (suffixes ``html``/``htm``).
+
+    Only the page's text is kept: the <head> content other than <title>,
+    scripts, styles and the <template>/<noscript> fallbacks are left out, and
+    character references are decoded. Block elements break lines, table rows
+    become tab-separated lines with each cell escaped so the row stays one
+    line (as the DOCX and PPTX extractors do), and whitespace collapses as a
+    browser collapses it (<pre> keeps its own). Attributes, comments and
+    declarations are not read. See :class:`_HtmlTextExtractor` for the rules.
+
+    Bytes are decoded with :func:`decode_text_bytes` (UTF-8, or UTF-16/UTF-32
+    with a BOM); an undecodable file raises :class:`LegacyExtractionError`
+    like the plain-text path. A document with no visible text extracts to
+    "" and the caller's empty-text guard fails it.
+    """
+    try:
+        markup = decode_text_bytes(file_bytes)
+    except TextDecodeError as e:
+        raise LegacyExtractionError(str(e)) from e
+
+    parser = _HtmlTextExtractor()
+    try:
+        parser.feed(markup)
+        parser.close()
+    except Exception as exc:
+        raise LegacyExtractionError(f"failed to parse HTML: {exc}") from exc
+    return _render_html_tokens(parser.tokens)
+
+
 # Suffixes (without dot) routed to a dedicated extractor instead of the
 # plain-text decoder.
 _BINARY_EXTRACTORS = {
@@ -1096,6 +1434,8 @@ _BINARY_EXTRACTORS = {
     "xlsx": _extract_xlsx,
     "rtf": _extract_rtf,
     "ipynb": _extract_ipynb,
+    "html": _extract_html,
+    "htm": _extract_html,
 }
 
 # OPC/OOXML formats — all ZIP archives, all parsed locally by a library that
