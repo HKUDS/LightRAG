@@ -1,7 +1,11 @@
 """Client-config headers must reach completion and embedding HTTP requests."""
 
 import httpx
+import openai
 import pytest
+
+with openai.OpenAI(api_key="probe", base_url="https://probe.invalid") as _probe:
+    _SdkURL = type(_probe.base_url)  # httpx.URL on openai 2.x, httpx2.URL on 3.x
 
 from lightrag.llm import openai as openai_module
 from lightrag.llm.openai import (
@@ -191,19 +195,26 @@ class _ClientBuilt(Exception):
     """Stops a wrapper once its client exists; no retry predicate matches it."""
 
 
-async def _key_built_by(monkeypatch, call):
-    """Run a wrapper up to its client construction; return the client's key."""
+async def _client_built_by(monkeypatch, call):
+    """Run a wrapper up to its client construction; return the built client."""
     real_builder = openai_module.create_openai_async_client
     built = []
 
     def recording_builder(**kwargs):
-        built.append(real_builder(**kwargs).api_key)
+        built.append(real_builder(**kwargs))
         raise _ClientBuilt
 
     monkeypatch.setattr(openai_module, "create_openai_async_client", recording_builder)
     with pytest.raises(_ClientBuilt):
         await call()
     return built[0]
+
+
+async def _key_built_by(monkeypatch, call):
+    """Run a wrapper up to its client construction; return the client's key."""
+    client = await _client_built_by(monkeypatch, call)
+    async with client:
+        return client.api_key
 
 
 async def _azure_builder(monkeypatch, configs):
@@ -257,6 +268,133 @@ async def test_azure_client_configs_key_beats_environment(monkeypatch, entry):
     ):
         monkeypatch.setenv(name, "env-key")
     assert await entry(monkeypatch, {"api_key": "configs-key"}) == "configs-key"
+
+
+_ENV_ENDPOINT = "https://env.openai.azure.com"
+_ENV_VERSION = "2001-01-01-env"
+_CFG_ENDPOINT = "https://cfg.openai.azure.com"
+_CFG_VERSION = "2002-02-02-cfg"
+_PROXY_URL = "https://proxy.example/openai/deployments/x"
+_ENDPOINT_AND_VERSION_ENV = (
+    "AZURE_OPENAI_ENDPOINT",
+    "LLM_BINDING_HOST",
+    "AZURE_EMBEDDING_ENDPOINT",
+    "EMBEDDING_BINDING_HOST",
+    "AZURE_OPENAI_API_VERSION",
+    "AZURE_EMBEDDING_API_VERSION",
+    "OPENAI_API_VERSION",
+)
+
+
+def _azure_complete_call(configs, **explicit):
+    return azure_openai_complete_if_cache(
+        "deployment", "prompt", openai_client_configs=configs, **explicit
+    )
+
+
+def _azure_embed_call(configs, **explicit):
+    return azure_openai_embed.func(["text"], client_configs=configs, **explicit)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        pytest.param(_azure_complete_call, id="complete-wrapper"),
+        pytest.param(_azure_embed_call, id="embed-wrapper"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("configs", "explicit", "env", "endpoint", "version"),
+    [
+        pytest.param(
+            {"azure_endpoint": _CFG_ENDPOINT, "api_version": _CFG_VERSION},
+            {},
+            True,
+            f"{_CFG_ENDPOINT}/openai/deployments/",
+            _CFG_VERSION,
+            id="configs-endpoint-and-version-beat-env",
+        ),
+        pytest.param(
+            {"azure_endpoint": _CFG_ENDPOINT},
+            {},
+            False,
+            f"{_CFG_ENDPOINT}/openai/deployments/",
+            "2024-08-01-preview",
+            id="default-version-without-configs-or-env",
+        ),
+        pytest.param(
+            {"base_url": _PROXY_URL},
+            {},
+            True,
+            _PROXY_URL,
+            _ENV_VERSION,
+            id="configs-base-url-skips-env-endpoint",
+        ),
+        pytest.param(
+            {"base_url": _SdkURL(_PROXY_URL)},
+            {},
+            True,
+            _PROXY_URL,
+            _ENV_VERSION,
+            id="configs-base-url-object-skips-env-endpoint",
+        ),
+        pytest.param(
+            {"api_key": "configs-key"},
+            {},
+            True,
+            f"{_ENV_ENDPOINT}/openai/deployments/",
+            _ENV_VERSION,
+            id="env-fallback-when-configs-omit-both",
+        ),
+        pytest.param(
+            {"azure_endpoint": "   ", "api_version": "   "},
+            {},
+            True,
+            f"{_ENV_ENDPOINT}/openai/deployments/",
+            _ENV_VERSION,
+            id="blank-configs-fall-back-to-env",
+        ),
+        pytest.param(
+            {"azure_endpoint": _CFG_ENDPOINT, "api_version": _CFG_VERSION},
+            {
+                "base_url": "https://explicit.openai.azure.com",
+                "api_version": "2003-03-03-explicit",
+            },
+            True,
+            "https://explicit.openai.azure.com/openai/deployments/",
+            "2003-03-03-explicit",
+            id="explicit-args-beat-configs",
+        ),
+        pytest.param(
+            {"azure_endpoint": _CFG_ENDPOINT},
+            {"base_url": "   "},
+            True,
+            f"{_CFG_ENDPOINT}/openai/deployments/",
+            _ENV_VERSION,
+            id="blank-explicit-base-url-yields-to-configs",
+        ),
+    ],
+)
+async def test_azure_client_configs_endpoint_and_version_precedence(
+    monkeypatch, wrapper, configs, explicit, env, endpoint, version
+):
+    """Explicit argument > client_configs > environment > default, per wrapper.
+    A configs base_url must not be paired with an environment endpoint, which
+    the SDK rejects as mutually exclusive."""
+    for name in _ENDPOINT_AND_VERSION_ENV:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AZURE_OPENAI_API_KEY", "env-key")
+    monkeypatch.setenv("AZURE_EMBEDDING_API_KEY", "env-key")
+    if env:
+        for name in _ENDPOINT_AND_VERSION_ENV:
+            monkeypatch.setenv(
+                name, _ENV_VERSION if name.endswith("VERSION") else _ENV_ENDPOINT
+            )
+    client = await _client_built_by(monkeypatch, lambda: wrapper(configs, **explicit))
+    async with client:
+        assert str(client.base_url).startswith(endpoint)
+        assert client._api_version == version
 
 
 @pytest.mark.asyncio
