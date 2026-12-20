@@ -1559,3 +1559,44 @@ def test_extract_text_ipynb_without_any_source_extracts_nothing():
 def test_extract_text_ipynb_rejects_malformed(file_bytes, match):
     with pytest.raises(LegacyExtractionError, match=match):
         extract_text(file_bytes, "ipynb")
+
+
+_HTML_CASES = {
+    "markup_scripts_and_styles_are_left_out": (
+        "<html><head><title>Leave policy</title><style>.a{color:red}</style>"
+        "<script>var tracker = '<p>x1</p>';</script></head><body>\n"
+        "  <p>Staff get <b>24</b> days &amp;\n  2 floating holidays.</p>\n"
+        "  <!-- draft --><noscript><img src='a.png'>Enable JS</noscript>"
+        "<template><p>row</p></template></body></html>",
+        "Leave policy\nStaff get 24 days & 2 floating holidays.",
+    ),
+    "inline_tags_do_not_split_words": (
+        "<p>a<i>b</i>c, <a href='x'>link</a>.<br>1 &lt; 2</p>",
+        "abc, link.\n1 < 2",
+    ),
+    "table_rows_keep_their_columns": (
+        "<table><tr><th>Name<th>Team<th>Note"
+        "<tr><td>\n <p>Asha</p>\n </td>\n <td></td>\n <td><p>Lead</p></td></tr>"
+        "<tr><td></td><td>Ops</td></tr></table><p>End",
+        "Name\tTeam\tNote\nAsha\t\tLead\n\tOps\nEnd",
+    ),
+    "nested_table_starts_its_own_rows": (
+        "<table><tr><td>Left<table><tr><td>1</td><td>2</td></tr></table></td>"
+        "<td>Right</td></tr></table>",
+        "Left\n1\t2\nRight",
+    ),
+    "pre_keeps_its_whitespace": (
+        "<p>Run:</p><pre>def f():\n    <b>return</b> 1</pre><p>Done</p>",
+        "Run:\ndef f():\n    return 1\nDone",
+    ),
+    "page_without_text": ("<body><script>app()</script></body>", ""),
+}
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize("suffix", ["html", "htm"])
+@pytest.mark.parametrize(
+    ("source", "expected"), _HTML_CASES.values(), ids=_HTML_CASES.keys()
+)
+def test_extract_text_html_reads_the_page_text_only(source, expected, suffix):
+    assert extract_text(source.encode("utf-8"), suffix) == expected

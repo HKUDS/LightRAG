@@ -17,6 +17,7 @@ import re
 from collections.abc import Iterator
 from contextlib import ExitStack
 from dataclasses import dataclass
+from html.parser import HTMLParser
 from io import BytesIO
 from itertools import zip_longest
 
@@ -1087,6 +1088,110 @@ def _extract_ipynb(file_bytes: bytes) -> str:
     return "\n\n".join(parts)
 
 
+# Elements whose content a browser does not show as page text.
+_HTML_SKIPPED_TAGS = frozenset({"script", "style", "template", "noscript"})
+# Elements that start and end on a line of their own. Table cells are handled
+# separately: they are joined by tabs.
+_HTML_BLOCK_TAGS = frozenset(
+    "address article aside blockquote body br caption center dd details dialog "
+    "dir div dl dt fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 "
+    "head header hgroup hr legend li main menu nav ol option p pre search "
+    "section summary table tbody tfoot thead title tr ul".split()
+)
+_HTML_ROW_BOUNDARIES = frozenset({"table", "tr"})
+
+
+class _HtmlTextExtractor(HTMLParser):
+    """Collect the text of a page, holding back the separator before each run.
+
+    A separator is written only once text follows it, so empty elements and
+    indentation between tags leave no blank lines behind.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self._separator = ""
+        self._skipped_depth = 0
+        self._pre_depth = 0
+        self._row_cells = 0
+        self._row_has_text = False
+
+    def _break_line(self, tag: str) -> None:
+        if tag in _HTML_ROW_BOUNDARIES:
+            self._row_cells = 0
+            self._row_has_text = False
+            self._separator = "\n"
+        elif "\t" not in self._separator:
+            # A block that opens a cell must not push the cell off its row.
+            self._separator = "\n"
+
+    def _start_cell(self) -> None:
+        if self._row_cells:
+            # Text already in the row ends its cell here, whatever break the
+            # last block left; before any text the row still needs its newline.
+            tabs = "\t" * (self._separator.count("\t") + 1)
+            self._separator = tabs if self._row_has_text else "\n" + tabs
+        self._row_cells += 1
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in _HTML_SKIPPED_TAGS:
+            self._skipped_depth += 1
+        elif self._skipped_depth:
+            return
+        elif tag in ("td", "th"):
+            self._start_cell()
+        elif tag in _HTML_BLOCK_TAGS:
+            self._break_line(tag)
+            if tag == "pre":
+                self._pre_depth += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in _HTML_SKIPPED_TAGS:
+            self._skipped_depth = max(self._skipped_depth - 1, 0)
+        elif self._skipped_depth:
+            return
+        elif tag in _HTML_BLOCK_TAGS:
+            self._break_line(tag)
+            if tag == "pre":
+                self._pre_depth = max(self._pre_depth - 1, 0)
+
+    def handle_data(self, data: str) -> None:
+        if self._skipped_depth:
+            return
+        if self._pre_depth:
+            text, trailing = data, ""
+        else:
+            text = " ".join(data.split())
+            if data[:1].isspace():
+                self._separator = self._separator or " "
+            trailing = " " if data[-1:].isspace() else ""
+        if text:
+            self.parts += (self._separator, text)
+            self._separator = trailing
+            self._row_has_text = True
+
+
+def _extract_html(file_bytes: bytes) -> str:
+    """Extract the text of an HTML page, without its markup, scripts and styles.
+
+    The page title comes first. Each block element and table row is on its own
+    line, and the cells of a row are joined by tabs. Whitespace is collapsed as
+    a browser does, except inside ``<pre>``.
+
+    Blocks inside one table cell keep their line breaks instead of being
+    escaped like a DOCX cell: pages laid out with tables hold whole documents
+    in a cell.
+
+    A page without text returns an empty string, so the parser's no-usable-text
+    guard fails it.
+    """
+    extractor = _HtmlTextExtractor()
+    extractor.feed(_decode_text(file_bytes))
+    extractor.close()
+    return "".join(extractor.parts).strip()
+
+
 # Suffixes (without dot) routed to a dedicated extractor instead of the
 # plain-text decoder.
 _BINARY_EXTRACTORS = {
@@ -1096,6 +1201,8 @@ _BINARY_EXTRACTORS = {
     "xlsx": _extract_xlsx,
     "rtf": _extract_rtf,
     "ipynb": _extract_ipynb,
+    "html": _extract_html,
+    "htm": _extract_html,
 }
 
 # OPC/OOXML formats — all ZIP archives, all parsed locally by a library that
