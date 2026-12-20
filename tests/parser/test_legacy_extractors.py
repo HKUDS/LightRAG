@@ -1559,3 +1559,21 @@ def test_extract_text_ipynb_without_any_source_extracts_nothing():
 def test_extract_text_ipynb_rejects_malformed(file_bytes, match):
     with pytest.raises(LegacyExtractionError, match=match):
         extract_text(file_bytes, "ipynb")
+
+
+@pytest.mark.offline
+def test_extract_text_json_decodes_non_ascii_escapes_only():
+    """``json.dump`` escapes non-ASCII text by default; index the characters.
+
+    Escapes that are JSON syntax (a quote, a control character), an escaped
+    backslash before ``u`` and a lone surrogate stay as written, and so does
+    the file's layout.
+    """
+    data = {"title": "公司 Café 😀", "path": "C:\\u4f60", "n": [1.50, None]}
+    file_bytes = json.dumps(data, indent=2).encode("utf-8")
+
+    text = extract_text(file_bytes, "json")
+
+    assert text == json.dumps(data, indent=2, ensure_ascii=False)
+    kept = r'{"a": "\u0022\u000a\ud83d\\\u0041"}'
+    assert extract_text(kept.encode("utf-8"), "json") == kept
