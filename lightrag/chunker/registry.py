@@ -13,6 +13,7 @@ import os
 import re
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterator
 from urllib.parse import unquote, urlsplit
@@ -134,10 +135,17 @@ def accepts_chunking_context(callback: Callable[..., Any]) -> Callable[..., Any]
     This is an explicit opt-in so legacy six-argument callbacks remain
     indistinguishable from their historical invocation.  The marker is read
     at dispatch time and is not inferred from a callback failure.
+
+    Always use the returned callable: a bound method cannot hold the marker,
+    so it is wrapped, and only that binding opts in.
     """
 
     if not callable(callback):
         raise TypeError("chunking callback must be callable")
+    if inspect.ismethod(callback):
+        # Bound methods cannot hold attributes. Mark a wrapper for this
+        # binding so other instances sharing the method stay opted out.
+        callback = partial(callback)
     setattr(callback, _CHUNKING_CONTEXT_MARKER, True)
     return callback
 

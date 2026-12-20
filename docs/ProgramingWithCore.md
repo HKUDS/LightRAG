@@ -299,7 +299,7 @@ class QueryParam:
     """
 
     doc_ids: list[str] | None = None
-    """Restrict retrieval to these documents. Supported in mode='naive' only; see below."""
+    """Restrict retrieval to these documents. Every mode except bypass; see below."""
 ```
 
 > The default value of `top_k` can be changed by the environment variable `TOP_K`.
@@ -345,20 +345,48 @@ budget left no room" warning is logged.
 
 #### Restricting a query to documents (`doc_ids`)
 
-`QueryParam(mode="naive", doc_ids=["doc-...", ...])` searches only the chunks
-of the listed documents. The chunk vector storage applies the filter inside its
-search, so the query gets the selection's own `chunk_top_k` nearest chunks, not
-the share of a store-wide top-k that happens to belong to it.
+`QueryParam(doc_ids=["doc-...", ...])` answers from the listed documents only,
+in every retrieval mode. Every chunk sent to the LLM, and every reference,
+comes from them.
+
+- **`naive`**: the chunk vector storage applies the filter inside its search,
+  so the query gets the selection's own `chunk_top_k` nearest chunks, not the
+  share of a store-wide top-k that happens to belong to it.
+- **`local`, `global`, `hybrid`, `mix`**: the query searches the selected
+  documents' chunks first (the question and each keyword list the mode uses),
+  and the `chunk_kg_refs` forward index turns those chunks into the entities
+  and relations they name. Local and global retrieval rank only those objects,
+  under the stores' usual thresholds, and keep a relation of a local entity
+  only when a chunk of the selection names it. Every entity and relation in
+  the context lists only the selected documents' chunks and file paths. In
+  `mix`, the vector chunks come from the question's filtered search.
+
+What the graph modes do not filter: an entity or relation **description** is a
+summary written across every document that mentions the object, so it can
+mention facts from an unselected document. The filter decides which objects
+and chunks reach the context, not what a description says.
+
+Data indexed before the forward index existed has no `chunk_kg_refs` rows: its
+chunks can still be retrieved, but they add no entities or relations, and the
+query logs a warning naming the tool that fills the rows,
+[`lightrag-rebuild-chunk-kg-refs`](../lightrag/tools/README_REBUILD_CHUNK_KG_REFS.md).
+Run it again after renaming or merging entities: the rows record extraction,
+and a renamed object is missing from a filtered query until then. The
+mechanism, its bounds and its accepted residues are in
+[DocIdsGraphQueries.md](design/DocIdsGraphQueries.md).
 
 Before any retrieval, `aquery`, `aquery_data` and `aquery_llm` raise
 `QueryDocFilterError` (a `ValueError`; HTTP 400 on the REST API) when:
 
 - `doc_ids` is empty, or is not a list of ids;
-- the mode is not `naive`. The graph modes need a per-chunk index of entities
-  and relations that does not exist yet, and `bypass` retrieves nothing;
+- the mode is `bypass`, which retrieves nothing;
 - an id names no document, or a document that is not `processed`;
 - the chunk vector storage cannot filter by document, or cannot filter this
   selection (see the table below).
+
+Called directly, `kg_query` also refuses `doc_ids` unless it is given both
+`chunks_vdb` and `chunk_kg_refs`; `aquery`, `aquery_data` and `aquery_llm`
+pass them.
 
 The filter is a relevance setting, not access control: it narrows what one
 query reads and is not a security boundary between documents. Answers are
@@ -1519,73 +1547,75 @@ For a practical demonstration of managing multiple isolated knowledge bases, see
 
 ## Insert
 
+Use any of these examples in place of `await rag.ainsert("Your text")` in
+[A Simple Program](#a-simple-program). They reuse the initialized `rag` inside
+`async def main()`. The synchronous `rag.insert(...)` wrapper is for scripts
+without a running event loop on the calling thread.
+
 * Basic Insert
 
 ```python
-rag.insert("Text")
+await rag.ainsert("Text")
 ```
 
 * Batch Insert
 
 ```python
-# Basic Batch Insert
-rag.insert(["TEXT1", "TEXT2", ...])
-
-# Batch Insert with custom batch size
-rag = LightRAG(
-    ...
-    working_dir=WORKING_DIR,
-    max_parallel_insert=4
-)
-rag.insert(["TEXT1", "TEXT2", "TEXT3", ...])  # Processed in batches of 4
+await rag.ainsert(["First document", "Second document", "Third document"])
 ```
 
-The `max_parallel_insert` parameter determines the number of documents processed concurrently. Default is **3**. Recommended to keep **below 10**, as the bottleneck typically lies with the LLM.
+Pass `max_parallel_insert=4` to the `LightRAG` constructor to process up to
+four documents concurrently. The input list can be longer. The default is
+**3** unless you set `MAX_PARALLEL_INSERT`. Keep the limit below 10 when the
+LLM is the bottleneck.
 
 * Insert with ID
 
-The number of documents and IDs must be the same.
+Supply one unique ID per document, in the same order as the input texts.
 
 ```python
-# Single text with ID
-rag.insert("TEXT1", ids=["ID_FOR_TEXT1"])
-
-# Multiple texts with IDs
-rag.insert(["TEXT1", "TEXT2", ...], ids=["ID_FOR_TEXT1", "ID_FOR_TEXT2"])
+await rag.ainsert("Project overview", ids=["overview"])
+await rag.ainsert(["April report", "May report"], ids=["report-04", "report-05"])
 ```
 
 * Insert using Pipeline
 
-`apipeline_enqueue_documents` and `apipeline_process_enqueue_documents` allow incremental insertion of documents in the background while the main thread continues executing.
+`ainsert` enqueues the documents and requests processing in one call. To
+enqueue several groups before starting an idle pipeline, split those steps.
+If the pipeline is already running, it can pick up new documents as soon as
+you enqueue them. Use the tracking ID to check the status of a group.
 
 ```python
-rag = LightRAG(..)
-await rag.apipeline_enqueue_documents(["TEXT1", "TEXT2"])
-# Your routine in loop
+track_id = await rag.apipeline_enqueue_documents(["Chapter one", "Chapter two"])
+await rag.apipeline_enqueue_documents(["Appendix"])
 await rag.apipeline_process_enqueue_documents()
+chapters = await rag.aget_docs_by_track_id(track_id)
 ```
 
 * Insert Multi-file Type Support
 
-The `textract` library supports reading TXT, DOCX, PPTX, CSV, and PDF:
+To insert text from a file, extract it first. This example requires the
+optional `textract` library and a local `TEXT.pdf` file.
 
 ```python
 import textract
 
 file_path = 'TEXT.pdf'
-text_content = textract.process(file_path)
-rag.insert(text_content.decode('utf-8'))
+text_content = await asyncio.to_thread(textract.process, file_path)
+await rag.ainsert(text_content.decode('utf-8'))
 ```
 
 * Citation Functionality
 
-By providing file paths, the system ensures sources can be traced back to their original documents:
+Pass one file path per document, in input order, to identify the sources in
+citations. LightRAG stores the filenames (`doc1.txt` and `doc2.txt` here).
+You still need to supply the text of each document.
 
 ```python
 documents = ["Document content 1", "Document content 2"]
 file_paths = ["path/to/doc1.txt", "path/to/doc2.txt"]
 
-rag.insert(documents, file_paths=file_paths)
+await rag.ainsert(documents, file_paths=file_paths)
 ```
 
 ## Inspect a Document's Chunks

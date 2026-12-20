@@ -36,6 +36,7 @@ from lightrag.parser.docx.table_extractor import (
     TableExtractor,
     extract_paragraph_content_table,
 )
+from tests.parser.docx._alternate_content import wrap_alternate
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 PARAGRAPH_NS = {
@@ -337,6 +338,15 @@ _FIELD_WALKER_ROWS = [
     ),
 ]
 
+
+def _ac_both_branches(run: str) -> str:
+    return (
+        '<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/'
+        'markup-compatibility/2006"><mc:Choice Requires="w14">'
+        f"{run}</mc:Choice><mc:Fallback>{run}</mc:Fallback></mc:AlternateContent>"
+    )
+
+
 _FIELD_MATCHING_ROWS = [
     # A field nested in the result part is part of what Word shows.
     pytest.param(
@@ -436,6 +446,21 @@ _FIELD_MATCHING_ROWS = [
         + "<w:r><w:t> tail</w:t></w:r>",
         "one tail",
         id="deleted-delimiter-in-field-code",
+    ),
+    # Word wraps a run with w14 text effects in mc:AlternateContent, repeating
+    # it in mc:Choice and mc:Fallback. Only one branch is read, so a delimiter
+    # repeated there counts once: a plain field is not mistaken for a nested
+    # one and keeps its result.
+    pytest.param(
+        "<w:r><w:t>p. </w:t></w:r>"
+        + _ac_both_branches('<w:r><w:fldChar w:fldCharType="begin"/></w:r>')
+        + "<w:r><w:instrText> PAGE </w:instrText></w:r>"
+        '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+        "<w:r><w:t>7</w:t></w:r>"
+        + _ac_both_branches('<w:r><w:fldChar w:fldCharType="end"/></w:r>')
+        + "<w:r><w:t> tail</w:t></w:r>",
+        "p. 7 tail",
+        id="field-delimiters-repeated-in-alternate-content",
     ),
 ]
 
@@ -545,6 +570,83 @@ def test_alternate_content_yields_placeholders_for_images_only(
     walker, run_xml: str, expected: str
 ) -> None:
     assert walker(_p(f"<w:r>{run_xml}</w:r>")) == expected
+
+
+def _run(text: str) -> str:
+    return f"<w:r><w:t>{text}</w:t></w:r>"
+
+
+def _ac(*branches: str) -> str:
+    return f"<mc:AlternateContent {_AC_NS}>{''.join(branches)}</mc:AlternateContent>"
+
+
+def _choice(inner: str = "") -> str:
+    return f'<mc:Choice Requires="wps">{inner}</mc:Choice>'
+
+
+def _fallback(inner: str) -> str:
+    return f"<mc:Fallback>{inner}</mc:Fallback>"
+
+
+# Each walker carries its own wrapper check and comment guard, so those cases
+# run on both; the branch rule itself lives in the shared helper.
+_PARAGRAPH_AC_CASES = [
+    # In place, in document order, and the Choice alone: "A5fiveB" reads both.
+    (
+        "choice-in-place",
+        _run("A") + _ac(_choice(_run("5")), _fallback(_run("five"))) + _run("B"),
+        "A5B",
+    ),
+    (
+        "nested",
+        _ac(
+            _choice(_ac(_choice(_run("inner")), _fallback(_run("x")))),
+            _fallback(_run("y")),
+        ),
+        "inner",
+    ),
+    # Only the markup-compatibility namespace is a wrapper.
+    (
+        "foreign-namespace",
+        '<x:AlternateContent xmlns:x="http://example.com/x">'
+        f"<x:Choice>{_run('a')}</x:Choice><x:Fallback>{_run('b')}</x:Fallback>"
+        "</x:AlternateContent>",
+        "ab",
+    ),
+    (
+        "comment-child",
+        _ac(
+            "<!-- note -->",
+            _choice("<!-- inner -->" + _run("5")),
+            _fallback(_run("five")),
+        ),
+        "5",
+    ),
+]
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("walker", "para_xml", "expected"),
+    [
+        pytest.param(walker, para_xml, expected, id=f"{case}-{walker.__name__}")
+        for case, para_xml, expected in _PARAGRAPH_AC_CASES
+        for walker in (_paragraph_walker, _table_cell_walker)
+    ]
+    + [
+        # Choice-first is not "first branch with text": an empty Choice wins.
+        pytest.param(
+            _paragraph_walker,
+            _ac(_choice(), _fallback(_run("five"))),
+            "",
+            id="empty-choice-wins",
+        ),
+    ],
+)
+def test_paragraph_level_alternate_content_reads_one_branch(
+    walker, para_xml: str, expected: str
+) -> None:
+    assert walker(_p(para_xml)) == expected
 
 
 @pytest.mark.offline
@@ -831,7 +933,7 @@ def _wrap(element, wrapper: str) -> None:
 
 
 @pytest.mark.offline
-@pytest.mark.parametrize("wrapper", ["sdt", "customXml"])
+@pytest.mark.parametrize("wrapper", ["sdt", "customXml", "alternate"])
 @pytest.mark.parametrize("merged_col", [0, 1])
 def test_wrapped_continuation_cell_keeps_vertical_merge(
     wrapper: str, merged_col: int
@@ -839,7 +941,12 @@ def test_wrapped_continuation_cell_keeps_vertical_merge(
     document = Document()
     table = _filled_table(document, 3, 2)
     table.cell(0, merged_col).merge(table.cell(2, merged_col)).text = "Total"
-    _wrap(table.rows[1]._tr.tc_lst[merged_col], wrapper)
+    row = table.rows[1]._tr
+    if wrapper == "alternate":
+        wrap_alternate(row.tc_lst[merged_col])
+        wrap_alternate(row)
+    else:
+        _wrap(row.tc_lst[merged_col], wrapper)
 
     rows = _saved_table_metadata(document)["rows"]
 
@@ -880,7 +987,9 @@ def _wrap_in_placeholder(element) -> None:
 def test_hidden_cells_keep_their_columns_without_text() -> None:
     document = Document()
     table = _filled_table(document, 2, 3)
-    _wrap_in_placeholder(table.rows[0]._tr.tc_lst[1])
+    hidden = table.rows[0]._tr.tc_lst[1]
+    _wrap_in_placeholder(hidden)
+    wrap_alternate(hidden)
     table.rows[1]._tr.tc_lst[1].get_or_add_tcPr().append(OxmlElement("w:cellDel"))
     # A deletion in the old properties is not a deletion of the current cell.
     change = OxmlElement("w:tcPrChange")

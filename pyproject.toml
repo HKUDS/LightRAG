@@ -34,6 +34,9 @@ dependencies = [
     # tenacity dependency. With the floor such a bump fails to resolve instead.
     "google-genai>=2.0.0,<3.0.0",
     "json_repair>=0.59.9,<1.0.0",
+    # CommonMark block parsing for the native markdown parser: which indented
+    # lines are code, so image examples in them stay literal text.
+    "markdown-it-py>=3.0.0,<5.0.0",
     "nano-vectordb",
     "networkx",
     "numpy>=1.24.0,<3.0.0",
@@ -78,6 +81,9 @@ api = [
     "aiohttp",
     "configparser",
     "json_repair>=0.59.9,<1.0.0",
+    # CommonMark block parsing for the native markdown parser: which indented
+    # lines are code, so image examples in them stay literal text.
+    "markdown-it-py>=3.0.0,<5.0.0",
     "nano-vectordb",
     "networkx",
     "numpy>=1.24.0,<3.0.0",
@@ -128,9 +134,9 @@ api = [
     "python-pptx>=0.6.21,<2.0.0",  # PPTX processing
     "cairosvg>=2.5.0,<3.0.0",      # SVG->PNG rasterization for native markdown images
     "defusedxml>=0.7.0,<1.0.0",    # Safer XML parser used by parser/docx
-    # Chunking strategies (process_options=R / V); lazy-imported by lightrag.chunker
+    # Chunking strategy process_options=R; lazy-imported by lightrag.chunker
+    # (V is implemented in lightrag.chunker.semantic_vector and needs numpy only)
     "langchain-text-splitters>=0.3,<2",
-    "langchain-experimental>=0.3.2,<1",  # >=0.3.2: SemanticChunker gained min_chunk_size
     # NLP runtime for the native docx smart_heading engine parameter
     # (sentence/NER heuristics). Language models are separate wheels pinned in
     # requirements-offline-smart-heading.txt and installed via
@@ -228,6 +234,8 @@ lightrag-migrate-config = "lightrag.tools.migrate_config:main"
 lightrag-migrate-mongo-doc-filter = "lightrag.tools.migrate_mongo_doc_filter:main"
 lightrag-rebuild-chunk-kg-refs = "lightrag.tools.rebuild_chunk_kg_refs:main"
 lightrag-export-graph = "lightrag.tools.export_graph:main"
+lightrag-import-graph = "lightrag.tools.import_graph:main"
+lightrag-diff-graph = "lightrag.tools.diff_graph:main"
 # The `lightrag` command is declared only by lightrag-cli.
 
 [project.urls]

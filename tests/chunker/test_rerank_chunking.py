@@ -221,6 +221,8 @@ class TestAggregateChunkScores:
     def test_mean_aggregation_with_chunks(self):
         """Test mean aggregation strategy"""
         chunk_results = [
+            # A repeated index must contribute only its best score.
+            {"index": 0, "relevance_score": 0.1},
             {"index": 0, "relevance_score": 0.6},
             {"index": 1, "relevance_score": 0.8},
             {"index": 2, "relevance_score": 0.4},
@@ -240,10 +242,12 @@ class TestAggregateChunkScores:
 
     def test_first_aggregation_with_chunks(self):
         """Test first aggregation strategy picks earliest scored chunk regardless of provider order."""
-        # Score-descending provider order; doc 0's earliest chunk (0) scores
+        # Doc 0's earliest chunk (0) scores
         # 0.6 — distinct from first-seen/max (0.9), last-seen/min (0.2), and
         # mean (~0.567) — so doc 1 (0.7) ranks ahead of doc 0.
         chunk_results = [
+            # A repeated index must contribute only its best score.
+            {"index": 0, "relevance_score": 0.3},
             {"index": 2, "relevance_score": 0.9},
             {"index": 3, "relevance_score": 0.7},
             {"index": 0, "relevance_score": 0.6},

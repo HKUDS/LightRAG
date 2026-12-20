@@ -404,7 +404,9 @@ async def test_route_adopts_the_middleware_reservation_instead_of_taking_a_secon
     rag = await _rag(capacity=1, active=0)
     seen: dict = {}
 
-    async def _fake_index(rag_arg, file_path, track_id=None, admission_token=None):
+    async def _fake_index(
+        rag_arg, file_path, track_id=None, admission_token=None, source_digest=None
+    ):
         seen["token"] = admission_token
         seen["tokens_during"] = await _tokens(rag)
 
@@ -421,7 +423,7 @@ async def test_route_adopts_the_middleware_reservation_instead_of_taking_a_secon
         str(__import__("tempfile").mkdtemp())
     )
     rag.doc_status.resolve_doc_source_strict = None  # not used by upload
-    rag.doc_status.get_doc_by_file_basename = lambda *a, **k: None
+    rag.doc_status.get_doc_by_file_basename = _no_existing_doc
 
     monkey = pytest.MonkeyPatch()
     try:
@@ -431,11 +433,6 @@ async def test_route_adopts_the_middleware_reservation_instead_of_taking_a_secon
             _document_routes,
             "global_args",
             SimpleNamespace(max_upload_size=None),
-        )
-        monkey.setattr(
-            _document_routes,
-            "get_existing_doc_by_file_path_candidates",
-            _no_existing_doc,
         )
         router = _document_routes.create_document_routes(rag, doc_manager)
         upload_endpoint = [

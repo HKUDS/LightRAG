@@ -528,14 +528,24 @@ async def test_aupdate_llm_role_config_updates_cache_identity(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_update_llm_role_config_with_builder_metadata(tmp_path):
+@pytest.mark.parametrize(
+    "explicit_model_func", [False, True], ids=["builder", "explicit-model-func"]
+)
+async def test_update_llm_role_config_with_builder_metadata(
+    tmp_path, explicit_model_func
+):
+    """A metadata update rebuilds the role through the registered builder,
+    unless the caller also passes model_func: that function then wins and the
+    role keeps its existing kwargs."""
+    builder_calls = []
     built_calls = []
+    explicit_calls = []
 
     def builder(role: str, meta: dict):
+        builder_calls.append((role, dict(meta)))
+
         async def built_func(*args, **kwargs):
-            built_calls.append(
-                {"role": role, "meta": dict(meta), "kwargs": dict(kwargs)}
-            )
+            built_calls.append(dict(kwargs))
             return f"{meta['model']}"
 
         return built_func, {
@@ -543,7 +553,11 @@ async def test_update_llm_role_config_with_builder_metadata(tmp_path):
             "provider_options": meta["provider_options"],
         }
 
-    rag = _make_rag(tmp_path)
+    async def explicit_func(*args, **kwargs):
+        explicit_calls.append(dict(kwargs))
+        return "explicit"
+
+    rag = _make_rag(tmp_path, query_llm_model_kwargs={"tag": "existing"})
     rag.register_role_llm_builder(builder)
     rag.set_role_llm_metadata(
         "query",
@@ -554,22 +568,35 @@ async def test_update_llm_role_config_with_builder_metadata(tmp_path):
         provider_options={"temperature": 0.1},
     )
 
-    rag.update_llm_role_config(
-        "query",
-        binding="gemini",
-        model="gemini-2.0-flash",
-        host="https://new-host",
-        api_key="new-key",
-        provider_options={"temperature": 0.3, "top_k": 8},
-    )
+    update = {
+        "binding": "gemini",
+        "model": "gemini-2.0-flash",
+        "host": "https://new-host",
+        "api_key": "new-key",
+        "provider_options": {"temperature": 0.3, "top_k": 8},
+    }
+    if explicit_model_func:
+        update["model_func"] = explicit_func
+    rag.update_llm_role_config("query", **update)
 
     result = await rag.role_llm_funcs["query"]("hello")
-    assert result == "gemini-2.0-flash"
-    assert built_calls[-1]["role"] == "query"
-    assert built_calls[-1]["meta"]["binding"] == "gemini"
-    assert built_calls[-1]["meta"]["model"] == "gemini-2.0-flash"
-    assert built_calls[-1]["kwargs"]["runtime_host"] == "https://new-host"
-    assert built_calls[-1]["kwargs"]["provider_options"]["top_k"] == 8
+    metadata = rag._role_llm_states["query"].metadata
+    assert metadata["binding"] == "gemini"
+    assert metadata["model"] == "gemini-2.0-flash"
+    assert metadata["host"] == "https://new-host"
+    if explicit_model_func:
+        assert result == "explicit"
+        assert builder_calls == []
+        assert explicit_calls[-1]["tag"] == "existing"
+        assert "runtime_host" not in explicit_calls[-1]
+    else:
+        assert result == "gemini-2.0-flash"
+        assert builder_calls[-1][0] == "query"
+        assert builder_calls[-1][1]["binding"] == "gemini"
+        assert built_calls[-1]["runtime_host"] == "https://new-host"
+        assert built_calls[-1]["provider_options"]["top_k"] == 8
+        assert "tag" not in built_calls[-1]
+    await rag.wait_for_retired_llm_queues()
 
 
 def test_update_llm_role_config_logs_after_success(tmp_path, caplog, lightrag_caplog):

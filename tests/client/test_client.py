@@ -237,13 +237,13 @@ def test_client_config_normalizes_and_hides_api_key():
         ),
         (
             "delete_documents",
-            (["doc-1", "doc-2"],),
+            (["receipt-17", " receipt-17 "],),
             {"delete_llm_cache": True},
             "DELETE",
             "/api/documents/delete_document",
             {},
             {
-                "doc_ids": ["doc-1", "doc-2"],
+                "doc_ids": ["receipt-17", " receipt-17 "],
                 "delete_file": False,
                 "delete_llm_cache": True,
             },
@@ -452,6 +452,7 @@ async def test_client_upload_file_track_status_and_status_aggregation(tmp_path: 
             "'delete_parsed_files'",
         ),
         ("clear_documents", (), {"clear_llm_cache": None}, "'clear_llm_cache'"),
+        ("clear_documents", (), {"timeout_seconds": 0}, "timeout_seconds"),
     ],
 )
 async def test_client_validation_fails_before_http_request(

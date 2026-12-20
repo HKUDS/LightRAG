@@ -103,6 +103,52 @@ async def test_bridge_preserves_shutdown_cancellation_source() -> None:
         await _call_bridge_in_thread(bridge, "p")
 
 
+@pytest.mark.parametrize(
+    ("raised", "expected_type", "expected_message"),
+    [
+        (TimeoutError("llm timed out"), TimeoutError, "llm timed out"),
+        (asyncio.CancelledError(), ParseCancelled, "LLM call cancelled"),
+    ],
+    ids=["timeout", "loop-cancelled"],
+)
+async def test_bridge_propagates_submit_failure(
+    raised: BaseException, expected_type: type, expected_message: str
+) -> None:
+    """A TimeoutError from the LLM coroutine must surface, not spin the poll loop.
+
+    On Python 3.11+ ``concurrent.futures.TimeoutError`` is the builtin
+    ``TimeoutError``, so a poll-timeout ``except`` around ``future.result`` also
+    swallows one raised by the coroutine. A loop-side cancellation must still
+    surface as ``ParseCancelled``. The worker is a daemon thread joined
+    with a bound so a regression fails fast instead of hanging pytest.
+    """
+    loop = asyncio.get_running_loop()
+    cancel = threading.Event()
+    outcome: list[BaseException] = []
+
+    async def submit(prompt: str, *, system_prompt: str | None = None) -> str:
+        raise raised
+
+    bridge = SyncLLMBridge(loop, submit, cancel_events=(cancel,), poll_interval=0.05)
+
+    def run() -> None:
+        try:
+            bridge("p")
+        except BaseException as exc:
+            outcome.append(exc)
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    try:
+        await asyncio.to_thread(worker.join, 2.0)
+        assert not worker.is_alive(), "bridge spun on a finished future"
+    finally:
+        cancel.set()  # frees a spinning worker so a regression cannot burn CPU
+    assert len(outcome) == 1
+    assert type(outcome[0]) is expected_type
+    assert str(outcome[0]) == expected_message
+
+
 async def test_bridge_loop_thread_call_raises() -> None:
     loop = asyncio.get_running_loop()
 

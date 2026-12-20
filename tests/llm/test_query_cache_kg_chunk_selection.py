@@ -95,9 +95,14 @@ async def _run(config, cache, mode="local", doc_ids=None):
         None,
         None,
         _TextChunks(config),
-        QueryParam(mode=mode, enable_rerank=True, ll_keywords=["topic"]),
+        QueryParam(
+            mode=mode, enable_rerank=True, ll_keywords=["topic"], doc_ids=doc_ids
+        ),
         config,
         hashing_kv=cache,
+        # Unused by the stubbed context; doc_ids refuses without them.
+        chunks_vdb=_ChunksVDB(),
+        chunk_kg_refs=object(),
     )
 
 
@@ -110,7 +115,8 @@ def stub_query_context(monkeypatch):
         config = args[6].global_config
         context = (
             f"chunks={config['related_chunk_number']};"
-            f"method={config['kg_chunk_pick_method']}"
+            f"method={config['kg_chunk_pick_method']};"
+            f"headings={config.get('enable_content_headings', False)}"
         )
         # What process_chunks_unified reports: a failing reranker falls back.
         applied = config["rerank_model_func"] is _rerank
@@ -190,6 +196,43 @@ async def test_retrieval_settings_partition_answer_cache(
 @pytest.mark.offline
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "setting,first_value,second_value",
+    [
+        pytest.param("related_chunk_number", 1, 5, id="related-chunks"),
+        pytest.param("kg_chunk_pick_method", "WEIGHT", "VECTOR", id="pick-method"),
+        pytest.param("enable_content_headings", True, False, id="content-headings"),
+    ],
+)
+async def test_graph_answer_cache_keys_the_storage_snapshot(
+    setting, first_value, second_value, stub_query_context
+):
+    """The KG context is built from the text-chunk storage's config snapshot,
+    which diverges from the per-call global_config once an attribute is changed
+    on a live LightRAG. The key must follow the snapshot, or an answer built
+    under one setting is served to a context built under the other."""
+    model = _Model()
+    live_config = {**_config(model), setting: first_value}
+    cache = _Cache()
+
+    for snapshot_value in (first_value, second_value):
+        await kg_query(
+            "query",
+            None,
+            None,
+            None,
+            _TextChunks({**live_config, setting: snapshot_value}),
+            QueryParam(mode="local", enable_rerank=True, ll_keywords=["topic"]),
+            live_config,
+            hashing_kv=cache,
+        )
+
+    assert model.calls == 2
+    assert len([key for key in cache.store if ":query:" in key]) == 2
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "mode,first_reranker,second_reranker,second_min_score",
     [
         pytest.param("local", None, None, 0.0, id="kg"),
@@ -239,13 +282,16 @@ async def test_same_retrieval_settings_still_hit_answer_cache(
         pytest.param(["doc-2", "doc-1"], ["doc-1", "doc-2", "doc-2"], 1, id="same-set"),
     ],
 )
-async def test_doc_ids_partition_the_naive_answer_cache(first, second, answers):
+@pytest.mark.parametrize("mode", ["naive", "local"])
+async def test_doc_ids_partition_the_answer_cache(
+    mode, first, second, answers, stub_query_context
+):
     model = _Model()
     config = _config(model)
     cache = _Cache()
 
-    await _run(config, cache, "naive", doc_ids=first)
-    await _run(config, cache, "naive", doc_ids=second)
+    await _run(config, cache, mode, doc_ids=first)
+    await _run(config, cache, mode, doc_ids=second)
 
     assert model.calls == answers
     assert len([key for key in cache.store if ":query:" in key]) == answers

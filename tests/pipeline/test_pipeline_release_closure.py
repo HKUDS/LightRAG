@@ -485,6 +485,12 @@ def test_carry_over_keys_grouped_by_stage():
         # purge into a permanent fail-closed refusal.
         "kg_write_state",
         "kg_purge",
+        # Source digest of the enqueued file — NOT stage fields either:
+        # /documents/source_check compares against them for the record's life.
+        "source_sha256",
+        "source_size",
+        # Where that source is now: the one exact locator of the file.
+        "source_location",
         # Duplicate demotion — NOT stage fields, so they sit after the stage
         # groups and do not disturb the dialog's timeline. ``is_duplicate`` is
         # the predicate every backend uses to exclude a row from its canonical
@@ -2558,12 +2564,15 @@ def test_pending_parse_duplicate_hash_fails_and_archives_source(tmp_path, monkey
             # First original docx: enqueue, parse, mark PROCESSED.
             original_path = input_dir / "original.docx"
             original_path.write_bytes(b"original docx bytes")
+            # Enqueued as the API does it, with the source digest: a managed
+            # source, so its location is tracked through the archive move.
             await rag.apipeline_enqueue_documents(
                 "",
                 file_paths=str(original_path),
                 docs_format=FULL_DOCS_FORMAT_PENDING_PARSE,
                 parse_engine=PARSER_ENGINE_NATIVE,
                 track_id="track-original",
+                source_digests=[{"sha256": "e" * 64, "size": 19}],
             )
             await rag.apipeline_process_enqueue_documents()
             original_id = compute_mdhash_id("original.docx", prefix="doc-")
@@ -2589,15 +2598,27 @@ def test_pending_parse_duplicate_hash_fails_and_archives_source(tmp_path, monkey
                 docs_format=FULL_DOCS_FORMAT_PENDING_PARSE,
                 parse_engine=PARSER_ENGINE_NATIVE,
                 track_id="track-dup",
+                source_digests=[{"sha256": "f" * 64, "size": 10}],
             )
+            duplicate_id = compute_mdhash_id("duplicate.docx", prefix="doc-")
+            # Managed, so it starts out tracking its location: the marker
+            # must actively drop it.
+            enqueued = await rag.doc_status.get_by_id(duplicate_id)
+            assert enqueued["metadata"]["source_location"] == "duplicate.docx"
             await rag.apipeline_process_enqueue_documents()
 
-            duplicate_id = compute_mdhash_id("duplicate.docx", prefix="doc-")
             duplicate_status = await rag.doc_status.get_by_id(duplicate_id)
             assert duplicate_status["status"] == DocStatus.FAILED
             assert duplicate_status["metadata"]["is_duplicate"] is True
             assert duplicate_status["metadata"]["duplicate_kind"] == "content_hash"
             assert duplicate_status["metadata"]["original_doc_id"] == original_id
+            # A marker is no document with artifacts: no source locator.
+            assert "source_location" not in duplicate_status["metadata"]
+            # The original's location is the path its real archive move chose.
+            original_status = await rag.doc_status.get_by_id(original_id)
+            assert original_status["metadata"]["source_location"] == (
+                f"{PARSED_DIR_NAME}/original.docx"
+            )
             assert not source_path.exists()
             assert (input_dir / PARSED_DIR_NAME / source_path.name).exists()
         finally:
@@ -3278,6 +3299,10 @@ def test_parse_mineru_uses_hint_source_and_canonical_upload_name(tmp_path, monke
         assert status is not None
         assert status["file_path"] == canonical_name
         assert status["metadata"]["source_file"] == hinted_name
+        # Enqueued without a source digest (not an API upload or scan): the
+        # directory it came from is not known to be the input directory, so
+        # no location is recorded.
+        assert "source_location" not in status["metadata"]
 
         content_data = await rag.full_docs.get_by_id(doc_id)
         assert content_data is not None

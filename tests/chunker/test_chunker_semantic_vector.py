@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import hashlib
 import logging
 import re
 import threading
@@ -9,14 +10,12 @@ import threading
 import numpy as np
 import pytest
 
-pytest.importorskip("langchain_experimental")
-
-from lightrag.chunker import chunking_by_semantic_vector  # noqa: E402
-from lightrag.constants import (  # noqa: E402
+from lightrag.chunker import chunking_by_semantic_vector
+from lightrag.constants import (
     DEFAULT_EMBEDDING_BATCH_NUM,
     DEFAULT_SENTENCE_SPLIT_REGEX,
 )
-from lightrag.utils import EmbeddingFunc, Tokenizer, TokenizerInterface  # noqa: E402
+from lightrag.utils import EmbeddingFunc, Tokenizer, TokenizerInterface
 
 
 class _CharTokenizer(TokenizerInterface):
@@ -35,7 +34,7 @@ def _tok() -> Tokenizer:
 
 def _make_deterministic_embedding(dim: int = 8) -> EmbeddingFunc:
     """A toy async embedding func that hashes each input text into a
-    stable unit vector — enough to drive SemanticChunker without needing
+    stable unit vector — enough to drive the V chunker without needing
     a real model."""
 
     async def _embed(texts, **kwargs):
@@ -53,26 +52,21 @@ def _make_deterministic_embedding(dim: int = 8) -> EmbeddingFunc:
     return EmbeddingFunc(embedding_dim=dim, max_token_size=4096, func=_embed)
 
 
-def _make_sync_embeddings():
-    """Synchronous twin of ``_make_deterministic_embedding`` (same per-text
-    vectors) so ``SemanticChunker`` can be driven directly by the drift guards."""
-    from langchain_core.embeddings import Embeddings
+class _StableEmbeddings:
+    """Sync embeddings with the same vector in every process (``hash()`` is
+    salted per process), so spans recorded once stay valid. A short text
+    containing ``Zero`` embeds as the zero vector."""
 
-    class _SyncEmbeddings(Embeddings):
-        def embed_documents(self, texts):
-            rows = []
-            for text in texts:
-                seed = abs(hash(text)) % (2**32)
-                rng = np.random.default_rng(seed=seed)
-                vec = rng.normal(size=8).astype(np.float64)
-                vec /= np.linalg.norm(vec) or 1.0
-                rows.append(vec.tolist())
-            return rows
-
-        def embed_query(self, text):
-            return self.embed_documents([text])[0]
-
-    return _SyncEmbeddings()
+    def embed_documents(self, texts):
+        rows = []
+        for text in texts:
+            if "Zero" in text and len(text) < 30:
+                rows.append([0.0] * 8)
+                continue
+            seed = int.from_bytes(hashlib.sha256(text.encode()).digest()[:4], "big")
+            vec = np.random.default_rng(seed).normal(size=8)
+            rows.append((vec / np.linalg.norm(vec)).tolist())
+        return rows
 
 
 @pytest.mark.offline
@@ -215,62 +209,148 @@ _SHORT_SENTENCES = (
     "Zeta sentence six."
 )
 
+_GREEK = (
+    "Alpha Beta Gamma Delta Epsilon Zeta Eta Theta Iota Kappa Lambda Mu "
+    "Nu Xi Omicron Pi Rho Sigma Tau Upsilon Phi Chi Psi Omega"
+).split()
+
+
+def _greek_sentences(count: int) -> str:
+    return " ".join(f"{w} sentence number {i}." for i, w in enumerate(_GREEK[:count]))
+
+
+_TWELVE_SENTENCES = _greek_sentences(12)
+
 
 @pytest.mark.offline
 @pytest.mark.parametrize(
-    ("text", "splitter_kwargs"),
+    ("text", "splitter_kwargs", "expected_spans"),
     [
+        # 23 sentences: the default amount (95) groups differently from 90 and 99.
         pytest.param(
-            "Quantum mechanics describes nature at small scales. "
-            "It contradicts classical intuition. "
-            "Bread is baked from flour. "
-            "Sourdough requires a long fermentation.",
+            _greek_sentences(23),
             {},
-            id="default",
+            [(0, 48), (49, 98), (99, 567)],
+            id="percentile_default_amount",
         ),
-        # A threshold of 0 puts almost every sentence boundary above it, so
-        # without min_chunk_size this body splits into one group per sentence,
-        # giving min_chunk_size several undersized groups to merge forward.
         pytest.param(
-            _SHORT_SENTENCES,
+            _TWELVE_SENTENCES,
             {"breakpoint_threshold_amount": 0.0, "min_chunk_size": 60},
+            [(0, 98), (99, 172), (173, 246), (247, 296)],
             id="min_chunk_size",
+        ),
+        pytest.param(
+            _TWELVE_SENTENCES,
+            {
+                "breakpoint_threshold_type": "standard_deviation",
+                "breakpoint_threshold_amount": 1.0,
+            },
+            [(0, 48), (49, 98), (99, 172), (173, 296)],
+            id="standard_deviation",
+        ),
+        pytest.param(
+            _TWELVE_SENTENCES,
+            {
+                "breakpoint_threshold_type": "interquartile",
+                "breakpoint_threshold_amount": 0.5,
+            },
+            [(0, 48), (49, 98), (99, 172), (173, 296)],
+            id="interquartile",
+        ),
+        pytest.param(
+            _TWELVE_SENTENCES,
+            {
+                "breakpoint_threshold_type": "gradient",
+                "breakpoint_threshold_amount": 50.0,
+            },
+            [(0, 24), (25, 73), (74, 98), (99, 149), (150, 172), (173, 296)],
+            id="gradient",
+        ),
+        pytest.param(
+            "First one here.  Second one here.",
+            {"breakpoint_threshold_type": "gradient"},
+            [(0, 15), (17, 33)],
+            id="gradient_two_sentences",
+        ),
+        pytest.param(
+            _TWELVE_SENTENCES,
+            {"number_of_chunks": 4},
+            [(0, 48), (49, 98), (99, 172), (173, 296)],
+            id="number_of_chunks",
+        ),
+        pytest.param(
+            _TWELVE_SENTENCES,
+            {"buffer_size": 2, "breakpoint_threshold_amount": 60.0},
+            [(0, 48), (49, 149), (150, 172), (173, 197), (198, 296)],
+            id="buffer_size",
+        ),
+        pytest.param(
+            "Zero. Alpha sentence one. Zero. Beta sentence two. Gamma sentence three.",
+            {"breakpoint_threshold_amount": 50.0},
+            [(0, 5), (6, 25), (26, 72)],
+            id="zero_vector",
+        ),
+        # The default regex leaves an empty last sentence after a final "。";
+        # the group it would end up in is dropped, not emitted as "".
+        pytest.param(
+            "量子力学描述微观世界。它违反经典直觉！面包由面粉烤制。酸面包需要长时间发酵？天气很好。",
+            {"breakpoint_threshold_amount": 40.0},
+            [(0, 27), (27, 38), (38, 43)],
+            id="cjk_trailing_empty_sentence",
         ),
     ],
 )
-def test_semantic_groups_mirror_matches_upstream_split_text(text, splitter_kwargs):
-    """Drift guard: ``_semantic_groups_with_spans`` re-implements the private body
-    of ``SemanticChunker.split_text`` to keep verbatim source spans. If an upstream
-    langchain-experimental release changes that grouping (or a private member it
-    relies on), this catches it — the mirror must yield the same group count and the
-    same content modulo whitespace (it keeps the verbatim slice; upstream reflows
-    sentences with single spaces).
+def test_semantic_groups_match_langchain_semantic_chunker(
+    text, splitter_kwargs, expected_spans
+):
+    """``_SemanticSplitter`` is adapted from langchain-experimental's
+    ``SemanticChunker``, and V must keep producing the chunks it produced.
+    ``expected_spans`` were recorded from ``SemanticChunker.split_text``
+    0.4.2 with these embeddings (whitespace-insensitive match against each
+    reflowed group), one case per threshold branch and grouping rule."""
+    from lightrag.chunker.semantic_vector import (
+        _semantic_groups_with_spans,
+        _SemanticSplitter,
+    )
 
-    The ``min_chunk_size`` case covers the mirror's merge-forward branch: the
-    ``continue`` that skips updating ``start_index`` folds an undersized group
-    into the next one instead of dropping it."""
-    from langchain_experimental.text_splitter import SemanticChunker
-
-    from lightrag.chunker.semantic_vector import _semantic_groups_with_spans
-    from lightrag.constants import DEFAULT_SENTENCE_SPLIT_REGEX
-
-    splitter = SemanticChunker(
-        _make_sync_embeddings(),
-        buffer_size=1,
-        breakpoint_threshold_type="percentile",
+    splitter = _SemanticSplitter(
+        _StableEmbeddings(),
         sentence_split_regex=DEFAULT_SENTENCE_SPLIT_REGEX,
         **splitter_kwargs,
     )
+    groups = _semantic_groups_with_spans(splitter, text)
 
-    # Same process → identical deterministic embeddings on both calls → identical
-    # distances/breakpoints, so any divergence is a real grouping drift.
-    upstream = splitter.split_text(text)
-    mirror = _semantic_groups_with_spans(splitter, text)
+    assert [(start, end) for _, start, end in groups] == expected_spans
+    for grp_text, start, end in groups:
+        assert grp_text == text[start:end]
 
-    assert len(mirror) == len(upstream)
-    for (grp_text, start, end), up in zip(mirror, upstream):
-        assert grp_text == text[start:end]  # mirror keeps the verbatim source slice
-        assert "".join(grp_text.split()) == "".join(up.split())
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("kind", "expected"),
+    [
+        ("percentile", 95),
+        ("standard_deviation", 3),
+        ("interquartile", 1.5),
+        ("gradient", 95),
+        ("median", None),
+    ],
+)
+def test_semantic_splitter_threshold_amount_defaults(kind, expected):
+    """LangChain's per-type defaults apply when no amount is given; an unknown
+    type is refused up front even with an explicit amount."""
+    from lightrag.chunker.semantic_vector import _SemanticSplitter
+
+    if expected is None:
+        with pytest.raises(ValueError, match="breakpoint_threshold_type"):
+            _SemanticSplitter(
+                _StableEmbeddings(),
+                breakpoint_threshold_type=kind,
+                breakpoint_threshold_amount=1.0,
+            )
+        return
+    splitter = _SemanticSplitter(_StableEmbeddings(), breakpoint_threshold_type=kind)
+    assert splitter.breakpoint_threshold_amount == expected
 
 
 @pytest.mark.offline
@@ -285,7 +365,7 @@ def test_v_min_chunk_size_merges_small_groups_forward_without_dropping_content()
 
     so an undersized group is folded into the NEXT one by leaving
     ``start_index`` where it was, rather than being dropped — the same
-    behavior as upstream's own ``SemanticChunker.split_text``. Nothing in
+    behavior as LangChain's ``SemanticChunker.split_text``. Nothing in
     ``tests/chunker`` drove ``chunking_by_semantic_vector`` with
     ``min_chunk_size`` before this test, so a change that moved the
     ``start_index`` update ahead of the ``continue`` (turning the merge into
@@ -331,7 +411,7 @@ def test_v_min_chunk_size_merges_small_groups_forward_without_dropping_content()
 # Sentence-embedding request bounding
 # ---------------------------------------------------------------------------
 #
-# Upstream SemanticChunker embeds the WHOLE document in one
+# The semantic grouping embeds the WHOLE document in one
 # ``embed_documents`` call, and no provider binding slices that list, so the
 # request grew with the document instead of with the chunk size. The adapter
 # now batches by item count and truncates each window; these tests pin both,

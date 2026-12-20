@@ -53,7 +53,11 @@ from lightrag.sidecar.ir import (
 )
 
 
-_TABLE_TAG_RE = re.compile(r"<table>(.*?)</table>", re.DOTALL)
+# The parser emits each table as a line of its own holding the JSON rows,
+# while paragraph text is not escaped: a "<table>" typed in the prose of a
+# document about HTML must not open a table tag that ends at the next
+# "</table>", possibly the closing tag of a real table further down.
+_TABLE_TAG_RE = re.compile(r"^<table>(\[.*?\])</table>$", re.MULTILINE)
 _EQUATION_TAG_RE = re.compile(r"<equation>(.*?)</equation>", re.DOTALL)
 
 

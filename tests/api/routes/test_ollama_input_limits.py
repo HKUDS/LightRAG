@@ -14,6 +14,7 @@ handler, so the router is mounted here directly.
 from __future__ import annotations
 
 import importlib
+import json
 import sys
 from types import SimpleNamespace
 
@@ -50,8 +51,6 @@ class _ExplodingRAG:
             LIGHTRAG_CREATED_AT="now",
             LIGHTRAG_DIGEST="sha",
         )
-        self.role_llm_kwargs = {"query": None}
-        self.llm_model_kwargs = {}
         self.role_llm_funcs = {"query": self._llm}
 
     async def _llm(self, prompt, **kwargs):  # pragma: no cover - overridden
@@ -148,17 +147,19 @@ def test_chat_history_structure_consumes_aggregate_budget(client):
     assert response.status_code == 413
 
 
-def test_chat_forwards_history_shape_counted_by_the_budget(monkeypatch):
-    """The handler forwards the same normalized history the validator counts."""
+@pytest.mark.parametrize("stream", [False, True], ids=["non-stream", "stream"])
+def test_chat_forwards_history_shape_counted_by_the_budget(monkeypatch, stream):
+    """The handler forwards the same history the validator counts."""
     captured = {}
 
     async def _count_tokens(_text):
-        return 0
+        return len(_text.split())
 
     class _RecordingRAG(_ExplodingRAG):
         async def aquery(self, query, *, param):
             captured["query"] = query
             captured["history"] = param.conversation_history
+            captured["user_prompt"] = param.user_prompt
             return "answer"
 
     monkeypatch.setattr(_ollama_api, "aestimate_tokens", _count_tokens)
@@ -169,6 +170,10 @@ def test_chat_forwards_history_shape_counted_by_the_budget(monkeypatch):
     response = TestClient(app).post(
         "/api/chat",
         json=_chat(
+            stream=stream,
+            # Top-level system is not forwarded by the RAG branch and must
+            # not be counted; the bracket prompt is forwarded and must be.
+            system="must not count",
             messages=[
                 {
                     "role": "system",
@@ -176,17 +181,71 @@ def test_chat_forwards_history_shape_counted_by_the_budget(monkeypatch):
                     "images": ["ignored-image"],
                 },
                 {"role": "assistant", "content": "prior answer"},
-                {"role": "user", "content": "current question"},
-            ]
+                {"role": "user", "content": "/mix[be brief] current question"},
+            ],
         ),
     )
 
     assert response.status_code == 200
+    if stream:
+        rows = [json.loads(line) for line in response.iter_lines() if line.strip()]
+        prompt_eval_count = rows[-1]["prompt_eval_count"]
+    else:
+        prompt_eval_count = response.json()["prompt_eval_count"]
+    # history (instructions 1 + prior answer 2) + bracket prompt (2) + query (2);
+    # the top-level system (3) is neither forwarded nor counted.
+    assert prompt_eval_count == 7
     assert captured["query"] == "current question"
+    assert captured["user_prompt"] == "be brief"
     assert captured["history"] == [
         {"role": "system", "content": "instructions"},
         {"role": "assistant", "content": "prior answer"},
     ]
+
+
+@pytest.mark.parametrize(
+    ("query", "stream", "system_forwarded"),
+    [
+        pytest.param("B" * 32_000, False, False, id="rag-non-stream"),
+        pytest.param("B" * 32_000, True, False, id="rag-stream"),
+        pytest.param("/bypass " + "B" * 32_000, False, True, id="bypass-non-stream"),
+        pytest.param("/bypass " + "B" * 32_000, True, True, id="bypass-stream"),
+        pytest.param(
+            "\n<chat_history>\nUSER: "
+            + "B" * (32_000 - len("\n<chat_history>\nUSER: ")),
+            False,
+            True,
+            id="metadata-non-stream",
+        ),
+        pytest.param(
+            "\n<chat_history>\nUSER: "
+            + "B" * (32_000 - len("\n<chat_history>\nUSER: ")),
+            True,
+            False,
+            id="metadata-stream-goes-to-rag",
+        ),
+    ],
+)
+def test_chat_budget_counts_system_only_when_forwarded(query, stream, system_forwarded):
+    """The validator uses the same direct-branch rule as the handler.
+
+    A 32 KiB system pushes four 32,000-character messages over the aggregate
+    budget; it must refuse only when the selected branch forwards it.
+    """
+    messages = [{"role": "user", "content": "B" * 32_000} for _ in range(3)] + [
+        {"role": "user", "content": query}
+    ]
+    request = dict(
+        model="lightrag:latest",
+        messages=messages,
+        stream=stream,
+        system="S" * MAX_MESSAGE_CHARS,
+    )
+    if system_forwarded:
+        with pytest.raises(_ollama_api.ValidationError):
+            _ollama_api.OllamaChatRequest(**request)
+    else:
+        _ollama_api.OllamaChatRequest(**request)
 
 
 @pytest.mark.parametrize(
@@ -371,29 +430,46 @@ def test_chat_bypass_forwards_the_prompt_verbatim(monkeypatch):
     """
     prompt = "a\n"
     captured = {}
+    # A fake clock: each estimate costs 1000 ns and the LLM call 7 ns, so the
+    # prompt estimate must land in prompt_eval_duration, not eval_duration.
+    now = [0]
 
     async def _count_tokens(_text):
-        return 0
+        now[0] += 1000
+        return len(_text.split())
 
     class _RecordingRAG(_ExplodingRAG):
         async def _llm(self, prompt, **kwargs):
             captured["prompt"] = prompt
+            now[0] += 7
             return "answer"
 
     rag = _RecordingRAG()
     rag.role_llm_funcs = {"query": rag._llm}
     monkeypatch.setattr(_ollama_api, "aestimate_tokens", _count_tokens)
+    monkeypatch.setattr(_ollama_api, "time", SimpleNamespace(time_ns=lambda: now[0]))
     monkeypatch.setattr(_utils_api, "auth_configured", False)
     app = FastAPI()
     app.include_router(_ollama_api.OllamaAPI(rag).router, prefix="/api")
 
     response = TestClient(app).post(
         "/api/chat",
-        json=_chat(messages=[{"role": "user", "content": "/bypass " + prompt}]),
+        json=_chat(
+            system="direct system",
+            messages=[
+                {"role": "assistant", "content": "prior history"},
+                {"role": "user", "content": "/bypass " + prompt},
+            ],
+        ),
     )
 
     assert response.status_code == 200
     assert captured["prompt"] == prompt
+    # system (2) + history (2) + prompt (1); the non-stream direct branch
+    # reports the input the model receives, not only the prompt.
+    body = response.json()
+    assert body["prompt_eval_count"] == 5
+    assert (body["prompt_eval_duration"], body["eval_duration"]) == (1000, 7)
 
 
 def test_too_many_messages_are_refused(client):

@@ -186,7 +186,8 @@ def aggregate_chunk_scores(
         aggregation: Strategy for aggregating scores ("max", "mean", "first").
             "first" selects the score of each document's earliest scored chunk
             (lowest chunk index present in chunk_results), independent of
-            provider result ordering.
+            provider result ordering. A chunk index the provider returns more
+            than once counts once, at its highest score, under every strategy.
 
     Returns:
         List of results for original documents [{"index": doc_idx, "relevance_score": score}, ...]
@@ -194,10 +195,8 @@ def aggregate_chunk_scores(
     if not chunk_results or not doc_indices:
         return []
 
-    # Group (chunk_idx, score) pairs by original document index
-    doc_scores: Dict[int, List[Tuple[int, float]]] = {
-        i: [] for i in range(num_original_docs)
-    }
+    # Keep one score per chunk, matching indexed query reranking.
+    doc_scores: Dict[int, Dict[int, float]] = {}
 
     for result in chunk_results:
         normalized_result, _ = normalize_rerank_result(result, len(doc_indices))
@@ -212,23 +211,27 @@ def aggregate_chunk_scores(
             isinstance(original_doc_idx, int)
             and 0 <= original_doc_idx < num_original_docs
         ):
-            doc_scores[original_doc_idx].append((chunk_idx, score))
+            scores = doc_scores.setdefault(original_doc_idx, {})
+            scores[chunk_idx] = max(scores.get(chunk_idx, score), score)
+
     # Aggregate scores
     aggregated_results = []
-    for doc_idx, entries in doc_scores.items():
-        if not entries:
+    # Preserve original document order for tied scores.
+    for doc_idx in range(num_original_docs):
+        if doc_idx not in doc_scores:
             continue
+        entries = doc_scores[doc_idx]
 
         if aggregation == "max":
-            final_score = max(score for _, score in entries)
+            final_score = max(entries.values())
         elif aggregation == "mean":
-            final_score = sum(score for _, score in entries) / len(entries)
+            final_score = sum(entries.values()) / len(entries)
         elif aggregation == "first":
             # Providers typically return results sorted by score, not chunk order.
-            final_score = min(entries, key=lambda item: item[0])[1]
+            final_score = entries[min(entries)]
         else:
             logger.warning(f"Unknown aggregation strategy: {aggregation}, using max")
-            final_score = max(score for _, score in entries)
+            final_score = max(entries.values())
 
         aggregated_results.append(
             {

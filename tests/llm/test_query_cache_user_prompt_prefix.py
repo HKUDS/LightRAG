@@ -111,6 +111,7 @@ def _preprefix_answer_cache_key(
     keywords: tuple[str, str] | None = None,
     kg_total_budget: bool = True,
     cosine_threshold: bool = True,
+    vector_evidence: bool = True,
 ) -> str:
     """Frozen snapshot of the answer-cache key as composed BEFORE this feature.
 
@@ -151,6 +152,9 @@ def _preprefix_answer_cache_key(
     under is unknown, so every entry written before must miss; pass
     ``cosine_threshold=False`` to get the key the code before that change
     wrote. The values are literals for the same reason as the defaults above.
+
+    KG vector selection now includes the rendered context from stub_query_context.
+    Older entries may cite chunks selected during a vector read failure.
     """
     args = [
         "query-answer-cache-v2",
@@ -184,6 +188,8 @@ def _preprefix_answer_cache_key(
             args.append("\n<kg_total_budget>\n")
         if cosine_threshold:
             args.extend(["\n<cosine_threshold>\n", 0.3, 0.4, 0.2])
+        if vector_evidence:
+            args.extend(["\n<vector_evidence>\n", "KG CONTEXT"])
     elif cosine_threshold:
         args.extend(["\n<cosine_threshold>\n", 0.2])
     args.extend(
@@ -473,22 +479,18 @@ async def test_unprefixed_answer_cache_compatibility(
 
 @pytest.mark.offline
 @pytest.mark.asyncio
-async def test_kg_entry_written_before_the_total_budget_cap_misses(
-    stub_query_context,
-):
-    """A KG answer cached before max_total_tokens capped the graph context was
-    written from a context the same request may no longer build, so it must not
-    be served.
-    """
+@pytest.mark.parametrize("missing", ["kg_total_budget", "vector_evidence"])
+async def test_kg_entry_missing_context_component_misses(stub_query_context, missing):
+    """Either omission can pair an old answer with different references."""
     cache = _FakeKVStorage()
     model = _RecordingModel()
     cfg = _query_global_config(model)
     param = _kg_param(user_prompt=USER_PROMPT)
 
     old_key = _preprefix_answer_cache_key(
-        param, cfg, keywords=("", "Tesla"), kg_total_budget=False
+        param, cfg, keywords=("", "Tesla"), **{missing: False}
     )
-    cache._store[old_key] = {"return": "PRE-BUDGET-ANSWER", "create_time": 1}
+    cache._store[old_key] = {"return": "STALE-ANSWER", "create_time": 1}
 
     result = await _run_kg(param, cfg, cache)
     assert result.content == "answer-1"

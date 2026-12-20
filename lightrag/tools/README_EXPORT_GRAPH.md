@@ -38,10 +38,12 @@ GraphML file under `WORKING_DIR`.
 | `--overwrite` | off | replace existing output files |
 
 The summary is printed as JSON on stdout; the warning for an inconsistent
-export (see *Consistency*) goes to stderr, so stdout always parses. Exit code
-`0` means the files were written; `1` means the graph storage could not be
-initialized; `2` means the export was refused (existing output, another
-export writing to the same directory, or a backend without batch iteration).
+export (see *Consistency*) goes to stderr, so stdout always parses; on a
+stdout that is not UTF-8 (a Windows code-page pipe), non-ASCII text is written
+as `\uXXXX` escapes, which parse to the same JSON. Exit code `0` means the
+files were written; `1` means the graph storage could not be initialized; `2`
+means the export was refused (existing output, another export writing to the
+same directory, or a backend without batch iteration).
 
 ## Formats
 
@@ -58,6 +60,8 @@ for backups and a later re-import.
 ```
 
 A consumer must check `format` and `version` before reading the rest.
+To see what changed between two `graph.jsonl` exports, use
+`lightrag-diff-graph` ([README_DIFF_GRAPH.md](README_DIFF_GRAPH.md)).
 
 ### `csv`: `nodes.csv` and `edges.csv`
 
