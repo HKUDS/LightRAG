@@ -1109,24 +1109,17 @@ def verify_content_preservation(
     paragraph carrying soft breaks (``w:br`` → ``"\n"``, emitted verbatim as
     multiple output content lines) compares symmetrically with the output;
     without the split the whole paragraph would canonicalize to one piece
-    that no single output line equals, forcing a spurious fallback. Heading
-    merges / soft-break heading joins still resolve through the tolerance
-    pass (several source lines → one joined output line). Every side splits
-    with ``splitlines()``, the boundaries ``flatten_heading_line`` joins on,
-    so a ``"#"`` run before a U+2028 break is dropped as on ``"\n"``.
-    """
-    source: list[str] = []
-    for i, rec in enumerate(records):
-        if rec.kind != "para" or i in toc_indices:
-            continue
-        for piece in (rec.text, rec.demoted_body_text):
-            if not piece:
-                continue
-            for line in piece.splitlines():
-                canon = _canonicalize_i1_line(line)
-                if canon:
-                    source.append(canon)
+    that no single output line equals, forcing a spurious fallback. Every
+    side splits with ``splitlines()``, the boundaries ``flatten_heading_line``
+    joins on.
 
+    A multi-line source paragraph first matches as a whole, in the form a
+    soft-break heading is rendered (``flatten_heading_line``, one prefix):
+    per line, a continuation line's leading ``#`` would read as a rendered
+    prefix although the joined heading keeps it as text. Otherwise its lines
+    go through the line match; heading merges still resolve through the
+    tolerance pass (several source lines → one joined output line).
+    """
     out_lines: dict[str, int] = {}
     for block in blocks:
         for line in (block.get("content") or "").splitlines():
@@ -1142,6 +1135,27 @@ def verify_content_preservation(
             canon = _canonicalize_i1_line(line)
             if canon and out_lines.get(canon, 0) > 0:
                 out_lines[canon] -= 1
+
+    # Lazy: title_block imports this module.
+    from .title_block import flatten_heading_line
+
+    source: list[str] = []
+    for i, rec in enumerate(records):
+        if rec.kind != "para" or i in toc_indices:
+            continue
+        for piece in (rec.text, rec.demoted_body_text):
+            if not piece:
+                continue
+            lines = piece.splitlines()
+            if len(lines) > 1:
+                whole = _canonicalize_i1_line(flatten_heading_line(piece))
+                if whole and out_lines.get(whole, 0) > 0:
+                    out_lines[whole] -= 1
+                    continue
+            for line in lines:
+                canon = _canonicalize_i1_line(line)
+                if canon:
+                    source.append(canon)
 
     missing: list[str] = []
     leftovers_src: list[str] = []

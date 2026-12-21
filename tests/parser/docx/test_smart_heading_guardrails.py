@@ -634,6 +634,8 @@ def _blocks(*contents: str) -> list[dict]:
         ("#\nSafety procedures", "# Safety procedures"),
         # The flattener splits on every line boundary (splitlines), not "\n".
         ("#\u2028Safety\nprocedures", "# Safety procedures"),
+        # A continuation line's "#" is heading text once the lines are joined.
+        ("Safety\u2028# Procedures\nGuide", "# Safety # Procedures Guide"),
     ],
 )
 def test_i1_passes_on_faithful_output(heading: str, rendered: str) -> None:
