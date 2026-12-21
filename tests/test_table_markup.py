@@ -301,10 +301,11 @@ _CLOSED = "<tr><td>A</td></tr>"
         ),
         pytest.param(
             # A ``<!--`` inside a tag is an attribute value, not a comment
-            # opener: the row it sits in is read whole, and the real
+            # opener, also after a quoted ``>``: row A is read, and the real
             # comment after it still drops.
-            "<tr><td title='<!--'>A</td></tr><!-- c -->",
-            [("", "<tr><td title='<!--'>A</td></tr>")],
+            "<tbody title='> <!--'><tr><td>A</td></tr><!-- c -->"
+            "<tr><td>B</td></tr></tbody>",
+            [("tbody", _CLOSED), ("tbody", "<tr><td>B</td></tr>")],
             id="comment-opener-inside-a-tag",
         ),
         pytest.param(

@@ -231,12 +231,41 @@ def _tail_tags(body: str, start: int):
         pos = end + 1
 
 
+# Inside a tag: the ``>`` that may end it, or the ``=`` that may open a
+# quoted attribute value.
+_TAG_END_OR_VALUE_RE = re.compile(r"[>=]")
+_SPACES_RE = re.compile(r"\s*")
+
+
+def _tag_end(body: str, lt: int) -> int:
+    """Return the index of the ``>`` ending the tag at ``lt``, or ``-1``.
+
+    A ``>`` inside a quoted attribute value does not end the tag, so a
+    ``<!--`` after it in the same value is not read as a comment. A value
+    whose quote never closes holds the rest of the body: ``-1``.
+    """
+    pos = lt + 1
+    while (match := _TAG_END_OR_VALUE_RE.search(body, pos)) is not None:
+        if match.group() == ">":
+            return match.start()
+        pos = _SPACES_RE.match(body, match.end()).end()
+        quote = body[pos : pos + 1]
+        if quote in ("'", '"'):
+            close = body.find(quote, pos + 1)
+            if close < 0:
+                return -1
+            pos = close + 1
+    return -1
+
+
 def _comment_spans(body: str) -> list[tuple[int, int]]:
     """Return the ``(start, end)`` span of each HTML comment in ``body``.
 
-    A ``<!--`` inside a tag (an attribute value) opens no comment, and a
-    comment with no ``-->`` is text, matching ``_tail_tags``. Spans are in
-    order and do not overlap.
+    A ``<!--`` inside a tag (an attribute value, quoted or not) opens no
+    comment, and a comment with no ``-->`` is text. Spans are in order and
+    do not overlap. A quote opens a value only right after ``=``, as in
+    HTML; a misread tag end can still put a later value's ``<!--`` outside
+    the tag, so keep tag ends exactly as ``_tag_end`` finds them.
     """
     spans: list[tuple[int, int]] = []
     pos = 0
@@ -250,7 +279,7 @@ def _comment_spans(body: str) -> list[tuple[int, int]]:
             continue
         nxt = body[lt + 1 : lt + 2]
         if nxt.isalpha() or nxt in "/!?":
-            gt = body.find(">", lt + 1)
+            gt = _tag_end(body, lt)
             if gt < 0:
                 break
             pos = gt + 1
