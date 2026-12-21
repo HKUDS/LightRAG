@@ -1,8 +1,8 @@
 """Legacy text extractors (moved from the API layer).
 
-``extract_text`` dispatches on file suffix: office/pdf/notebook/HTML formats
-use the dedicated ``_extract_*`` helpers; everything else is decoded as text
-(UTF-8, or UTF-16 / UTF-32 with a byte order mark; see
+``extract_text`` dispatches on file suffix: office/pdf/notebook/HTML/JSON
+formats use the dedicated ``_extract_*`` helpers; everything else is decoded
+as text (UTF-8, or UTF-16 / UTF-32 with a byte order mark; see
 :mod:`lightrag.parser.text_decoding`) with the same validation (empty /
 binary-looking / undecodable) the API upload path used to enforce — now
 raised as :class:`LegacyExtractionError` so a bad file fails the parse stage
@@ -1394,6 +1394,38 @@ def _extract_html(file_bytes: bytes) -> str:
     return "".join(parts).rstrip()
 
 
+# An escaped backslash is matched first, so ``\\u4f60`` (a literal backslash
+# followed by "u4f60") is left alone.
+_JSON_UNICODE_ESCAPES = re.compile(r"\\\\|(?:\\u[0-9a-fA-F]{4})+")
+
+
+def _extract_json(file_bytes: bytes) -> str:
+    """JSON text with its non-ASCII ``\\uXXXX`` escapes turned into characters.
+
+    Serializers such as Python's ``json.dump`` escape every non-ASCII character
+    by default. ASCII, control (C0 and C1) and lone-surrogate escapes stay as
+    written, so the result is still the same JSON document.
+    """
+
+    def unescape(match: re.Match[str]) -> str:
+        run = match.group()
+        if run == "\\\\":
+            return run
+        parts: list[str] = []
+        start = 0
+        for char in json.loads(f'"{run}"'):
+            # A character outside the BMP was written as a surrogate pair.
+            end = start + (12 if char > "\uffff" else 6)
+            if char >= "\xa0" and not "\ud800" <= char <= "\udfff":
+                parts.append(char)
+            else:
+                parts.append(run[start:end])
+            start = end
+        return "".join(parts)
+
+    return _JSON_UNICODE_ESCAPES.sub(unescape, _decode_text(file_bytes))
+
+
 # Suffixes (without dot) routed to a dedicated extractor instead of the
 # plain-text decoder.
 _BINARY_EXTRACTORS = {
@@ -1405,6 +1437,7 @@ _BINARY_EXTRACTORS = {
     "ipynb": _extract_ipynb,
     "html": _extract_html,
     "htm": _extract_html,
+    "json": _extract_json,
 }
 
 # OPC/OOXML formats — all ZIP archives, all parsed locally by a library that
