@@ -169,9 +169,8 @@ def _collect_docx_inline_text(
             # A nested field's result hides an m:oMathPara only as a whole,
             # and the check above skips it then.
             equations: list[str] = []
-            for omath in [child] if tag == _M + "oMath" else child:
-                if omath.tag != _M + "oMath":
-                    continue
+            omaths = [child] if tag == _M + "oMath" else _docx_display_equations(child)
+            for omath in omaths:
                 # A Word run inside an equation, such as a hyperlink's, is not
                 # part of its LaTeX; it is read as before, after the LaTeX of
                 # its own equation.
@@ -193,6 +192,20 @@ def _collect_docx_inline_text(
             continue
         else:
             _collect_docx_inline_text(child, parts, hidden)
+
+
+def _docx_display_equations(math_para):
+    """The ``m:oMath`` children of an ``m:oMathPara``, in order, also those in
+    the branch a reader shows of an ``mc:AlternateContent`` among them."""
+    from lightrag.parser.docx.ooxml import select_alternate_content_branch
+
+    for child in math_para:
+        if child.tag == _M + "oMath":
+            yield child
+        elif child.tag == _MC + "AlternateContent":
+            branch = select_alternate_content_branch(child)
+            if branch is not None:
+                yield from _docx_display_equations(branch)
 
 
 def _docx_cell_text(tc, budget) -> str:

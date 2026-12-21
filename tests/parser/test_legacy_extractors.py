@@ -830,6 +830,7 @@ def _append_xml(document, xml: str) -> None:
 
 
 _M_DECL = 'xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"'
+_MC_DECL = 'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"'
 
 
 def _run(text: str) -> str:
@@ -887,8 +888,13 @@ def test_extract_text_docx_reads_runs_nested_in_a_paragraph():
         + f"<m:oMath {_M_DECL}><m:r><m:t>E=m</m:t></m:r><m:sSup><m:e><m:r>"
         "<m:t>c</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup>"
         "</m:oMath>" + _run(" holds"),
-        f"<m:oMathPara {_M_DECL}><m:oMath><m:r><m:t>x=</m:t></m:r>"
+        # An equation wrapped in mc:AlternateContent is read from the branch
+        # a reader shows.
+        f"<m:oMathPara {_M_DECL} {_MC_DECL}><mc:AlternateContent>"
+        '<mc:Choice Requires="w14"><m:oMath><m:r><m:t>x=</m:t></m:r>'
         f'<w:hyperlink w:anchor="eq">{_run("2")}</w:hyperlink></m:oMath>'
+        "</mc:Choice><mc:Fallback><m:oMath><m:r><m:t>FALLBACK</m:t></m:r>"
+        "</m:oMath></mc:Fallback></mc:AlternateContent>"
         "<m:oMath/><m:oMath><m:r><m:t>x+y=3</m:t></m:r></m:oMath>"
         "</m:oMathPara>",
     ]
