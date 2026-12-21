@@ -886,17 +886,24 @@ def test_extract_text_docx_reads_runs_nested_in_a_paragraph():
         + f"<m:oMath {_M_DECL}><m:r><m:t>E=m</m:t></m:r><m:sSup><m:e><m:r>"
         "<m:t>c</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup>"
         "</m:oMath>" + _run(" holds"),
-        # The space that ends a LaTeX control word is kept before the next run.
+        # A control word is kept apart from the next run: by the converter's
+        # own trailing space, or by one added after a bare control word.
         _run("a")
         + f"<m:oMath {_M_DECL}><m:r><m:t>\u2264</m:t></m:r></m:oMath>"
-        + _run("b"),
+        + _run("b")
+        + f"<m:oMath {_M_DECL}><m:r><m:t>\u225c</m:t></m:r></m:oMath>"
+        + _run("c"),
         # Display equations go one per line, and a blank one adds no line. One
-        # wrapped in mc:AlternateContent is read from the branch a reader shows.
+        # wrapped in mc:AlternateContent is read from the branch a reader
+        # shows. An equation is the converter's LaTeX alone: a Word run inside
+        # it (here a hyperlink) is not read a second time after it.
         f"<m:oMathPara {_M_DECL} {_MC_DECL}><mc:AlternateContent>"
         '<mc:Choice Requires="w14"><m:oMath><m:r><m:t>x=2</m:t></m:r></m:oMath>'
         "</mc:Choice><mc:Fallback><m:oMath><m:r><m:t>FALLBACK</m:t></m:r>"
         "</m:oMath></mc:Fallback></mc:AlternateContent>"
-        "<m:oMath/><m:oMath><m:r><m:t>x+y=3</m:t></m:r></m:oMath>"
+        "<m:oMath/><m:oMath><m:r><m:t>x+</m:t></m:r>"
+        f'<w:hyperlink w:anchor="eq">{_run("9")}</w:hyperlink>'
+        "<m:r><m:t>=3</m:t></m:r></m:oMath>"
         "</m:oMathPara>",
     ]
 
@@ -908,8 +915,8 @@ def test_extract_text_docx_reads_runs_nested_in_a_paragraph():
         "Signed by Jane Doe\nDose: 20 mg\nUpdated 2024-05-01\nReutlingen"
         "\np\u22640.05 and A\u00b1B\ndone "
         "\nEnergy E=m{c}^{2} holds"
-        "\na\\leq b"
-        "\nx=2\nx+y=3"
+        "\na\\leq b\\triangleq c"
+        "\nx=2\nx+=3"
     )
 
 
