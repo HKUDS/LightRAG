@@ -66,6 +66,9 @@ RELATION_NO_EVIDENCE_SOURCE_IDS = frozenset({"manual_creation", "UNKNOWN"})
 # Query and retrieval configuration defaults
 DEFAULT_TOP_K = 40
 DEFAULT_CHUNK_TOP_K = 20
+# With QueryParam.mmr_lambda set, the chunk vector search fetches this many
+# times chunk_top_k candidates, so MMR has alternatives to a near-duplicate.
+MMR_CANDIDATE_MULTIPLIER = 4
 DEFAULT_MAX_ENTITY_TOKENS = 6000
 DEFAULT_MAX_RELATION_TOKENS = 8000
 DEFAULT_MAX_TOTAL_TOKENS = 30000

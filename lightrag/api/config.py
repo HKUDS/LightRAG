@@ -1029,6 +1029,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     for env_key, value in (("TOP_K", args.top_k), ("CHUNK_TOP_K", args.chunk_top_k)):
         if value < 1:
             raise SystemExit(f"{env_key} must be a positive integer (got {value}).")
+    # Default of every query that sets no mmr_lambda; the core refuses a value
+    # outside [0, 1], so refuse to start instead of failing each query.
+    args.mmr_lambda = get_env_value("MMR_LAMBDA", None, float, special_none=True)
+    if args.mmr_lambda is not None and not 0.0 <= args.mmr_lambda <= 1.0:
+        raise SystemExit(
+            f"MMR_LAMBDA must be a number in [0, 1] (got {args.mmr_lambda})."
+        )
     args.max_entity_tokens = get_env_value(
         "MAX_ENTITY_TOKENS", DEFAULT_MAX_ENTITY_TOKENS, int
     )
