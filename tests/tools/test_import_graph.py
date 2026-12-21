@@ -7,6 +7,7 @@ recording fake, because what they pin is that nothing reaches the storage.
 
 import argparse
 import json
+import sqlite3
 
 import pytest
 
@@ -15,6 +16,8 @@ from lightrag.kg.shared_storage import initialize_share_data
 from lightrag.tools import export_graph as eg
 from lightrag.tools import import_graph as ig
 from lightrag.utils import EmbeddingFunc
+
+from .test_export_graph import _limit_spool_to_one_page
 
 pytestmark = pytest.mark.offline
 
@@ -78,12 +81,21 @@ def _pair(a, b):
     return tuple(sorted((a, b)))
 
 
-async def test_round_trip_restores_every_property_durably(tmp_path):
+async def test_round_trip_restores_every_property_durably(tmp_path, monkeypatch):
     path = await _exported(tmp_path)
     target = await _networkx(tmp_path, "dst")
 
+    # A failed spool setup must leave no files behind before a retry.
+    monkeypatch.setattr(ig.tempfile, "tempdir", str(tmp_path))
+    with monkeypatch.context() as patch:
+        _limit_spool_to_one_page(patch)
+        with pytest.raises(sqlite3.OperationalError, match="database or disk is full"):
+            await ig.import_graph(target, path)
+    assert not list(tmp_path.glob("lightrag-import-*"))
+
     # batch_size 1 drives the multi-batch path of both write phases.
     report = await ig.import_graph(target, path, batch_size=1)
+    assert not list(tmp_path.glob("lightrag-import-*"))
 
     assert (report.nodes_written, report.edges_written) == (4, 2)
     assert report.source["workspace"] == "src"
