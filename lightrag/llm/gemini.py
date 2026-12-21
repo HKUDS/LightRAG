@@ -260,11 +260,14 @@ def _ensure_api_key(api_key: str | None) -> str:
         # Return empty string for Vertex AI mode (not used)
         return ""
 
-    key = api_key or os.getenv("LLM_BINDING_API_KEY") or os.getenv("GEMINI_API_KEY")
+    # GEMINI_API_KEY outranks the generic LLM_BINDING_API_KEY: gemini_embed
+    # shares this lookup, and with a non-Gemini LLM binding that generic key
+    # belongs to another provider and must not be sent to Google.
+    key = api_key or os.getenv("GEMINI_API_KEY") or os.getenv("LLM_BINDING_API_KEY")
     if not key:
         raise ValueError(
             "Gemini API key not provided. "
-            "Set LLM_BINDING_API_KEY or GEMINI_API_KEY in the environment."
+            "Set GEMINI_API_KEY (or LLM_BINDING_API_KEY) in the environment."
         )
     return key
 
