@@ -29,7 +29,6 @@ from lightrag.constants import (
     DEFAULT_DOCX_SMART_TOC_MIN_LINES,
     MAX_HEADING_LENGTH,
 )
-from lightrag.parser._markdown import strip_heading_markdown_prefix
 
 from . import nlp
 from .features import effective_font_size_pt
@@ -776,32 +775,25 @@ def canonicalize_paragraph_text(text: str) -> str:
     ALL whitespace goes (the sidecar-backfill lesson: collapsing to single
     spaces broke zero-width CJK splits), and a leading markdown ``#`` run is
     stripped, with or without a space after it. Placeholder tokens are left
-    as-is. I1 does not use this: it needs the renderer's exact prefix rule
-    (:func:`_canonicalize_i1_line`).
+    as-is. I1 does not use this: see :func:`_canonicalize_i1_line`.
     """
     stripped = _HEADING_PREFIX_RE.sub("", (text or "").strip())
     return re.sub(r"\s+", "", stripped)
 
 
-_HASH_RUN_RE = re.compile(r"#{1,6}")
+_I1_IGNORED_RE = re.compile(r"[#\s]+")
 
 
 def _canonicalize_i1_line(text: str) -> str:
-    """Canonical form of one line for the I1 comparison.
+    """Canonical form of one line for the I1 comparison: no whitespace, no ``#``.
 
-    I1 compares source paragraphs with the lines pass 3 rendered, so it strips
-    exactly the prefix ``render_heading_line`` recognizes (``#`` run, then a
-    space) and not :func:`canonicalize_paragraph_text`'s looser one. A heading
-    whose own text starts ``#1`` is rendered ``# #1 ...``; stripping ``#`` with
-    no space after it would take the author's ``#`` off the source line alone
-    and report it lost. A source line that is only a ``#`` run still goes: as
-    the first line of a soft-break heading it is joined into ``# Safety``,
-    which the renderer takes for its own prefix.
+    Pass 3 only ever adds ``#`` and spaces to a paragraph's text (the heading
+    prefix, the joins of a soft-break heading), so dropping both everywhere
+    makes a rendered line equal its source text wherever the prefix landed
+    and whatever ``#`` the author's own text carries. I1 therefore does not
+    see a lost ``#``; its job is lost paragraphs.
     """
-    stripped = (text or "").strip()
-    if _HASH_RUN_RE.fullmatch(stripped):
-        return ""
-    return re.sub(r"\s+", "", strip_heading_markdown_prefix(stripped))
+    return _I1_IGNORED_RE.sub("", text or "")
 
 
 def _visible_text_lines(text: str | None) -> list[str]:
@@ -1090,10 +1082,14 @@ def verify_content_preservation(
     the union of the output blocks' content∪heading. Returns the canonical
     forms that are MISSING (empty list = pass).
 
-    Exact line-level multiset matching first; leftovers get one merge
-    tolerance pass — every leftover OUTPUT line must be exactly the
-    concatenation of consecutive leftover source paragraphs in document
-    order, each consumed at most once (covers heading merges).
+    Exact line-level multiset matching first. A multi-line paragraph whose
+    lines did not all match is then tried as its lines joined, the form a
+    soft-break heading is rendered in, and gives back the lines it took: a
+    heading line that equals another paragraph's line would otherwise keep
+    that paragraph's output. Leftovers get one merge tolerance pass — every
+    leftover OUTPUT line must be exactly the concatenation of consecutive
+    leftover source paragraphs in document order, each consumed at most
+    once (covers heading merges).
     One-directional substring containment is not accepted: it would let a
     genuinely lost short paragraph hide inside an unrelated longer line.
     Only the TOC whitelist (indices from the three-channel judgment) may be
@@ -1109,63 +1105,82 @@ def verify_content_preservation(
     paragraph carrying soft breaks (``w:br`` → ``"\n"``, emitted verbatim as
     multiple output content lines) compares symmetrically with the output;
     without the split the whole paragraph would canonicalize to one piece
-    that no single output line equals, forcing a spurious fallback. Every
-    side splits with ``splitlines()``, the boundaries ``flatten_heading_line``
-    joins on.
-
-    A multi-line source paragraph first matches as a whole, in the form a
-    soft-break heading is rendered (``flatten_heading_line``, one prefix):
-    per line, a continuation line's leading ``#`` would read as a rendered
-    prefix although the joined heading keeps it as text. Otherwise its lines
-    go through the line match; heading merges still resolve through the
-    tolerance pass (several source lines → one joined output line).
+    that no single output line equals, forcing a spurious fallback. Heading
+    merges still resolve through the tolerance pass (several source
+    paragraphs → one joined output line).
     """
     out_lines: dict[str, int] = {}
     for block in blocks:
-        for line in (block.get("content") or "").splitlines():
+        for line in (block.get("content") or "").split("\n"):
             canon = _canonicalize_i1_line(line)
             if canon:
                 out_lines[canon] = out_lines.get(canon, 0) + 1
 
     # Subtract the lines this call injected (retained TOC body + the ellipsis)
-    # at the same line granularity as out_lines, so an injected copy cannot
+    # at the same \n-split granularity as out_lines, so an injected copy cannot
     # satisfy a source line the assembler actually lost.
     for text in ignored_output_texts:
-        for line in (text or "").splitlines():
+        for line in (text or "").split("\n"):
             canon = _canonicalize_i1_line(line)
             if canon and out_lines.get(canon, 0) > 0:
                 out_lines[canon] -= 1
 
-    # Lazy: title_block imports this module.
-    from .title_block import flatten_heading_line
-
-    source: list[str] = []
+    # Canonical lines of every source piece, in document order.
+    pieces: list[list[str]] = []
     for i, rec in enumerate(records):
         if rec.kind != "para" or i in toc_indices:
             continue
         for piece in (rec.text, rec.demoted_body_text):
             if not piece:
                 continue
-            lines = piece.splitlines()
-            if len(lines) > 1:
-                whole = _canonicalize_i1_line(flatten_heading_line(piece))
-                if whole and out_lines.get(whole, 0) > 0:
-                    out_lines[whole] -= 1
-                    continue
-            for line in lines:
-                canon = _canonicalize_i1_line(line)
-                if canon:
-                    source.append(canon)
+            canons = [_canonicalize_i1_line(line) for line in piece.split("\n")]
+            pieces.append([c for c in canons if c])
 
-    missing: list[str] = []
-    leftovers_src: list[str] = []
-    for canon in source:
+    def _take(canon: str) -> bool:
         count = out_lines.get(canon, 0)
         if count > 0:
             out_lines[canon] = count - 1
-        else:
-            leftovers_src.append(canon)
+            return True
+        return False
 
+    # Line match first, so a joined form never takes a line that another
+    # paragraph matches exactly.
+    matched = [[_take(c) for c in canons] for canons in pieces]
+    joined = [False] * len(pieces)
+
+    def _match_joined(only_unmatched: bool) -> None:
+        # A multi-line piece may be a soft-break heading, rendered as its
+        # lines joined: take that line and give back the lines the piece took,
+        # which belong to other paragraphs.
+        for k, (canons, hits) in enumerate(zip(pieces, matched)):
+            if len(canons) < 2 or joined[k] or all(hits) == only_unmatched:
+                continue
+            if _take("".join(canons)):
+                for c, hit in zip(canons, hits):
+                    if hit:
+                        out_lines[c] += 1
+                hits[:] = [True] * len(canons)
+                joined[k] = True
+
+    def _leftovers() -> list[str]:
+        left: list[str] = []
+        for canons, hits in zip(pieces, matched):
+            for k, c in enumerate(canons):
+                if not hits[k]:
+                    hits[k] = _take(c)
+                    if not hits[k]:
+                        left.append(c)
+        return left
+
+    _match_joined(only_unmatched=True)
+    leftovers_src = _leftovers()
+    if leftovers_src:
+        # Every line of a soft-break heading can also be another paragraph's
+        # whole line and have taken it; its joined form is then still unused.
+        _match_joined(only_unmatched=False)
+        leftovers_src = _leftovers()
+
+    missing: list[str] = []
     if leftovers_src:
         leftover_out: list[str] = []
         for line, count in out_lines.items():

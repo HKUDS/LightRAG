@@ -624,28 +624,35 @@ def _blocks(*contents: str) -> list[dict]:
 
 
 @pytest.mark.parametrize(
-    "heading,rendered",
+    "texts,contents",
     [
-        ("第一章 绪论", "# 第一章 绪论"),
-        # The author's "#" stays; only the rendered prefix goes.
-        ("#1 Safety procedures", "# #1 Safety procedures"),
-        # A soft-break heading whose first line is a "#" run is joined into
-        # "# Safety procedures", which the renderer keeps as its own prefix.
-        ("#\nSafety procedures", "# Safety procedures"),
-        # The flattener splits on every line boundary (splitlines), not "\n".
-        ("#\u2028Safety\nprocedures", "# Safety procedures"),
-        # A continuation line's "#" is heading text once the lines are joined.
-        ("Safety\u2028# Procedures\nGuide", "# Safety # Procedures Guide"),
+        (
+            ["第一章 绪论", "正文第一段。", "正文第二段。"],
+            ["# 第一章 绪论\n正文第一段。", "正文第二段。"],
+        ),
+        # The author's own "#" is not the rendered prefix.
+        (["#1 Safety procedures", "Body."], ["# #1 Safety procedures\nBody."]),
+        # Nor is a continuation line's, once a soft-break heading is joined.
+        (
+            ["Safety\u2028# Procedures\nGuide", "Body."],
+            ["# Safety # Procedures Guide\nBody."],
+        ),
+        # A body paragraph's lines match as lines: its joined form must not
+        # take the one-line paragraph's output.
+        (
+            ["Safety\nprocedures", "Safety procedures"],
+            ["Safety\nprocedures\nSafety procedures"],
+        ),
+        # A soft-break heading gives back the line it took from a later
+        # paragraph ("总结") when its joined form is found.
+        (["总结\n报告", "总结"], ["# 总结报告\n总结"]),
+        # Both heading lines took other paragraphs' lines ("BC#" reads "BC").
+        (["BC#\n安全", "安全", "BC"], ["# BC# 安全\n安全\nBC"]),
     ],
 )
-def test_i1_passes_on_faithful_output(heading: str, rendered: str) -> None:
-    records = [
-        _para(heading),
-        _para("正文第一段。"),
-        _para("正文第二段。"),
-    ]
-    blocks = _blocks(f"{rendered}\n正文第一段。", "正文第二段。")
-    assert verify_content_preservation(records, blocks) == []
+def test_i1_passes_on_faithful_output(texts: list[str], contents: list[str]) -> None:
+    records = [_para(t) for t in texts]
+    assert verify_content_preservation(records, _blocks(*contents)) == []
 
 
 def test_i1_detects_injected_loss() -> None:
