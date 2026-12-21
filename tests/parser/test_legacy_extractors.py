@@ -895,8 +895,8 @@ def test_extract_text_docx_reads_runs_nested_in_a_paragraph():
         + _run("c"),
         # Display equations go one per line, and a blank one adds no line. One
         # wrapped in mc:AlternateContent is read from the branch a reader
-        # shows. An equation is the converter's LaTeX alone: a Word run inside
-        # it (here a hyperlink) is not read a second time after it.
+        # shows. Word-level content inside an equation is read in place: the
+        # hyperlinked run is part of the formula.
         f"<m:oMathPara {_M_DECL} {_MC_DECL}><mc:AlternateContent>"
         '<mc:Choice Requires="w14"><m:oMath><m:r><m:t>x=2</m:t></m:r></m:oMath>'
         "</mc:Choice><mc:Fallback><m:oMath><m:r><m:t>FALLBACK</m:t></m:r>"
@@ -916,7 +916,7 @@ def test_extract_text_docx_reads_runs_nested_in_a_paragraph():
         "\np\u22640.05 and A\u00b1B\ndone "
         "\nEnergy E=m{c}^{2} holds"
         "\na\\leq b\\triangleq c"
-        "\nx=2\nx+=3"
+        "\nx=2\nx+9=3"
     )
 
 
