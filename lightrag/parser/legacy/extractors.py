@@ -348,7 +348,7 @@ def _unwrap_pptx_alternate_content(shape_tree) -> None:
 
 
 def _extract_pptx(file_bytes: bytes) -> str:
-    """Extract slide text, including tables and stored chart titles, in shape order.
+    """Extract slide text and speaker notes, including tables and chart titles.
 
     A table yields one line per row that has text, its cells joined by tabs
     and escaped by :func:`_escape_table_cell`. A merged cell keeps its text in
@@ -369,6 +369,10 @@ def _extract_pptx(file_bytes: bytes) -> str:
     text holds an equation, is read from the branch a reader shows (see
     :func:`_unwrap_pptx_alternate_content`). The equation itself is not read,
     as the DOCX extractor does not read one either.
+
+    A slide's speaker notes follow its own text: the notes page's body
+    placeholder only, so its slide number, header, footer and date are left
+    out. A slide without a notes page, or with empty notes, adds nothing.
     """
     from pptx import Presentation  # type: ignore
     from pptx.exc import InvalidXmlError
@@ -434,7 +438,22 @@ def _extract_pptx(file_bytes: bytes) -> str:
                 # the pipeline's sanitizer deletes, gluing the words together.
                 yield shape.text.replace("\v", "\n") + "\n"
 
-    return "".join(text for slide in prs.slides for text in iter_text(slide.shapes))
+    def slide_text(slide) -> Iterator[str]:
+        yield from iter_text(slide.shapes)
+        # Speaker notes often hold the explanation behind a slide's keywords;
+        # index them right after that slide's own text. ``has_notes_slide``
+        # avoids creating a notes slide for decks that have none. Notes whose
+        # text holds an equation are wrapped like slide shapes, and the body
+        # placeholder is not found until the wrapper is unwrapped.
+        if slide.has_notes_slide:
+            notes_slide = slide.notes_slide
+            _unwrap_pptx_alternate_content(notes_slide.shapes.element)
+            frame = notes_slide.notes_text_frame
+            notes = frame.text if frame is not None else ""
+            if notes:
+                yield notes.replace("\v", "\n") + "\n"
+
+    return "".join(text for slide in prs.slides for text in slide_text(slide))
 
 
 def _xlsx_empty_cached_formula_cells(sheet) -> set[tuple[int, int]]:

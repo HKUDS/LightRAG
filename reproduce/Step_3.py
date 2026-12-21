@@ -27,6 +27,7 @@ def run_queries_and_save_to_json(
     queries, rag_instance, query_param, output_file, error_file
 ):
     loop = always_get_an_event_loop()
+    loop.run_until_complete(rag_instance.initialize_storages())
 
     with (
         open(output_file, "w", encoding="utf-8") as result_file,

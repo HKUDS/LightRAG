@@ -409,6 +409,45 @@ def test_run_text_matches_body_extractor(child_xml) -> None:
     assert _run_visible_text(run) == extract_text_from_run(run, {"w": _W_NS})
 
 
+def test_alternate_content_run_is_counted_once() -> None:
+    """Word repeats a w14 text-effect run in mc:Choice and mc:Fallback.  The
+    body extractor reads one branch; the feature walks must read the same
+    branch, or the visible text, run weighting, font size and the first-line
+    padding double-count it (a wrapped run of spaces would double the pad).
+    """
+    from lightrag.parser.docx.parse_document import extract_paragraph_content
+
+    mc = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+
+    def wrapped(text: str) -> str:
+        run = (
+            '<w:r><w:rPr><w:sz w:val="20"/></w:rPr>'
+            f'<w:t xml:space="preserve">{text}</w:t></w:r>'
+        )
+        return (
+            f'<mc:AlternateContent xmlns:mc="{mc}">'
+            f'<mc:Choice Requires="w14">{run}</mc:Choice>'
+            f"<mc:Fallback>{run}</mc:Fallback></mc:AlternateContent>"
+        )
+
+    para = _xml_para(
+        wrapped("    ")
+        + wrapped("AAAA")
+        + '<w:r><w:rPr><w:sz w:val="22"/></w:rPr><w:t>BBBBB</w:t></w:r>'
+    )
+
+    assert extract_paragraph_content(para, {"w": _W_NS}) == "    AAAABBBBB"
+    feats = extract_paragraph_physical_features(para, StyleAttributes())
+    assert feats.visible_char_count == 9
+    assert feats.font_size_pt == 11.0
+    assert [(rf.text, rf.size_half_points) for rf in feats.run_features] == [
+        ("    ", 20),
+        ("AAAA", 20),
+        ("BBBBB", 22),
+    ]
+    assert leading_pad_em(para) == pytest.approx(2.0)
+
+
 @pytest.mark.parametrize(
     "nested_result",
     [

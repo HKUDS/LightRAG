@@ -616,11 +616,18 @@ async def test_get_full_docs_by_ids_strict_raises_on_malformed_row():
 
 
 async def test_resolve_doc_source_short_circuits_sentinel_keys():
-    storage = _storage(_ExplodingDB())
+    db = _FakeDB()
+    storage = _storage(db)
     assert isinstance(await storage.resolve_doc_source_strict(""), SourceAbsent)
     assert isinstance(
         await storage.resolve_doc_source_strict("unknown_source"), SourceAbsent
     )
+    assert await storage.resolve_doc_sources_strict([]) == {}
+    assert await storage.resolve_doc_sources_strict(["", "unknown_source"]) == {
+        "": SourceAbsent(),
+        "unknown_source": SourceAbsent(),
+    }
+    assert db.calls == []
 
 
 async def test_resolve_doc_source_absent():
@@ -663,11 +670,65 @@ async def test_resolve_doc_source_conflict_uses_exact_count():
     assert count_params == ["ws", "a.pdf"]
 
 
-async def test_resolve_doc_source_db_error_propagates():
-    db = _FakeDB(results=[ConnectionError("down")])
+async def test_resolve_doc_sources_groups_matches_in_one_query():
+    """A single-key conflict test cannot catch a LIMIT shared across names."""
+    name = "today's_100%.pdf"
+    unique = _page_row("doc-custom", file_path=name, track_id="tracking")
+    conflict = _page_row("doc-z", file_path="shared.pdf", status="invalid")
+    db = _FakeDB(
+        results=[
+            [
+                dict(conflict, candidate_count=5, second_id="doc-a"),
+                dict(unique, candidate_count=1, second_id=None),
+            ]
+        ]
+    )
     storage = _storage(db)
-    with pytest.raises(ConnectionError):
+    result = await storage.resolve_doc_sources_strict(
+        [name, "missing.pdf", "shared.pdf", name, "unknown_source", ""]
+    )
+
+    assert set(result) == {name, "missing.pdf", "shared.pdf", "unknown_source", ""}
+    assert result["missing.pdf"] == SourceAbsent()
+    assert result["unknown_source"] == result[""] == SourceAbsent()
+    assert isinstance(result[name], SourceUnique)
+    assert result[name].doc_id == "doc-custom"
+    assert result[name].doc.track_id == "tracking"
+    # Only unique matches need a usable scheduling record.
+    assert result["shared.pdf"] == SourceConflict(
+        candidate_count=5, sample_doc_ids=("doc-a", "doc-z")
+    )
+    ((sql, params, multirows),) = db.calls
+    assert multirows and params == ["ws", [name, "missing.pdf", "shared.pdf"]]
+    assert name not in sql
+    # An unrelated malformed duplicate flag must never reach the boolean cast.
+    scoped, outer = sql.split("SELECT DISTINCT ON", 1)
+    assert "workspace = $1" in scoped and "file_path = ANY($2::text[])" in scoped
+    assert "AS MATERIALIZED" in scoped and "is_duplicate" not in scoped
+    assert "is_duplicate" in outer
+    assert "PARTITION BY file_path" in outer
+    assert "ORDER BY created_at, id" in outer
+
+
+@pytest.mark.parametrize(
+    "failure, error",
+    [
+        (ConnectionError("down"), ConnectionError),
+        (
+            [_page_row("doc-bad", file_path="a.pdf", candidate_count=1, status="bad")],
+            ValueError,
+        ),
+    ],
+    ids=["db-error", "unusable-primary"],
+)
+async def test_resolve_doc_source_error_propagates(failure, error):
+    db = _FakeDB(results=[failure, failure])
+    storage = _storage(db)
+    with pytest.raises(error):
         await storage.resolve_doc_source_strict("a.pdf")  # never degrades to Absent
+    with pytest.raises(error):
+        await storage.resolve_doc_sources_strict(["a.pdf", "b.pdf"])
+    assert len(db.calls) == 2
 
 
 # ---------------------------------------------------------------------------

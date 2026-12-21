@@ -292,6 +292,11 @@ python_functions = ["test_*"]
 # carry their own filterwarnings mark.
 filterwarnings = [
     "ignore:This process .* is multi-threaded, use of fork\\(\\) may lead to deadlocks in the child:DeprecationWarning:multiprocessing.popen_fork",
+    # langchain-community (pulled in only by ragas, the evaluation extra) warns
+    # on import that it is being sunset. llama-index-core's langchain bridge
+    # imports it as a fallback when langchain is installed, so the first test
+    # that resolves a LlamaIndex embed model reports it. Third-party only.
+    "ignore:`langchain-community` is being sunset:DeprecationWarning",
 ]
 markers = [
     "offline: tests that run without any external service (default CI gate)",

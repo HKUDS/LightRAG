@@ -2,7 +2,8 @@
 
 The unit tests can only pin the bulk action shape; the semantics of the
 ``scripted_upsert`` painless script (issue #3870) are a server behavior, so
-they are verified here against a live cluster.
+they are verified here against a live cluster. So is the KV index's dynamic
+mapping, another server behavior.
 
 Opt-in — these tests CREATE and DROP an index, so they never run against the
 hosts configured for a real deployment. They read
@@ -171,6 +172,39 @@ async def test_null_create_time_records_zero(storage):
     await _write(storage, {"N": {"chunk_ids": ["c2"]}})
 
     assert (await storage.get_by_id("N"))["create_time"] == 0
+
+
+@pytest.mark.asyncio
+async def test_date_shaped_names_do_not_type_the_field(storage):
+    """Dynamic date detection typed a string field from its first value: a
+    first row naming "2024-01-15" with another entity was refused, and one
+    naming it alone made every later row with an ordinary name fail. The
+    second case runs on an index created as older releases did, with date
+    detection on, which ``initialize`` must turn off."""
+    from lightrag.kg.opensearch_impl import _workspace_index_meta
+
+    await _write(storage, {"M": {"entity_names": ["2024-01-15", "Atlas"]}})
+    assert (await storage.get_by_id("M"))["entity_names"] == ["2024-01-15", "Atlas"]
+
+    await storage.drop()
+    await storage.client.indices.create(
+        index=storage._index_name,
+        body={
+            "mappings": {
+                "dynamic": True,
+                "_meta": _workspace_index_meta(
+                    storage.workspace, storage.final_namespace
+                ),
+                "properties": {"__mirrored_id": {"type": "keyword"}},
+            }
+        },
+    )
+    await storage.initialize()
+    await _write(storage, {"D": {"entity_names": ["2024-01-15"]}})
+    await _write(storage, {"T": {"entity_names": ["Atlas"]}})
+
+    rows = await storage.get_by_ids(["D", "T"])
+    assert [row["entity_names"] for row in rows] == [["2024-01-15"], ["Atlas"]]
 
 
 @pytest.mark.asyncio

@@ -27,7 +27,12 @@ from typing import Any
 
 from lightrag.parser.docx.content_controls import is_hidden_inline_control
 from lightrag.parser.docx.fields import nested_field_results
-from lightrag.parser.docx.ooxml import is_on, sym_text
+from lightrag.parser.docx.ooxml import (
+    MC_ALTERNATE_CONTENT,
+    is_on,
+    select_alternate_content_branch,
+    sym_text,
+)
 from lightrag.utils import logger
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -570,6 +575,17 @@ def _visible_first_line(para_element) -> tuple[bool, str]:
             if not _has_visible_char("".join(parts)):
                 nontext_leads = True
             return
+        if tag == MC_ALTERNATE_CONTENT:
+            # Read only the branch the body extractor reads: Word repeats a
+            # w14 text-effect run in Choice and Fallback, and counting both
+            # would double its text, size weight and run features.
+            branch = select_alternate_content_branch(node)
+            if branch is not None:
+                for child in branch:
+                    visit(child)
+                    if line_done:
+                        return
+            return
         if tag == _w("t"):
             parts.append(node.text or "")
             return
@@ -791,6 +807,14 @@ def extract_paragraph_physical_features(
             or is_hidden_inline_control(node)
             or node in hidden_runs
         ):
+            return
+        if tag == MC_ALTERNATE_CONTENT:
+            # The body extractor reads one branch; a repeated w14 text-effect
+            # run must not enter the feature list twice.
+            branch = select_alternate_content_branch(node)
+            if branch is not None:
+                for child in branch:
+                    _walk(child)
             return
         if tag == _w("r"):
             # Skip the paragraph-mark rPr context: w:pPr/w:rPr is not a run.

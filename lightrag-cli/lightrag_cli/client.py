@@ -461,11 +461,20 @@ class LightRAGClient:
 
         ``lightrag_cli.views.status_view`` turns the result into a summary.
         """
-        health, counts, pipeline = await asyncio.gather(
-            self.health(),
-            self.get_status_counts(),
-            self.get_pipeline_status(),
-        )
+        requests = [
+            asyncio.create_task(self.health()),
+            asyncio.create_task(self.get_status_counts()),
+            asyncio.create_task(self.get_pipeline_status()),
+        ]
+        try:
+            health, counts, pipeline = await asyncio.gather(*requests)
+        except BaseException:
+            # gather propagates the first failure while its siblings still hold
+            # connections. Drain them before returning the original error.
+            for task in requests:
+                task.cancel()
+            await asyncio.gather(*requests, return_exceptions=True)
+            raise
         return {"health": health, "status_counts": counts, "pipeline": pipeline}
 
     async def query(
