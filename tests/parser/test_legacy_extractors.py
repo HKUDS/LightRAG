@@ -829,6 +829,10 @@ def _append_xml(document, xml: str) -> None:
     body.insert(len(body) - 1, parse_xml(xml))
 
 
+_M_DECL = 'xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"'
+_MC_DECL = 'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"'
+
+
 def _run(text: str) -> str:
     return f'<w:r><w:t xml:space="preserve">{text}</w:t></w:r>'
 
@@ -876,6 +880,31 @@ def test_extract_text_docx_reads_runs_nested_in_a_paragraph():
         '<w:r><w:t>p</w:t><w:sym w:font="Symbol" w:char="F0A3"/>'
         '<w:t>0.05 and A</w:t><w:sym w:font="Symbol" w:char="F0B1"/><w:t>B</w:t></w:r>',
         '<w:r><w:t>done </w:t><w:sym w:font="Wingdings" w:char="F0FC"/></w:r>',
+        # An equation, inline or on its own line, is read as the LaTeX the
+        # native walkers write, without their tag.
+        _run("Energy ")
+        + f"<m:oMath {_M_DECL}><m:r><m:t>E=m</m:t></m:r><m:sSup><m:e><m:r>"
+        "<m:t>c</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup>"
+        "</m:oMath>" + _run(" holds"),
+        # A control word is kept apart from the next run: by the converter's
+        # own trailing space, or by one added after a bare control word.
+        _run("a")
+        + f"<m:oMath {_M_DECL}><m:r><m:t>\u2264</m:t></m:r></m:oMath>"
+        + _run("b")
+        + f"<m:oMath {_M_DECL}><m:r><m:t>\u225c</m:t></m:r></m:oMath>"
+        + _run("c"),
+        # Display equations go one per line, and a blank one adds no line. One
+        # wrapped in mc:AlternateContent is read from the branch a reader
+        # shows. An equation is the converter's LaTeX alone: a Word run inside
+        # it (here a hyperlink) is not read a second time after it.
+        f"<m:oMathPara {_M_DECL} {_MC_DECL}><mc:AlternateContent>"
+        '<mc:Choice Requires="w14"><m:oMath><m:r><m:t>x=2</m:t></m:r></m:oMath>'
+        "</mc:Choice><mc:Fallback><m:oMath><m:r><m:t>FALLBACK</m:t></m:r>"
+        "</m:oMath></mc:Fallback></mc:AlternateContent>"
+        "<m:oMath/><m:oMath><m:r><m:t>x+</m:t></m:r>"
+        f'<w:hyperlink w:anchor="eq">{_run("9")}</w:hyperlink>'
+        "<m:r><m:t>=3</m:t></m:r></m:oMath>"
+        "</m:oMathPara>",
     ]
 
     def build(document):
@@ -885,6 +914,9 @@ def test_extract_text_docx_reads_runs_nested_in_a_paragraph():
     assert extract_text(_built_docx_bytes(build), "docx") == (
         "Signed by Jane Doe\nDose: 20 mg\nUpdated 2024-05-01\nReutlingen"
         "\np\u22640.05 and A\u00b1B\ndone "
+        "\nEnergy E=m{c}^{2} holds"
+        "\na\\leq b\\triangleq c"
+        "\nx=2\nx+=3"
     )
 
 
@@ -925,13 +957,28 @@ def test_extract_text_docx_leaves_out_runs_that_are_not_the_paragraph_text():
         f"{_run('one')}"
         '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
         f"{_run(' tail')}"
+        # The same with a display equation as the nested result, wrapped in
+        # AlternateContent inside its m:oMathPara: the equation is hidden.
+        '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+        "<w:r><w:instrText> IF </w:instrText></w:r>"
+        '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+        "<w:r><w:instrText> REF a </w:instrText></w:r>"
+        '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+        f'<m:oMathPara {_M_DECL}><mc:AlternateContent xmlns:mc="{mc}">'
+        '<mc:Choice Requires="w14"><m:oMath><m:r><m:t>x=2</m:t></m:r></m:oMath>'
+        "</mc:Choice></mc:AlternateContent></m:oMathPara>"
+        '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+        '<w:r><w:instrText> = 1 "two" "none" </w:instrText></w:r>'
+        '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+        f"{_run(' two')}"
+        '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
     )
 
     def build(document):
         _append_xml(document, f"<w:p {_W_DECL}>{content}</w:p>")
 
     assert extract_text(_built_docx_bytes(build), "docx") == (
-        "NEW PLACE漢CHOICEone tail"
+        "NEW PLACE漢CHOICEone tail two"
     )
 
 

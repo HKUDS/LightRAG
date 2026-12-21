@@ -50,6 +50,7 @@ _DOCX_BLOCK_TAGS = frozenset({_W + "p", _W + "tbl"})
 # are such controls.
 _DOCX_BLOCK_WRAPPERS = frozenset({_W + "sdt", _W + "sdtContent", _W + "customXml"})
 _MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+_M = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
 # Content below these is not text of its paragraph: deleted and moved-away
 # revisions, the pronunciation guide of ruby text, and text boxes.
 _DOCX_SKIPPED_INLINE = frozenset(
@@ -131,7 +132,8 @@ def _docx_paragraph_text(paragraph) -> str:
     its own pieces. Of an ``mc:AlternateContent``, only the branch a reader
     shows is read: the first ``mc:Choice``, or the ``mc:Fallback`` without one.
     A field nested inside another field's code has its cached result hidden:
-    Word shows the outer result alone.
+    Word shows the outer result alone. An OMML equation is read as the LaTeX
+    the native walkers write, without their ``<equation>`` tag.
     """
     from lightrag.parser.docx.fields import nested_field_results
 
@@ -158,6 +160,27 @@ def _collect_docx_inline_text(
                 from lightrag.parser.docx.ooxml import sym_text
 
                 parts.append(sym_text(child))
+        elif tag == _M + "oMath":
+            # An equation, read as the LaTeX the native walkers write and as
+            # a whole: what the converter leaves out of it is not read here
+            # either. It is left bare, since the readers of <equation> tags
+            # expect the native document format.
+            from lightrag.parser.docx.omml import convert_omml_to_latex
+            from lightrag.parser.docx.omml.ommlparser import _gap
+
+            latex = convert_omml_to_latex(child)
+            if latex.strip():
+                # Without a tag, a control word at the end would take the
+                # letters of the next run into its name ("a\triangleqb"), so
+                # it gets the space the converter puts after one inside an
+                # equation; the converter's own trailing space stays as well.
+                parts.append(latex + _gap(latex, "a"))
+        elif tag == _M + "oMathPara":
+            # Display equations go one per line. This walk finds them, so a
+            # hidden or wrapped one is treated like any other content.
+            equations: list[str] = []
+            _collect_docx_inline_text(child, equations, hidden)
+            parts.append("\n".join(equations))
         elif tag == _MC + "AlternateContent":
             from lightrag.parser.docx.ooxml import select_alternate_content_branch
 
@@ -364,8 +387,7 @@ def _extract_pptx(file_bytes: bytes) -> str:
 
     A shape inside ``mc:AlternateContent``, where PowerPoint saves one whose
     text holds an equation, is read from the branch a reader shows (see
-    :func:`_unwrap_pptx_alternate_content`). The equation itself is not read,
-    as the DOCX extractor does not read one either.
+    :func:`_unwrap_pptx_alternate_content`). The equation itself is not read.
 
     A slide's speaker notes follow its own text: the notes page's body
     placeholder only, so its slide number, header, footer and date are left
