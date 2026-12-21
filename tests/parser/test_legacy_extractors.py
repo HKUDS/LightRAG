@@ -664,8 +664,9 @@ def test_extract_text_pptx_includes_speaker_notes_after_each_slide():
     slide = presentation.slides.add_slide(presentation.slide_layouts[1])
     slide.shapes.title.text = "Q3 results"
     slide.placeholders[1].text = "Revenue up 12%"
+    # The soft break comes out as "\n", as in slide text.
     slide.notes_slide.notes_text_frame.text = (
-        "Growth came from the Pune launch, not from pricing."
+        "Growth came from the Pune launch,\vnot from pricing."
     )
     # A slide without notes (and one with an empty notes slide) adds nothing.
     bare = presentation.slides.add_slide(presentation.slide_layouts[6])
@@ -673,13 +674,19 @@ def test_extract_text_pptx_includes_speaker_notes_after_each_slide():
     empty = presentation.slides.add_slide(presentation.slide_layouts[6])
     empty.shapes.add_textbox(0, 0, Inches(2), Inches(1)).text = "Empty notes"
     empty.notes_slide.notes_text_frame.text = ""
+    # Notes whose text holds an equation sit in mc:AlternateContent, as a
+    # slide shape does; the chosen branch is read.
+    wrapped = presentation.slides.add_slide(presentation.slide_layouts[6])
+    wrapped.shapes.add_textbox(0, 0, Inches(2), Inches(1)).text = "Wrapped notes"
+    wrapped.notes_slide.notes_text_frame.text = "Mass and energy"
+    wrap_alternate(wrapped.notes_slide.notes_placeholder.element, requires="a14")
     file_bytes = BytesIO()
     presentation.save(file_bytes)
 
     assert extract_text(file_bytes.getvalue(), "pptx") == (
         "Q3 results\nRevenue up 12%\n"
-        "Growth came from the Pune launch, not from pricing.\n"
-        "No notes\nEmpty notes\n"
+        "Growth came from the Pune launch,\nnot from pricing.\n"
+        "No notes\nEmpty notes\nWrapped notes\nMass and energy\n"
     )
 
 

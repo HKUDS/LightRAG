@@ -366,6 +366,10 @@ def _extract_pptx(file_bytes: bytes) -> str:
     text holds an equation, is read from the branch a reader shows (see
     :func:`_unwrap_pptx_alternate_content`). The equation itself is not read,
     as the DOCX extractor does not read one either.
+
+    A slide's speaker notes follow its own text: the notes page's body
+    placeholder only, so its slide number, header, footer and date are left
+    out. A slide without a notes page, or with empty notes, adds nothing.
     """
     from pptx import Presentation  # type: ignore
     from pptx.exc import InvalidXmlError
@@ -435,9 +439,13 @@ def _extract_pptx(file_bytes: bytes) -> str:
         yield from iter_text(slide.shapes)
         # Speaker notes often hold the explanation behind a slide's keywords;
         # index them right after that slide's own text. ``has_notes_slide``
-        # avoids creating a notes slide for decks that have none.
+        # avoids creating a notes slide for decks that have none. Notes whose
+        # text holds an equation are wrapped like slide shapes, and the body
+        # placeholder is not found until the wrapper is unwrapped.
         if slide.has_notes_slide:
-            frame = slide.notes_slide.notes_text_frame
+            notes_slide = slide.notes_slide
+            _unwrap_pptx_alternate_content(notes_slide.shapes.element)
+            frame = notes_slide.notes_text_frame
             notes = frame.text if frame is not None else ""
             if notes:
                 yield notes.replace("\v", "\n") + "\n"
