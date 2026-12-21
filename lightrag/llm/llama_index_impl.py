@@ -98,6 +98,13 @@ async def llama_index_complete_if_cache(
     lets the provider's exception propagate unchanged. Tune them on the model
     (for example ``OpenAI(max_retries=...)``); an extra retry layer here would
     multiply the provider's own attempts.
+
+    Token-limit truncation is detected only when ``response.raw`` carries an
+    OpenAI-style ``choices[0].finish_reason`` (LlamaIndex's OpenAI models and
+    their subclasses). A truncated completion is returned as
+    ``TruncatedResponse`` so the LLM cache does not store it; an empty or blank
+    one raises ``EmptyTruncatedResponseError``. Other backends report
+    truncation differently, and their responses are returned unmarked.
     """
     if enable_cot:
         logger.debug(
