@@ -1070,10 +1070,14 @@ def test_block_equation_single_and_multiline():
     # The tilde line is LaTeX spacing, not a fence: it stays equation body.
     md = (
         "$$ E = mc^2 $$\n\ntext\n\n$$\n\\sum x\n$$\n\n"
-        "$$\na &= b \\\\\n~~~~&= c\n$$\n\n# Next\n"
+        "$$\na &= b \\\\\n~~~~&= c\n$$\n\n"
+        # An escaped dollar before inline math is not a second ``$$`` span.
+        "$$\\text{price: \\$$p$}$$\n\n# Next\n"
     )
     ex = _extract(md)
     latexes = list(ex.equations.values())
+    assert len(latexes) == 4
+    assert "\\text{price: \\$$p$}" in latexes
     assert "E = mc^2" in latexes
     assert "\\sum x" in latexes
     assert "a &= b \\\\\n~~~~&= c" in latexes
@@ -1086,11 +1090,22 @@ def test_inline_dollar_not_recognized_as_equation():
     assert "$5" in ex.blocks[0]["content"]
 
 
-def test_display_math_followed_by_prose_does_not_open_a_block():
-    md = "# A\n$$E = mc^2$$ relates mass and energy.\n## B\n$$\np = mv\n$$\n"
+@pytest.mark.parametrize(
+    "line",
+    [
+        "$$E = mc^2$$ relates mass and energy.",
+        # Ends in ``$$`` like a one-line block, but closes the first span
+        # before that: the prose must not become LaTeX.
+        "$$E = mc^2$$ and $$p = mv$$",
+    ],
+    ids=["prose-after", "second-span-after"],
+)
+def test_display_math_followed_by_prose_does_not_open_a_block(line):
+    md = f"# A\n{line}\n## B\n$$\np = mv\n$$\n"
     ex = _extract(md)
     assert [b["heading"] for b in ex.blocks] == ["A", "B"]
     assert list(ex.equations.values()) == ["p = mv"]
+    assert ex.blocks[0]["content"] == f"# A\n{line}"
 
 
 @pytest.mark.parametrize(
