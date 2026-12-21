@@ -267,7 +267,7 @@ def _ensure_api_key(api_key: str | None) -> str:
     if not key:
         raise ValueError(
             "Gemini API key not provided. "
-            "Set LLM_BINDING_API_KEY or GEMINI_API_KEY in the environment."
+            "Set GEMINI_API_KEY (or LLM_BINDING_API_KEY) in the environment."
         )
     return key
 
