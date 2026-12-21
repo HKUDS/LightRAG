@@ -49,7 +49,10 @@ def nested_field_results(paragraph) -> frozenset:
     is hidden only when every piece of its content is. Anything left open or
     malformed keeps its text, as it reads without this check.
     """
-    if next(paragraph.iter(_FLD_CHAR, _FLD_SIMPLE), None) is None:
+    if (
+        next(paragraph.iter(_FLD_CHAR), None) is None
+        and next(paragraph.iter(_FLD_SIMPLE), None) is None
+    ):
         return frozenset()
 
     # Document-order tokens: ("begin" | "separate" | "end", None) for field

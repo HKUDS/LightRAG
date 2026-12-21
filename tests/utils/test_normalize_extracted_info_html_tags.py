@@ -196,7 +196,7 @@ def test_delimited_records_apply_the_rule_per_field():
             "relation",
             "Acme  Corp",
             "Globex",
-            "supply chain، logistics，trade",
+            "supply chain، logistics，trade、物流､仓储",
             "Acme supplies Globex.<br />Since 2001.",
         ],
         "chunk-1",
@@ -207,8 +207,9 @@ def test_delimited_records_apply_the_rule_per_field():
     assert entity["entity_name"] == "AcmeCorp"
     assert entity["description"] == "Makes widgets.\nSince 1990."
     assert relation["src_id"] == "Acme Corp"
-    # The fullwidth and Arabic commas both become an ASCII comma.
-    assert relation["keywords"] == "supply chain, logistics,trade"
+    # The fullwidth, ideographic (full and halfwidth) and Arabic commas all
+    # become an ASCII comma.
+    assert relation["keywords"] == "supply chain, logistics,trade,物流,仓储"
     assert relation["description"] == "Acme supplies Globex.\nSince 2001."
 
 
@@ -218,7 +219,7 @@ async def test_json_results_put_an_entity_and_its_relation_on_one_node():
         '{"entities":[{"name":"Acme&nbsp;&nbsp;Corp","type":"organization",'
         '"description":"Makes widgets.<br />Since 1990."}],'
         '"relationships":[{"source":"Acme\\nCorp","target":"Globex",'
-        '"keywords":"supply chain، logistics，trade","description":"Supplies Globex.\\u2028Since 2001."}]}'
+        '"keywords":"supply chain، logistics，trade、物流､仓储","description":"Supplies Globex.\\u2028Since 2001."}]}'
     )
 
     nodes, edges = await _process_json_extraction_result(
@@ -229,7 +230,7 @@ async def test_json_results_put_an_entity_and_its_relation_on_one_node():
     assert nodes["Acme Corp"][0]["description"] == "Makes widgets.\nSince 1990."
     assert list(edges) == [("Acme Corp", "Globex")]
     assert edges[("Acme Corp", "Globex")][0]["keywords"] == (
-        "supply chain, logistics,trade"
+        "supply chain, logistics,trade,物流,仓储"
     )
     assert edges[("Acme Corp", "Globex")][0]["description"] == (
         "Supplies Globex.\nSince 2001."

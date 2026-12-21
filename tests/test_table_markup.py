@@ -263,6 +263,38 @@ _CLOSED = "<tr><td>A</td></tr>"
             id="comment-between-groups",
         ),
         pytest.param(
+            # Row markup in a comment before the last ``</tr>`` declines the
+            # body: read as live, the commented-out row would come back.
+            f"<tbody>{_CLOSED}<!-- <tr><td>old</td></tr> -->"
+            "<tr><td>B</td></tr></tbody>",
+            None,
+            id="commented-out-row-falls-back",
+        ),
+        pytest.param(
+            # ... the row after commented group tags would change group.
+            f"<tbody>{_CLOSED}<!-- </tbody><tfoot> --><tr><td>B</td></tr></tbody>",
+            None,
+            id="commented-group-tags-fall-back",
+        ),
+        pytest.param(
+            # ... the row would end at the commented ``</tr>``.
+            "<tr><td>A<!-- </tr> --> more</td></tr><tr><td>B</td></tr>",
+            None,
+            id="commented-end-tag-falls-back",
+        ),
+        pytest.param(
+            # A comment with no ``-->`` runs to the end of the body.
+            f"{_CLOSED}<!-- <tr><td>B</td></tr>",
+            None,
+            id="unterminated-comment-falls-back",
+        ),
+        pytest.param(
+            # ``<!-->`` is a whole, empty comment, so row B is not inside one.
+            f"<tbody>{_CLOSED}<!--><tr><td>B</td></tr><!-- c --></tbody>",
+            [("tbody", _CLOSED), ("tbody", "<tr><td>B</td></tr>")],
+            id="empty-comment-holds-no-rows",
+        ),
+        pytest.param(
             # Not recovered: an end tag omitted before a later ``</tr>``.
             f"<thead><tr><th>H</thead><tbody>{_CLOSED}</tbody>",
             [("thead", f"<tr><th>H</thead><tbody>{_CLOSED}")],

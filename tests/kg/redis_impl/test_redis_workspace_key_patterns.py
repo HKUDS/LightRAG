@@ -165,26 +165,49 @@ async def test_paginated_docs_break_sort_ties_by_id(fake, monkeypatch, direction
     assert second_ids == expected[10:]
 
 
-async def test_paginated_docs_skip_a_row_missing_a_required_field(
-    fake, lightrag_caplog
+_MISSING = object()
+
+
+@pytest.mark.parametrize(
+    ("breakage", "sort_field", "error"),
+    [
+        (
+            {"content_length": _MISSING},
+            "id",
+            "DocProcessingStatus.__init__() missing 1 required positional "
+            "argument: 'content_length'",
+        ),
+        # A null timestamp used to crash the sort instead of being skipped.
+        (
+            {"updated_at": None},
+            "updated_at",
+            "created_at/updated_at must be strings",
+        ),
+    ],
+    ids=["missing_field", "null_updated_at"],
+)
+async def test_paginated_docs_skip_an_invalid_row(
+    fake, lightrag_caplog, breakage, sort_field, error
 ):
     storage = _make(fake, "doc_status", "w")
     await storage.upsert({"doc-a": _doc_row(), "doc-c": _doc_row()})
     broken = _doc_row()
-    del broken["content_length"]
+    for field, value in breakage.items():
+        if value is _MISSING:
+            del broken[field]
+        else:
+            broken[field] = value
     fake.store[f"{storage.final_namespace}:doc-b"] = json.dumps(broken)
 
     with lightrag_caplog.at_level(logging.ERROR, logger="lightrag"):
         docs, total = await storage.get_docs_paginated(
-            page=1, page_size=10, sort_field="id", sort_direction="asc"
+            page=1, page_size=10, sort_field=sort_field, sort_direction="asc"
         )
 
     assert [doc_id for doc_id, _ in docs] == ["doc-a", "doc-c"]
     assert total == 2
     assert [r.getMessage() for r in lightrag_caplog.records] == [
-        f"[w] Error processing document {storage.final_namespace}:doc-b: "
-        "DocProcessingStatus.__init__() missing 1 required positional argument: "
-        "'content_length'"
+        f"[w] Error processing document {storage.final_namespace}:doc-b: {error}"
     ]
 
 

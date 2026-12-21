@@ -11,6 +11,8 @@ from lightrag.parser.docx.omml import convert_omml_to_latex
 pytestmark = pytest.mark.offline
 
 MATH_NS = 'xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"'
+WORD_NS = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+MC_NS = 'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"'
 ROWS = "<m:e><m:r><m:t>a=1</m:t></m:r></m:e><m:e><m:r><m:t>b=2</m:t></m:r></m:e>"
 
 
@@ -79,6 +81,19 @@ def _omath(body: str) -> ET.Element:
             "<m:r><m:t>&amp;=1</m:t></m:r></m:e></m:eqArr>",
             r"\begin{aligned}\frac{R\&D}{n}&=1\end{aligned}",
             id="nested-ampersand-is-text",
+        ),
+        # A Word wrapper is opened in place: under a tracked insertion or in
+        # the shown branch of an mc:AlternateContent, an "&" in a math run is
+        # an alignment point, one nested in a fraction or in a Word run is text.
+        pytest.param(
+            f'<m:eqArr><m:e><w:ins {WORD_NS} w:id="1" w:author="a"><m:f><m:num>'
+            "<m:r><m:t>R&amp;D</m:t></m:r></m:num><m:den><m:r><m:t>n</m:t></m:r>"
+            "</m:den></m:f><m:r><m:t>&amp;=1</m:t></m:r>"
+            f"<w:r {WORD_NS}><w:t>P&amp;L</w:t></w:r></w:ins></m:e>"
+            f"<m:e><mc:AlternateContent {MC_NS}><mc:Fallback><m:r><m:t>y&amp;=2"
+            "</m:t></m:r></mc:Fallback></mc:AlternateContent></m:e></m:eqArr>",
+            r"\begin{aligned}\frac{R\&D}{n}&=1P\&L \\ y&=2\end{aligned}",
+            id="alignment-point-under-a-word-wrapper",
         ),
     ],
 )

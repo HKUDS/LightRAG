@@ -622,6 +622,18 @@ _PARAGRAPH_AC_CASES = [
         ),
         "5",
     ),
+    # A display equation wrapped inside its m:oMathPara is found as well.
+    (
+        "display-equation",
+        '<m:oMathPara xmlns:m="http://schemas.openxmlformats.org/officeDocument/'
+        '2006/math">'
+        + _ac(
+            _choice("<m:oMath><m:r><m:t>x=2</m:t></m:r></m:oMath>"),
+            _fallback("<m:oMath><m:r><m:t>x=9</m:t></m:r></m:oMath>"),
+        )
+        + "<m:oMath><m:r><m:t>y=3</m:t></m:r></m:oMath></m:oMathPara>",
+        "<equation>x=2</equation><equation>y=3</equation>",
+    ),
 ]
 
 

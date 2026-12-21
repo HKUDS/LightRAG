@@ -494,9 +494,13 @@ class PGTableGraphStorage(BaseGraphStorage):
 
     @staticmethod
     def _search_score(label: str, query: str) -> int:
-        # Mirror NetworkXStorage.search_labels scoring exactly: the
+        # Follow NetworkXStorage.search_labels' scoring tiers: the
         # word-boundary bonus applies ONLY to the contains branch, not to
         # exact/prefix matches.
+        #
+        # Not mirrored: NetworkX ranks the label spelled exactly like the query
+        # ahead of its other case variants. Here they share the 1000 tier and
+        # the id tie-break orders them.
         #
         # Reference for the RULES only. search_labels evaluates them in SQL and
         # folds case with the database's LOWER(), which is not Python

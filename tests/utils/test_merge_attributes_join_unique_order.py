@@ -115,3 +115,53 @@ def test_join_unique_order_lets_ignore_new_keep_the_oldest_chunks():
     )
 
     assert kept == FIRST_HALF
+
+
+# A manual relation carries ``source_id=""``; merging it with a real chunk used
+# to persist an empty segment (``"<SEP>chunk-b1"``) on the merged edge and its
+# vector record, and ``concatenate`` did the same to the description.
+# ``file_path`` takes the same ``join_unique`` branch as ``source_id``.
+@pytest.mark.parametrize(
+    ("key", "strategy"),
+    [
+        pytest.param("source_id", "join_unique", id="join_unique"),
+        pytest.param("description", "concatenate", id="concatenate"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [
+        pytest.param(["", "chunk-b1"], "chunk-b1", id="leading-empty"),
+        pytest.param(["chunk-b1", ""], "chunk-b1", id="trailing-empty"),
+        # The key survives as "" (as join_unique_comma does) rather than vanishing.
+        pytest.param(["", ""], "", id="all-empty"),
+    ],
+)
+def test_merge_attributes_skips_empty_segments(key, strategy, values, expected):
+    merged = _merge_attributes(
+        [{key: value} for value in values], {key: strategy}, filter_none_only=True
+    )
+
+    assert merged[key] == expected
+
+
+def test_join_unique_drops_empty_segment_inside_one_value():
+    # Filtering whole values is not enough: the empty segment sits inside one.
+    merged = _merge_attributes(
+        [{"source_id": f"chunk-a{GRAPH_FIELD_SEP}{GRAPH_FIELD_SEP}chunk-b"}],
+        {"source_id": "join_unique"},
+        filter_none_only=True,
+    )
+
+    assert merged["source_id"] == f"chunk-a{GRAPH_FIELD_SEP}chunk-b"
+
+
+def test_concatenate_keeps_falsy_non_empty_scalar():
+    # Only empty strings are dropped: str(0) == "0" is a real segment.
+    merged = _merge_attributes(
+        [{"field": 0}, {"field": "note"}],
+        {"field": "concatenate"},
+        filter_none_only=True,
+    )
+
+    assert merged["field"] == f"0{GRAPH_FIELD_SEP}note"

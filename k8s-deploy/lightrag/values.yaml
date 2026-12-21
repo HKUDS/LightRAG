@@ -98,7 +98,9 @@ env:
   WEBUI_TITLE: Graph RAG Engine
   WEBUI_DESCRIPTION: Simple and Fast Graph Based RAG System
   LLM_BINDING: openai
-  LLM_MODEL: gpt-4o-mini
+  LLM_MODEL: gpt-6-luna
+  # GPT-6 defaults to medium; uncomment only when the selected server supports it.
+  # OPENAI_LLM_REASONING_EFFORT: low
   LLM_BINDING_HOST:
   LLM_BINDING_API_KEY:
   EMBEDDING_BINDING: openai

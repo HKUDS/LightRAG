@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -782,6 +782,22 @@ def canonicalize_paragraph_text(text: str) -> str:
     return re.sub(r"\s+", "", stripped)
 
 
+_I1_IGNORED_RE = re.compile(r"[#\s]+")
+
+
+def _canonicalize_i1_line(text: str) -> str:
+    """I1's second canonical form of a line: no whitespace and no ``#``.
+
+    Pass 3 only ever adds ``#`` and spaces to a paragraph's text (the heading
+    prefix, the joins of a soft-break heading), so dropping both everywhere
+    makes a rendered line equal its source text wherever the prefix landed
+    and whatever ``#`` the author's own text carries. It cannot see a lost
+    ``#``, and it reads ``C#`` and ``C`` as one line, which can misassign
+    them: I1 therefore tries :func:`canonicalize_paragraph_text` first.
+    """
+    return _I1_IGNORED_RE.sub("", text or "")
+
+
 def _visible_text_lines(text: str | None) -> list[str]:
     return [ln.strip() for ln in (text or "").split("\n") if ln.strip()]
 
@@ -1063,6 +1079,7 @@ def verify_content_preservation(
     *,
     toc_indices: set[int] = frozenset(),
     ignored_output_texts: Sequence[str] = (),
+    joined_heading_indices: Collection[int] = frozenset(),
 ) -> list[str]:
     """I1 multiset check: every pass1-read paragraph's text must appear in
     the union of the output blocks' content∪heading. Returns the canonical
@@ -1077,6 +1094,11 @@ def verify_content_preservation(
     Only the TOC whitelist (indices from the three-channel judgment) may be
     absent entirely.
 
+    Two canonical forms are tried and either may account for the document.
+    :func:`canonicalize_paragraph_text` first, so its verdicts stand; then
+    :func:`_canonicalize_i1_line`, which also ignores a ``#`` the author's
+    own heading text carries (``#1 Safety`` is rendered ``# #1 Safety``).
+
     ``ignored_output_texts`` are output lines this call injected that do NOT
     come from any record (retained TOC lines + the ``TOC_ELLIPSIS`` marker);
     they are subtracted from the output multiset before matching so an injected
@@ -1090,6 +1112,46 @@ def verify_content_preservation(
     that no single output line equals, forcing a spurious fallback. Heading
     merges / soft-break heading joins still resolve through the tolerance
     pass (several source lines → one joined output line).
+
+    ``joined_heading_indices`` are the records pass 3 rendered as ONE line
+    although their text carries soft breaks (soft-break headings). The
+    tolerance pass cannot always place them: a heading line that equals
+    another paragraph's line takes that paragraph's output in the exact pass.
+    When the line-split accounting reports a loss, these records are
+    accounted for unsplit, as rendered. The line-split verdict is tried
+    first, so it stands whenever it passes.
+    """
+    first: list[str] = []
+    for unsplit in (frozenset(), frozenset(joined_heading_indices)):
+        if first and not unsplit:
+            break
+        for canonicalize in (canonicalize_paragraph_text, _canonicalize_i1_line):
+            missing = _i1_missing(
+                records,
+                blocks,
+                toc_indices,
+                ignored_output_texts,
+                canonicalize,
+                unsplit,
+            )
+            if not missing:
+                return []
+            first = first or missing
+    return first
+
+
+def _i1_missing(
+    records: Sequence[Any],
+    blocks: Sequence[dict],
+    toc_indices: set[int],
+    ignored_output_texts: Sequence[str],
+    canonicalize: Callable[[str], str],
+    unsplit: Collection[int],
+) -> list[str]:
+    """One I1 accounting under ``canonicalize``: what stays unaccounted for.
+
+    The text of a record in ``unsplit`` is one line (whitespace, soft breaks
+    included, is dropped by ``canonicalize``); every other text is split.
     """
     source: list[str] = []
     for i, rec in enumerate(records):
@@ -1098,15 +1160,16 @@ def verify_content_preservation(
         for piece in (rec.text, rec.demoted_body_text):
             if not piece:
                 continue
-            for line in piece.split("\n"):
-                canon = canonicalize_paragraph_text(line)
+            whole = piece is rec.text and i in unsplit
+            for line in [piece] if whole else piece.split("\n"):
+                canon = canonicalize(line)
                 if canon:
                     source.append(canon)
 
     out_lines: dict[str, int] = {}
     for block in blocks:
         for line in (block.get("content") or "").split("\n"):
-            canon = canonicalize_paragraph_text(line)
+            canon = canonicalize(line)
             if canon:
                 out_lines[canon] = out_lines.get(canon, 0) + 1
 
@@ -1115,7 +1178,7 @@ def verify_content_preservation(
     # satisfy a source line the assembler actually lost.
     for text in ignored_output_texts:
         for line in (text or "").split("\n"):
-            canon = canonicalize_paragraph_text(line)
+            canon = canonicalize(line)
             if canon and out_lines.get(canon, 0) > 0:
                 out_lines[canon] -= 1
 
