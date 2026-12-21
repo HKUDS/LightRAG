@@ -1275,9 +1275,11 @@ _FENCE_MAX_INDENT = 3
 def _consume_block_equation(lines: list[str], start: int) -> tuple[int, str]:
     """Parse a ``$$``-delimited block equation starting at ``lines[start]``.
 
-    Returns ``(lines_consumed, latex)`` or ``(0, "")`` when the block is not
-    closed (treated as plain text by the caller). Only paragraph-level math is
-    recognised: the opening line's stripped text must start with ``$$``.
+    Returns ``(lines_consumed, latex)``, or ``(0, "")`` when the line does not
+    open a block: the ``$$`` is never closed, or it closes on the opening line
+    with anything after it (prose, or a second ``$$`` span). The caller then
+    keeps the line as plain text. Only paragraph-level math is recognised: the
+    opening line's stripped text must start with ``$$``.
     """
     first = lines[start].strip()
     inner_first = first[2:]
