@@ -28,7 +28,7 @@ pytestmark = pytest.mark.offline
 
 _MD = """# Doc Title{before_image}![x](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==)
 
-## Press # ![key](key.png)
+## <mddrawing ref="d1"/> Press # ![key](key.png)
 
 | Name | Age |
 |------|-----|
@@ -91,8 +91,9 @@ def test_sidecar_files_and_payload(tmp_path: Path, before_image: str):
     assert meta_line["parse_engine"] == "native"
     assert title["heading"] == "Doc Title"
     assert title["positions"][0]["anchor"] == "Doc Title"
-    # Skipping the relative image must not turn the literal # into closing syntax.
-    assert section["heading"] == "Press #"
+    # Skipping the relative image must not turn the literal # into closing
+    # syntax, and an author-written marker example stays in the heading.
+    assert section["heading"] == '<mddrawing ref="d1"/> Press #'
     assert section["parent_headings"] == ["Doc Title"]
     assert title["content"].startswith(f"# Doc Title{before_image}<drawing ")
 
