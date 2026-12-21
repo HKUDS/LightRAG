@@ -236,8 +236,9 @@ def normalize_chunk_sidecar(dp: dict[str, Any]) -> dict[str, Any] | None:
 
 
 # `<cite type="..." refid="...">visible text</cite>` → `visible text`.
-# Bounded like `_EQUATION_RE` below, so a literal ``<cite`` in prose does not
-# pair with a later real cite.
+# Attributes stop at the next ``<`` or ``>`` and the body at the next
+# ``<cite`` opener, so a literal ``<cite`` in prose does not pair with a
+# later real cite.
 _CITE_RE = re.compile(
     r"<cite\b[^<>]*>((?:(?!<cite\b|</cite>).)*)</cite>",
     flags=re.IGNORECASE | re.DOTALL,
@@ -256,42 +257,33 @@ _CITE_REFID_ATTR_RE = re.compile(
 # drop `id`, `path`, `src`, `format`, etc.  Tags without any caption are
 # removed entirely so they don't pollute extraction input.
 #
-# Prose is not escaped, so a literal ``<drawing`` or ``<equation`` that never
-# closes is ordinary input. As in the paragraph chunker's tag pattern,
-# attributes stop at the next ``<`` or ``>`` (writers escape both in attribute
-# values) and an equation body at the next ``<equation`` opener, so such an
-# opener fails there instead of pairing with a later real tag: that would drop
-# the prose in between with a caption-less drawing, or keep a real equation's
-# internal ``id``. A tag whose attribute value holds a raw ``<`` (no writer
-# here emits one) is therefore left as it is.
+# Prose is not escaped, so a literal ``<drawing`` that never closes is
+# ordinary input. As in the paragraph chunker's tag pattern, attributes stop
+# at the next ``<`` or ``>`` (writers escape both in attribute values), so
+# such an opener fails there instead of reaching a later real tag's ``/>``
+# and dropping the prose in between. A tag whose attribute value holds a raw
+# ``<`` (no writer here emits one) is therefore left as it is.
 _DRAWING_RE = re.compile(
     r"<drawing\b([^<>]*)/>",
     flags=re.IGNORECASE,
 )
 
-# Container `<equation id="..." format="...">latex</equation>`.  Strip
-# identifier attributes; preserve the body and the `format` attribute so
-# extraction still sees the equation is a structured element.
-_EQUATION_RE = re.compile(
-    r"<equation\b([^<>]*)>((?:(?!<equation\b|</equation>).)*)</equation>",
-    flags=re.IGNORECASE | re.DOTALL,
-)
-
-# Container `<table id="tb-..." format="json" caption="...">rows</table>`.
-# Native parser emits the internal ``tb-<doc>-NNNN`` identifier here, which
-# would otherwise leak into the entity-extraction prompt and become a noisy
-# entity. Strip ``id``; keep ``format`` / ``caption`` (and the body verbatim)
-# so the extractor still recognizes the element as a structured table.
-# Attributes are bounded like `_EQUATION_RE` below. The body stops only at
-# another table opener that carries a writer-assigned ``id="tb-…"``, so a
-# literal ``<table>`` in prose cannot pair with a later real table and keep
-# its internal ``id``. Any other opener is body text: an HTML body can hold a
-# nested table with the source's own attributes (``id="summary"``,
-# ``data-id="7"``), and a JSON cell can hold a literal ``<table id="x">``.
-_TABLE_RE = re.compile(
-    r"<table\b([^<>]*)>"
-    r'((?:(?!<table\b[^<>]*(?<![\w-])id\s*=\s*"tb-|</table>).)*)</table>',
-    flags=re.IGNORECASE | re.DOTALL,
+# Opening tag of a container: ``<table id="tb-..." format="json"
+# caption="...">`` or ``<equation id="eq-..." format="latex">``. The native
+# parser emits the internal ``tb-`` / ``eq-`` identifier there, which would
+# otherwise leak into the entity-extraction prompt and become a noisy entity.
+# Only ``format`` and ``caption`` are kept.
+#
+# The opening tag is rewritten on its own and the body is never matched.
+# A body is not escaped (LaTeX, a nested HTML table, a JSON cell) and neither
+# is prose, so any rule that pairs an opener with a closer can be made to
+# pair a literal ``<table>`` with a later real tag, or to give up on a real
+# tag whose body holds one. Accepted in exchange: a nested table of an HTML
+# body and a literal opener in prose lose their other attributes as well, in
+# the extraction input only.
+_CONTAINER_OPEN_RE = re.compile(
+    r"<(table|equation)\b([^<>]*)>",
+    flags=re.IGNORECASE,
 )
 
 # Match attribute pairs like ``caption="text with \"escapes\""``.  We treat
@@ -321,9 +313,8 @@ def _replace_drawing(match: re.Match[str]) -> str:
     return f"<drawing{_format_attrs([('caption', caption)])} />"
 
 
-def _replace_equation(match: re.Match[str]) -> str:
-    attrs = _attrs_to_dict(match.group(1))
-    body = match.group(2)
+def _replace_container_open(match: re.Match[str]) -> str:
+    attrs = _attrs_to_dict(match.group(2))
     keep: list[tuple[str, str]] = []
     fmt = attrs.get("format", "")
     if fmt:
@@ -331,20 +322,7 @@ def _replace_equation(match: re.Match[str]) -> str:
     caption = attrs.get("caption", "")
     if caption.strip():
         keep.append(("caption", caption))
-    return f"<equation{_format_attrs(keep)}>{body}</equation>"
-
-
-def _replace_table(match: re.Match[str]) -> str:
-    attrs = _attrs_to_dict(match.group(1))
-    body = match.group(2)
-    keep: list[tuple[str, str]] = []
-    fmt = attrs.get("format", "")
-    if fmt:
-        keep.append(("format", fmt))
-    caption = attrs.get("caption", "")
-    if caption.strip():
-        keep.append(("caption", caption))
-    return f"<table{_format_attrs(keep)}>{body}</table>"
+    return f"<{match.group(1)}{_format_attrs(keep)}>"
 
 
 def strip_internal_multimodal_markup_for_extraction(
@@ -366,6 +344,9 @@ def strip_internal_multimodal_markup_for_extraction(
     - ``<equation id="eq-…" format="latex">…</equation>``
         → ``<equation format="latex">…</equation>``
 
+    For ``<table>`` and ``<equation>`` only the opening tag is rewritten,
+    wherever one occurs: the body and the closing tag are never matched.
+
     Cite-tag handling depends on ``keep_cite_tag``:
 
     - ``keep_cite_tag=False`` (default — entity-extraction path):
@@ -386,8 +367,7 @@ def strip_internal_multimodal_markup_for_extraction(
     else:
         cleaned = _CITE_RE.sub(lambda m: m.group(1), content)
     cleaned = _DRAWING_RE.sub(_replace_drawing, cleaned)
-    cleaned = _TABLE_RE.sub(_replace_table, cleaned)
-    cleaned = _EQUATION_RE.sub(_replace_equation, cleaned)
+    cleaned = _CONTAINER_OPEN_RE.sub(_replace_container_open, cleaned)
     return cleaned
 
 

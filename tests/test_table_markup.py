@@ -117,87 +117,90 @@ def test_random_cells_round_trip() -> None:
     assert mismatches == []
 
 
-def test_cell_markup_does_not_capture_a_later_real_tag() -> None:
-    """Inner markup in a cell stays balanced, so the extraction cleaner still
-    reaches the real tags that follow the table.
-
-    Escaping every ``</`` in the body left a cell's ``<equation>`` opener
-    without its closer; the cleaner then paired it with the next real
-    ``</equation>`` and that equation kept its internal ``id``.
-    """
-    from lightrag.chunk_schema import strip_internal_multimodal_markup_for_extraction
-
-    rows = [
-        ["E", "<equation>x</equation>"],
-        ["area", "25 m<sup>2</sup>"],
-        ["</table>", "closes a table"],
-    ]
-    chunk = (
-        f'<table id="tb-doc-0001" format="json">{dumps_json_table_body(rows)}</table>\n'
-        '<equation id="eq-doc-0001" format="latex">y</equation>\n'
-        'see <cite type="table" refid="tb-doc-0002">Table 2</cite>'
-    )
-
-    table_line, equation_line, cite_line = (
-        strip_internal_multimodal_markup_for_extraction(chunk).split("\n")
-    )
-
-    assert equation_line == '<equation format="latex">y</equation>'
-    assert cite_line == "see Table 2"
-    assert parse_table_tag(table_line) == ('format="json"', rows)
+_MARKUP_ROWS = [
+    ["E", "<equation>x</equation>"],
+    ["area", "25 m<sup>2</sup>"],
+    ["</table>", "closes a table"],
+]
 
 
 @pytest.mark.parametrize(
     ("chunk", "expected"),
     [
+        # Markup inside a JSON cell, the closing ``</table>`` text included,
+        # leaves the body as written and the real tags after it cleaned.
+        pytest.param(
+            f'<table id="tb-doc-0001" format="json">'
+            f"{dumps_json_table_body(_MARKUP_ROWS)}</table>\n"
+            '<equation id="eq-doc-0001" format="latex">y</equation>\n'
+            'see <cite type="table" refid="tb-doc-0002">Table 2</cite>',
+            f'<table format="json">{dumps_json_table_body(_MARKUP_ROWS)}</table>\n'
+            '<equation format="latex">y</equation>\n'
+            "see Table 2",
+            id="markup-in-json-cells",
+        ),
         # An unclosed opener must not pair with a later caption-less drawing,
         # which would drop the prose between them.
-        (
+        pytest.param(
             "Figures use a <drawing tag.\n\nRevenue grew 12%.\n\n"
             '<drawing id="im-doc-0001" path="a.png" />',
             "Figures use a <drawing tag.\n\nRevenue grew 12%.\n\n",
+            id="unclosed-drawing-opener",
         ),
         # A literal opener must not swallow a later real equation, which would
         # keep that equation's internal id.
-        (
+        pytest.param(
             "Equations are written as <equation> tags.\n\n"
             '<equation id="eq-doc-0001" format="latex">E=mc^2</equation>',
             "Equations are written as <equation> tags.\n\n"
             '<equation format="latex">E=mc^2</equation>',
+            id="literal-equation-opener",
         ),
         # The same for tables and cites.
-        (
+        pytest.param(
             "Use <table tags.\n\nRevenue grew 12%.\n\n"
             '<table id="tb-doc-0001" format="json">[[1]]</table>',
             "Use <table tags.\n\nRevenue grew 12%.\n\n"
             '<table format="json">[[1]]</table>',
+            id="unclosed-table-opener",
         ),
-        (
+        pytest.param(
             "HTML uses <table> tags.\n\n"
             '<table id="tb-doc-0001" format="json">[[1]]</table>',
             'HTML uses <table> tags.\n\n<table format="json">[[1]]</table>',
+            id="literal-table-opener",
         ),
-        (
+        pytest.param(
             'HTML uses <cite> tags.\n\nSee <cite type="table" refid="tb-1">'
             "Table 1</cite>.",
             "HTML uses <cite> tags.\n\nSee Table 1.",
+            id="literal-cite-opener",
         ),
-        # A nested table in an HTML body keeps the source's own attributes
-        # and still belongs to the outer table: only the outer, writer-assigned
-        # id is stripped.
-        (
+        # Opener-like text inside a real body must not keep the real tag's
+        # id either: a nested table whose own id looks writer-assigned, and
+        # LaTeX that spells the tag out.
+        pytest.param(
             '<table id="tb-doc-0001" format="html"><tr><td>'
-            '<table id="q3" data-id="7"><tr><td>x</td></tr></table>'
+            '<table id="tb-summary"><tr><td>x</td></tr></table>'
             "</td></tr></table>",
             '<table format="html"><tr><td>'
-            '<table id="q3" data-id="7"><tr><td>x</td></tr></table>'
-            "</td></tr></table>",
+            "<table><tr><td>x</td></tr></table></td></tr></table>",
+            id="nested-table-with-id",
+        ),
+        pytest.param(
+            r'<equation id="eq-doc-0001" format="latex">\text{<equation>}</equation>',
+            r'<equation format="latex">\text{<equation>}</equation>',
+            id="equation-text-in-latex",
         ),
     ],
 )
-def test_literal_tag_opener_does_not_capture_a_later_real_tag(
+def test_cleaner_does_not_pair_markup_with_a_later_real_tag(
     chunk: str, expected: str
 ) -> None:
+    """Neither prose nor a tag body is escaped, so opener-like text can sit
+    anywhere. The extraction cleaner must strip every real tag's internal id
+    and drop no prose, whatever precedes the tag or sits inside it.
+    """
     from lightrag.chunk_schema import strip_internal_multimodal_markup_for_extraction
 
     assert strip_internal_multimodal_markup_for_extraction(chunk) == expected
