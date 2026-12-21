@@ -145,3 +145,26 @@ async def test_excel_export_leaves_missing_source_ids_empty(tmp_path: Path) -> N
     header, row = sheets["Entities"]
     assert row[header.index("source_id")] is None
     assert row[header.index("graph_data")] == str({"entity_type": "person"})
+
+
+@pytest.mark.asyncio
+async def test_excel_export_preserves_workbook_when_relation_exceeds_utf16_limit(
+    tmp_path: Path,
+) -> None:
+    edge = {"description": ""}
+    # Include the serialized dict in the limit. The emoji takes two UTF-16 units.
+    edge["description"] = "x" * (32_767 - len(str(edge)) - 2) + "😀"
+    graph = _FakeGraph(nodes={"A": {}, "B": {}}, edges={("A", "B"): edge})
+    output = tmp_path / "export.xlsx"
+
+    await aexport_data(graph, _FakeVdb(), _FakeVdb(), str(output), file_format="excel")
+    original = output.read_bytes()
+    header, row = _read_sheets(output)["Relations"]
+    assert row[header.index("graph_data")] == str(edge)
+
+    edge["description"] += "x"
+    with pytest.raises(ValueError, match=r"Relations.*row 2.*graph_data.*32768"):
+        await aexport_data(
+            graph, _FakeVdb(), _FakeVdb(), str(output), file_format="excel"
+        )
+    assert output.read_bytes() == original

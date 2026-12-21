@@ -10802,8 +10802,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 - excel: Microsoft Excel file with multiple sheets
                 - md: Markdown tables
                 - txt: Plain text formatted output
-                - table: Print formatted tables to console
             include_vector_data: Whether to include data from the vector database.
+
+        Raises:
+            ValueError: If the format is unsupported or a cell exceeds Excel's
+                32,767 UTF-16 code unit limit. Both checks precede opening the file.
         """
         from lightrag.utils import aexport_data as utils_aexport_data
 
@@ -10831,8 +10834,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 - excel: Microsoft Excel file with multiple sheets
                 - md: Markdown tables
                 - txt: Plain text formatted output
-                - table: Print formatted tables to console
             include_vector_data: Whether to include data from the vector database.
+
+        Raises:
+            ValueError: If the format is unsupported or a cell exceeds Excel's
+                32,767 UTF-16 code unit limit. Both checks precede opening the file.
         """
         _run_sync(
             lambda: self.aexport_data(output_path, file_format, include_vector_data),
