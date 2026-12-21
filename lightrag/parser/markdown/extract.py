@@ -751,7 +751,7 @@ def extract_markdown(
     this function stays pure (no filesystem / network).
     """
     out = MarkdownExtraction()
-    lines = text.splitlines()
+    lines = _markdown_lines(text)
 
     heading_stack: list[tuple[int, str]] = []  # (level, clean_text)
     counters = {"t": 0, "e": 0, "d": 0}
@@ -874,9 +874,9 @@ def extract_markdown(
     # headings. It stays verbatim at the start of the preface block.
     i = _front_matter_length(lines)
     cur_lines.extend(lines[:i])
-    block_parse = _BlockParse(text, lines, i)
-    code_lines = _indented_code_lines(text, lines, i, block_parse)
-    html_block_ends = _html_block_ends(text, lines, i, block_parse)
+    block_parse = _BlockParse(lines, i)
+    code_lines = _indented_code_lines(lines, i, block_parse)
+    html_block_ends = _html_block_ends(lines, i, block_parse)
     html_block_end = 0  # the line after the raw-text HTML block being read
     while i < n:
         line = lines[i]
@@ -1101,48 +1101,30 @@ def _may_hold_indented_code_block(line: str) -> bool:
     )
 
 
-def _commonmark_line_map(
-    text: str, lines: list[str], start: int
-) -> tuple[str, list[int]]:
-    """Return post-front-matter source and split-line -> CommonMark line numbers.
+def _markdown_lines(text: str) -> list[str]:
+    """Split at CR, LF or CRLF only, matching CommonMark block positions.
 
-    ``str.splitlines`` also breaks at U+2028, form feed and other separators
-    that CommonMark keeps inside a line.  Walk only CR, LF and CRLF so parser
-    token maps can be mapped back to the extractor's ``lines`` indexes.  The
-    parser reads ``source`` (after the front matter), whose line numbers count
-    from ``start``.
+    str.splitlines() also splits on form feeds and Unicode separators. That
+    can detach an image example from its code indentation before parsing.
     """
-    cm_lines: list[int] = []
-    source_offset = cm_start = cm_line = position = 0
-    for index in range(len(lines)):
-        if index == start:
-            source_offset, cm_start = position, cm_line
-        if index >= start:
-            cm_lines.append(cm_line - cm_start)
-        position += len(lines[index])
-        if text.startswith("\r\n", position):
-            position += 2
-            cm_line += 1
-        else:
-            if position < len(text) and text[position] in "\r\n":
-                cm_line += 1
-            position += 1
-    return text[source_offset:], cm_lines
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    if not lines[-1]:
+        lines.pop()
+    return lines
 
 
 class _BlockParse:
-    """One CommonMark block parse of ``text`` after ``start``, run on first use.
+    """One CommonMark block parse of ``lines`` after ``start``, run on first use.
 
     ``_indented_code_lines`` and ``_html_block_ends`` share it, so a document
     that needs both scans is parsed once, and one that needs neither is never
     parsed.
     """
 
-    def __init__(self, text: str, lines: list[str], start: int) -> None:
-        self._text = text
+    def __init__(self, lines: list[str], start: int) -> None:
         self._lines = lines
         self._start = start
-        self._parsed: tuple[list[Token], list[int]] | None = None
+        self._parsed: list[Token] | None = None
 
     def lines_in(
         self, keep: Callable[[Token], bool], candidates: Iterable[int]
@@ -1153,17 +1135,14 @@ class _BlockParse:
         the token's last one.
         """
         if self._parsed is None:
-            source, cm_lines = _commonmark_line_map(
-                self._text, self._lines, self._start
-            )
-            self._parsed = (_BLOCK_PARSER.parse(source), cm_lines)
-        tokens, cm_lines = self._parsed
-        ranges = [token.map for token in tokens if token.map and keep(token)]
+            source = "\n".join(self._lines[self._start :])
+            self._parsed = _BLOCK_PARSER.parse(source)
+        ranges = [token.map for token in self._parsed if token.map and keep(token)]
         range_starts = [first for first, _ in ranges]
         found: set[int] = set()
         spans: dict[int, tuple[int, int]] = {}
         for index in candidates:
-            line_number = cm_lines[index - self._start]
+            line_number = index - self._start
             k = bisect_right(range_starts, line_number) - 1
             if k >= 0 and line_number < ranges[k][1]:
                 found.add(index)
@@ -1190,7 +1169,7 @@ def _is_literal_html_block(token: Token) -> bool:
 
 
 def _html_block_ends(
-    text: str, lines: list[str], start: int, block_parse: _BlockParse | None = None
+    lines: list[str], start: int, block_parse: _BlockParse | None = None
 ) -> dict[int, int]:
     """The raw-text ``html_block`` tokens MarkdownIt reads in ``lines``.
 
@@ -1207,30 +1186,22 @@ def _html_block_ends(
     if not any(_HTML_BLOCK_CANDIDATE_RE.search(line) for line in lines[start:]):
         return {}
     if block_parse is None:
-        block_parse = _BlockParse(text, lines, start)
+        block_parse = _BlockParse(lines, start)
     return block_parse.lines_in(_is_literal_html_block, range(start, len(lines)))[1]
 
 
 def _indented_code_lines(
-    text: str, lines: list[str], start: int, block_parse: _BlockParse | None = None
+    lines: list[str], start: int, block_parse: _BlockParse | None = None
 ) -> frozenset[int]:
     """Indexes of ``lines[start:]`` that hold an image or block payload in code.
 
     Whether an indented line is code or the continuation of a paragraph, a
     list item or a quote depends on the block structure around it, which only
     a block parser gets right; the extractor's own line rules do not model it.
-    ``lines`` must be ``text.splitlines()``. The parser runs only when some
-    line holds an image or a block payload after four spaces or a tab, so a
-    document without one is extracted exactly as before, and only those lines
-    are returned. The parse costs time and memory linear in the document,
+    The parser runs only for images or block payloads after four spaces
+    or a tab. Only those candidate lines are returned.
+    The parse costs time and memory linear in the document,
     roughly ten times what the extraction itself takes.
-
-    ``str.splitlines`` also breaks at U+2028, form feed and other separators
-    that CommonMark keeps inside a line, so the parser reads the original text
-    and each candidate is mapped to the CommonMark line it starts in. A
-    candidate that starts after such a separator is judged by that whole
-    line; an image after the separator in an indented code line, with no
-    indent of its own, is not a candidate and still resolves.
     """
     candidates = [
         index
@@ -1241,7 +1212,7 @@ def _indented_code_lines(
     if not candidates:
         return frozenset()
     if block_parse is None:
-        block_parse = _BlockParse(text, lines, start)
+        block_parse = _BlockParse(lines, start)
     code, _ = block_parse.lines_in(lambda token: token.type == "code_block", candidates)
     return code
 

@@ -6,6 +6,7 @@ from lightrag.parser.markdown import extract as extract_module
 from lightrag.parser.markdown.extract import (
     ResolvedImage,
     _indented_code_lines,
+    _markdown_lines,
     _replace_inline_images,
     extract_markdown,
 )
@@ -34,6 +35,8 @@ def _resolved(line: str) -> tuple[list[str], str]:
         r"![a\](example.png)",
         # Indented code, which the ``" and"`` line after the blank line ends.
         "    ![code](code.png)\n\n",
+        "    example\u2028![code](code.png)\n\n",
+        "    example\f![code](code.png)\n\n",
         "\t![tab](tab.png)\n\n",
         # Code in a quote: the indent follows the container marker.
         ">     ![q](q.png)\n\n",
@@ -170,10 +173,9 @@ def test_a_document_without_an_indented_image_is_not_block_parsed(monkeypatch):
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
-        # ``str.splitlines`` breaks at U+2028 and form feed, CommonMark does
-        # not: ``x``/``y`` are one line, so the extractor's fourth line is
-        # CommonMark's third, the code line.
-        pytest.param("x\u2028y\n\n    ![c](c.png)\n", {3}, id="separator-before-code"),
+        # The separator inside the paragraph does not advance the line number.
+        pytest.param("x\u2028y\n\n    ![c](c.png)\n", {2}, id="separator-before-code"),
+        pytest.param("x\r\n\r    ![c](c.png)\r", {2}, id="mixed-line-endings"),
         # One CommonMark line, a paragraph: the indented part is no code
         # (the reproducer of the old ``"\\n".join(lines)`` parse).
         pytest.param(
@@ -184,4 +186,4 @@ def test_a_document_without_an_indented_image_is_not_block_parsed(monkeypatch):
     ],
 )
 def test_indented_code_lines_follow_commonmark_line_ends(text, expected):
-    assert _indented_code_lines(text, text.splitlines(), 0) == expected
+    assert _indented_code_lines(_markdown_lines(text), 0) == expected
