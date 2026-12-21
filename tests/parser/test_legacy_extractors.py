@@ -1620,22 +1620,23 @@ _HTML_CASES = {
         "<tr><td></td><td>Ops</td></tr></table><p>End",
         "Name\tTeam\tNote\nAsha\t\tLead\n\tOps\nEnd",
     ),
-    # A merged cell keeps the columns it covers, up to the end of its row group.
+    # A merged cell keeps the columns it covers, up to the end of its row
+    # group; rowspan="0" runs exactly that far.
     "merged_cells_hold_their_columns": (
         "html",
         "<table><thead><tr><th>Product<th>Status<th>Price</thead>"
         "<tbody><tr><td>Basic<td rowspan=9>In stock<td>10"
         "<tr><td>Plus<td>15<tr><td colspan=2>Total<td>25</tbody>"
-        "<tbody><tr><td>Pro<td>Sold out<td>20"
-        "<tr><td colspan=2>All<td>45</tbody></table>",
+        "<tbody><tr><td>Pro<td rowspan=0>Sold out<td>20<tr><td>Max<td>30</tbody>"
+        "<tfoot><tr><td>All<td>-<td>85</tfoot></table>",
         "Product\tStatus\tPrice\nBasic\tIn stock\t10\nPlus\t\t15\n"
-        "Total\t\t25\nPro\tSold out\t20\nAll\t\t45",
+        "Total\t\t25\nPro\tSold out\t20\nMax\t\t30\nAll\t-\t85",
     ),
     "nested_table_starts_its_own_rows": (
         "html",
-        "<table><tr><td>Left<table><tr><td>1</td><td>2</td></tr></table></td>"
+        "<table><tr><td>L0<td>Left<table><tr><td>1</td><td>2</td></tr></table>more</td>"
         "<td>Right</td></tr></table>",
-        "Left\n1\t2\nRight",
+        "L0\tLeft\n1\t2\nmore\tRight",
     ),
     # The newline right after <pre> is dropped, CR LF becomes LF, and the
     # page's first line keeps its indentation.

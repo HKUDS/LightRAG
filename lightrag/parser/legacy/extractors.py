@@ -14,6 +14,7 @@ from __future__ import annotations
 import codecs
 import json
 import re
+import sys
 from collections.abc import Iterator
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -1160,7 +1161,8 @@ class _HtmlTextExtractor(HTMLParser):
         self._next_column = 0
         self._row = 0
         self._spanned: dict[int, int] = {}  # column -> last row a cell covers
-        self._outer_tables: list[tuple[int, int, dict[int, int]]] = []
+        # (column, next column, row, spanned) of each enclosing table's open cell
+        self._outer_tables: list[tuple[int, int, int, dict[int, int]]] = []
 
     def _break_line(self, tag: str) -> None:
         if tag in _HTML_ROW_BOUNDARIES:
@@ -1184,8 +1186,10 @@ class _HtmlTextExtractor(HTMLParser):
         self._column = column
         self._next_column = column + min(_cell_span(attrs, "colspan"), room)
         rowspan = _cell_span(attrs, "rowspan")
-        if rowspan > 1 and column < _HTML_MAX_SPANNED_COLUMNS:
-            last_row = self._row + rowspan - 1
+        if rowspan != 1 and column < _HTML_MAX_SPANNED_COLUMNS:
+            # rowspan="0" runs to the end of the row group, which clears
+            # _spanned, as any larger value does.
+            last_row = self._row + rowspan - 1 if rowspan else sys.maxsize
             self._spanned.update(
                 dict.fromkeys(range(column, self._next_column), last_row)
             )
@@ -1202,7 +1206,9 @@ class _HtmlTextExtractor(HTMLParser):
             self._start_cell(attrs)
         elif tag in _HTML_BLOCK_TAGS:
             if tag == "table":
-                self._outer_tables.append((self._next_column, self._row, self._spanned))
+                self._outer_tables.append(
+                    (self._column, self._next_column, self._row, self._spanned)
+                )
                 self._row, self._spanned = 0, {}
             elif tag == "tr":
                 self._row += 1
@@ -1225,9 +1231,14 @@ class _HtmlTextExtractor(HTMLParser):
         if tag in _HTML_BLOCK_TAGS:
             self._break_line(tag)
             if tag == "table" and self._outer_tables:
-                # The rest of the outer row goes on in its own columns.
-                self._next_column, self._row, self._spanned = self._outer_tables.pop()
-                self._column = self._next_column
+                # The outer cell goes on: text after the inner table stays in
+                # it, and the next cell is tabbed off from it.
+                (
+                    self._column,
+                    self._next_column,
+                    self._row,
+                    self._spanned,
+                ) = self._outer_tables.pop()
             if tag == "pre":
                 self._pre_depth = max(self._pre_depth - 1, 0)
 
