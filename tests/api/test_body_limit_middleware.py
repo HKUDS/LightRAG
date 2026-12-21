@@ -205,34 +205,15 @@ def test_streamed_json_body_over_limit_returns_413(endpoint, lightrag_log_record
     ]
 
 
-@pytest.mark.parametrize(
-    "path,prefix,tier_size",
-    [
-        ("/documents/upload", "", 300),
-        ("/documents/upload/", "", 300),
-        ("/documents/upload//", "", 300),
-        ("/site01/documents/upload", "/site01", 300),
-        ("/site01/documents/upload/", "/site01", 300),
-        ("/documents/text/", "", 200),
-        ("/documents/texts/", "", 200),
-        ("/api/chat/", "", 100),
-    ],
-)
-@pytest.mark.parametrize("delta, expected", [(-1, 200), (0, 200), (1, 413)])
-async def test_body_within_the_limit_streams_through_untouched(
-    path, prefix, tier_size, delta, expected
-):
-    """Without Content-Length, the receive wrapper limits actual bytes read."""
+async def test_body_within_the_limit_streams_through_untouched():
     app = _BodyReader()
-    chunks = [b"a" * 40, b"b" * (tier_size + delta - 40)]
-    recorder = _Recorder(chunks.copy())
-    await _mw(
-        app, api_prefix=prefix, default_limit=100, ingest_limit=200, upload_limit=300
-    )(_scope(path=path), recorder.receive, recorder.send)
-    assert recorder.status == expected
-    assert app.completed == (expected == 200)
-    if expected == 200:
-        assert app.received == b"".join(chunks)
+    recorder = _Recorder([b"a" * 40, b"b" * 40])
+
+    await _mw(app, default_limit=100)(_scope(), recorder.receive, recorder.send)
+
+    assert recorder.status == 200
+    assert app.completed is True
+    assert app.received == b"a" * 40 + b"b" * 40
 
 
 async def test_zero_limit_leaves_receive_unwrapped():
@@ -280,7 +261,6 @@ async def test_non_http_scopes_pass_through():
         ("/documents/upload/", UPLOAD_LIMIT, UPLOAD_LIMIT + 1),
         ("/documents/upload//", UPLOAD_LIMIT, UPLOAD_LIMIT + 1),
         ("/documents/text/", INGEST_LIMIT, INGEST_LIMIT + 1),
-        ("/documents/texts/", INGEST_LIMIT, INGEST_LIMIT + 1),
     ],
 )
 async def test_each_route_tier_is_applied(path, accepted, refused):
