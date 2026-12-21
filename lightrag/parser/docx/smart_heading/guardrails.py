@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -1079,6 +1079,7 @@ def verify_content_preservation(
     *,
     toc_indices: set[int] = frozenset(),
     ignored_output_texts: Sequence[str] = (),
+    joined_heading_indices: Collection[int] = frozenset(),
 ) -> list[str]:
     """I1 multiset check: every pass1-read paragraph's text must appear in
     the union of the output blocks' content∪heading. Returns the canonical
@@ -1111,15 +1112,31 @@ def verify_content_preservation(
     that no single output line equals, forcing a spurious fallback. Heading
     merges / soft-break heading joins still resolve through the tolerance
     pass (several source lines → one joined output line).
+
+    ``joined_heading_indices`` are the records pass 3 rendered as ONE line
+    although their text carries soft breaks (soft-break headings). The
+    tolerance pass cannot always place them: a heading line that equals
+    another paragraph's line takes that paragraph's output in the exact pass.
+    When the line-split accounting reports a loss, these records are
+    accounted for unsplit, as rendered. The line-split verdict is tried
+    first, so it stands whenever it passes.
     """
     first: list[str] = []
-    for canonicalize in (canonicalize_paragraph_text, _canonicalize_i1_line):
-        missing = _i1_missing(
-            records, blocks, toc_indices, ignored_output_texts, canonicalize
-        )
-        if not missing:
-            return []
-        first = first or missing
+    for unsplit in (frozenset(), frozenset(joined_heading_indices)):
+        if first and not unsplit:
+            break
+        for canonicalize in (canonicalize_paragraph_text, _canonicalize_i1_line):
+            missing = _i1_missing(
+                records,
+                blocks,
+                toc_indices,
+                ignored_output_texts,
+                canonicalize,
+                unsplit,
+            )
+            if not missing:
+                return []
+            first = first or missing
     return first
 
 
@@ -1129,8 +1146,13 @@ def _i1_missing(
     toc_indices: set[int],
     ignored_output_texts: Sequence[str],
     canonicalize: Callable[[str], str],
+    unsplit: Collection[int],
 ) -> list[str]:
-    """One I1 accounting under ``canonicalize``: what stays unaccounted for."""
+    """One I1 accounting under ``canonicalize``: what stays unaccounted for.
+
+    The text of a record in ``unsplit`` is one line (whitespace, soft breaks
+    included, is dropped by ``canonicalize``); every other text is split.
+    """
     source: list[str] = []
     for i, rec in enumerate(records):
         if rec.kind != "para" or i in toc_indices:
@@ -1138,7 +1160,8 @@ def _i1_missing(
         for piece in (rec.text, rec.demoted_body_text):
             if not piece:
                 continue
-            for line in piece.split("\n"):
+            whole = piece is rec.text and i in unsplit
+            for line in [piece] if whole else piece.split("\n"):
                 canon = canonicalize(line)
                 if canon:
                     source.append(canon)
