@@ -166,11 +166,13 @@ def _collect_docx_inline_text(
             # ends inside it. Display equations go one per line.
             from lightrag.parser.docx.omml import convert_omml_to_latex
 
-            # A nested field's result hides an m:oMathPara only as a whole,
-            # and the check above skips it then.
             equations: list[str] = []
             omaths = [child] if tag == _M + "oMath" else _docx_display_equations(child)
             for omath in omaths:
+                # An equation reached through an mc:AlternateContent can be a
+                # hidden nested field's result while its m:oMathPara is not.
+                if omath in hidden:
+                    continue
                 # A Word run inside an equation, such as a hyperlink's, is not
                 # part of its LaTeX; it is read as before, after the LaTeX of
                 # its own equation.

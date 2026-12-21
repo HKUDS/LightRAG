@@ -948,13 +948,28 @@ def test_extract_text_docx_leaves_out_runs_that_are_not_the_paragraph_text():
         f"{_run('one')}"
         '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
         f"{_run(' tail')}"
+        # The same with a display equation as the nested result, wrapped in
+        # AlternateContent inside its m:oMathPara: the equation is hidden.
+        '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+        "<w:r><w:instrText> IF </w:instrText></w:r>"
+        '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+        "<w:r><w:instrText> REF a </w:instrText></w:r>"
+        '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+        f'<m:oMathPara {_M_DECL}><mc:AlternateContent xmlns:mc="{mc}">'
+        '<mc:Choice Requires="w14"><m:oMath><m:r><m:t>x=2</m:t></m:r></m:oMath>'
+        "</mc:Choice></mc:AlternateContent></m:oMathPara>"
+        '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+        '<w:r><w:instrText> = 1 "two" "none" </w:instrText></w:r>'
+        '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+        f"{_run(' two')}"
+        '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
     )
 
     def build(document):
         _append_xml(document, f"<w:p {_W_DECL}>{content}</w:p>")
 
     assert extract_text(_built_docx_bytes(build), "docx") == (
-        "NEW PLACE漢CHOICEone tail"
+        "NEW PLACE漢CHOICEone tail two"
     )
 
 
