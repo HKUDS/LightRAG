@@ -1523,6 +1523,14 @@ class WorkerTimeoutError(Exception):
         super().__init__(f"Worker {timeout_type} timeout after {timeout_value}s")
 
 
+class _ExecutionTimeoutExpired(Exception):
+    """Internal marker that max_execution_timeout expired inside a queue worker.
+
+    Deliberately not a TimeoutError: asyncio.TimeoutError is the builtin
+    TimeoutError on Python >= 3.11, which a decorated callable may raise itself.
+    """
+
+
 class HealthCheckTimeoutError(Exception):
     """Health Check-level timeout exception"""
 
@@ -2104,7 +2112,7 @@ def priority_limit_async_func_call(
                     raise
                 # Report the timeout only when it is what cancelled the call.
                 if timed_out and exec_task.cancelled():
-                    raise asyncio.TimeoutError from None
+                    raise _ExecutionTimeoutExpired from None
                 raise
             finally:
                 if timeout_handle is not None:
@@ -2167,7 +2175,7 @@ def priority_limit_async_func_call(
                             if not task_state.future.done():
                                 task_state.future.set_result(result)
 
-                        except asyncio.TimeoutError:
+                        except _ExecutionTimeoutExpired:
                             # Worker-level timeout (max_execution_timeout exceeded)
                             logger.warning(
                                 f"{queue_name}: Worker timeout for task {task_id} after {max_execution_timeout}s"
@@ -2408,7 +2416,7 @@ def priority_limit_async_func_call(
                             if not task_state.future.done():
                                 task_state.future.set_result(result)
 
-                        except asyncio.TimeoutError:
+                        except _ExecutionTimeoutExpired:
                             logger.warning(
                                 f"{queue_name}: Worker timeout for task {task_id} after {max_execution_timeout}s"
                             )
@@ -2925,6 +2933,11 @@ def priority_limit_async_func_call(
                     await _publish_stats()
                     return result
                 except asyncio.TimeoutError:
+                    if not future.cancelled():
+                        # The decorated function raised TimeoutError itself:
+                        # the future is done with an exception, not cancelled.
+                        failed_total += 1
+                        raise
                     # User-level timeout: the task may still be queued (e.g.
                     # waiting for a global slot) — mark it cancelled so no
                     # worker ever calls the provider for it.
@@ -3120,6 +3133,11 @@ def priority_limit_async_func_call(
                     await _publish_stats()
                     return result
                 except asyncio.TimeoutError:
+                    if not future.cancelled():
+                        # The decorated function raised TimeoutError itself:
+                        # the future is done with an exception, not cancelled.
+                        failed_total += 1
+                        raise
                     # This is user-level timeout (asyncio.wait_for caused)
                     # Mark cancellation request
                     async with task_states_lock:

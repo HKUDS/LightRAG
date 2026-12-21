@@ -1225,6 +1225,39 @@ async def test_execution_timeout_fails_the_call_and_frees_the_worker(global_limi
 
 
 @pytest.mark.parametrize("global_limit", [False, True])
+@pytest.mark.parametrize("user_timeout", [None, 5.0])
+async def test_decorated_function_timeout_error_propagates(global_limit, user_timeout):
+    """A TimeoutError raised by the wrapped callable propagates unchanged
+    instead of being rewritten into a worker or user timeout."""
+    _init({GROUP: 1} if global_limit else None)
+
+    async def func(value):
+        if value == "timeout":
+            raise TimeoutError("provider timed out")
+        return value
+
+    wrapped = lr_utils.priority_limit_async_func_call(
+        1,
+        llm_timeout=1,
+        queue_name="provider timeout",
+        concurrency_group=GROUP if global_limit else None,
+    )(func)
+    try:
+        call_kwargs = {"_timeout": user_timeout} if user_timeout is not None else {}
+        with pytest.raises(TimeoutError, match="provider timed out"):
+            await wrapped("timeout", **call_kwargs)
+        assert await asyncio.wait_for(wrapped("next"), timeout=2.0) == "next"
+        stats = await _wait_drained(wrapped)
+        assert stats["failed_total"] == 1
+        assert stats["completed_total"] == 1
+        assert stats["cancelled_total"] == 0
+        if global_limit:
+            assert await ss.global_concurrency_in_use(GROUP) == 0
+    finally:
+        await wrapped.shutdown(graceful=False)
+
+
+@pytest.mark.parametrize("global_limit", [False, True])
 @pytest.mark.parametrize("first", ["execution_timeout", "caller_cancel"])
 async def test_timeout_and_caller_cancel_cancel_running_call_once(global_limit, first):
     """The execution timeout and a caller cancel may both hit one running
