@@ -1850,6 +1850,15 @@ class RedisDocStatusStorage(DocStatusStorage):
                                         sort_key = data.get(sort_field, "")
 
                                     doc_status = DocProcessingStatus.from_stored(data)
+                                    # A non-string timestamp cannot be sorted
+                                    # against ISO strings, nor serialized by
+                                    # the paginated REST response.
+                                    if not isinstance(
+                                        doc_status.created_at, str
+                                    ) or not isinstance(doc_status.updated_at, str):
+                                        raise TypeError(
+                                            "created_at/updated_at must be strings"
+                                        )
                                     all_docs.append((doc_id, doc_status, sort_key))
 
                                 except (json.JSONDecodeError, KeyError, TypeError) as e:

@@ -145,7 +145,7 @@ Here are some examples of common settings for LLM and Embedding models:
 
 ```
 LLM_BINDING=openai
-LLM_MODEL=gpt-4o
+LLM_MODEL=gpt-6-luna
 LLM_BINDING_HOST=https://api.openai.com/v1
 LLM_BINDING_API_KEY=your_api_key
 
@@ -179,7 +179,7 @@ EMBEDDING_DIM=1024
 
 ```
 LLM_BINDING=openai
-LLM_MODEL=gpt-4o
+LLM_MODEL=gpt-6-luna
 LLM_BINDING_HOST=https://api.openai.com/v1
 LLM_BINDING_API_KEY=your_api_key
 
@@ -613,6 +613,10 @@ server {
    - `MAX_DOCUMENT_TEXT_BYTES` (default 5 MiB, `0` disables) bounds the parsed text of one document in UTF-8 bytes. A document is processed as one unit, so this bounds the memory one document can take. `/documents/text` and `/documents/texts` answer **413** for an over-limit text; on every other path (upload, scan, `ainsert`) the document is marked `FAILED` before chunking with the size in its error message. It counts text, not file size: a large PDF of images parses into little text.
    - `MAX_PENDING_DOCUMENTS` bounds how many documents may be active (`PENDING`/`PARSING`/`ANALYZING`/`PROCESSING`) or reserved by an in-flight request. Over capacity the server answers **429** with a `Retry-After` header and a detail naming the current count, the requested count and the capacity — refused *before* the body is transferred. `/documents/scan` and manual retries exceed the cap on purpose; the documents they create make ordinary uploads wait.
 
+7. **Client IP behind a proxy**: uvicorn, also inside `lightrag-gunicorn` workers, takes the client IP from `X-Forwarded-For` only when the request comes from an address in `FORWARDED_ALLOW_IPS` (default `127.0.0.1,::1`), so the configuration above works as is when Nginx and LightRAG run directly on the same host. When the proxy runs on another host, or LightRAG runs in a container, set `FORWARDED_ALLOW_IPS` in `.env` to the proxy's address as LightRAG sees it. The value is a comma-separated list of addresses and CIDR ranges; it replaces the default, so keep `127.0.0.1,::1` in it if you still need them, and note that an entry that is not a valid address or range is ignored without an error. Otherwise every request appears to come from the proxy, and the `/login` limiter, which counts failed attempts per client IP and username, puts every client in one bucket per username.
+   - Never set it to `*` while the port can be reached without the proxy: uvicorn then takes the leftmost `X-Forwarded-For` entry, which the client writes, so every client chooses its own IP.
+   - `docker-compose.yml` publishes the port on `${HOST:-0.0.0.0}`. When a proxy on the same machine fronts the container, set `HOST=127.0.0.1` in `.env` so the port is reachable only through the proxy; the container itself keeps listening on `0.0.0.0`. The proxy's connections then reach the container from the gateway of the compose network, not from `127.0.0.1`, so also set `FORWARDED_ALLOW_IPS` to that network's subnet, which `docker network inspect <project>_default` shows.
+
 ### Offline Deployment
 
 Official LightRAG Docker images are fully compatible with offline or air-gapped environments. If you want to build up your own offline environment, please refer to [Offline Deployment Guide](./OfflineDeployment.md).
@@ -1029,7 +1033,7 @@ Current vision-capable providers are `openai`, `openai_responses`, `azure_openai
 ```bash
 VLM_PROCESS_ENABLE=true
 VLM_LLM_BINDING=openai
-VLM_LLM_MODEL=gpt-4o
+VLM_LLM_MODEL=gpt-6-luna
 VLM_LLM_BINDING_HOST=https://api.openai.com/v1
 VLM_LLM_BINDING_API_KEY=your_vlm_api_key
 VLM_MAX_IMAGE_BYTES=5242880
@@ -1475,15 +1479,15 @@ TIMEOUT=150
 MAX_ASYNC_LLM=4
 
 LLM_BINDING=openai
-LLM_MODEL=gpt-4o-mini
+LLM_MODEL=gpt-6-luna
 LLM_BINDING_HOST=https://api.openai.com/v1
 LLM_BINDING_API_KEY=your-api-key
-KEYWORD_LLM_MODEL=gpt-4o-mini
-QUERY_LLM_MODEL=gpt-4o
+KEYWORD_LLM_MODEL=gpt-6-luna
+QUERY_LLM_MODEL=gpt-6-sol
 
 ### Optional VLM configuration for documents using i/t/e process options
 VLM_PROCESS_ENABLE=false
-# VLM_LLM_MODEL=gpt-4o
+# VLM_LLM_MODEL=gpt-6-luna
 # VLM_MAX_IMAGE_BYTES=5242880
 # SURROUNDING_LEADING_MAX_TOKENS=2000
 # SURROUNDING_TRAILING_MAX_TOKENS=2000
@@ -1540,7 +1544,7 @@ Full multimodal setup with the MinerU official API and a VLM:
 ```bash
 LIGHTRAG_PARSER=*:native-iteP,*:mineru-iteP,*:legacy-R
 VLM_PROCESS_ENABLE=true
-VLM_LLM_MODEL=gpt-4o
+VLM_LLM_MODEL=gpt-6-luna
 MINERU_API_MODE=official
 MINERU_API_TOKEN=your_mineru_api_token
 MINERU_OFFICIAL_ENDPOINT=https://mineru.net

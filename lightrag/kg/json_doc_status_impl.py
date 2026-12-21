@@ -937,7 +937,9 @@ class JsonDocStatusStorage(DocStatusStorage):
         construction — counting it as present without confirming that
         would let ``total_count`` overstate what pages can actually
         deliver. (Fields the dataclass does not declare are tolerated,
-        not treated as malformed.)
+        not treated as malformed.) A row whose ``created_at`` or
+        ``updated_at`` is not a string is rejected too: it would break the
+        sort below and cannot be serialized by the paginated REST response.
 
         Attempts the SAME normalisation + construction as
         ``_doc_processing_status_from_row``, but on a shallow copy that is
@@ -947,7 +949,11 @@ class JsonDocStatusStorage(DocStatusStorage):
         ever deep-copied.
         """
         try:
-            DocProcessingStatus.from_stored(self._normalize_status_row(dict(row)))
+            doc = DocProcessingStatus.from_stored(self._normalize_status_row(dict(row)))
+            if not isinstance(doc.created_at, str) or not isinstance(
+                doc.updated_at, str
+            ):
+                raise TypeError("created_at/updated_at must be strings")
             return True
         except (KeyError, TypeError) as e:
             logger.error(f"[{self.workspace}] Error processing document {doc_id}: {e}")

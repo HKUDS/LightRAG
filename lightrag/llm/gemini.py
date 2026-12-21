@@ -260,11 +260,14 @@ def _ensure_api_key(api_key: str | None) -> str:
         # Return empty string for Vertex AI mode (not used)
         return ""
 
-    key = api_key or os.getenv("LLM_BINDING_API_KEY") or os.getenv("GEMINI_API_KEY")
+    # GEMINI_API_KEY outranks the generic LLM_BINDING_API_KEY: gemini_embed
+    # shares this lookup, and with a non-Gemini LLM binding that generic key
+    # belongs to another provider and must not be sent to Google.
+    key = api_key or os.getenv("GEMINI_API_KEY") or os.getenv("LLM_BINDING_API_KEY")
     if not key:
         raise ValueError(
             "Gemini API key not provided. "
-            "Set LLM_BINDING_API_KEY or GEMINI_API_KEY in the environment."
+            "Set GEMINI_API_KEY (or LLM_BINDING_API_KEY) in the environment."
         )
     return key
 
@@ -777,6 +780,22 @@ async def gemini_complete_if_cache(
                     )
 
                     if enable_cot:
+                        # Process thought content before regular content so a
+                        # chunk carrying both thought and answer parts emits its
+                        # thought text before closing the COT section (matching
+                        # the non-streaming path).
+                        if thought_text:
+                            if not initial_content_seen and not cot_started:
+                                # Start COT section
+                                yield "<think>"
+                                cot_active = True
+                                cot_started = True
+
+                            # Yield thought content if COT is active
+                            if cot_active:
+                                if text := thought_decoder.feed(thought_text):
+                                    yield text
+
                         # Process regular content
                         if regular_text:
                             if not initial_content_seen:
@@ -792,19 +811,6 @@ async def gemini_complete_if_cache(
                             # Process and yield regular content
                             if text := regular_decoder.feed(regular_text):
                                 yield text
-
-                        # Process thought content
-                        if thought_text:
-                            if not initial_content_seen and not cot_started:
-                                # Start COT section
-                                yield "<think>"
-                                cot_active = True
-                                cot_started = True
-
-                            # Yield thought content if COT is active
-                            if cot_active:
-                                if text := thought_decoder.feed(thought_text):
-                                    yield text
                     else:
                         # COT disabled - only yield regular content
                         if regular_text:

@@ -406,8 +406,7 @@ def _b64_compact_and_size(payload: str) -> tuple[str, int]:
     is attacker-sized, so the duplicate scan/copy is worth avoiding.
     """
     compact = "".join(payload.split())
-    padding = len(compact) - len(compact.rstrip("="))
-    return compact, (len(compact) // 4) * 3 - padding
+    return compact, len(compact.rstrip("=")) * 3 // 4
 
 
 class _ImageBudgetExceeded(Exception):
@@ -1379,6 +1378,8 @@ class _MarkdownImageResolver:
         # which matters because the payload is attacker-supplied and would
         # otherwise be fully decoded before anyone checked.
         compact, decoded_size = _b64_compact_and_size(payload)
+        if decoded_size > self._max_bytes:
+            return self._skip("image exceeds size limit", src)
         if decoded_size > self._budget.remaining_bytes():
             return self._drop_over_budget("data-url image", src)
         try:

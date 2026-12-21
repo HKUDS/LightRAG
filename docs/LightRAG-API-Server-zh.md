@@ -145,7 +145,7 @@ LightRAG 支持以下 embedding 后端：
 
 ```
 LLM_BINDING=openai
-LLM_MODEL=gpt-4o
+LLM_MODEL=gpt-6-luna
 LLM_BINDING_HOST=https://api.openai.com/v1
 LLM_BINDING_API_KEY=your_api_key
 
@@ -179,7 +179,7 @@ EMBEDDING_DIM=1024
 
 ```
 LLM_BINDING=openai
-LLM_MODEL=gpt-4o
+LLM_MODEL=gpt-6-luna
 LLM_BINDING_HOST=https://api.openai.com/v1
 LLM_BINDING_API_KEY=your_api_key
 
@@ -613,6 +613,10 @@ server {
    - `MAX_DOCUMENT_TEXT_BYTES`（默认 5 MiB，`0` 关闭）按 UTF-8 字节数限制单篇文档解析后的文本。文档以整篇为单位处理，因此它限制了单篇文档能占用的内存。`/documents/text` 和 `/documents/texts` 对超限文本返回 **413**；其他路径（上传、扫描、`ainsert`）会在分块前把文档标记为 `FAILED`，错误信息中写明实际大小。它限制的是文本而非文件大小：图片很多的大 PDF 解析出的文本往往很少。
    - `MAX_PENDING_DOCUMENTS` 限制可同时处于活跃状态（`PENDING`/`PARSING`/`ANALYZING`/`PROCESSING`）或被在飞请求预留的文档数。超容量时返回 **429**,带 `Retry-After` 头,detail 里给出当前数量、本次请求数量与容量——且**在 body 传输之前**就拒绝。`/documents/scan` 与人工重试按设计突破该上限;它们产生的文档会让普通上传排队等待。
 
+7. **代理后的客户端 IP**：uvicorn（包括 `lightrag-gunicorn` 的 worker）只在请求来自 `FORWARDED_ALLOW_IPS` 中的地址时才从 `X-Forwarded-For` 读取客户端 IP（默认 `127.0.0.1,::1`），因此 Nginx 与 LightRAG 直接运行在同一主机上时，上面的配置可直接使用。代理运行在其他主机上，或 LightRAG 运行在容器中时，请在 `.env` 中将 `FORWARDED_ALLOW_IPS` 设置为 LightRAG 看到的代理地址。该值是以逗号分隔的地址和 CIDR 网段列表；它会替换默认值，如仍需信任 `127.0.0.1,::1`，请一并写上；不是合法地址或网段的条目会被静默忽略，不会报错。否则所有请求都会显示为来自代理，而按客户端 IP 和用户名统计失败次数的 `/login` 限流器会让所有客户端共用同一个用户名桶。
+   - 端口可以绕过代理直接访问时，切勿设置为 `*`：此时 uvicorn 会采用 `X-Forwarded-For` 最左侧的条目，而该条目由客户端填写，任何客户端都能自选 IP。
+   - `docker-compose.yml` 将端口发布在 `${HOST:-0.0.0.0}` 上。由同一台机器上的代理转发到容器时，请在 `.env` 中设置 `HOST=127.0.0.1`，使端口只能经由代理访问；容器内部仍监听 `0.0.0.0`。此时代理的连接在容器看来来自 compose 网络的网关，而不是 `127.0.0.1`，因此还需将 `FORWARDED_ALLOW_IPS` 设置为该网络的子网，可通过 `docker network inspect <project>_default` 查看。
+
 ### 离线部署
 
 官方的 LightRAG Docker 镜像完全兼容离线或隔离网络环境。如需搭建自己的离线部署环境，请参考 [离线部署指南](./OfflineDeployment.md)。
@@ -1011,7 +1015,7 @@ VLM_LLM_MODEL=gpt-6.1-terra
 ```bash
 VLM_PROCESS_ENABLE=true
 VLM_LLM_BINDING=openai
-VLM_LLM_MODEL=gpt-4o
+VLM_LLM_MODEL=gpt-6-luna
 VLM_LLM_BINDING_HOST=https://api.openai.com/v1
 VLM_LLM_BINDING_API_KEY=your_vlm_api_key
 VLM_MAX_IMAGE_BYTES=5242880
@@ -1412,15 +1416,15 @@ TIMEOUT=150
 MAX_ASYNC_LLM=4
 
 LLM_BINDING=openai
-LLM_MODEL=gpt-4o-mini
+LLM_MODEL=gpt-6-luna
 LLM_BINDING_HOST=https://api.openai.com/v1
 LLM_BINDING_API_KEY=your-api-key
-KEYWORD_LLM_MODEL=gpt-4o-mini
-QUERY_LLM_MODEL=gpt-4o
+KEYWORD_LLM_MODEL=gpt-6-luna
+QUERY_LLM_MODEL=gpt-6-sol
 
 ### Optional VLM configuration for documents using i/t/e process options
 VLM_PROCESS_ENABLE=false
-# VLM_LLM_MODEL=gpt-4o
+# VLM_LLM_MODEL=gpt-6-luna
 # VLM_MAX_IMAGE_BYTES=5242880
 # SURROUNDING_LEADING_MAX_TOKENS=2000
 # SURROUNDING_TRAILING_MAX_TOKENS=2000
@@ -1477,7 +1481,7 @@ LIGHTRAG_PARSER=*:native-teP,*:legacy-R
 ```bash
 LIGHTRAG_PARSER=*:native-iteP,*:mineru-iteP,*:legacy-R
 VLM_PROCESS_ENABLE=true
-VLM_LLM_MODEL=gpt-4o
+VLM_LLM_MODEL=gpt-6-luna
 MINERU_API_MODE=official
 MINERU_API_TOKEN=your_mineru_api_token
 MINERU_OFFICIAL_ENDPOINT=https://mineru.net

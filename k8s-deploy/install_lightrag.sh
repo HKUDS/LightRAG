@@ -71,7 +71,8 @@ helm upgrade --install lightrag $SCRIPT_DIR/lightrag \
   --set-string env.POSTGRES_PASSWORD=$POSTGRES_PASSWORD \
   --set-string env.NEO4J_PASSWORD=$NEO4J_PASSWORD \
   --set-string env.LLM_BINDING=openai \
-  --set-string env.LLM_MODEL=gpt-4o-mini \
+  --set-string env.LLM_MODEL=gpt-6-luna \
+  --set-string env.OPENAI_LLM_REASONING_EFFORT=low \
   --set-string env.LLM_BINDING_HOST=$OPENAI_API_BASE \
   --set-string env.LLM_BINDING_API_KEY=$OPENAI_API_KEY \
   --set-string env.EMBEDDING_BINDING=openai \

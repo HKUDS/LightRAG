@@ -47,6 +47,7 @@ import shlex
 import sqlite3
 import sys
 import tempfile
+from contextlib import closing
 from dataclasses import dataclass, field
 from typing import Any, Iterator
 
@@ -132,9 +133,8 @@ class ImportReport:
 class _IdSpool:
     """Private on-disk set of node ids and undirected edge pairs."""
 
-    def __init__(self) -> None:
-        self._dir = tempfile.mkdtemp(prefix="lightrag-import-")
-        self._db = sqlite3.connect(os.path.join(self._dir, "ids.sqlite"))
+    def __init__(self, db: sqlite3.Connection) -> None:
+        self._db = db
         self._db.execute("CREATE TABLE nodes (id TEXT PRIMARY KEY) WITHOUT ROWID")
         self._db.execute(
             "CREATE TABLE pairs (a TEXT NOT NULL, b TEXT NOT NULL, PRIMARY KEY (a, b))"
@@ -167,12 +167,6 @@ class _IdSpool:
         )
         return row.fetchone() is not None
 
-    def close(self) -> None:
-        self._db.close()
-        for name in os.listdir(self._dir):
-            os.remove(os.path.join(self._dir, name))
-        os.rmdir(self._dir)
-
 
 # --------------------------------------------------------------------------
 # Reading and validating the file.
@@ -181,14 +175,33 @@ class _IdSpool:
 
 def _records(path: str) -> Iterator[tuple[int, dict[str, Any]]]:
     """Yield ``(line_number, record)`` for every non-blank line."""
-    with open(path, encoding="utf-8") as stream:
-        for number, line in enumerate(stream, start=1):
+    # Read as lightrag-diff-graph reads it: decoded line by line, so a byte
+    # that is not UTF-8 is refused with its line number like any other
+    # malformed input instead of ending the run with a traceback.
+    with open(path, "rb") as stream:
+        for number, data in enumerate(stream, start=1):
+            try:
+                line = data.decode("utf-8")
+            except UnicodeDecodeError:
+                raise ImportRefused(f"line {number}: not UTF-8 text") from None
             if not line.strip():
                 continue
             try:
                 record = json.loads(line)
+                # The record must also write back as strict UTF-8 JSON: this
+                # refuses bare NaN / Infinity and a lone surrogate escape
+                # (\ud800), which the SQLite spool cannot store.
+                json.dumps(record, ensure_ascii=False, allow_nan=False).encode()
             except json.JSONDecodeError as exc:
                 raise ImportRefused(f"line {number}: not valid JSON ({exc.msg})")
+            except (ValueError, RecursionError) as exc:
+                # The line holds a value this tool cannot carry: ValueError
+                # covers an integer past Python's digit limit, a bare NaN /
+                # Infinity and UnicodeEncodeError; RecursionError is nesting
+                # deeper than the interpreter's limit.
+                raise ImportRefused(
+                    f"line {number}: unsupported JSON value ({exc})"
+                ) from None
             if not isinstance(record, dict):
                 raise ImportRefused(f"line {number}: expected a JSON object")
             yield number, record
@@ -506,8 +519,11 @@ async def import_graph(
         resume=resume,
         dry_run=dry_run,
     )
-    spool = _IdSpool()
-    try:
+    with (
+        tempfile.TemporaryDirectory(prefix="lightrag-import-") as tmp,
+        closing(sqlite3.connect(os.path.join(tmp, "ids.sqlite"))) as db,
+    ):
+        spool = _IdSpool(db)
         _scan(path, spool, report, skip_dangling_edges)
         report.target_was_empty, foreign = await _foreign_target_object(
             storage, spool, batch_size, whole_target=resume
@@ -535,8 +551,6 @@ async def import_graph(
 
         await _commit_graph_or_raise(storage, "graph import")
         return report
-    finally:
-        spool.close()
 
 
 # --------------------------------------------------------------------------

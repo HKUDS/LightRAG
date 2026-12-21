@@ -26,11 +26,9 @@ from lightrag.utils_pipeline import compute_text_content_hash, make_lightrag_doc
 
 pytestmark = pytest.mark.offline
 
-_MD = """# Doc Title
+_MD = """# Doc Title{before_image}![x](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==)
 
-Intro ![x](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==).
-
-## Section A
+## <mddrawing ref="d1"/> Press # ![key](key.png)
 
 | Name | Age |
 |------|-----|
@@ -44,7 +42,7 @@ $$
 """
 
 
-def _build_sidecar(tmp_path: Path, md_text: str = _MD) -> Path:
+def _build_sidecar(tmp_path: Path, md_text: str) -> Path:
     parser = NativeMarkdownParser()
     parsed_dir = tmp_path / "doc.md.parsed"
     asset_dir = parsed_dir / "doc.blocks.assets"
@@ -73,8 +71,11 @@ def _content_lines(parsed_dir: Path) -> list[str]:
     return [line for line in lines if json.loads(line).get("type") == "content"]
 
 
-def test_sidecar_files_and_payload(tmp_path: Path):
-    parsed_dir = _build_sidecar(tmp_path)
+@pytest.mark.parametrize(
+    "before_image", [" ##\n\nIntro ", " "], ids=["body", "heading"]
+)
+def test_sidecar_files_and_payload(tmp_path: Path, before_image: str):
+    parsed_dir = _build_sidecar(tmp_path, _MD.format(before_image=before_image))
     assert (parsed_dir / "doc.blocks.jsonl").is_file()
     assert (parsed_dir / "doc.tables.json").is_file()
     assert (parsed_dir / "doc.equations.json").is_file()
@@ -82,12 +83,19 @@ def test_sidecar_files_and_payload(tmp_path: Path):
     assets = list((parsed_dir / "doc.blocks.assets").iterdir())
     assert len(assets) == 1 and assets[0].read_bytes().startswith(b"\x89PNG")
 
-    meta_line = json.loads(
-        (parsed_dir / "doc.blocks.jsonl").read_text().splitlines()[0]
-    )
+    blocks = (parsed_dir / "doc.blocks.jsonl").read_text()
+    assert "base64" not in blocks
+    meta_line, title, section = map(json.loads, blocks.splitlines())
     assert meta_line["document_format"] == "md"
     assert meta_line["doc_title"] == "Doc Title"
     assert meta_line["parse_engine"] == "native"
+    assert title["heading"] == "Doc Title"
+    assert title["positions"][0]["anchor"] == "Doc Title"
+    # Skipping the relative image must not turn the literal # into closing
+    # syntax, and an author-written marker example stays in the heading.
+    assert section["heading"] == '<mddrawing ref="d1"/> Press #'
+    assert section["parent_headings"] == ["Doc Title"]
+    assert title["content"].startswith(f"# Doc Title{before_image}<drawing ")
 
     tables = json.loads((parsed_dir / "doc.tables.json").read_text())["tables"]
     fmts = sorted(t["format"] for t in tables.values())

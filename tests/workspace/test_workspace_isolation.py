@@ -60,6 +60,9 @@ from lightrag.kg.shared_storage import (
 @pytest.fixture(autouse=True)
 def setup_shared_data():
     """Initialize shared data before each test"""
+    # Another test on this worker may have left shared data initialized with a
+    # default workspace; initialize_share_data would keep that state.
+    finalize_share_data()
     initialize_share_data()
     yield
     finalize_share_data()

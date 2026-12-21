@@ -594,15 +594,6 @@ def extract_paragraph_content(
             if latex:
                 parts.append(f"<equation>{latex}</equation>")
             return
-        if tag == "oMathPara":
-            from .omml import convert_omml_to_latex
-
-            for omath in node:
-                if omath.tag.split("}")[-1] == "oMath":
-                    latex = convert_omml_to_latex(omath)
-                    if latex:
-                        parts.append(f"<equation>{latex}</equation>")
-            return
         if node.tag == MC_ALTERNATE_CONTENT:
             branch = select_alternate_content_branch(node)
             if branch is not None:
@@ -1301,8 +1292,13 @@ def extract_docx_blocks(
         return _assemble_blocks_legacy(records, parse_warnings, parse_metadata)
 
     _restore_display_labels(read_records, smart_result)
+    joined_heading_indices: set[int] = set()
     smart_blocks = _assemble_blocks_smart(
-        records, smart_result, parse_warnings, parse_metadata
+        records,
+        smart_result,
+        parse_warnings,
+        parse_metadata,
+        joined_heading_indices=joined_heading_indices,
     )
 
     # Landing guardrails: any violation abandons the smart output for THIS
@@ -1327,6 +1323,7 @@ def extract_docx_blocks(
                 else []
             ),
         ],
+        joined_heading_indices=joined_heading_indices,
     )
     i2_violations = _guards.verify_baseline_heading_retention(records, all_decisions)
     i3_violations = _guards.verify_anchor_semantics(all_decisions)
@@ -1747,6 +1744,8 @@ def _assemble_blocks_smart(
     smart_result,
     parse_warnings: dict | None,
     parse_metadata: dict | None,
+    *,
+    joined_heading_indices: set[int] | None = None,
 ) -> list:
     """Smart (pass3) assembly: rebuild blocks from records + HeadingDecisions.
 
@@ -1759,6 +1758,10 @@ def _assemble_blocks_smart(
     heading/level come from the decisions (merged texts, demotions to
     ``full_text_raw``), and ``parent_headings`` chains rebuild naturally from
     the final levels.
+
+    ``joined_heading_indices``, when given, receives the index of every
+    heading record whose soft-break lines were rendered as one line, for I1
+    (:func:`guardrails.verify_content_preservation`).
     """
     # Module-level function: ``_guards`` is a local of extract_docx_blocks and
     # out of scope here, so import the shared ellipsis constant locally (mirrors
@@ -1970,6 +1973,8 @@ def _assemble_blocks_smart(
                 from .smart_heading.title_block import flatten_heading_line
 
                 heading_text = flatten_heading_line(heading_text) or heading_text
+                if joined_heading_indices is not None:
+                    joined_heading_indices.add(i)
             truncated_text = truncate_heading(heading_text, heading_para_id)
             clean_heading_text = strip_heading_markdown_prefix(truncated_text)
 

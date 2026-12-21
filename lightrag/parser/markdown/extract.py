@@ -80,13 +80,16 @@ DRAWING_MARKER_RE = re.compile(r'<mddrawing ref="([^"]+)"/>')
 #
 # An ATX heading. As in CommonMark, up to three spaces may precede the opening
 # ``#`` run; four (or a tab) make an indented code line, which stays text.
-# Group 2 is the text with surrounding whitespace dropped: it ends at the last
-# non-space character, found by one backtrack of ``.*``.
-_HEADING_RE = re.compile(r"^ {0,3}(#{1,6})\s+((?:.*\S)?)\s*$")
-# Trailing closing-hash run of an ATX heading (``## Foo ##`` → ``Foo``). The
+# The ``#`` run ends at whitespace or at the end of the line, so a bare ``#`` is
+# an empty heading while ``#topic`` stays text. Group 2 is the text with
+# surrounding whitespace dropped: it ends at the last non-space character, found
+# by one backtrack of ``.*``.
+_HEADING_RE = re.compile(r"^ {0,3}(#{1,6})(?:\s+|$)((?:.*\S)?)\s*$")
+# Trailing closing-hash run of an ATX heading (``## Foo ##`` → ``Foo``); a
+# title that is only such a run (``# ###``) leaves an empty heading. The
 # lookbehind starts a match only at the first space of a run, so a long run
 # that is not followed by ``#`` is scanned once rather than once per position.
-_HEADING_TRAILING_HASHES_RE = re.compile(r"(?<!\s)\s++#++\s*+$")
+_HEADING_TRAILING_HASHES_RE = re.compile(r"(?:^|(?<!\s)\s++)#++\s*+$")
 # A fence opener or closer, with its leading whitespace in group 1. As in
 # CommonMark, the info string after a backtick run may not contain a backtick: a
 # line holding only an inline code span such as ```pip install x``` is text, not
@@ -211,10 +214,6 @@ class MarkdownExtraction:
     equations: dict[str, str] = field(default_factory=dict)
     drawings: dict[str, dict] = field(default_factory=dict)
     assets: dict[str, dict] = field(default_factory=dict)
-
-
-def _clean_heading(text: str) -> str:
-    return _HEADING_TRAILING_HASHES_RE.sub("", text).strip()
 
 
 def _iter_row_cells(s: str) -> Iterator[str]:
@@ -851,6 +850,17 @@ def extract_markdown(
             }
         return drawing_marker(ref)
 
+    def _parse_heading(source: str) -> tuple[str, str]:
+        # A skipped image can expose a literal # at the end of the heading.
+        closing = _HEADING_TRAILING_HASHES_RE.search(source)
+        raw = _replace_inline_images(source, _resolve_image)
+        text = raw.removesuffix(closing[0]) if closing else raw
+        # Keep author-written marker examples, removing only generated drawings.
+        clean = DRAWING_MARKER_RE.sub(
+            lambda m: "" if m.group(1) in out.drawings else m.group(0), text
+        ).strip()
+        return raw, clean
+
     def _emit_inline(line: str) -> None:
         nonlocal has_block_payload
         before = len(out.drawings)
@@ -951,8 +961,7 @@ def extract_markdown(
                 i += 1
                 continue
             level = len(heading_match.group(1))
-            raw = heading_match.group(2)
-            clean = _clean_heading(raw)
+            raw, clean = _parse_heading(heading_match.group(2))
             while heading_stack and heading_stack[-1][0] >= level:
                 heading_stack.pop()
             parents = [h for _, h in heading_stack if h]
@@ -1275,15 +1284,25 @@ _FENCE_MAX_INDENT = 3
 def _consume_block_equation(lines: list[str], start: int) -> tuple[int, str]:
     """Parse a ``$$``-delimited block equation starting at ``lines[start]``.
 
-    Returns ``(lines_consumed, latex)`` or ``(0, "")`` when the block is not
-    closed (treated as plain text by the caller). Only paragraph-level math is
-    recognised: the opening line's stripped text must start with ``$$``.
+    Returns ``(lines_consumed, latex)``, or ``(0, "")`` when the line does not
+    open a block: the ``$$`` is never closed, or it closes on the opening line
+    with anything after it (prose, or a second ``$$`` span). The caller then
+    keeps the line as plain text. Only paragraph-level math is recognised: the
+    opening line's stripped text must start with ``$$``.
     """
     first = lines[start].strip()
     inner_first = first[2:]
     # Single-line ``$$ … $$``.
     if inner_first.rstrip().endswith("$$") and len(inner_first.rstrip()) >= 2:
         latex = inner_first.rstrip()[:-2].strip()
+        # ``$$a$$ and $$b$$`` closes its first ``$$`` before the line ends:
+        # two spans with prose between, not one block. A pair that opens with
+        # an escaped dollar (``\$$p$`` inside ``\text{}``) is not a closer.
+        closer = latex.find("$$")
+        while closer >= 0:
+            if not _is_escaped_at(latex, closer):
+                return 0, ""
+            closer = latex.find("$$", closer + 1)
         return 1, latex
     # ``$$ … $$`` followed by prose closes on its own line: not a block.
     if "$$" in inner_first:

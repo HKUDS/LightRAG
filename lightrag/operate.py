@@ -788,6 +788,15 @@ async def _summarize_descriptions(
 # They are never valid entity types, so reject them at the extraction source.
 _RESERVED_ENTITY_TYPES = frozenset({"__proto__", "constructor", "prototype"})
 
+# The commas an LLM writes instead of ``,`` between list items in an entity
+# type or a relation's keywords: the fullwidth comma, the ideographic comma
+# (full and halfwidth) and the Arabic comma. Both fields are read as ``,``
+# lists downstream (the first-type rule, the edge merge and the deletion
+# rebuild), so a list joined by any of these would stay one value there.
+_LIST_COMMAS = str.maketrans(
+    {"\uff0c": ",", "\u3001": ",", "\uff64": ",", "\u060c": ","}
+)
+
 
 def _normalize_and_validate_entity_type(entity_type: str, context: str) -> str | None:
     """Validate and normalize a sanitized entity_type extracted from an LLM.
@@ -799,7 +808,8 @@ def _normalize_and_validate_entity_type(entity_type: str, context: str) -> str |
     Returns the cleaned, space-stripped, lowercased type, or ``None`` when the
     entity must be dropped:
     - empty, or containing a structural delimiter character;
-    - all-empty after a comma split;
+    - all-empty after a comma split (the fullwidth, ideographic and Arabic
+      commas count as commas);
     - a reserved JavaScript prototype member name (see ``_RESERVED_ENTITY_TYPES``).
 
     ``context`` is a short caller-supplied descriptor included in warning logs.
@@ -811,6 +821,7 @@ def _normalize_and_validate_entity_type(entity_type: str, context: str) -> str |
         return None
 
     # Handle comma-separated entity types by finding the first non-empty token
+    entity_type = entity_type.translate(_LIST_COMMAS)
     if "," in entity_type:
         original = entity_type
         tokens = [t.strip() for t in entity_type.split(",")]
@@ -948,7 +959,7 @@ def _handle_single_relationship_extraction(
         edge_keywords = sanitize_and_normalize_extracted_text(
             record_attributes[3], remove_inner_quotes=True
         )
-        edge_keywords = edge_keywords.replace("，", ",").replace("،", ",")
+        edge_keywords = edge_keywords.translate(_LIST_COMMAS)
 
         # Process relationship description with same cleaning pipeline
         edge_description = sanitize_and_normalize_extracted_text(
@@ -1260,7 +1271,7 @@ async def _process_json_extraction_result(
                 _json_extraction_field_text(rel_data.get("keywords"), ", "),
                 remove_inner_quotes=True,
             )
-            edge_keywords = edge_keywords.replace("，", ",").replace("،", ",")
+            edge_keywords = edge_keywords.translate(_LIST_COMMAS)
 
             edge_description = sanitize_and_normalize_extracted_text(
                 _json_extraction_field_text(rel_data.get("description"), "\n"),
@@ -2314,6 +2325,36 @@ def _surviving_chunk_file_paths(
     return limited
 
 
+def _append_file_paths(
+    stored: str | None, new_paths: list[str], global_config: dict[str, Any]
+) -> str:
+    """Add unseen paths to a stored ``file_path``, bounded like the merges."""
+    placeholder = global_config.get(
+        "file_path_more_placeholder", DEFAULT_FILE_PATH_MORE_PLACEHOLDER
+    )
+    file_paths = [
+        path
+        for path in (stored or "").split(GRAPH_FIELD_SEP)
+        if path and not path.startswith(f"...{placeholder}")
+    ]
+    added = [path for path in dict.fromkeys(new_paths) if path not in file_paths]
+    if not added:
+        return stored or ""
+    file_paths.extend(added)
+    max_file_paths = global_config.get("max_file_paths", DEFAULT_MAX_FILE_PATHS)
+    if len(file_paths) > max_file_paths:
+        limit_method = (
+            global_config.get("source_ids_limit_method") or SOURCE_IDS_LIMIT_METHOD_KEEP
+        )
+        if limit_method == SOURCE_IDS_LIMIT_METHOD_FIFO:
+            file_paths = file_paths[-max_file_paths:]
+            file_paths.append(f"...{placeholder}...(FIFO)")
+        else:
+            file_paths = file_paths[:max_file_paths]
+            file_paths.append(f"...{placeholder}...(KEEP Old)")
+    return GRAPH_FIELD_SEP.join(file_paths)
+
+
 def _rebuild_record_chunk_ids(
     chunk_ids: list[str], limited_chunk_ids: list[str], limit_method: str
 ) -> list[str]:
@@ -2446,12 +2487,24 @@ async def _rebuild_single_entity(
     # Collect entity data from the chunks the insert merge reads it from:
     # _merge_nodes_then_upsert keeps only the capped chunks' records under KEEP
     # and every chunk's records under FIFO, where the cap trims source_id only.
+    # file_path follows those chunks too. One that names the entity only as a
+    # relation endpoint has no entity record to carry its path, so that path
+    # comes from the chunk itself.
     all_entity_data = []
+    file_paths_list = []
+    seen_paths = set()
     for chunk_id in _rebuild_record_chunk_ids(
         normalized_chunk_ids, limited_chunk_ids, limit_method
     ):
-        if chunk_id in chunk_entities and entity_name in chunk_entities[chunk_id]:
-            all_entity_data.extend(chunk_entities[chunk_id][entity_name])
+        records = chunk_entities.get(chunk_id, {}).get(entity_name) or []
+        all_entity_data.extend(records)
+        chunk_paths = [record.get("file_path") for record in records] or [
+            ((chunk_data_by_id or {}).get(chunk_id) or {}).get("file_path")
+        ]
+        for file_path in chunk_paths:
+            if file_path and file_path not in seen_paths:
+                file_paths_list.append(file_path)
+                seen_paths.add(file_path)
 
     if not all_entity_data:
         # An entity the surviving records know only as a relation endpoint is
@@ -2527,19 +2580,12 @@ async def _rebuild_single_entity(
     # Process cached entity data
     descriptions = []
     entity_types = []
-    file_paths_list = []
-    seen_paths = set()
 
     for entity_data in all_entity_data:
         if entity_data.get("description"):
             descriptions.append(entity_data["description"])
         if entity_data.get("entity_type"):
             entity_types.append(entity_data["entity_type"])
-        if entity_data.get("file_path"):
-            file_path = entity_data["file_path"]
-            if file_path and file_path not in seen_paths:
-                file_paths_list.append(file_path)
-                seen_paths.add(file_path)
 
     # Apply MAX_FILE_PATHS limit
     max_file_paths = global_config.get("max_file_paths", DEFAULT_MAX_FILE_PATHS)
@@ -3068,7 +3114,10 @@ async def _merge_nodes_then_upsert(
                 or not existing_entity_type.strip()
             ):
                 existing_entity_type = "UNKNOWN"
-            # Sanitize entity_type read back from DB to prevent dirty data from propagating
+            # Sanitize entity_type read back from DB to prevent dirty data from
+            # propagating; a type stored before the CJK and Arabic commas were
+            # read as commas still splits here.
+            existing_entity_type = existing_entity_type.translate(_LIST_COMMAS)
             if "," in existing_entity_type:
                 original = existing_entity_type
                 tokens = [t.strip() for t in existing_entity_type.split(",")]
@@ -3462,6 +3511,11 @@ async def _merge_edges_then_upsert(
                     )
 
         new_source_ids = [dp["source_id"] for dp in edges_data if dp.get("source_id")]
+        new_file_paths = {
+            dp["source_id"]: dp["file_path"]
+            for dp in edges_data
+            if dp.get("source_id") and dp.get("file_path")
+        }
 
         storage_key = make_relation_chunk_key(src_id, tgt_id)
         existing_full_source_ids = []
@@ -3583,20 +3637,31 @@ async def _merge_edges_then_upsert(
                         )
                         tracking_changed = True
 
-                endpoint_source_id = GRAPH_FIELD_SEP.join(
-                    apply_source_ids_limit(
-                        endpoint_chunks,
-                        entity_limit,
-                        limit_method,
-                        identifier=f"`{name}`",
-                    )
+                endpoint_source_ids = apply_source_ids_limit(
+                    endpoint_chunks,
+                    entity_limit,
+                    limit_method,
+                    identifier=f"`{name}`",
                 )
+                endpoint_source_id = GRAPH_FIELD_SEP.join(endpoint_source_ids)
                 update_node = (
                     existing_node is None
                     or endpoint_source_id != existing_node.get("source_id", "")
                 )
                 if update_node:
                     node_data = {**node_data, "source_id": endpoint_source_id}
+                    # The appended chunks' files follow them into file_path.
+                    appended_paths = [
+                        new_file_paths[chunk_id]
+                        for chunk_id in endpoint_source_ids
+                        if chunk_id in new_file_paths
+                    ]
+                    if existing_node is not None and appended_paths:
+                        node_data["file_path"] = _append_file_paths(
+                            existing_node.get("file_path"),
+                            appended_paths,
+                            global_config,
+                        )
                     # Verify vector content before publishing the corresponding node.
                     if entity_vdb is not None:
                         content = _truncate_vdb_content(

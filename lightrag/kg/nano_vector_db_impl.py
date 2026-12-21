@@ -6,6 +6,7 @@ import re
 import zlib
 from functools import partial
 from hashlib import md5
+from math import isfinite
 from typing import Any, Awaitable, Callable, Collection, final
 from dataclasses import dataclass
 import numpy as np
@@ -997,6 +998,19 @@ class NanoVectorDBStorage(BaseVectorStorage):
             )  # higher priority for query
             embedding = embedding[0]
 
+        # A finite float32 vector can still overflow or underflow during
+        # normalization. Widening the search cannot fix an unusable query.
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            norm = float(np.linalg.norm(embedding))
+        if not isfinite(norm) or norm == 0.0:
+            # An embedder that returns such a vector is broken; say so rather
+            # than let the empty result read as "nothing matched".
+            logger.warning(
+                f"[{self.workspace}] {self.namespace}: query embedding has an "
+                f"unusable norm ({norm}); no vector search was run"
+            )
+            return []
+
         client = await self._get_client()
         filter_lambda = None
         if allowed is not None:
@@ -1010,22 +1024,32 @@ class NanoVectorDBStorage(BaseVectorStorage):
             rows = getattr(client, "_NanoVectorDB__storage")["data"]
             if not any(filter_lambda(row) for row in rows):
                 return []
-        results = client.query(
-            query=embedding,
-            top_k=top_k,
-            better_than_threshold=self.cosine_better_than_threshold,
-            filter_lambda=filter_lambda,
-        )
-        results = [
+
+        # A zero row in an existing index normalizes to NaNs. NumPy sorts
+        # them first in descending order, so dropping them after top_k alone
+        # would lose valid matches. Widen only when they took a result slot.
+        limit = top_k
+        while True:
+            hits = client.query(
+                query=embedding,
+                top_k=limit,
+                better_than_threshold=self.cosine_better_than_threshold,
+                filter_lambda=filter_lambda,
+            )
+            results = [hit for hit in hits if isfinite(hit["__metrics__"])]
+            if len(results) >= top_k or len(hits) < limit or limit >= len(client):
+                break
+            limit = min(2 * limit, len(client))
+
+        return [
             {
                 **{k: v for k, v in dp.items() if k not in ("vector", WRITE_SEQ_FIELD)},
                 "id": dp["__id__"],
                 "distance": dp["__metrics__"],
                 "created_at": dp.get("__created_at__"),
             }
-            for dp in results
+            for dp in results[:top_k]
         ]
-        return results
 
     @property
     async def client_storage(self):

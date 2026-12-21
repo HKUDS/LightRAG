@@ -301,6 +301,9 @@ async def test_fenced_pipeline_is_409_before_the_body():
         {"path": "/documents/scan"},  # no body, exempt from capacity by design
         {"path": "/query"},
         {"path": "/documents/upload", "method": "GET"},
+        # The router 307-redirects this form to the canonical route; admission
+        # matches the raw path so the redirect, not this middleware, handles it.
+        {"path": "/documents/upload/"},
     ],
 )
 async def test_non_ingestion_requests_pass_through_untouched(scope_kwargs):

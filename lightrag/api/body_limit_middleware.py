@@ -69,7 +69,9 @@ class BodyLimitMiddleware:
         self._api_prefix = (api_prefix or "").rstrip("/")
 
     def _limit_for(self, scope: dict[str, Any]) -> int:
-        route = get_route_path(scope, self._api_prefix)
+        # Match Starlette's trailing-slash redirect before checking Content-Length.
+        # The router has not had a chance to redirect the request yet.
+        route = get_route_path(scope, self._api_prefix).rstrip("/") or "/"
         if route == UPLOAD_PATH:
             return self._upload_limit
         if route in INGEST_TEXT_PATHS:

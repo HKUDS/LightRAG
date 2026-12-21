@@ -605,6 +605,55 @@ class TestKVStorage:
             mock_client.indices.create.assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "existing_mapping, expect_put",
+        [
+            pytest.param(None, False, id="created"),
+            pytest.param({}, True, id="legacy_index_updated"),
+            pytest.param({"date_detection": False}, False, id="already_off"),
+        ],
+    )
+    async def test_initialize_turns_date_detection_off(
+        self, global_config, embed_func, mock_client, existing_mapping, expect_put
+    ):
+        """Date detection would type ``entity_names`` from an entity named
+        like a date: a new index is created without it, and an index created
+        by an older release has it turned off in place. The server behavior
+        is pinned in test_opensearch_kv_create_time_integration.py."""
+        s = self._make(global_config, embed_func)
+        if existing_mapping is not None:
+            mock_client.indices.exists = AsyncMock(return_value=True)
+            mock_client.indices.get_mapping = AsyncMock(
+                return_value={
+                    s._index_name: {
+                        "mappings": {
+                            **existing_mapping,
+                            "_meta": _workspace_index_meta(
+                                s.workspace, s.final_namespace
+                            ),
+                        }
+                    }
+                }
+            )
+        mock_client.indices.put_mapping = AsyncMock()
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            await s.initialize()
+        if existing_mapping is None:
+            mappings = mock_client.indices.create.call_args.kwargs["body"]["mappings"]
+            assert (mappings["dynamic"], mappings["date_detection"]) == (True, False)
+        else:
+            mock_client.indices.create.assert_not_awaited()
+        # The created index is also adopted (a ``_meta`` put); count only
+        # the puts that touch date detection.
+        puts = [
+            c.kwargs
+            for c in mock_client.indices.put_mapping.await_args_list
+            if "date_detection" in c.kwargs["body"]
+        ]
+        expected = [{"index": s._index_name, "body": {"date_detection": False}}]
+        assert puts == (expected if expect_put else [])
+
+    @pytest.mark.asyncio
     async def test_get_by_id(self, global_config, embed_func, mock_client):
         mock_client.mget = AsyncMock(
             return_value={
