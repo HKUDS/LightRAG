@@ -771,7 +771,9 @@ def test_softbreak_heading_lands_single_line(monkeypatch, tmp_path) -> None:
 
     Pass3 renders it as a single CJK-joined line. Multi-line
     headings could never match their I1 source paragraph and would fall the
-    whole document back to baseline."""
+    whole document back to baseline. A second heading whose own text starts
+    with "#" is rendered "# #1 ..."; I1 must strip only that prefix, or the
+    source paragraph reads as lost and the document falls back too."""
     from docx import Document
     from docx.enum.text import WD_BREAK
     from docx.oxml import OxmlElement
@@ -791,6 +793,12 @@ def test_softbreak_heading_lands_single_line(monkeypatch, tmp_path) -> None:
     lvl.set(qn("w:val"), "0")
     para._p.get_or_add_pPr().append(lvl)
     _body_filler(doc, 6)
+    para = doc.add_paragraph()
+    para.add_run("#1 Safety procedures").font.size = Pt(16)
+    lvl = OxmlElement("w:outlineLvl")
+    lvl.set(qn("w:val"), "0")
+    para._p.get_or_add_pPr().append(lvl)
+    _body_filler(doc, 4)
     path = tmp_path / "softbreak.docx"
     doc.save(str(path))
 
@@ -805,46 +813,10 @@ def test_softbreak_heading_lands_single_line(monkeypatch, tmp_path) -> None:
     assert "smart_fallback_baseline" not in warnings  # I1 held
     headings = [b["heading"] for b in blocks]
     assert "年度工作总结与下年度展望" in headings
+    assert "#1 Safety procedures" in headings
     assert all("\n" not in h for h in headings)
     joined = "\n".join(b["content"] for b in blocks)
     assert "# 年度工作总结与下年度展望" in joined
-
-
-def test_heading_starting_with_hash_keeps_smart_result(monkeypatch, tmp_path) -> None:
-    """A heading whose own text starts with "#" ("#1 Safety procedures") is
-    rendered "# #1 Safety procedures". The I1 check must strip only that
-    prefix, or the source paragraph reads as lost and the whole document falls
-    back to baseline. The soft-break test above covers a different I1 mismatch
-    (a multi-line heading), so this case gets its own document."""
-    from docx import Document
-    from docx.oxml import OxmlElement
-    from docx.oxml.ns import qn
-    from docx.shared import Pt
-
-    from lightrag.parser.docx.parse_document import extract_docx_blocks
-
-    doc = Document()
-    for title in ("Overview", "#1 Safety procedures"):
-        para = doc.add_paragraph()
-        para.add_run(title).font.size = Pt(16)
-        lvl = OxmlElement("w:outlineLvl")
-        lvl.set(qn("w:val"), "0")
-        para._p.get_or_add_pPr().append(lvl)
-        _body_filler(doc, 4)
-    path = tmp_path / "hash_heading.docx"
-    doc.save(str(path))
-
-    monkeypatch.setenv("DOCX_SMART_MIN_TOKENS", "10")
-    monkeypatch.setenv("DOCX_SMART_SUBDOC_MIN_TOKENS", "10")
-    warnings: dict = {}
-    blocks = extract_docx_blocks(
-        str(path),
-        parse_warnings=warnings,
-        parse_metadata={},
-        smart_heading_runtime=_Runtime(_make_llm({})),
-    )
-    assert "smart_fallback_baseline" not in warnings
-    assert [b["heading"] for b in blocks] == ["Overview", "#1 Safety procedures"]
 
 
 def test_softbreak_title_block_lands_single_line(monkeypatch, tmp_path) -> None:

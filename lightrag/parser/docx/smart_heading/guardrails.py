@@ -771,13 +771,13 @@ def is_toc_dot_leader_line(line: str) -> bool:
 
 
 def canonicalize_paragraph_text(text: str) -> str:
-    """Whitespace-free, markdown-prefix-free canonical form (I1 comparisons).
+    """Whitespace-free, markdown-prefix-free canonical form (TOC line matching).
 
     ALL whitespace goes (the sidecar-backfill lesson: collapsing to single
     spaces broke zero-width CJK splits), and a leading markdown ``#`` run is
-    stripped so rendered heading lines compare equal to their source
-    paragraphs. Placeholder tokens are left as-is — table/equation/drawing
-    payloads are covered by their own asset integrity checks, not I1.
+    stripped, with or without a space after it. Placeholder tokens are left
+    as-is. I1 does not use this: it needs the renderer's exact prefix rule
+    (:func:`_canonicalize_i1_line`).
     """
     stripped = _HEADING_PREFIX_RE.sub("", (text or "").strip())
     return re.sub(r"\s+", "", stripped)
