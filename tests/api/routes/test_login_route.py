@@ -18,6 +18,7 @@ import httpx
 import pytest
 from fastapi import APIRouter
 from fastapi.testclient import TestClient
+from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from tests.api._cheap_bcrypt import CHEAP_DUMMY_SPEC
 
@@ -137,10 +138,18 @@ def _build_server(monkeypatch):
     return lightrag_server, app
 
 
-def _client_with_account(monkeypatch, username="admin", password="s3cret-plain"):
-    """Build a client whose auth_handler has a single configured account."""
+def _client_with_account(
+    monkeypatch, username="admin", password="s3cret-plain", forwarded_allow_ips=None
+):
+    """Build a client whose auth_handler has a single configured account.
+
+    ``forwarded_allow_ips`` wraps the app in uvicorn's proxy-headers middleware,
+    trusting those peers the way ``FORWARDED_ALLOW_IPS`` does in production.
+    """
     lightrag_server, app = _build_server(monkeypatch)
     monkeypatch.setattr(lightrag_server.auth_handler, "accounts", {username: password})
+    if forwarded_allow_ips is not None:
+        app = ProxyHeadersMiddleware(app, trusted_hosts=forwarded_allow_ips)
     return lightrag_server, TestClient(app)
 
 
@@ -263,22 +272,59 @@ def test_login_success_resets_lockout(monkeypatch):
     assert status("bad") == 401  # would be 429 if the success had not reset
 
 
-def test_login_lockout_is_per_username(monkeypatch):
-    """Locking one username must not lock a different one from the same IP."""
+@pytest.mark.parametrize(
+    ("forwarded_allow_ips", "next_forwarded_for", "next_username", "expected"),
+    [
+        pytest.param(None, None, "bob", 401, id="other-username-same-ip"),
+        pytest.param(
+            "testclient", "198.51.100.7", "admin", 401, id="trusted-proxy-other-client"
+        ),
+        pytest.param(
+            "127.0.0.1", "198.51.100.7", "admin", 429, id="untrusted-peer-forged-header"
+        ),
+    ],
+)
+def test_login_lockout_bucket_is_client_ip_and_username(
+    monkeypatch, forwarded_allow_ips, next_forwarded_for, next_username, expected
+):
+    """The lockout bucket is the resolved client IP plus the username.
+
+    Behind a peer listed in FORWARDED_ALLOW_IPS the client IP comes from
+    X-Forwarded-For, so another client behind the same proxy keeps its own
+    bucket; from an unlisted peer the header is ignored and cannot be used to
+    leave a locked bucket.
+    """
     monkeypatch.setenv("LOGIN_MAX_FAILED_ATTEMPTS", "2")
-    _server, client = _client_with_account(monkeypatch)  # only "admin" configured
+    _server, client = _client_with_account(  # only "admin" configured
+        monkeypatch, forwarded_allow_ips=forwarded_allow_ips
+    )
+    locked_client = {"X-Forwarded-For": "198.51.100.6"}
 
     for _ in range(2):
-        client.post("/login", data={"username": "admin", "password": "bad"})
+        client.post(
+            "/login",
+            data={"username": "admin", "password": "bad"},
+            headers=locked_client,
+        )
     assert (
-        client.post("/login", data={"username": "admin", "password": "bad"}).status_code
+        client.post(
+            "/login",
+            data={"username": "admin", "password": "bad"},
+            headers=locked_client,
+        ).status_code
         == 429
     )
 
-    # A different username has its own bucket and is still only rejected as 401.
+    headers = (
+        {} if next_forwarded_for is None else {"X-Forwarded-For": next_forwarded_for}
+    )
     assert (
-        client.post("/login", data={"username": "bob", "password": "bad"}).status_code
-        == 401
+        client.post(
+            "/login",
+            data={"username": next_username, "password": "bad"},
+            headers=headers,
+        ).status_code
+        == expected
     )
 
 

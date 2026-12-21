@@ -254,6 +254,13 @@ async def test_non_http_scopes_pass_through():
         ("/documents/texts", INGEST_LIMIT, INGEST_LIMIT + 1),
         # Upload derives from MAX_UPLOAD_SIZE plus multipart overhead.
         ("/documents/upload", INGEST_LIMIT + 1, UPLOAD_LIMIT + 1),
+        # Starlette's redirect_slashes rstrips trailing slashes and 307-redirects
+        # these forms to the canonical route; this middleware runs before it and
+        # must apply the same tier. An ordinary route stays at the default.
+        ("/api/chat/", DEFAULT_LIMIT, DEFAULT_LIMIT + 1),
+        ("/documents/upload/", UPLOAD_LIMIT, UPLOAD_LIMIT + 1),
+        ("/documents/upload//", UPLOAD_LIMIT, UPLOAD_LIMIT + 1),
+        ("/documents/text/", INGEST_LIMIT, INGEST_LIMIT + 1),
     ],
 )
 async def test_each_route_tier_is_applied(path, accepted, refused):

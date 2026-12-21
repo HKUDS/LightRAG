@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from functools import partial
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -14,14 +15,14 @@ from llama_index.core.base.embeddings.base import BaseEmbedding
 from llama_index.core.storage.kvstore import SimpleKVStore
 from pydantic import Field
 
-from lightrag.exceptions import APIConnectionError
+from lightrag.exceptions import APIConnectionError, EmptyTruncatedResponseError
 from lightrag.llm import llama_index_impl
 from lightrag.llm.llama_index_impl import (
     llama_index_complete,
     llama_index_complete_if_cache,
     llama_index_embed,
 )
-from lightrag.utils import EmbeddingFunc
+from lightrag.utils import EmbeddingFunc, is_truncated_response
 
 pytestmark = pytest.mark.offline
 
@@ -37,15 +38,21 @@ class _FakeChatResponse:
 
 
 class _FakeLLM:
-    def __init__(self, content: str = "answer") -> None:
-        self.content = content
+    def __init__(
+        self, content: str = "answer", *, finish_reason: str | None = None
+    ) -> None:
+        self.response = _FakeChatResponse(content)
+        if finish_reason is not None:
+            self.response.raw = SimpleNamespace(
+                choices=[SimpleNamespace(finish_reason=finish_reason)]
+            )
         self.received_kwargs = None
         self.received_messages = None
 
     async def achat(self, messages, **kwargs):
         self.received_messages = messages
         self.received_kwargs = kwargs
-        return _FakeChatResponse(self.content)
+        return self.response
 
 
 @pytest.mark.asyncio
@@ -75,6 +82,7 @@ async def test_llama_index_complete_accepts_llm_instance_kwarg():
     )
 
     assert result == "hello back"
+    assert not is_truncated_response(result)
     assert [
         (message.role.value, message.content) for message in llm.received_messages
     ] == [
@@ -116,16 +124,27 @@ async def test_llama_index_complete_forwards_chat_kwargs():
 
 
 @pytest.mark.asyncio
-async def test_llama_index_complete_folds_max_tokens_into_chat_kwargs():
+@pytest.mark.parametrize("finish_reason", ["stop", "length"])
+async def test_llama_index_complete_folds_max_tokens_into_chat_kwargs(finish_reason):
     """max_tokens is injected by use_llm_func_with_cache when configured.
     llama_index_complete_if_cache has no top-level parameter for it, but
     forwards chat_kwargs straight into achat() -- so it must be folded in
     there instead of silently discarded."""
-    llm = _FakeLLM()
+    llm = _FakeLLM(content="some text", finish_reason=finish_reason)
 
-    await llama_index_complete("hi", llm_instance=llm, max_tokens=256)
+    result = await llama_index_complete("hi", llm_instance=llm, max_tokens=256)
 
     assert llm.received_kwargs == {"max_tokens": 256}
+    assert result == "some text"
+    assert is_truncated_response(result) is (finish_reason == "length")
+
+
+@pytest.mark.asyncio
+async def test_llama_index_complete_rejects_empty_truncated_response():
+    llm = _FakeLLM(content="   ", finish_reason="length")
+
+    with pytest.raises(EmptyTruncatedResponseError, match="token limit"):
+        await llama_index_complete("hi", llm_instance=llm)
 
 
 @pytest.mark.asyncio
