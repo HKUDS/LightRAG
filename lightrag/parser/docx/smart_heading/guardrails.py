@@ -13,6 +13,7 @@ constants: DEFAULT_* lives in ``lightrag.constants``; the matching env var
 
 from __future__ import annotations
 
+import itertools
 import os
 import re
 from collections.abc import Sequence
@@ -1082,11 +1083,13 @@ def verify_content_preservation(
     the union of the output blocks' content∪heading. Returns the canonical
     forms that are MISSING (empty list = pass).
 
-    Exact line-level multiset matching first. A multi-line paragraph whose
-    lines did not all match is then tried as its lines joined, the form a
-    soft-break heading is rendered in, and gives back the lines it took: a
-    heading line that equals another paragraph's line would otherwise keep
-    that paragraph's output. Leftovers get one merge tolerance pass — every
+    Exact line-level multiset matching first. If that reports a loss, the
+    multi-line paragraphs whose joined form is in the output are re-read as
+    soft-break headings (rendered as their lines joined), in every mix up to
+    ``_I1_MAX_JOINED_CANDIDATES`` of them: a heading line that equals another
+    paragraph's line otherwise takes that paragraph's output. Any reading
+    that accounts for every paragraph passes. Leftovers of a reading get one
+    merge tolerance pass — every
     leftover OUTPUT line must be exactly the concatenation of consecutive
     leftover source paragraphs in document order, each consumed at most
     once (covers heading merges).
@@ -1136,6 +1139,44 @@ def verify_content_preservation(
             canons = [_canonicalize_i1_line(line) for line in piece.split("\n")]
             pieces.append([c for c in canons if c])
 
+    # A multi-line piece is either a body paragraph (its lines appear as
+    # lines) or a soft-break heading (its lines appear joined). Only a piece
+    # whose joined form is in the output can be the latter.
+    candidates = [
+        k
+        for k, canons in enumerate(pieces)
+        if len(canons) > 1 and out_lines.get("".join(canons), 0) > 0
+    ]
+    # No joined reading first: a document plain line matching accounts for is
+    # never re-read. Then every candidate joined, then the mixed readings.
+    readings: list[tuple[int, ...]] = [(), tuple(candidates)]
+    if len(candidates) <= _I1_MAX_JOINED_CANDIDATES:
+        for size in range(1, len(candidates)):
+            readings.extend(itertools.combinations(candidates, size))
+    first: list[str] = []
+    for reading in dict.fromkeys(readings):
+        missing = _i1_missing(pieces, dict(out_lines), frozenset(reading))
+        if not missing:
+            return []
+        first = first or missing
+    return first
+
+
+# Above this many pieces that could be soft-break headings, I1 tries only
+# "none joined" and "all joined" instead of every mix (2**n readings).
+_I1_MAX_JOINED_CANDIDATES = 6
+
+
+def _i1_missing(
+    pieces: Sequence[list[str]], out_lines: dict[str, int], joined: frozenset[int]
+) -> list[str]:
+    """One I1 accounting of ``pieces`` against ``out_lines`` (consumed).
+
+    The pieces in ``joined`` are read as soft-break headings and must appear
+    as their lines joined; every other piece line-by-line, exactly first and
+    then through the merge tolerance. Returns what is left unaccounted for.
+    """
+
     def _take(canon: str) -> bool:
         count = out_lines.get(canon, 0)
         if count > 0:
@@ -1143,42 +1184,16 @@ def verify_content_preservation(
             return True
         return False
 
-    # Line match first, so a joined form never takes a line that another
-    # paragraph matches exactly.
-    matched = [[_take(c) for c in canons] for canons in pieces]
-    joined = [False] * len(pieces)
-
-    def _match_joined(only_unmatched: bool) -> None:
-        # A multi-line piece may be a soft-break heading, rendered as its
-        # lines joined: take that line and give back the lines the piece took,
-        # which belong to other paragraphs.
-        for k, (canons, hits) in enumerate(zip(pieces, matched)):
-            if len(canons) < 2 or joined[k] or all(hits) == only_unmatched:
-                continue
-            if _take("".join(canons)):
-                for c, hit in zip(canons, hits):
-                    if hit:
-                        out_lines[c] += 1
-                hits[:] = [True] * len(canons)
-                joined[k] = True
-
-    def _leftovers() -> list[str]:
-        left: list[str] = []
-        for canons, hits in zip(pieces, matched):
-            for k, c in enumerate(canons):
-                if not hits[k]:
-                    hits[k] = _take(c)
-                    if not hits[k]:
-                        left.append(c)
-        return left
-
-    _match_joined(only_unmatched=True)
-    leftovers_src = _leftovers()
+    leftovers_src: list[str] = []
+    for k in sorted(joined):
+        whole = "".join(pieces[k])
+        if not _take(whole):
+            leftovers_src.append(whole)
     if leftovers_src:
-        # Every line of a soft-break heading can also be another paragraph's
-        # whole line and have taken it; its joined form is then still unused.
-        _match_joined(only_unmatched=False)
-        leftovers_src = _leftovers()
+        return leftovers_src
+    for k, canons in enumerate(pieces):
+        if k not in joined:
+            leftovers_src.extend(c for c in canons if not _take(c))
 
     missing: list[str] = []
     if leftovers_src:
