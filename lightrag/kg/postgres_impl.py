@@ -4971,7 +4971,13 @@ class PGVectorStorage(BaseVectorStorage):
         embedding_dim: int,
         legacy_count: int,
     ) -> None:
-        """Raise VectorSpaceMismatchError if legacy rows differ in dimension."""
+        """Refuse legacy rows whose vectors are in another embedding space.
+
+        Raises ``VectorSpaceMismatchError`` when this workspace's legacy rows
+        have a dimension other than ``embedding_dim``; call it before anything
+        is created or migrated. A sample with no vector never refuses, and a
+        failed probe is a ``DataMigrationError``, never the refusal.
+        """
         if legacy_count <= 0:
             return
         legacy_dim = None
@@ -5039,9 +5045,8 @@ class PGVectorStorage(BaseVectorStorage):
             raise
         except Exception as e:
             raise DataMigrationError(
-                f"Could not verify legacy table vector dimension: {e}. "
-                f"Proceeding with caution..."
-            )
+                f"Could not verify legacy table vector dimension: {e}"
+            ) from e
 
     @staticmethod
     async def setup_table(
@@ -5141,15 +5146,14 @@ class PGVectorStorage(BaseVectorStorage):
                 count_result = await db.query(count_query, [workspace])
                 legacy_count = count_result.get("count", 0) if count_result else 0
 
-                if legacy_count > 0:
-                    await PGVectorStorage._check_legacy_vector_dimension(
-                        db,
-                        legacy_table_name,
-                        table_name,
-                        workspace,
-                        embedding_dim,
-                        legacy_count,
-                    )
+                await PGVectorStorage._check_legacy_vector_dimension(
+                    db,
+                    legacy_table_name,
+                    table_name,
+                    workspace,
+                    embedding_dim,
+                    legacy_count,
+                )
 
             await PGVectorStorage._pg_create_table(
                 db, table_name, base_table, embedding_dim
