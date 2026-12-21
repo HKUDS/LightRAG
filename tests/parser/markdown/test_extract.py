@@ -1062,10 +1062,14 @@ def test_block_equation_single_and_multiline():
     # The tilde line is LaTeX spacing, not a fence: it stays equation body.
     md = (
         "$$ E = mc^2 $$\n\ntext\n\n$$\n\\sum x\n$$\n\n"
-        "$$\na &= b \\\\\n~~~~&= c\n$$\n\n# Next\n"
+        "$$\na &= b \\\\\n~~~~&= c\n$$\n\n"
+        # An escaped dollar before inline math is not a second ``$$`` span.
+        "$$\\text{price: \\$$p$}$$\n\n# Next\n"
     )
     ex = _extract(md)
     latexes = list(ex.equations.values())
+    assert len(latexes) == 4
+    assert "\\text{price: \\$$p$}" in latexes
     assert "E = mc^2" in latexes
     assert "\\sum x" in latexes
     assert "a &= b \\\\\n~~~~&= c" in latexes

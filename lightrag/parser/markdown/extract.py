@@ -1287,9 +1287,13 @@ def _consume_block_equation(lines: list[str], start: int) -> tuple[int, str]:
     if inner_first.rstrip().endswith("$$") and len(inner_first.rstrip()) >= 2:
         latex = inner_first.rstrip()[:-2].strip()
         # ``$$a$$ and $$b$$`` closes its first ``$$`` before the line ends:
-        # two spans with prose between, not one block.
-        if "$$" in latex:
-            return 0, ""
+        # two spans with prose between, not one block. A pair that opens with
+        # an escaped dollar (``\$$p$`` inside ``\text{}``) is not a closer.
+        closer = latex.find("$$")
+        while closer >= 0:
+            if not _is_escaped_at(latex, closer):
+                return 0, ""
+            closer = latex.find("$$", closer + 1)
         return 1, latex
     # ``$$ … $$`` followed by prose closes on its own line: not a block.
     if "$$" in inner_first:
