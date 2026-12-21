@@ -6,7 +6,9 @@ the offline guide said ``~/.tiktoken_cache`` — so the guide's
 ``tar ... ~/.tiktoken_cache`` packed a directory that did not exist.
 """
 
+import io
 import os
+import sys
 
 import pytest
 
@@ -98,3 +100,31 @@ def test_unresolvable_home_fails_instead_of_using_temp_dir(
 
     assert excinfo.value.code == 1
     assert seen_cache_dirs == []
+
+
+def test_cli_reports_on_stdout_that_cannot_encode_status_marks(
+    home, monkeypatch, tmp_path, seen_cache_dirs
+):
+    # A cp1252 pipe cannot encode the status marks; the first one used to
+    # raise, so a finished download was reported as failed with status 1.
+    import tiktoken
+
+    def unknown_model(name):
+        raise KeyError(name)
+
+    monkeypatch.setattr(tiktoken, "encoding_for_model", unknown_model)
+    stdout = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", write_through=True)
+    monkeypatch.setattr(sys, "stdout", stdout)
+    monkeypatch.setattr(
+        sys, "argv", ["lightrag-download-cache", "--models", "cl100k_base", "no-such"]
+    )
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(SystemExit) as excinfo:
+        download_cache.main()
+
+    output = stdout.buffer.getvalue().decode("cp1252")
+    assert excinfo.value.code == 2
+    assert "Downloading cl100k_base... \\u2713 Done" in output
+    assert "\\u2717 Failed: Unknown model or encoding 'no-such'" in output
+    assert "Some downloads failed (1/2)" in output
