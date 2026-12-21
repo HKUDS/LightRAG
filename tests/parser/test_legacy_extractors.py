@@ -880,15 +880,16 @@ def test_extract_text_docx_reads_runs_nested_in_a_paragraph():
         '<w:t>0.05 and A</w:t><w:sym w:font="Symbol" w:char="F0B1"/><w:t>B</w:t></w:r>',
         '<w:r><w:t>done </w:t><w:sym w:font="Wingdings" w:char="F0FC"/></w:r>',
         # An equation, inline or on its own line, is read as the LaTeX the
-        # native walkers write. Display equations go one per line, and a Word
-        # run inside an equation (here a hyperlink) is still read.
+        # native walkers write. Display equations go one per line, a blank
+        # one adds no line, and a Word run inside an equation (here a
+        # hyperlink) is still read, right after the LaTeX of its own equation.
         _run("Energy ")
         + f"<m:oMath {_M_DECL}><m:r><m:t>E=m</m:t></m:r><m:sSup><m:e><m:r>"
         "<m:t>c</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup>"
         "</m:oMath>" + _run(" holds"),
-        f"<m:oMathPara {_M_DECL}><m:oMath><m:r><m:t>x+y=1</m:t></m:r></m:oMath>"
-        "<m:oMath><m:r><m:t>x=</m:t></m:r>"
+        f"<m:oMathPara {_M_DECL}><m:oMath><m:r><m:t>x=</m:t></m:r>"
         f'<w:hyperlink w:anchor="eq">{_run("2")}</w:hyperlink></m:oMath>'
+        "<m:oMath/><m:oMath><m:r><m:t>x+y=3</m:t></m:r></m:oMath>"
         "</m:oMathPara>",
     ]
 
@@ -900,7 +901,7 @@ def test_extract_text_docx_reads_runs_nested_in_a_paragraph():
         "Signed by Jane Doe\nDose: 20 mg\nUpdated 2024-05-01\nReutlingen"
         "\np\u22640.05 and A\u00b1B\ndone "
         "\nEnergy E=m{c}^{2} holds"
-        "\nx+y=1\nx=2"
+        "\nx=2\nx+y=3"
     )
 
 

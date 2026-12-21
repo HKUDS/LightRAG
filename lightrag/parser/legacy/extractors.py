@@ -166,17 +166,21 @@ def _collect_docx_inline_text(
             # ends inside it. Display equations go one per line.
             from lightrag.parser.docx.omml import convert_omml_to_latex
 
-            omaths = [
-                omath
-                for omath in ([child] if tag == _M + "oMath" else child)
-                if omath.tag == _M + "oMath" and omath not in hidden
-            ]
-            equations = (convert_omml_to_latex(omath).strip() for omath in omaths)
-            parts.append("\n".join(latex for latex in equations if latex))
-            # Word runs inside an equation (a hyperlink, a tracked insertion)
-            # are not part of its LaTeX; they are read as before.
-            for omath in omaths:
-                _collect_docx_inline_text(omath, parts, hidden)
+            # A nested field's result hides an m:oMathPara only as a whole,
+            # and the check above skips it then.
+            equations: list[str] = []
+            for omath in [child] if tag == _M + "oMath" else child:
+                if omath.tag != _M + "oMath":
+                    continue
+                # A Word run inside an equation, such as a hyperlink's, is not
+                # part of its LaTeX; it is read as before, after the LaTeX of
+                # its own equation.
+                pieces = [convert_omml_to_latex(omath).strip()]
+                _collect_docx_inline_text(omath, pieces, hidden)
+                equation = "".join(pieces)
+                if equation.strip():
+                    equations.append(equation)
+            parts.append("\n".join(equations))
         elif tag == _MC + "AlternateContent":
             from lightrag.parser.docx.ooxml import select_alternate_content_branch
 
