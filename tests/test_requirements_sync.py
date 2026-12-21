@@ -100,6 +100,17 @@ def _file_requirements(path: pathlib.Path) -> list[Requirement]:
     return reqs
 
 
+def test_semantic_vector_resplit_dependency_is_core():
+    """V's oversized-group re-split (and its no-embedding fallback) runs R,
+    whose lazy import needs langchain-text-splitters. A base install must
+    carry it; V's semantic grouping itself still needs only numpy."""
+    project = _load_pyproject()
+    names = {
+        canonicalize_name(Requirement(line).name) for line in project["dependencies"]
+    }
+    assert canonicalize_name("langchain-text-splitters") in names
+
+
 def test_requirements_files_exist():
     names = {p.name for p in _REQUIREMENTS_FILES}
     assert set(_LAYERED_FILES) <= names, names

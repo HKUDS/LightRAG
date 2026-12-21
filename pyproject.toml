@@ -34,6 +34,11 @@ dependencies = [
     # tenacity dependency. With the floor such a bump fails to resolve instead.
     "google-genai>=2.0.0,<3.0.0",
     "json_repair>=0.59.9,<1.0.0",
+    # The R chunking strategy and the V strategy's oversized-group re-split
+    # (also its embedding_func=None fallback) use this base-install dependency.
+    # V's semantic grouping itself uses only numpy. Lazy-imported by
+    # lightrag.chunker.
+    "langchain-text-splitters>=0.3,<2",
     # CommonMark block parsing for the native markdown parser: which indented
     # lines are code, so image examples in them stay literal text.
     "markdown-it-py>=3.0.0,<5.0.0",
@@ -134,9 +139,6 @@ api = [
     "python-pptx>=0.6.21,<2.0.0",  # PPTX processing
     "cairosvg>=2.5.0,<3.0.0",      # SVG->PNG rasterization for native markdown images
     "defusedxml>=0.7.0,<1.0.0",    # Safer XML parser used by parser/docx
-    # Chunking strategy process_options=R; lazy-imported by lightrag.chunker
-    # (V is implemented in lightrag.chunker.semantic_vector and needs numpy only)
-    "langchain-text-splitters>=0.3,<2",
     # NLP runtime for the native docx smart_heading engine parameter
     # (sentence/NER heuristics). Language models are separate wheels pinned in
     # requirements-offline-smart-heading.txt and installed via
