@@ -138,8 +138,8 @@ async def nvidia_openai_embed(
             )
         # NIM labels every row with its input position; vector stores consume
         # rows positionally. An endpoint that omits indices entirely keeps its
-        # response order, but a partially or inconsistently indexed batch or a
-        # mismatched row count is rejected. Mirrors ``openai_embed``.
+        # response order, but a partially or inconsistently indexed batch is
+        # rejected. Mirrors ``openai_embed``.
         indices = [getattr(row, "index", None) for row in rows]
         if any(index is not None for index in indices):
             if (
@@ -152,10 +152,6 @@ async def nvidia_openai_embed(
                     f"for {len(texts)} texts (first 10: {indices[:10]})"
                 )
             rows = sorted(rows, key=lambda row: row.index)
-        elif len(rows) != len(texts):
-            raise ValueError(
-                f"NVIDIA API returned {len(rows)} embeddings for {len(texts)} texts"
-            )
         # The SDK leaves explicitly requested base64 responses encoded.
         # Both encodings return float32, matching ``openai_embed``.
         return np.array(
