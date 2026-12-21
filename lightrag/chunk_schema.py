@@ -235,17 +235,28 @@ def normalize_chunk_sidecar(dp: dict[str, Any]) -> dict[str, Any] | None:
     return {"type": sidecar_type, "id": sidecar_id, "refs": refs}
 
 
+# One ``name="value"`` attribute. Writers escape ``<``, ``>`` and ``"`` in a
+# value. The second form is the same attribute inside a JSON table cell,
+# where the encoder wrote each quote as ``\"``. The tag patterns below and
+# the code that picks the attributes to keep are built from the same parts,
+# so whatever counts as an attribute is read back the same way.
+_ATTR_NAME = r"[\w:-]+"
+_ATTR_VALUE = r'[^"<>]*'
+_ATTR_JSON_VALUE = r'[^"<>\\]*'
+_TAG_ATTR = rf'{_ATTR_NAME}\s*=\s*(?:"{_ATTR_VALUE}"|\\"{_ATTR_JSON_VALUE}\\")'
+_TAG_ATTR_RE = re.compile(
+    rf'({_ATTR_NAME})\s*=\s*(?:(")({_ATTR_VALUE})"|(\\")({_ATTR_JSON_VALUE})\\")'
+)
+
 # What may stand between a tag name and its closing ``>`` or ``/>``: complete
-# ``name="value"`` pairs and nothing else. Neither prose nor a tag body is
-# escaped, so a literal ``<table`` or ``<drawing`` is ordinary input; with a
-# looser rule ("anything up to the next ``>``") such an opener takes the text
-# after it for its attributes, and rewriting the tag deletes that text. With
-# this one a match holds only attribute pairs, so that is all a rewrite can
-# remove. Writers escape ``<``, ``>`` and ``"`` in a value; the optional
-# backslash accepts a tag quoted inside a JSON table cell (``id=\"eq-…\"``).
-# A tag written any other way (single quotes, a bare value, a raw ``<`` in a
-# value) is not matched and stays as it is.
-_TAG_ATTRS = r"""(?:\s+[\w:-]+\s*=\s*\\?"[^"<>]*")*\s*"""
+# attributes and nothing else. Neither prose nor a tag body is escaped, so a
+# literal ``<table`` or ``<drawing`` is ordinary input; with a looser rule
+# ("anything up to the next ``>``") such an opener takes the text after it
+# for its attributes, and rewriting the tag deletes that text. With this one
+# a match holds only attributes, so that is all a rewrite can remove. A tag
+# written any other way (single quotes, a bare value, a raw ``<`` in a value)
+# is not matched and stays as it is.
+_TAG_ATTRS = rf"(?:\s+{_TAG_ATTR})*\s*"
 
 # `<cite type="..." refid="...">visible text</cite>` → `visible text`.
 # The body stops at the next ``<cite`` opener, so a literal ``<cite>`` in
@@ -290,43 +301,34 @@ _CONTAINER_OPEN_RE = re.compile(
     flags=re.IGNORECASE,
 )
 
-# Match attribute pairs like ``caption="text with \"escapes\""``.  We treat
-# only the safe identifier-style attributes; complex quoting is rare in
-# parser output.
-_ATTR_RE = re.compile(
-    r'(\w+)\s*=\s*"((?:[^"\\]|\\.)*)"',
-)
 
+def _kept_attrs(attr_string: str, names: tuple[str, ...]) -> str:
+    """Render the attributes of ``names`` that carry a value, in that order.
 
-def _attrs_to_dict(attr_string: str) -> dict[str, str]:
-    return {
-        match.group(1).lower(): match.group(2)
-        for match in _ATTR_RE.finditer(attr_string)
-    }
-
-
-def _format_attrs(pairs: list[tuple[str, str]]) -> str:
-    return "".join(f' {k}="{v}"' for k, v in pairs if v)
+    Each is written back in the quoting it was read in. A caption of only
+    whitespace counts as absent.
+    """
+    found: dict[str, tuple[str, str]] = {}
+    for match in _TAG_ATTR_RE.finditer(attr_string):
+        if match.group(2):
+            found[match.group(1).lower()] = (match.group(2), match.group(3))
+        else:
+            found[match.group(1).lower()] = (match.group(4), match.group(5))
+    kept = []
+    for name in names:
+        quote, value = found.get(name, ('"', ""))
+        if value.strip() if name == "caption" else value:
+            kept.append(f" {name}={quote}{value}{quote}")
+    return "".join(kept)
 
 
 def _replace_drawing(match: re.Match[str]) -> str:
-    attrs = _attrs_to_dict(match.group(1))
-    caption = attrs.get("caption", "")
-    if not caption.strip():
-        return ""
-    return f"<drawing{_format_attrs([('caption', caption)])} />"
+    caption = _kept_attrs(match.group(1), ("caption",))
+    return f"<drawing{caption} />" if caption else ""
 
 
 def _replace_container_open(match: re.Match[str]) -> str:
-    attrs = _attrs_to_dict(match.group(2))
-    keep: list[tuple[str, str]] = []
-    fmt = attrs.get("format", "")
-    if fmt:
-        keep.append(("format", fmt))
-    caption = attrs.get("caption", "")
-    if caption.strip():
-        keep.append(("caption", caption))
-    return f"<{match.group(1)}{_format_attrs(keep)}>"
+    return f"<{match.group(1)}{_kept_attrs(match.group(2), ('format', 'caption'))}>"
 
 
 def strip_internal_multimodal_markup_for_extraction(

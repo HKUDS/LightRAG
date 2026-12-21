@@ -178,7 +178,8 @@ _MARKUP_ROWS = [
         ),
         # A literal opener takes no later text for its attributes: neither
         # prose up to a ``>`` or ``/>``, nor the cells that follow it. A real
-        # tag quoted inside a JSON cell is still cleaned.
+        # tag quoted inside a JSON cell is still cleaned, and keeps its format
+        # and caption.
         pytest.param(
             "Use <table tags when x > 3, a <drawing with a 16/9 ratio />, "
             "or a <cite closed by > and </cite>.\n\n"
@@ -187,6 +188,7 @@ _MARKUP_ROWS = [
                 [
                     ["<equation", "Revenue grew 12%", ">"],
                     ['<equation id="eq-doc-0002" format="latex">z</equation>'],
+                    ['a <table class="q" caption="Revenue grew 12%"> opener'],
                 ]
             )
             + "</table>",
@@ -196,7 +198,8 @@ _MARKUP_ROWS = [
             + dumps_json_table_body(
                 [
                     ["<equation", "Revenue grew 12%", ">"],
-                    ["<equation>z</equation>"],
+                    ['<equation format="latex">z</equation>'],
+                    ['a <table caption="Revenue grew 12%"> opener'],
                 ]
             )
             + "</table>",
