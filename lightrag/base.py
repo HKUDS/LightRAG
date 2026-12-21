@@ -29,6 +29,7 @@ from .exceptions import (
     StorageRecordNotFoundError,
 )
 from .constants import (
+    DEFAULT_HEALTH_READY_TIMEOUT,
     CUSTOM_CHUNK_PATCH_METADATA_KEY,
     DEFAULT_TOP_K,
     DEFAULT_CHUNK_TOP_K,
@@ -252,7 +253,17 @@ class StorageNameSpace(ABC):
         """Finalize the storage"""
         pass
 
-    async def health_check(self) -> bool:
+    def health_check_key(self) -> tuple[int, str | None] | None:
+        """Return (client identity, optional collection) or None for local storage.
+
+        Remote stores must override this and health_check. An unopened client
+        needs a distinct key so its initialization error is reported.
+        """
+        return None
+
+    async def health_check(
+        self, *, timeout: float = DEFAULT_HEALTH_READY_TIMEOUT
+    ) -> bool:
         """Prove that the storage can serve right now.
 
         Raise when it cannot: the backend is unreachable, the storage was
@@ -265,8 +276,8 @@ class StorageNameSpace(ABC):
         trip that proves it: a ping, ``SELECT 1``, a connectivity check, or
         a lookup of their own collection. The probe must never write and
         must stay cheap, since readiness probes call it every few seconds.
-        The caller (``LightRAG.ahealth_check``) enforces the timeout, so an
-        override does not need its own.
+        The caller bounds the await. Blocking SDK calls must also pass
+        the timeout in seconds to the driver to release executor workers.
         """
         return False
 

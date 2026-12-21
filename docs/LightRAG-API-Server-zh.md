@@ -345,7 +345,7 @@ lightrag-server --port 9621
 
 对查询用户隐藏后台界面是 UX 分流，**不是**安全边界：所有接口的授权仍由服务端强制执行。
 
-> **`WHITELIST_PATHS` 不带前缀书写。** 它的条目是内部路由路径，与路由声明时完全一致。匹配前会先剥离挂载前缀，两种转发方式下都是如此。因此在 `LIGHTRAG_API_PREFIX=/site01` 下，出厂默认的 `WHITELIST_PATHS=/health,/api/*` 本身就是正确的，会豁免浏览器所见的 `/site01/health`。若按浏览器可见形式书写（`WHITELIST_PATHS=/site01/health`），则匹配不到任何路径，反而会让这些路径要求认证。
+> **`WHITELIST_PATHS` 不带前缀书写。** 它的条目是内部路由路径，与路由声明时完全一致。匹配前会先剥离挂载前缀，两种转发方式下都是如此。因此在 `LIGHTRAG_API_PREFIX=/site01` 下，未设置 API key 时的默认值 `WHITELIST_PATHS=/health/*,/api/*` 本身就是正确的，会豁免浏览器所见的 `/site01/health`。若按浏览器可见形式书写（`WHITELIST_PATHS=/site01/health`），则匹配不到任何路径，反而会让这些路径要求认证。
 
 ### 使用 Docker 启动 LightRAG 服务器
 
@@ -785,7 +785,7 @@ print(r.choices[0].message.content)
 LIGHTRAG_API_KEY=your-secure-api-key-here
 ```
 
-> 未设置 `WHITELIST_PATHS` 时，其默认值跟随 `LIGHTRAG_API_KEY`：设置了 key 时为 `/health`，Ollama 模拟端点与其他路由一样需要该 key；未设置 key 时为 `/health,/api/*`，这些端点保持开放（只配置 `AUTH_ACCOUNTS` 时也是如此，因为 Ollama 客户端无法登录）。Ollama 端点既接受 `X-API-Key`，也接受 `Authorization: Bearer <key>`（Ollama 客户端以后者发送 key）；其他路由只接受 `X-API-Key`。如果设置了 key 仍想让 Ollama 端点保持开放，请显式设置 `WHITELIST_PATHS=/health,/api/*`。`/health` 仍保留在白名单中用作存活探针，但其完整配置仅返回给已认证调用方——未认证请求只会得到存活信号。
+> 未设置 `WHITELIST_PATHS` 时，其默认值跟随 `LIGHTRAG_API_KEY`：设置了 key 时为 `/health/*`，Ollama 模拟端点与其他路由一样需要该 key；未设置 key 时为 `/health/*,/api/*`，这些端点保持开放（只配置 `AUTH_ACCOUNTS` 时也是如此，因为 Ollama 客户端无法登录）。Ollama 端点既接受 `X-API-Key`，也接受 `Authorization: Bearer <key>`（Ollama 客户端以后者发送 key）；其他路由只接受 `X-API-Key`。如果设置了 key 仍想让 Ollama 端点保持开放，请显式设置 `WHITELIST_PATHS=/health/*,/api/*`。`/health` 仍保留在白名单中用作存活探针，但其完整配置仅返回给已认证调用方——未认证请求只会得到存活信号。
 >
 > **条目是内部路由路径，永远不带前缀。** `/*` 后缀按路径分段边界匹配，因此 `/api/*` 只覆盖 `/api` 及 `/api/` 之下的路径，不会覆盖别的。如果设置了 `LIGHTRAG_API_PREFIX`，这里**不要**包含它：匹配前会先剥离该前缀，所以 `WHITELIST_PATHS=/health` 会豁免 `/site01/health`，而 `WHITELIST_PATHS=/site01/health` 什么都豁免不了。参见[路径前缀和多站点 WebUI](#路径前缀和多站点-webui)。
 
@@ -841,6 +841,24 @@ lightrag-hash-password --username admin
 `GET /auth-status` 仅新增非敏感布尔字段 `api_key_configured`，依据服务器实际生效的密钥计算。包括 `auth_configured`（仅表示账户配置）在内的原字段含义不变，`/login` 行为不变。前端据此选择支持的流程，不引入新的后端授权策略；本次迁移也不改变 `WHITELIST_PATHS` 的处理。
 
 > 尽管服务器可**同时**配置 API 密钥与账户凭证，但单个程序化请求应**只发送** `X-API-Key` **或** `Authorization: Bearer <token>` 之一，不要同时发送。当两个请求头同时存在时，服务端会优先校验 `Authorization` token；若该 token 无效或过期，即使同时附带了有效的 `X-API-Key`，请求也会以 `401 Invalid token` 被拒绝。本次 WebUI 迁移不改变这一行为。
+
+## Kubernetes 就绪探针
+
+保留 `GET /health` 作为存活探针。若希望存储不可用时暂停向 Pod 发送流量，可将容器的就绪探针改为下方配置。Helm chart 默认仍使用 `/health`。存储初始化完成且所有检查通过时，`GET /health/ready` 返回 200，否则返回 503。
+
+```yaml
+readinessProbe:
+  httpGet:
+    path: /health/ready
+    port: http
+  timeoutSeconds: 7
+  periodSeconds: 10
+  failureThreshold: 3
+```
+
+将 `timeoutSeconds` 设得比 `HEALTH_READY_TIMEOUT`（默认 5 秒）长，以便服务端有时间返回检查结果。若直接访问带前缀的服务，请在探针路径前加上 `LIGHTRAG_API_PREFIX`。
+
+默认的 `/health/*` 允许匿名访问两个探针。显式配置的 `WHITELIST_PATHS=/health` 只豁免存活探针。若需匿名访问就绪探针，请将该项改为 `/health/*`，保留其他条目不变。匿名请求只得到就绪状态，通过认证后还可查看各存储的检查结果。
 
 ## Azure OpenAI 后端配置
 
@@ -1453,7 +1471,7 @@ EMBEDDING_BINDING_HOST=http://localhost:11434
 
 # LIGHTRAG_API_KEY=your-secure-api-key-here-123
 # WHITELIST_PATHS=/api/*
-# WHITELIST_PATHS=/health,/api/*
+# WHITELIST_PATHS=/health/*,/api/*
 ```
 
 ## 文档和块处理逻辑说明

@@ -22,6 +22,7 @@ from typing import Any, AsyncIterator, ClassVar, Collection, Sequence, Union, fi
 import numpy as np
 import configparser
 
+from .storage_health import OpenSearchHealth
 from ..base import (
     CURSOR_END,
     CURSOR_START,
@@ -1177,7 +1178,7 @@ async def _verify_mirrored_id_mapping(client: AsyncOpenSearch, index_name: str) 
 
 @final
 @dataclass
-class OpenSearchKVStorage(BaseKVStorage):
+class OpenSearchKVStorage(OpenSearchHealth, BaseKVStorage):
     """Key-Value storage using OpenSearch. Uses dynamic mapping to support varied schemas."""
 
     supports_strict_point_reads: ClassVar[bool] = True
@@ -1328,14 +1329,6 @@ class OpenSearchKVStorage(BaseKVStorage):
         await _claim_index_for_workspace(
             self.client, self._index_name, self.workspace, self.final_namespace
         )
-
-    async def health_check(self) -> bool:
-        """``ping()`` the OpenSearch cluster; a ``False`` answer is a failure."""
-        if self.client is None:
-            raise StorageNotInitializedError(type(self).__name__)
-        if not await self.client.ping():
-            raise ConnectionError("OpenSearch cluster did not answer the ping")
-        return True
 
     async def _disable_date_detection(self) -> None:
         """Turn date detection off on a KV index created by an older release.
@@ -2367,7 +2360,7 @@ class OpenSearchKVStorage(BaseKVStorage):
 
 @final
 @dataclass
-class OpenSearchDocStatusStorage(DocStatusStorage):
+class OpenSearchDocStatusStorage(OpenSearchHealth, DocStatusStorage):
     """Document status storage using OpenSearch.
 
     Memory-bounding scheduling API (Phase 1): implements native
@@ -2721,14 +2714,6 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
             f"[{self.workspace}] Backfilled '__mirrored_id' for {missing} legacy "
             f"doc(s) in '{self._index_name}'"
         )
-
-    async def health_check(self) -> bool:
-        """``ping()`` the OpenSearch cluster; a ``False`` answer is a failure."""
-        if self.client is None:
-            raise StorageNotInitializedError(type(self).__name__)
-        if not await self.client.ping():
-            raise ConnectionError("OpenSearch cluster did not answer the ping")
-        return True
 
     async def finalize(self):
         """Release the OpenSearch client connection."""
@@ -4163,7 +4148,7 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
 
 @final
 @dataclass
-class OpenSearchGraphStorage(BaseGraphStorage):
+class OpenSearchGraphStorage(OpenSearchHealth, BaseGraphStorage):
     """Graph storage using OpenSearch with separate nodes and edges indices.
 
     Supports two BFS traversal strategies:
@@ -5037,14 +5022,6 @@ class OpenSearchGraphStorage(BaseGraphStorage):
                     f"delete folded reverse doc {old_id} in {self._edges_index} "
                     f"(Phase-2 delete will retry): {e}"
                 )
-
-    async def health_check(self) -> bool:
-        """``ping()`` the OpenSearch cluster; a ``False`` answer is a failure."""
-        if self.client is None:
-            raise StorageNotInitializedError(type(self).__name__)
-        if not await self.client.ping():
-            raise ConnectionError("OpenSearch cluster did not answer the ping")
-        return True
 
     async def finalize(self):
         """Release the OpenSearch client connection."""
@@ -7079,7 +7056,7 @@ class OpenSearchGraphStorage(BaseGraphStorage):
 
 @final
 @dataclass
-class OpenSearchVectorDBStorage(BaseVectorStorage):
+class OpenSearchVectorDBStorage(OpenSearchHealth, BaseVectorStorage):
     """Vector storage using OpenSearch k-NN plugin with corrected cosine score handling."""
 
     client: AsyncOpenSearch = field(default=None)
@@ -7666,14 +7643,6 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
         if refusal is not None:
             raise QueryDocFilterError(refusal)
         return doc_filter
-
-    async def health_check(self) -> bool:
-        """``ping()`` the OpenSearch cluster; a ``False`` answer is a failure."""
-        if self.client is None:
-            raise StorageNotInitializedError(type(self).__name__)
-        if not await self.client.ping():
-            raise ConnectionError("OpenSearch cluster did not answer the ping")
-        return True
 
     async def finalize(self):
         """Flush pending writes and release the OpenSearch client connection.

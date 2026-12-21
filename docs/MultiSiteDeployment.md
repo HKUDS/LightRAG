@@ -97,11 +97,11 @@ Every path the server compares against configuration — `WHITELIST_PATHS` above
 
 ```bash
 LIGHTRAG_API_PREFIX=/site01
-WHITELIST_PATHS=/health,/api/*        # correct: exempts /site01/health and /site01/api/chat
+WHITELIST_PATHS=/health/*,/api/*        # correct: exempts /site01/health and /site01/api/chat
 # WHITELIST_PATHS=/site01/health      # WRONG: matches nothing, /site01/health then needs auth
 ```
 
-So the shipped default needs no change when you add a prefix: `/health` keeps answering unauthenticated liveness probes, and `/api/*` keeps exempting the Ollama-compatible routes — and only those. A `/*` entry matches on path-segment boundaries, so `/api/*` never spills onto a sibling route that merely starts with the same characters.
+The default `/health/*` exemption covers both `/site01/health` and `/site01/health/ready`. The default also includes `/api/*` when no API key is configured. A `/*` entry matches on path-segment boundaries, so `/api/*` never spills onto a sibling route that merely starts with the same characters.
 
 ---
 

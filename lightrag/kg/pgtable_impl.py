@@ -35,8 +35,8 @@ from tenacity import (
     wait_exponential,
 )
 
+from .storage_health import PostgresHealth
 from ..base import BaseGraphStorage
-from ..exceptions import StorageNotInitializedError
 from ..kg.shared_storage import get_data_init_lock
 from ..types import KnowledgeGraph, KnowledgeGraphEdge, KnowledgeGraphNode
 from ..utils import logger, validate_workspace
@@ -265,7 +265,7 @@ END $$;
 
 
 @dataclass
-class PGTableGraphStorage(BaseGraphStorage):
+class PGTableGraphStorage(PostgresHealth, BaseGraphStorage):
     """LightRAG BaseGraphStorage-compatible, PostgreSQL-native graph backend.
 
     This is NOT an AGE / PGGraphStorage clone. It implements the LightRAG
@@ -556,13 +556,6 @@ class PGTableGraphStorage(BaseGraphStorage):
                     self.db = None
                     raise
         logger.info(f"[{self.workspace}] PGTableGraphStorage initialized")
-
-    async def health_check(self) -> bool:
-        """``SELECT 1`` on a pooled connection of the shared PostgreSQL client."""
-        if self.db is None:
-            raise StorageNotInitializedError(type(self).__name__)
-        await self.db.ping()
-        return True
 
     async def finalize(self) -> None:
         if self.db is not None:

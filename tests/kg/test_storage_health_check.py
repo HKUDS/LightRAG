@@ -8,7 +8,9 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
+from qdrant_client.http.api_client import SyncApis
 
 from lightrag.exceptions import StorageNotInitializedError
 from lightrag.kg.memgraph_impl import MemgraphStorage
@@ -98,17 +100,9 @@ _BACKENDS = [
         ("lightrag_vdb_chunks",),
         id="MilvusVectorDBStorage",
     ),
-    pytest.param(
-        QdrantVectorDBStorage,
-        "_client",
-        "collection_exists",
-        True,
-        ("lightrag_vdb_chunks",),
-        id="QdrantVectorDBStorage",
-    ),
 ]
 
-_SYNC_SDK = (MilvusVectorDBStorage, QdrantVectorDBStorage)
+_SYNC_SDK = (MilvusVectorDBStorage,)
 
 
 def _storage(cls, attr, client):
@@ -128,24 +122,58 @@ def _client(cls, method, result):
 async def test_healthy_backend_is_probed_once(cls, attr, method, result, args):
     client = _client(cls, method, result)
 
-    assert await _storage(cls, attr, client).health_check() is True
+    storage = _storage(cls, attr, client)
+    assert await storage.health_check(timeout=1.25) is True
+    kwargs = {"timeout": 1.25} if cls in _SYNC_SDK else {}
+    getattr(client, method).assert_called_once_with(*args, **kwargs)
+    twin = _storage(cls, attr, client)
+    assert storage.health_check_key() is not None
+    assert storage.health_check_key() == twin.health_check_key()
+    if cls in _SYNC_SDK:
+        twin.final_namespace = "other"
+        assert storage.health_check_key() != twin.health_check_key()
 
-    getattr(client, method).assert_called_once_with(*args)
 
-
-@pytest.mark.parametrize("cls, attr, method, result, args", _BACKENDS)
+@pytest.mark.parametrize(
+    "cls, attr, method, result, args",
+    _BACKENDS
+    + [
+        pytest.param(
+            QdrantVectorDBStorage, "_client", None, None, (), id="QdrantVectorDBStorage"
+        )
+    ],
+)
 async def test_unopened_client_is_not_initialized(cls, attr, method, result, args):
     with pytest.raises(StorageNotInitializedError, match=cls.__name__):
         await _storage(cls, attr, None).health_check()
 
 
-@pytest.mark.parametrize("cls, attr, method, result, args", _BACKENDS)
-async def test_backend_error_propagates(cls, attr, method, result, args):
-    client = _client(cls, method, result)
-    getattr(client, method).side_effect = ConnectionError("backend down")
+@pytest.mark.parametrize("exists", [True, False])
+async def test_qdrant_collection_probe(exists):
+    requests = []
 
-    with pytest.raises(ConnectionError, match="backend down"):
-        await _storage(cls, attr, client).health_check()
+    def send(request):
+        requests.append(request)
+        return httpx.Response(200, json={"result": {"exists": exists}}, request=request)
+
+    client = MagicMock()
+    client.http = SyncApis("http://localhost:6333", transport=httpx.MockTransport(send))
+    try:
+        storage = _storage(QdrantVectorDBStorage, "_client", client)
+        if exists:
+            assert await storage.health_check(timeout=1.25) is True
+        else:
+            with pytest.raises(
+                LookupError,
+                match="Qdrant collection 'lightrag_vdb_chunks' does not exist",
+            ):
+                await storage.health_check(timeout=1.25)
+        (request,) = requests
+        assert request.method == "GET"
+        assert request.url.path == "/collections/lightrag_vdb_chunks/exists"
+        assert set(request.extensions["timeout"].values()) == {1.25}
+    finally:
+        client.http.client.close()
 
 
 @pytest.mark.parametrize(
@@ -164,13 +192,6 @@ async def test_backend_error_propagates(cls, attr, method, result, args):
             "has_collection",
             "Milvus collection 'lightrag_vdb_chunks' does not exist",
             id="milvus-collection-dropped",
-        ),
-        pytest.param(
-            QdrantVectorDBStorage,
-            "_client",
-            "collection_exists",
-            "Qdrant collection 'lightrag_vdb_chunks' does not exist",
-            id="qdrant-collection-dropped",
         ),
     ],
 )

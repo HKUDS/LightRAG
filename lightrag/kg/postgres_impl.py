@@ -38,6 +38,7 @@ from tenacity import (
     wait_fixed,
 )
 
+from .storage_health import PostgresHealth
 from ..base import (
     CURSOR_END,
     CURSOR_START,
@@ -66,7 +67,6 @@ from ..exceptions import (
     SourceConflictRepairCASError,
     StorageCapabilityError,
     StorageControlPlaneError,
-    StorageNotInitializedError,
     StorageRecordNotFoundError,
     VectorSpaceMismatchError,
 )
@@ -3702,7 +3702,7 @@ def _config_row_from_pg(row: dict[str, Any]) -> dict[str, Any]:
 
 @final
 @dataclass
-class PGKVStorage(BaseKVStorage):
+class PGKVStorage(PostgresHealth, BaseKVStorage):
     db: PostgreSQLDB = field(default=None)
 
     supports_strict_point_reads: ClassVar[bool] = True
@@ -3750,13 +3750,6 @@ class PGKVStorage(BaseKVStorage):
             else:
                 # Use "default" for compatibility (lowest priority)
                 self.workspace = "default"
-
-    async def health_check(self) -> bool:
-        """``SELECT 1`` on a pooled connection of the shared PostgreSQL client."""
-        if self.db is None:
-            raise StorageNotInitializedError(type(self).__name__)
-        await self.db.ping()
-        return True
 
     async def finalize(self):
         if self.db is not None:
@@ -4586,7 +4579,7 @@ class _PendingPGVectorDoc:
 
 @final
 @dataclass
-class PGVectorStorage(BaseVectorStorage):
+class PGVectorStorage(PostgresHealth, BaseVectorStorage):
     db: PostgreSQLDB | None = field(default=None)
 
     def __post_init__(self):
@@ -5377,13 +5370,6 @@ class PGVectorStorage(BaseVectorStorage):
                 legacy_table_name=self.legacy_table_name,
                 base_table=self.legacy_table_name,  # base_table for DDL template lookup
             )
-
-    async def health_check(self) -> bool:
-        """``SELECT 1`` on a pooled connection of the shared PostgreSQL client."""
-        if self.db is None:
-            raise StorageNotInitializedError(type(self).__name__)
-        await self.db.ping()
-        return True
 
     async def finalize(self):
         """Flush pending vector ops then release the shared PG client.
@@ -6583,7 +6569,7 @@ _DOC_STATUS_DATETIME_COLUMNS = frozenset({"updated_at", "created_at"})
 
 @final
 @dataclass
-class PGDocStatusStorage(DocStatusStorage):
+class PGDocStatusStorage(PostgresHealth, DocStatusStorage):
     db: PostgreSQLDB = field(default=None)
 
     supports_strict_point_reads: ClassVar[bool] = True
@@ -6633,13 +6619,6 @@ class PGDocStatusStorage(DocStatusStorage):
 
             # NOTE: Table creation is handled by PostgreSQLDB.initdb() during initialization
             # No need to create table here as it's already created in the TABLES dict
-
-    async def health_check(self) -> bool:
-        """``SELECT 1`` on a pooled connection of the shared PostgreSQL client."""
-        if self.db is None:
-            raise StorageNotInitializedError(type(self).__name__)
-        await self.db.ping()
-        return True
 
     async def finalize(self):
         if self.db is not None:
@@ -8460,7 +8439,7 @@ _GRAPH_ADVISORY_LOCK_SHARED_SQL = (
 
 @final
 @dataclass
-class PGGraphStorage(BaseGraphStorage):
+class PGGraphStorage(PostgresHealth, BaseGraphStorage):
     def __post_init__(self):
         validate_workspace(self.workspace)
         # Graph name will be dynamically generated in initialize() based on workspace
@@ -8716,13 +8695,6 @@ class PGGraphStorage(BaseGraphStorage):
                     with_age=True,
                     graph_name=self.graph_name,
                 )
-
-    async def health_check(self) -> bool:
-        """``SELECT 1`` on a pooled connection of the shared PostgreSQL client."""
-        if self.db is None:
-            raise StorageNotInitializedError(type(self).__name__)
-        await self.db.ping()
-        return True
 
     async def finalize(self):
         if self.db is not None:

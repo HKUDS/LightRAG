@@ -52,7 +52,7 @@ def _isolate_env(monkeypatch):
     monkeypatch.setenv("AUTH_ACCOUNTS", "")
     monkeypatch.setenv("LIGHTRAG_API_KEY", "")
     monkeypatch.setenv("TOKEN_SECRET", "")
-    monkeypatch.setenv("WHITELIST_PATHS", "/health,/api/*")
+    monkeypatch.setenv("WHITELIST_PATHS", "/health/*,/api/*")
     monkeypatch.setenv("LLM_BINDING", "ollama")
     monkeypatch.setenv("EMBEDDING_BINDING", "ollama")
     # Part of the minimal viable server config since create_app began
@@ -62,11 +62,8 @@ def _isolate_env(monkeypatch):
 
     import lightrag.api.config as config
 
-    config._global_args = None
-    config._initialized = False
-    yield
-    config._global_args = None
-    config._initialized = False
+    monkeypatch.setattr(config, "_global_args", None)
+    monkeypatch.setattr(config, "_initialized", False)
 
 
 class _FakeLightRAG:
@@ -168,7 +165,7 @@ def _set_auth_mode(monkeypatch, *, auth_configured):
 
     monkeypatch.setattr(utils_api, "auth_configured", auth_configured)
     monkeypatch.setattr(
-        utils_api, "whitelist_patterns", [("/health", False), ("/api", True)]
+        utils_api, "whitelist_patterns", [("/health", True), ("/api", True)]
     )
 
 
@@ -355,33 +352,45 @@ _NOT_READY_REPORT = {
 
 
 @pytest.mark.parametrize(
-    "report, status_code, status",
+    "report, status_code, status, public",
     [
-        pytest.param(_READY_REPORT, 200, "ready", id="ready"),
-        pytest.param(_NOT_READY_REPORT, 503, "not_ready", id="not-ready"),
+        pytest.param(_READY_REPORT, 200, "ready", True, id="ready"),
+        pytest.param(_NOT_READY_REPORT, 503, "not_ready", True, id="not-ready"),
+        pytest.param(_READY_REPORT, 200, "ready", False, id="liveness-only"),
     ],
 )
-def test_readiness_status_and_disclosure(monkeypatch, report, status_code, status):
+def test_readiness_status_and_disclosure(
+    monkeypatch, report, status_code, status, public
+):
     monkeypatch.setenv("HEALTH_READY_TIMEOUT", "2.5")
     monkeypatch.setattr(_FakeLightRAG, "health_report", report)
     monkeypatch.setattr(_FakeLightRAG, "health_timeouts", [])
     client = _build_client(monkeypatch, api_key="secret-key")
     _set_auth_mode(monkeypatch, auth_configured=False)
 
+    if not public:
+        import lightrag.api.utils_api as utils_api
+
+        monkeypatch.setattr(utils_api, "whitelist_patterns", [("/health", False)])
+
     anonymous = client.get("/health/ready")
+    if public:
+        assert anonymous.status_code == status_code
+        assert anonymous.json() == {"status": status}
+        assert anonymous.headers["cache-control"] == "no-store"
+    else:
+        assert anonymous.status_code == 403
+        assert _FakeLightRAG.health_timeouts == []
+
     authenticated = client.get("/health/ready", headers={"X-API-Key": "secret-key"})
 
-    # Reachable without credentials (probes cannot log in), status only.
-    assert anonymous.status_code == status_code
-    assert anonymous.json() == {"status": status}
-    assert anonymous.headers["cache-control"] == "no-store"
     assert authenticated.status_code == status_code
     assert authenticated.json() == {
         "status": status,
         "storages_status": "initialized",
         "storages": report["storages"],
     }
-    assert _FakeLightRAG.health_timeouts == [2.5, 2.5]
+    assert _FakeLightRAG.health_timeouts == [2.5] * (2 if public else 1)
 
 
 def test_readiness_check_that_raises_is_not_ready(monkeypatch):

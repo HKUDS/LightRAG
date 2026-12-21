@@ -41,8 +41,13 @@ class _Probe:
     def __init__(self, outcome):
         self.outcome = outcome
         self.calls = 0
+        self.client = object()
 
-    async def health_check(self):
+    def health_check_key(self):
+        return id(self.client), None
+
+    async def health_check(self, *, timeout):
+        self.timeout = timeout
         self.calls += 1
         if isinstance(self.outcome, BaseException):
             raise self.outcome
@@ -55,8 +60,13 @@ class RemoteKV(_Probe):
     pass
 
 
+class RemoteVector(_Probe):
+    """A second storage type on the same client."""
+
+
 class LocalGraph(_Probe):
-    pass
+    def health_check_key(self):
+        return None
 
 
 def _rag(storages: dict, *, status=StoragesStatus.INITIALIZED, refusal=None):
@@ -71,6 +81,9 @@ def _rag(storages: dict, *, status=StoragesStatus.INITIALIZED, refusal=None):
 
 async def test_reports_each_storage_and_runs_probes_concurrently():
     hung = RemoteKV("hang")
+    failed = RemoteKV(ConnectionRefusedError("refused at db:5432"))
+    sibling = RemoteVector(True)
+    sibling.client = failed.client
     rag = _rag(
         {
             "full_docs": RemoteKV(True),
@@ -79,7 +92,8 @@ async def test_reports_each_storage_and_runs_probes_concurrently():
                 StorageNotInitializedError("RemoteKV")  # multi-line message
             ),
             "chunks_vdb": hung,
-            "entities_vdb": RemoteKV(ConnectionRefusedError("refused at db:5432")),
+            "entities_vdb": failed,
+            "relationships_vdb": sibling,
         }
     )
 
@@ -100,6 +114,14 @@ async def test_reports_each_storage_and_runs_probes_concurrently():
         "doc_status",
         "chunks_vdb",
         "entities_vdb",
+        "relationships_vdb",
+    }
+    assert failed.calls == 1
+    assert sibling.calls == 0
+    assert failed.timeout == 0.2
+    assert storages["relationships_vdb"] == {
+        **storages["entities_vdb"],
+        "backend": "RemoteVector",
     }
     assert storages["full_docs"]["ok"] is True
     assert storages["full_docs"]["probed"] is True
@@ -129,6 +151,7 @@ async def test_ready_when_every_probe_succeeds():
 
     report = await rag.ahealth_check()
 
+    assert rag.chunks_vdb.calls == 0
     assert report["ready"] is True
     assert all(entry["ok"] for entry in report["storages"].values())
 
@@ -186,4 +209,5 @@ async def test_base_default_reports_in_process_storage():
             return {}
 
     storage = InProcess(namespace="ns", workspace="", global_config={})
+    assert storage.health_check_key() is None
     assert await storage.health_check() is False

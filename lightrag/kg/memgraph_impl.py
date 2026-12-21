@@ -6,9 +6,10 @@ from typing import final
 import configparser
 
 from ..utils import logger, get_env_value, validate_workspace
+from .storage_health import GraphDriverHealth
 from ..base import BaseGraphStorage
 from ..constants import DEFAULT_MAX_GRAPH_NODES
-from ..exceptions import GraphEntityIdNotUniqueError, StorageNotInitializedError
+from ..exceptions import GraphEntityIdNotUniqueError
 from ..types import KnowledgeGraph, KnowledgeGraphNode, KnowledgeGraphEdge
 from ..kg.shared_storage import get_data_init_lock
 import pipmaster as pm
@@ -51,7 +52,7 @@ def _lost_merge_race(error: BaseException, raw_label: str) -> bool:
 
 @final
 @dataclass
-class MemgraphStorage(BaseGraphStorage):
+class MemgraphStorage(GraphDriverHealth, BaseGraphStorage):
     def __init__(self, namespace, global_config, embedding_func, workspace=None):
         # Priority: 1) MEMGRAPH_WORKSPACE env 2) user arg 3) default 'base'
         memgraph_workspace = os.environ.get("MEMGRAPH_WORKSPACE")
@@ -202,13 +203,6 @@ class MemgraphStorage(BaseGraphStorage):
             f"[{self.workspace}] Ensured uniqueness constraint on "
             f":{workspace_label}(entity_id) in Memgraph."
         )
-
-    async def health_check(self) -> bool:
-        """Verify that the driver can reach a server that serves this database."""
-        if self._driver is None:
-            raise StorageNotInitializedError(type(self).__name__)
-        await self._driver.verify_connectivity()
-        return True
 
     async def finalize(self):
         if self._driver is not None:

@@ -392,7 +392,7 @@ def default_whitelist_paths(api_key: str | None) -> str:
     An explicit ``WHITELIST_PATHS`` always wins, ``/health,/api/*`` included,
     which is how an operator keeps the routes open next to a key.
     """
-    return "/health" if api_key else "/health,/api/*"
+    return "/health/*" if api_key else "/health/*,/api/*"
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:

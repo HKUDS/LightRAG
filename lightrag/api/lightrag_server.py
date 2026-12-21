@@ -3280,14 +3280,15 @@ def create_app(args):
 
     @app.get(
         "/health/ready",
+        dependencies=[Depends(combined_auth)],
         summary="Readiness probe: can this instance reach its storages?",
         description=(
             "Probes every storage backend concurrently, each under "
             "HEALTH_READY_TIMEOUT seconds, and answers HTTP 200 when all of them "
             "can serve and HTTP 503 when any cannot or the storages are not "
-            "initialized. Never writes. Like /health it needs no credentials, so "
-            "orchestrator probes can call it; unauthenticated callers receive "
-            "only the status, authenticated callers also receive the "
+            "initialized. Never writes. WHITELIST_PATHS exempts /health/* by default. "
+            "Anonymous callers receive only the status. Authenticated callers "
+            "also receive the "
             "per-storage results. Use /health for liveness."
         ),
         responses={

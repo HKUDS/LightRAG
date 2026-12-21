@@ -33,6 +33,7 @@ from lightrag.utils import (
     validate_workspace_override,
 )
 
+from .storage_health import RedisHealth
 from lightrag.base import (
     normalize_kv_create_time,
     CURSOR_END,
@@ -57,7 +58,6 @@ from lightrag.constants import CUSTOM_CHUNK_PATCH_METADATA_KEY
 from lightrag.exceptions import (
     SourceConflictRepairCASError,
     StorageControlPlaneError,
-    StorageNotInitializedError,
     StorageRecordNotFoundError,
 )
 from ..kg.shared_storage import get_data_init_lock
@@ -389,7 +389,7 @@ class RedisConnectionManager:
 
 @final
 @dataclass
-class RedisKVStorage(BaseKVStorage):
+class RedisKVStorage(RedisHealth, BaseKVStorage):
     supports_strict_point_reads: ClassVar[bool] = True
 
     def __post_init__(self):
@@ -551,13 +551,6 @@ class RedisKVStorage(BaseKVStorage):
                 logger.debug(
                     f"[{self.workspace}] Released Redis connection pool reference for {self.namespace}"
                 )
-
-    async def health_check(self) -> bool:
-        """``PING`` the Redis server through this storage's connection pool."""
-        if self._redis is None:
-            raise StorageNotInitializedError(type(self).__name__)
-        await self._redis.ping()
-        return True
 
     async def finalize(self):
         """Release the Redis client and shared-pool reference on shutdown.
@@ -1019,7 +1012,7 @@ class RedisKVStorage(BaseKVStorage):
 
 @final
 @dataclass
-class RedisDocStatusStorage(DocStatusStorage):
+class RedisDocStatusStorage(RedisHealth, DocStatusStorage):
     """Redis implementation of document status storage.
 
     Memory-bounding scheduling sidecar (Phase 1)
@@ -1248,13 +1241,6 @@ class RedisDocStatusStorage(DocStatusStorage):
                 logger.debug(
                     f"[{self.workspace}] Released Redis connection pool reference for doc status {self.namespace}"
                 )
-
-    async def health_check(self) -> bool:
-        """``PING`` the Redis server through this storage's connection pool."""
-        if self._redis is None:
-            raise StorageNotInitializedError(type(self).__name__)
-        await self._redis.ping()
-        return True
 
     async def finalize(self):
         """Release the Redis client and shared-pool reference on shutdown.

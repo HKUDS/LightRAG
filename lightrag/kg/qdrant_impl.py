@@ -13,8 +13,13 @@ from typing import Any, Callable, Collection, List, Optional, final
 import numpy as np
 import pipmaster as pm
 
+from .storage_health import CollectionHealth
 from ..base import BaseVectorStorage
-from ..constants import DEFAULT_QUERY_PRIORITY, QDRANT_SUBMIT_LIMIT
+from ..constants import (
+    DEFAULT_HEALTH_READY_TIMEOUT,
+    DEFAULT_QUERY_PRIORITY,
+    QDRANT_SUBMIT_LIMIT,
+)
 from ..exceptions import (
     DataMigrationError,
     StorageCapabilityError,
@@ -386,7 +391,7 @@ def _check_legacy_vector_dimension(
 
 @final
 @dataclass
-class QdrantVectorDBStorage(BaseVectorStorage):
+class QdrantVectorDBStorage(CollectionHealth, BaseVectorStorage):
     def __init__(
         self, namespace, global_config, embedding_func, workspace=None, meta_fields=None
     ):
@@ -1605,7 +1610,9 @@ class QdrantVectorDBStorage(BaseVectorStorage):
             logger.error(f"[{self.workspace}] Error getting vectors: {e}")
             return result
 
-    async def health_check(self) -> bool:
+    async def health_check(
+        self, *, timeout: float = DEFAULT_HEALTH_READY_TIMEOUT
+    ) -> bool:
         """Check that this storage's collection still exists on the server.
 
         Catches a dropped collection as well as an unreachable server.
@@ -1614,7 +1621,17 @@ class QdrantVectorDBStorage(BaseVectorStorage):
         if client is None:
             raise StorageNotInitializedError(type(self).__name__)
         collection = self.final_namespace
-        if not await run_in_qdrant_executor(client.collection_exists, collection):
+        # collection_exists rejects timeout=. Use the same SDK REST endpoint
+        # with a per-request transport timeout, leaving other reads untouched.
+        response = await run_in_qdrant_executor(
+            client.http.client.request,
+            type_=dict,
+            method="GET",
+            url="/collections/{collection_name}/exists",
+            path_params={"collection_name": collection},
+            timeout=timeout,
+        )
+        if not response["result"]["exists"]:
             raise LookupError(f"Qdrant collection {collection!r} does not exist")
         return True
 

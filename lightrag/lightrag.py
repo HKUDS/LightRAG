@@ -46,6 +46,7 @@ from lightrag.prompt import (
     validate_entity_extraction_prompt_profile_for_mode,
 )
 from lightrag.constants import (
+    DEFAULT_HEALTH_READY_TIMEOUT,
     DEFAULT_CHUNK_P_SIZE,
     DEFAULT_WORKING_DIR,
     DEFAULT_MAX_GLEANING,
@@ -3296,13 +3297,14 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             ("configuration_storage", self.configuration_storage),
         ]
 
-    async def ahealth_check(self, timeout: float = 5.0) -> dict[str, Any]:
+    async def ahealth_check(
+        self, timeout: float = DEFAULT_HEALTH_READY_TIMEOUT
+    ) -> dict[str, Any]:
         """Probe every storage concurrently and report whether this instance can serve.
 
-        Each storage's ``health_check()`` runs under its own ``timeout``
-        (seconds), so one hung backend neither delays the others nor the
-        caller beyond ``timeout``. Nothing is written. Safe to call often,
-        for example from a readiness probe.
+        Each client is probed once per call under a timeout in seconds.
+        Collection checks are separate for each collection. Local stores
+        require no I/O. Nothing is written.
 
         Returns a dict with:
 
@@ -3336,10 +3338,12 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             return result
 
         async def probe(storage: StorageNameSpace) -> dict[str, Any]:
-            entry: dict[str, Any] = {"backend": type(storage).__name__}
+            entry: dict[str, Any] = {}
             started = time.perf_counter()
             try:
-                probed = await asyncio.wait_for(storage.health_check(), timeout)
+                probed = await asyncio.wait_for(
+                    storage.health_check(timeout=timeout), timeout
+                )
             except asyncio.TimeoutError:
                 entry.update(
                     ok=False,
@@ -3359,11 +3363,25 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             entry["latency_ms"] = round((time.perf_counter() - started) * 1000, 2)
             return entry
 
-        named = [(name, s) for name, s in self._named_storages() if s is not None]
-        entries = await asyncio.gather(*(probe(s) for _, s in named))
-        result["storages"] = {name: entry for (name, _), entry in zip(named, entries)}
-        result["ready"] = all(entry["ok"] for entry in entries)
-        failed = [name for (name, _), e in zip(named, entries) if not e["ok"]]
+        targets: dict[tuple[int, str | None], StorageNameSpace] = {}
+        members = {}
+        for name, storage in self._named_storages():
+            if storage is None:
+                continue
+            key = storage.health_check_key()
+            members[name] = (type(storage).__name__, key)
+            if key is not None:
+                targets.setdefault(key, storage)
+
+        entries = await asyncio.gather(*(probe(s) for s in targets.values()))
+        outcomes = dict(zip(targets, entries))
+        local = {"ok": True, "probed": False, "latency_ms": 0.0}
+        result["storages"] = {
+            name: {"backend": backend, **(local if key is None else outcomes[key])}
+            for name, (backend, key) in members.items()
+        }
+        failed = [name for name, entry in result["storages"].items() if not entry["ok"]]
+        result["ready"] = not failed
         if failed:
             logger.warning(
                 f"[{self.workspace}] Health check failed for: {', '.join(failed)}"

@@ -21,8 +21,10 @@ from lightrag.utils import (
     validate_workspace,
     validate_workspace_override,
 )
+from .storage_health import CollectionHealth
 from ..base import BaseVectorStorage
 from ..constants import (
+    DEFAULT_HEALTH_READY_TIMEOUT,
     DEFAULT_MAX_FILE_PATH_LENGTH,
     DEFAULT_QUERY_PRIORITY,
     GRAPH_FIELD_SEP,
@@ -803,7 +805,7 @@ class MilvusIndexConfig:
 
 @final
 @dataclass
-class MilvusVectorDBStorage(BaseVectorStorage):
+class MilvusVectorDBStorage(CollectionHealth, BaseVectorStorage):
     def _get_milvus_connection_kwargs(self, include_db_name: bool = True) -> dict:
         """Build Milvus connection kwargs from env/config."""
         connection_kwargs = {
@@ -3740,7 +3742,9 @@ class MilvusVectorDBStorage(BaseVectorStorage):
             )
             return result
 
-    async def health_check(self) -> bool:
+    async def health_check(
+        self, *, timeout: float = DEFAULT_HEALTH_READY_TIMEOUT
+    ) -> bool:
         """Check that this storage's collection still exists on the server.
 
         Catches a dropped collection as well as an unreachable server.
@@ -3749,7 +3753,9 @@ class MilvusVectorDBStorage(BaseVectorStorage):
         if client is None:
             raise StorageNotInitializedError(type(self).__name__)
         collection = self.final_namespace
-        if not await run_in_milvus_executor(client.has_collection, collection):
+        if not await run_in_milvus_executor(
+            client.has_collection, collection, timeout=timeout
+        ):
             raise LookupError(f"Milvus collection {collection!r} does not exist")
         return True
 

@@ -4,7 +4,7 @@
 used to match them against ``request.url.path``, which in ASGI still carries the
 mount prefix. Two failures followed from that single mismatch:
 
-* **over-exemption** — the shipped default ``/health,/api/*`` compiles a bare
+* **over-exemption** — the shipped default ``/health/*,/api/*`` compiles a bare
   ``/api`` prefix entry, so once the mount prefix itself began with ``/api``
   (``/api/v1`` is the value in the project's own ``--help``) every request path
   began with ``/api``, the whitelist degenerated to always-true, and the check
@@ -45,8 +45,8 @@ pytestmark = pytest.mark.offline
 
 API_KEY = "the-operators-secret-api-key"
 
-# The shipped default: WHITELIST_PATHS=/health,/api/*
-_DEFAULT_PATTERNS = [("/health", False), ("/api", True)]
+# The shipped default: WHITELIST_PATHS=/health/*,/api/*
+_DEFAULT_PATTERNS = [("/health", True), ("/api", True)]
 
 
 def _client(monkeypatch, api_prefix: str) -> TestClient:

@@ -137,7 +137,7 @@ Store a bcrypt hash rather than a plain password. Generate one with the `bcrypt`
 python -c "import bcrypt, getpass; print(bcrypt.hashpw(getpass.getpass().encode(), bcrypt.gensalt(12)).decode())"
 ```
 
-The server refuses to start with `AUTH_ACCOUNTS` but no non-default `TOKEN_SECRET`. With `LIGHTRAG_API_KEY` set, the default `WHITELIST_PATHS` is `/health`, so the Ollama-compatible `/api/*` routes need the key as well; an Ollama client sends it as `Authorization: Bearer <key>` (enter it as the connection's API key). Without a key the default keeps `/api/*` open, even with `AUTH_ACCOUNTS`, because an Ollama client cannot log in.
+The server refuses to start with `AUTH_ACCOUNTS` but no non-default `TOKEN_SECRET`. With `LIGHTRAG_API_KEY` set, the default `WHITELIST_PATHS` is `/health/*`, so the Ollama-compatible `/api/*` routes need the key as well; an Ollama client sends it as `Authorization: Bearer <key>` (enter it as the connection's API key). Without a key the default keeps `/api/*` open, even with `AUTH_ACCOUNTS`, because an Ollama client cannot log in.
 
 **Verify:**
 

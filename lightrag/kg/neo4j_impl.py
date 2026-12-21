@@ -16,8 +16,9 @@ from tenacity import (
 
 import logging
 from ..utils import logger, parse_bool_setting, validate_workspace
+from .storage_health import GraphDriverHealth
 from ..base import BaseGraphStorage
-from ..exceptions import GraphEntityIdNotUniqueError, StorageNotInitializedError
+from ..exceptions import GraphEntityIdNotUniqueError
 from ..types import KnowledgeGraph, KnowledgeGraphNode, KnowledgeGraphEdge
 from ..kg.shared_storage import get_data_init_lock
 import pipmaster as pm
@@ -90,7 +91,7 @@ class WorkspaceIndexCollisionError(ValueError):
 # silences nobody's tests; it re-asserts the constraint whose removal was asked
 # for, somewhere its author will not see it.
 @dataclass
-class Neo4JStorage(BaseGraphStorage):
+class Neo4JStorage(GraphDriverHealth, BaseGraphStorage):
     # Lucene query-syntax reserved characters. The full-text query parser
     # interprets these (e.g. '-' as NOT) before the analyzer runs, so a raw
     # 'tb-' becomes a NOT clause and silently matches nothing. Replace them
@@ -625,13 +626,6 @@ class Neo4JStorage(BaseGraphStorage):
                 logger.error(
                     f"[{self.workspace}] Failed to create or verify full-text index '{index_name}': {str(e)}"
                 )
-
-    async def health_check(self) -> bool:
-        """Verify that the driver can reach a server that serves this database."""
-        if self._driver is None:
-            raise StorageNotInitializedError(type(self).__name__)
-        await self._driver.verify_connectivity()
-        return True
 
     async def finalize(self):
         """Close the Neo4j driver and release all resources"""

@@ -12,6 +12,7 @@ import asyncio
 
 from typing import Any, AsyncIterator, ClassVar, Collection, Sequence, Union, final
 
+from .storage_health import MongoHealth
 from ..base import (
     CURSOR_END,
     CURSOR_START,
@@ -425,7 +426,7 @@ class ClientManager:
 
 @final
 @dataclass
-class MongoKVStorage(BaseKVStorage):
+class MongoKVStorage(MongoHealth, BaseKVStorage):
     db: AsyncDatabase = field(default=None)
     _data: AsyncCollection = field(default=None)
 
@@ -507,13 +508,6 @@ class MongoKVStorage(BaseKVStorage):
             logger.debug(
                 f"[{self.workspace}] Use MongoDB as KV {self._collection_name}"
             )
-
-    async def health_check(self) -> bool:
-        """Run the ``ping`` command against this storage's database."""
-        if self.db is None:
-            raise StorageNotInitializedError(type(self).__name__)
-        await self.db.command("ping")
-        return True
 
     async def finalize(self):
         if self.db is not None:
@@ -728,7 +722,7 @@ class MongoKVStorage(BaseKVStorage):
 
 @final
 @dataclass
-class MongoDocStatusStorage(DocStatusStorage):
+class MongoDocStatusStorage(MongoHealth, DocStatusStorage):
     db: AsyncDatabase = field(default=None)
     _data: AsyncCollection = field(default=None)
 
@@ -837,13 +831,6 @@ class MongoDocStatusStorage(DocStatusStorage):
             logger.debug(
                 f"[{self.workspace}] Use MongoDB as DocStatus {self._collection_name}"
             )
-
-    async def health_check(self) -> bool:
-        """Run the ``ping`` command against this storage's database."""
-        if self.db is None:
-            raise StorageNotInitializedError(type(self).__name__)
-        await self.db.command("ping")
-        return True
 
     async def finalize(self):
         if self.db is not None:
@@ -1955,7 +1942,7 @@ def _label_wildcard_clause(pattern: str, score: float) -> dict[str, Any]:
 
 @final
 @dataclass
-class MongoGraphStorage(BaseGraphStorage):
+class MongoGraphStorage(MongoHealth, BaseGraphStorage):
     """
     A concrete implementation using MongoDB's $graphLookup to demonstrate multi-hop queries.
     """
@@ -2038,13 +2025,6 @@ class MongoGraphStorage(BaseGraphStorage):
             logger.debug(
                 f"[{self.workspace}] Use MongoDB as KG {self._collection_name}"
             )
-
-    async def health_check(self) -> bool:
-        """Run the ``ping`` command against this storage's database."""
-        if self.db is None:
-            raise StorageNotInitializedError(type(self).__name__)
-        await self.db.command("ping")
-        return True
 
     async def finalize(self):
         if self.db is not None:
@@ -4507,7 +4487,7 @@ class _PendingVectorDoc:
 
 @final
 @dataclass
-class MongoVectorDBStorage(BaseVectorStorage):
+class MongoVectorDBStorage(MongoHealth, BaseVectorStorage):
     db: AsyncDatabase | None = field(default=None)
     _data: AsyncCollection | None = field(default=None)
     _index_name: str = field(default="", init=False)
@@ -4735,13 +4715,6 @@ class MongoVectorDBStorage(BaseVectorStorage):
                 f"collection '{self._collection_name}': {e}"
             )
             return False
-
-    async def health_check(self) -> bool:
-        """Run the ``ping`` command against this storage's database."""
-        if self.db is None:
-            raise StorageNotInitializedError(type(self).__name__)
-        await self.db.command("ping")
-        return True
 
     async def finalize(self):
         """Flush pending vector ops, release the Mongo client, surface unflushed data."""
