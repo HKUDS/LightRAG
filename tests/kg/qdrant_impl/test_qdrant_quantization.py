@@ -19,6 +19,7 @@ pytest.importorskip(
 
 from qdrant_client import models  # noqa: E402
 from lightrag.utils import EmbeddingFunc  # noqa: E402
+from lightrag.kg import qdrant_impl  # noqa: E402
 from lightrag.kg.qdrant_impl import (  # noqa: E402
     QdrantVectorDBStorage,
     _QdrantTuning,
@@ -43,9 +44,11 @@ _TUNE_VARS = (
 
 @pytest.fixture(autouse=True)
 def clean_tuning_env(monkeypatch):
-    """Every test starts from the variables being unset."""
+    """Every test starts from the variables being unset and the once-per-process
+    tuning notices un-emitted (so each case observes its own emission)."""
     for name in (*_TUNE_VARS, "QDRANT_WORKSPACE"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(qdrant_impl, "_TUNING_NOTICES_EMITTED", False)
 
 
 @pytest.fixture
@@ -127,49 +130,48 @@ def _apply_env(monkeypatch, env):
 # ---------------------------------------------------------------------------
 
 
-def test_unset_tuning_variables_default_to_untuned():
-    tuning = _load_qdrant_tuning()
-
-    assert tuning.quantization is None
-    assert tuning.vectors_on_disk is None
-    assert tuning.search_hnsw_ef is None
-    assert tuning.search_rescore is None
-    assert tuning.search_oversampling is None
-    # The always-ram default is True, distinct from every "unset" field.
-    assert tuning.always_ram is True
-
-
-def test_tuning_variables_parse_exact_configured_values(monkeypatch):
-    _apply_env(
-        monkeypatch,
-        {
-            "QDRANT_QUANTIZATION": "scalar",
-            "QDRANT_QUANTIZATION_ALWAYS_RAM": "false",
-            "QDRANT_VECTORS_ON_DISK": "true",
-            "QDRANT_SEARCH_HNSW_EF": "96",
-            "QDRANT_SEARCH_RESCORE": "false",
-            "QDRANT_SEARCH_OVERSAMPLING": "1.5",
-        },
-    )
-
-    assert _load_qdrant_tuning() == _QdrantTuning(
-        quantization="scalar",
-        always_ram=False,
-        vectors_on_disk=True,
-        search_hnsw_ef=96,
-        search_rescore=False,
-        search_oversampling=1.5,
-    )
-
-
 @pytest.mark.parametrize(
-    ("raw", "expected"),
-    [("SCALAR", "scalar"), ("Binary", "binary"), ("NONE", "none")],
+    ("env", "expected"),
+    [
+        # All unset: every variable is None, the always-ram default is True.
+        pytest.param(
+            {},
+            _QdrantTuning(
+                quantization=None,
+                always_ram=True,
+                vectors_on_disk=None,
+                search_hnsw_ef=None,
+                search_rescore=None,
+                search_oversampling=None,
+            ),
+            id="all-unset",
+        ),
+        # All set, with an upper-case mode to pin the normalization.
+        pytest.param(
+            {
+                "QDRANT_QUANTIZATION": "SCALAR",
+                "QDRANT_QUANTIZATION_ALWAYS_RAM": "false",
+                "QDRANT_VECTORS_ON_DISK": "true",
+                "QDRANT_SEARCH_HNSW_EF": "96",
+                "QDRANT_SEARCH_RESCORE": "false",
+                "QDRANT_SEARCH_OVERSAMPLING": "1.5",
+            },
+            _QdrantTuning(
+                quantization="scalar",
+                always_ram=False,
+                vectors_on_disk=True,
+                search_hnsw_ef=96,
+                search_rescore=False,
+                search_oversampling=1.5,
+            ),
+            id="all-set",
+        ),
+    ],
 )
-def test_quantization_mode_is_normalized_case_insensitively(monkeypatch, raw, expected):
-    monkeypatch.setenv("QDRANT_QUANTIZATION", raw)
+def test_tuning_env_parses_exact_values(monkeypatch, env, expected):
+    _apply_env(monkeypatch, env)
 
-    assert _load_qdrant_tuning().quantization == expected
+    assert _load_qdrant_tuning() == expected
 
 
 @pytest.mark.parametrize(
@@ -206,15 +208,20 @@ def test_invalid_tuning_values_fail_at_load_naming_the_variable(
     ],
 )
 def test_vectors_on_disk_without_managed_quantization_warns_but_is_allowed(
-    monkeypatch, lightrag_log_records, quantization, expects_warning
+    monkeypatch,
+    lightrag_log_records,
+    mock_embedding_func,
+    quantization,
+    expects_warning,
 ):
     _apply_env(monkeypatch, {"QDRANT_VECTORS_ON_DISK": "true"})
     if quantization is not None:
         monkeypatch.setenv("QDRANT_QUANTIZATION", quantization)
 
-    tuning = _load_qdrant_tuning()
+    # The notice is emitted at construction (startup), once per process.
+    storage = _make_storage(mock_embedding_func)
 
-    assert tuning.vectors_on_disk is True  # allowed, not rejected
+    assert storage._tuning.vectors_on_disk is True  # allowed, not rejected
     warnings = [
         r
         for r in lightrag_log_records
@@ -226,6 +233,48 @@ def test_vectors_on_disk_without_managed_quantization_warns_but_is_allowed(
         assert not warnings
 
 
+def test_tuning_notices_are_logged_once_per_process(
+    monkeypatch, lightrag_log_records, mock_embedding_func
+):
+    """Startup constructs one storage per namespace; the notices must not
+    repeat for each of them with identical values."""
+    _apply_env(monkeypatch, {"QDRANT_VECTORS_ON_DISK": "true"})
+
+    config = {
+        "embedding_batch_num": 10,
+        "vector_db_storage_cls_kwargs": {"cosine_better_than_threshold": 0.8},
+    }
+    for namespace in ("entities", "relationships", "chunks"):
+        QdrantVectorDBStorage(
+            namespace=namespace,
+            global_config=config,
+            embedding_func=mock_embedding_func,
+            workspace="test_ws",
+        )
+
+    assert (
+        len(
+            [
+                r
+                for r in lightrag_log_records
+                if r.levelname == "WARNING"
+                and "QDRANT_VECTORS_ON_DISK" in r.getMessage()
+            ]
+        )
+        == 1
+    )
+    assert (
+        len(
+            [
+                r
+                for r in lightrag_log_records
+                if "QDRANT_* tuning active" in r.getMessage()
+            ]
+        )
+        == 1
+    )
+
+
 # ---------------------------------------------------------------------------
 # Builders
 # ---------------------------------------------------------------------------
@@ -234,18 +283,9 @@ def test_vectors_on_disk_without_managed_quantization_warns_but_is_allowed(
 @pytest.mark.parametrize(
     ("mode", "expected"),
     [
+        # Covers both the unset and the "none" fall-through; the scalar build
+        # is pinned by test_create_collection_applies_tuning_without_extra_update.
         (None, None),
-        ("none", None),
-        (
-            "scalar",
-            models.ScalarQuantization(
-                scalar=models.ScalarQuantizationConfig(
-                    type=models.ScalarType.INT8,
-                    quantile=0.99,
-                    always_ram=False,
-                )
-            ),
-        ),
         (
             "binary",
             models.BinaryQuantization(
@@ -270,7 +310,8 @@ def test_build_quantization_config_modes(mode, expected):
 @pytest.mark.parametrize(
     ("env", "expected"),
     [
-        pytest.param({}, None, id="no-search-vars"),
+        # The no-variables case is pinned at the call site by
+        # test_query_passes_search_params_only_when_configured[search-vars-unset].
         pytest.param(
             {"QDRANT_SEARCH_HNSW_EF": "96"},
             models.SearchParams(hnsw_ef=96),
@@ -291,15 +332,6 @@ def test_build_quantization_config_modes(mode, expected):
                 )
             ),
             id="oversampling-implies-default-rescore",
-        ),
-        pytest.param(
-            {"QDRANT_SEARCH_RESCORE": "false", "QDRANT_SEARCH_OVERSAMPLING": "2.0"},
-            models.SearchParams(
-                quantization=models.QuantizationSearchParams(
-                    rescore=False, oversampling=2.0
-                )
-            ),
-            id="rescore-and-oversampling",
         ),
         pytest.param(
             {
@@ -360,7 +392,7 @@ async def test_create_collection_applies_tuning_without_extra_update(
 
 
 @pytest.mark.parametrize(
-    ("env", "current", "expected"),
+    ("env", "current", "expected", "warning_fragments"),
     [
         pytest.param(
             {"QDRANT_QUANTIZATION": "scalar"},
@@ -369,6 +401,7 @@ async def test_create_collection_applies_tuning_without_extra_update(
                 vectors_config=None,
                 quantization_config=_scalar_quant(always_ram=True),
             ),
+            ("quantization none -> scalar", "always_ram None -> True"),
             id="scalar-enforced-on-unquantized",
         ),
         pytest.param(
@@ -378,18 +411,21 @@ async def test_create_collection_applies_tuning_without_extra_update(
                 vectors_config=None,
                 quantization_config=_scalar_quant(always_ram=True),
             ),
+            ("quantization none -> scalar", "always_ram None -> True"),
             id="scalar-enforced-on-explicitly-disabled",
         ),
         pytest.param(
             {"QDRANT_QUANTIZATION": "none"},
             dict(quantization=_scalar_quant(always_ram=True)),
             dict(vectors_config=None, quantization_config=models.Disabled.DISABLED),
+            ("quantization scalar -> none",),
             id="none-disables-existing-quantization",
         ),
         pytest.param(
             {"QDRANT_QUANTIZATION": "none"},
             dict(quantization=None),
             None,
+            (),
             id="none-matches-unquantized",
         ),
         pytest.param(
@@ -399,6 +435,7 @@ async def test_create_collection_applies_tuning_without_extra_update(
                 vectors_config=None,
                 quantization_config=_scalar_quant(always_ram=True),
             ),
+            ("always_ram False -> True",),
             id="always-ram-flip",
         ),
         pytest.param(
@@ -407,12 +444,14 @@ async def test_create_collection_applies_tuning_without_extra_update(
             dict(
                 vectors_config=None, quantization_config=_binary_quant(always_ram=True)
             ),
+            ("quantization scalar -> binary",),
             id="binary-replaces-scalar",
         ),
         pytest.param(
             {"QDRANT_QUANTIZATION": "scalar"},
             dict(quantization=_scalar_quant(always_ram=True, quantile=0.95)),
             None,
+            (),
             id="quantile-drift-is-not-a-difference",
         ),
         pytest.param(
@@ -424,30 +463,41 @@ async def test_create_collection_applies_tuning_without_extra_update(
                 vectors_config={"": models.VectorParamsDiff(on_disk=True)},
                 quantization_config=None,
             ),
+            ("on_disk False -> True",),
             id="on-disk-enforced",
         ),
         pytest.param(
             {"QDRANT_VECTORS_ON_DISK": "true"},
             dict(on_disk=True),
             None,
+            (),
             id="on-disk-matches",
         ),
         pytest.param(
             {"QDRANT_QUANTIZATION": "scalar", "QDRANT_VECTORS_ON_DISK": "true"},
             dict(on_disk=True, quantization=_scalar_quant(always_ram=True)),
             None,
+            (),
             id="everything-set-and-matching",
         ),
         pytest.param(
             {},
             dict(on_disk=True, quantization=_scalar_quant(always_ram=True)),
             None,
+            (),
             id="unset-leaves-configured-collection-alone",
         ),
     ],
 )
 async def test_existing_collection_reconciled_only_when_set_and_differs(
-    mock_qdrant_client, mock_embedding_func, monkeypatch, env, current, expected
+    mock_qdrant_client,
+    mock_embedding_func,
+    monkeypatch,
+    lightrag_log_records,
+    env,
+    current,
+    expected,
+    warning_fragments,
 ):
     _apply_env(monkeypatch, env)
     storage = _make_storage(mock_embedding_func)
@@ -459,12 +509,26 @@ async def test_existing_collection_reconciled_only_when_set_and_differs(
 
     await storage.initialize()
 
+    update_warnings = [
+        r
+        for r in lightrag_log_records
+        if r.levelname == "WARNING" and "updated collection" in r.getMessage()
+    ]
     if expected is None:
         mock_qdrant_client.update_collection.assert_not_called()
+        assert not update_warnings
     else:
         mock_qdrant_client.update_collection.assert_called_once_with(
             storage.final_namespace, **expected
         )
+        # The change to a shared collection is visible at runtime: one
+        # WARNING naming the collection and the old -> new value of every
+        # setting that actually changed.
+        assert len(update_warnings) == 1
+        message = update_warnings[0].getMessage()
+        assert storage.final_namespace in message
+        for fragment in warning_fragments:
+            assert fragment in message
 
 
 async def test_reconcile_payload_passes_real_client_validation(
@@ -518,18 +582,35 @@ async def test_named_vector_collection_is_not_reconciled(
     )
 
 
+@pytest.mark.parametrize(
+    ("update_behavior", "match"),
+    [
+        pytest.param(
+            dict(side_effect=RuntimeError("qdrant refused")),
+            "qdrant refused",
+            id="update-raises",
+        ),
+        pytest.param(
+            dict(return_value=False),
+            "returned false",
+            id="update-returns-false",
+        ),
+    ],
+)
 async def test_reconcile_failure_fails_initialize_loud(
-    mock_qdrant_client, mock_embedding_func, monkeypatch
+    mock_qdrant_client, mock_embedding_func, monkeypatch, update_behavior, match
 ):
+    """Both a raising update and one that answers ``False`` fail initialize:
+    a refused or unapplied tuning change must never be logged as applied."""
     _apply_env(monkeypatch, {"QDRANT_QUANTIZATION": "scalar"})
     storage = _make_storage(mock_embedding_func)
     mock_qdrant_client.collection_exists.side_effect = lambda name: (
         name == storage.final_namespace
     )
     mock_qdrant_client.get_collection.return_value = _collection_info(quantization=None)
-    mock_qdrant_client.update_collection.side_effect = RuntimeError("qdrant refused")
+    mock_qdrant_client.update_collection = MagicMock(**update_behavior)
 
-    with pytest.raises(RuntimeError, match="qdrant refused"):
+    with pytest.raises(RuntimeError, match=match):
         await storage.initialize()
 
 

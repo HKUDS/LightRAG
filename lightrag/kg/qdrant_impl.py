@@ -8,7 +8,7 @@ import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any, Callable, Collection, List, Optional, final
+from typing import Any, Callable, ClassVar, Collection, List, Optional, final
 
 import numpy as np
 import pipmaster as pm
@@ -239,7 +239,7 @@ def _load_qdrant_tuning() -> _QdrantTuning:
                 f"{QDRANT_QUANTIZATION_MODES}, got {raw_quantization!r}"
             )
 
-    tuning = _QdrantTuning(
+    return _QdrantTuning(
         quantization=quantization,
         always_ram=_parse_env_bool_strict("QDRANT_QUANTIZATION_ALWAYS_RAM", True),
         vectors_on_disk=_parse_env_bool_strict("QDRANT_VECTORS_ON_DISK", None),
@@ -247,6 +247,20 @@ def _load_qdrant_tuning() -> _QdrantTuning:
         search_rescore=_parse_env_bool_strict("QDRANT_SEARCH_RESCORE", None),
         search_oversampling=_parse_env_float_strict("QDRANT_SEARCH_OVERSAMPLING", 1.0),
     )
+
+
+# The storage is constructed once per namespace per workspace, so the tuning
+# notices would otherwise repeat for chunks, entities and relations with
+# identical values. Once per process is enough.
+_TUNING_NOTICES_EMITTED = False
+
+
+def _log_tuning_notices_once(tuning: _QdrantTuning) -> None:
+    """Emit the tuning startup notices once per process."""
+    global _TUNING_NOTICES_EMITTED
+    if _TUNING_NOTICES_EMITTED:
+        return
+    _TUNING_NOTICES_EMITTED = True
     if tuning.vectors_on_disk and tuning.quantization not in ("scalar", "binary"):
         logger.warning(
             "Qdrant: QDRANT_VECTORS_ON_DISK=true without "
@@ -255,7 +269,23 @@ def _load_qdrant_tuning() -> _QdrantTuning:
             "them from disk. Set QDRANT_QUANTIZATION=scalar or binary to keep "
             "a quantized copy in RAM."
         )
-    return tuning
+    if (
+        tuning.quantization is not None
+        or tuning.vectors_on_disk is not None
+        or tuning.search_hnsw_ef is not None
+        or tuning.search_rescore is not None
+        or tuning.search_oversampling is not None
+    ):
+        logger.info(
+            "Qdrant: QDRANT_* tuning active for every collection this process "
+            f"manages: quantization={tuning.quantization} "
+            f"always_ram={tuning.always_ram} "
+            f"vectors_on_disk={tuning.vectors_on_disk} "
+            f"search_hnsw_ef={tuning.search_hnsw_ef} "
+            f"search_rescore={tuning.search_rescore} "
+            f"search_oversampling={tuning.search_oversampling} "
+            f"(None = variable unset, existing collections untouched)"
+        )
 
 
 def _build_quantization_config(
@@ -381,16 +411,33 @@ def _reconcile_collection_tuning(
     if vectors_diff is None and not quantization_differs:
         return
 
-    client.update_collection(
+    result = client.update_collection(
         collection_name,
         vectors_config=vectors_diff,
         quantization_config=quantization_diff,
     )
-    logger.info(
+    if not result:
+        raise RuntimeError(
+            f"Qdrant: update_collection for collection '{collection_name}' "
+            f"returned false; the tuning change was not applied"
+        )
+
+    # WARNING, not INFO: the collection is shared by every workspace on the
+    # same embedding model, and the change starts a background re-quantization
+    # or segment rewrite. Two servers with different settings flip the
+    # collection on every restart -- this line is what makes that visible.
+    changes = []
+    if quantization_differs:
+        changes.append(f"quantization {current_kind} -> {tuning.quantization}")
+        if always_ram_differs:
+            changes.append(f"always_ram {current_always_ram} -> {tuning.always_ram}")
+    if vectors_diff is not None:
+        changes.append(f"on_disk {bool(vectors.on_disk)} -> {tuning.vectors_on_disk}")
+    logger.warning(
         f"Qdrant: updated collection '{collection_name}' tuning "
-        f"(quantization={tuning.quantization if quantization_differs else 'unchanged'}, "
-        f"vectors_on_disk={tuning.vectors_on_disk if vectors_diff is not None else 'unchanged'}); "
-        f"Qdrant re-quantizes in the background and keeps serving"
+        f"({', '.join(changes)}); Qdrant re-quantizes in the background and "
+        f"keeps serving -- watch the collection's optimizer status, disk "
+        f"usage grows temporarily while it runs"
     )
 
 
@@ -625,13 +672,25 @@ def _check_legacy_vector_dimension(
     return legacy_count
 
 
+# All-unset default for instances built without ``__post_init__`` (test
+# helpers bypassing initialization): ``initialize()`` then behaves as untuned
+# instead of crashing on ``None``. Frozen, so sharing it as a class default
+# is safe; ``ClassVar`` keeps the dataclass from turning these into fields.
+_UNTUNED = _QdrantTuning(
+    quantization=None,
+    always_ram=True,
+    vectors_on_disk=None,
+    search_hnsw_ef=None,
+    search_rescore=None,
+    search_oversampling=None,
+)
+
+
 @final
 @dataclass
 class QdrantVectorDBStorage(BaseVectorStorage):
-    # Class-level defaults so instances built without __post_init__ (test
-    # helpers bypassing initialization) keep the no-tuning behavior.
-    _tuning: Optional[_QdrantTuning] = None
-    _search_params: Optional[models.SearchParams] = None
+    _tuning: ClassVar[_QdrantTuning] = _UNTUNED
+    _search_params: ClassVar[Optional[models.SearchParams]] = None
 
     def __init__(
         self, namespace, global_config, embedding_func, workspace=None, meta_fields=None
@@ -1015,17 +1074,7 @@ class QdrantVectorDBStorage(BaseVectorStorage):
 
         self._tuning = _load_qdrant_tuning()
         self._search_params = _build_search_params(self._tuning)
-        if (
-            self._tuning.quantization is not None
-            or self._tuning.vectors_on_disk is not None
-        ):
-            logger.info(
-                f"Qdrant: collection tuning for '{self.final_namespace}': "
-                f"quantization={self._tuning.quantization} "
-                f"always_ram={self._tuning.always_ram} "
-                f"vectors_on_disk={self._tuning.vectors_on_disk} "
-                f"(None = variable unset, existing collections untouched)"
-            )
+        _log_tuning_notices_once(self._tuning)
         self._initialized = False
 
         # Deferred-embedding buffers and the per-namespace flush lock.

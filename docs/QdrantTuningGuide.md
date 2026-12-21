@@ -41,6 +41,13 @@ allowed with a warning: the original vectors move to disk with no RAM-resident
 quantized copy, so searches read them from disk (the HNSW graph still serves from
 RAM). It is meant to be combined with quantization.
 
+**`QDRANT_SEARCH_RESCORE=false` interacts with `cosine_better_than_threshold`.**
+Every LightRAG query passes that threshold as `score_threshold`, and without
+rescoring the returned scores are the quantized approximations, so the threshold
+cuts on approximate scores. With binary quantization the approximation error can
+be large, and results are then dropped or admitted with nothing logged. Keep
+rescoring on (the default), or re-check your threshold when turning it off.
+
 ## How LightRAG applies the settings
 
 - **New collections** are created with the configured quantization and `on_disk`.
@@ -64,7 +71,14 @@ Operational notes:
 
 - Enabling quantization on a large existing collection triggers a background
   re-quantization that takes time and extra resources; searches keep working
-  throughout.
+  throughout. The in-place change is logged at **WARNING** with the old and new
+  value of every setting that changed, e.g. `quantization none -> scalar,
+  on_disk False -> True` — it is the runtime signal that two servers with
+  different settings are fighting over a shared collection. Watch the
+  collection's optimizer status while the rebuild runs
+  (`GET /collections/{name}/optimizer`, or `client.get_optimizations(name)` on
+  newer clients), and expect disk usage to grow temporarily while the new
+  quantized index is built next to the old storage.
 - Two servers configured with *different* set values fight on every restart (the
   last one to start wins until the next restart). Keep the tuning identical across
   servers that share a Qdrant collection.
@@ -73,8 +87,9 @@ Operational notes:
   manage only the kind, `always_ram` and `on_disk`.
 - `always_ram` is deprecated upstream in favor of `memory`, but works across the
   whole pinned client range (`qdrant-client>=1.11,<2.0`).
-- Quantization configures a Qdrant *server* (`QDRANT_URL`). The in-memory local
-  client (no URL configured) ignores quantization and search parameters.
+- LightRAG always configures a Qdrant *server*: `QDRANT_URL`, defaulting to the
+  client's `http://localhost:6333` when unset. The client's in-memory local mode
+  is never used, so the tuning always applies to a server.
 - Out of scope: product quantization, named/multi vectors, sparse vectors.
 
 ## Measured results
@@ -141,8 +156,11 @@ graph come on top):
   `QDRANT_SEARCH_OVERSAMPLING=2.0` (rescore defaults to true). Originals on disk,
   int8 copy in RAM, candidates rescored against the originals.
 - **Extreme RAM constraints**: `QDRANT_QUANTIZATION=binary` with
-  `QDRANT_VECTORS_ON_DISK=true` and a higher oversampling (3-4x). Verify recall on
-  your corpus first — on adverse data it can be unusable, as the table shows.
+  `QDRANT_VECTORS_ON_DISK=true` and a higher oversampling (3-4x), keeping
+  `QDRANT_SEARCH_RESCORE=true` (the default) — with rescoring off, binary's
+  approximate scores would be cut by `cosine_better_than_threshold` (see the note
+  above). Verify recall on your corpus first — on adverse data it can be
+  unusable, as the table shows.
 - **Latency-sensitive**: scalar alone (originals still in RAM) was the fastest
   approximate config measured, at recall close to float32 when rescoring is on.
 - **No quantization, tuned search**: `QDRANT_SEARCH_HNSW_EF` alone works on
