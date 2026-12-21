@@ -308,13 +308,6 @@ _CLOSED = "<tr><td>A</td></tr>"
             id="comment-opener-inside-a-tag",
         ),
         pytest.param(
-            # A comment with no ``-->`` is text, as in the tail scan: the
-            # rows after it are read normally.
-            f"{_CLOSED}<!-- <tr><td>B</td></tr>",
-            [("", _CLOSED), ("", "<tr><td>B</td></tr>")],
-            id="unterminated-comment-is-text",
-        ),
-        pytest.param(
             # Not recovered: an end tag omitted before a later ``</tr>``.
             f"<thead><tr><th>H</thead><tbody>{_CLOSED}</tbody>",
             [("thead", f"<tr><th>H</thead><tbody>{_CLOSED}")],

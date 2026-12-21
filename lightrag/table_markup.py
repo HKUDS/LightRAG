@@ -82,8 +82,14 @@ HTML_WRAPPER_TAG_RE = re.compile(
     r"<(?P<slash>/?)(?P<name>thead|tbody|tfoot)\b", re.IGNORECASE
 )
 
-# A row end tag on its own, for finding the real end of a row whose first
-# ``</tr>`` sits inside a comment. Spelled as in ``HTML_ROW_PARTS_RE``.
+# The start tags ``HTML_ROW_PARTS_RE`` opens with, and the row end tag on its
+# own, spelled as there. ``split_html_rows`` pairs them itself, skipping
+# comments: a search for the whole row from inside a comment would run to a
+# ``</tr>`` far beyond it, once per comment, which is quadratic.
+_HTML_ROW_START_RE = re.compile(
+    r"(?P<wrap></?(?:thead|tbody|tfoot)\b[^>]*>)|(?P<tr><tr\b[^>]*>)",
+    re.IGNORECASE,
+)
 _HTML_TR_END_RE = re.compile(r"</tr>", re.IGNORECASE)
 
 
@@ -327,7 +333,7 @@ def split_html_rows(body: str) -> list[tuple[str, str]] | None:
     tail_start = 0
     tail_wrapper = ""
     pos = 0
-    while (match := HTML_ROW_PARTS_RE.search(body, pos)) is not None:
+    while (match := _HTML_ROW_START_RE.search(body, pos)) is not None:
         span = _comment_span_at(comments, comment_starts, match.start())
         if span is not None:
             pos = span[1]
@@ -337,15 +343,11 @@ def split_html_rows(body: str) -> list[tuple[str, str]] | None:
             current_wrapper = _wrapper_after(current_wrapper, wrap)
             pos = match.end()
             continue
-        end = match.end()
-        span = _comment_span_at(comments, comment_starts, end - 1)
-        if span is not None:
-            # The row's first ``</tr>`` is commented out; the row runs to
-            # its first end tag outside a comment, or is not complete.
-            extended = _tr_end_outside_comments(body, comments, comment_starts, span[1])
-            if extended is None:
-                break
-            end = extended
+        # A row runs to its first ``</tr>`` outside a comment; with none left,
+        # it and every row after it belong to the tail scan below.
+        end = _tr_end_outside_comments(body, comments, comment_starts, match.end())
+        if end is None:
+            break
         rows.append((current_wrapper, body[match.start() : end]))
         tail_start = end
         tail_wrapper = current_wrapper
