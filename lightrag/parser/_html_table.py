@@ -50,7 +50,8 @@ class _HTMLTableInfoParser(HTMLParser):
     tag inside one opens, widens or ends a row.
 
     As in HTML, a ``rowspan`` ends with its row group (``<thead>`` /
-    ``<tbody>`` / ``<tfoot>``) and with its table, however large its value.
+    ``<tbody>`` / ``<tfoot>``) and with its table, however large its value;
+    ``rowspan="0"`` runs exactly that far. A zero ``colspan`` counts as 1.
 
     Used only to recover ``num_rows`` / ``num_cols`` when the engine did not
     supply them; the ``<thead>`` header itself is preserved verbatim by
