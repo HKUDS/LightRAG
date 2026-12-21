@@ -1588,6 +1588,17 @@ _HTML_CASES = {
         "<tr><td></td><td>Ops</td></tr></table><p>End",
         "Name\tTeam\tNote\nAsha\t\tLead\n\tOps\nEnd",
     ),
+    # A merged cell keeps the columns it covers, up to the end of its row group.
+    "merged_cells_hold_their_columns": (
+        "html",
+        "<table><thead><tr><th>Product<th>Status<th>Price</thead>"
+        "<tbody><tr><td>Basic<td rowspan=9>In stock<td>10"
+        "<tr><td>Plus<td>15<tr><td colspan=2>Total<td>25</tbody>"
+        "<tbody><tr><td>Pro<td>Sold out<td>20"
+        "<tr><td colspan=2>All<td>45</tbody></table>",
+        "Product\tStatus\tPrice\nBasic\tIn stock\t10\nPlus\t\t15\n"
+        "Total\t\t25\nPro\tSold out\t20\nAll\t\t45",
+    ),
     "nested_table_starts_its_own_rows": (
         "html",
         "<table><tr><td>Left<table><tr><td>1</td><td>2</td></tr></table></td>"
@@ -1608,6 +1619,12 @@ _HTML_CASES = {
         "<title>A &amp; B &lt;x&gt; &amp;lt;</title>"
         "<textarea>t &amp; <p>u</p> <!-- v</textarea><p>after</p>",
         "A & B <x> &lt;\nt & <p>u</p> <!-- v\nafter",
+    ),
+    # html.unescape drops an invalid reference, which leaves no title text.
+    "title_of_an_invalid_reference_is_empty": (
+        "html",
+        "<title>&#x0b;</title><p>Body</p>",
+        "Body",
     ),
     "page_without_text": ("html", "<body><script>app()</script></body>", ""),
 }

@@ -22,6 +22,7 @@ from html.parser import HTMLParser
 from io import BytesIO
 from itertools import zip_longest
 
+from lightrag.parser._html_table import _cell_span
 from lightrag.parser.text_decoding import TextDecodeError, decode_text_bytes
 
 
@@ -1100,6 +1101,10 @@ _HTML_BLOCK_TAGS = frozenset(
     "section summary table tbody tfoot thead title tr ul".split()
 )
 _HTML_ROW_BOUNDARIES = frozenset({"table", "tr"})
+_HTML_ROW_GROUPS = frozenset({"thead", "tbody", "tfoot"})
+# Merged cells are followed up to this column. A few bytes of markup can claim
+# any number of columns, so the tabs written for them need a bound.
+_HTML_MAX_SPANNED_COLUMNS = 100
 # RCDATA elements: their content is text, never markup.
 _HTML_RCDATA_TAGS = ("textarea", "title")
 # The whitespace a browser collapses (ASCII whitespace), plus the no-break
@@ -1131,25 +1136,40 @@ class _HtmlTextExtractor(HTMLParser):
         self._pre_depth = 0
         self._pre_opened = False
         self._in_rcdata = False
-        self._row_cells = 0
         self._row_has_text = False
+        self._column = 0  # column of the current cell
+        self._next_column = 0
+        self._row = 0
+        self._spanned: dict[int, int] = {}  # column -> last row a cell covers
+        self._outer_tables: list[tuple[int, int, dict[int, int]]] = []
 
     def _break_line(self, tag: str) -> None:
         if tag in _HTML_ROW_BOUNDARIES:
-            self._row_cells = 0
+            self._column = self._next_column = 0
             self._row_has_text = False
             self._separator = "\n"
         elif "\t" not in self._separator:
             # A block that opens a cell must not push the cell off its row.
             self._separator = "\n"
 
-    def _start_cell(self) -> None:
-        if self._row_cells:
+    def _start_cell(self, attrs: list[tuple[str, str | None]]) -> None:
+        column = self._next_column
+        while self._spanned.get(column, 0) >= self._row > 0:
+            column += 1
+        if column > self._column:
             # Text already in the row ends its cell here, whatever break the
             # last block left; before any text the row still needs its newline.
-            tabs = "\t" * (self._separator.count("\t") + 1)
+            tabs = "\t" * (self._separator.count("\t") + column - self._column)
             self._separator = tabs if self._row_has_text else "\n" + tabs
-        self._row_cells += 1
+        room = max(_HTML_MAX_SPANNED_COLUMNS - column, 1)
+        self._column = column
+        self._next_column = column + min(_cell_span(attrs, "colspan"), room)
+        rowspan = _cell_span(attrs, "rowspan")
+        if rowspan > 1 and column < _HTML_MAX_SPANNED_COLUMNS:
+            last_row = self._row + rowspan - 1
+            self._spanned.update(
+                dict.fromkeys(range(column, self._next_column), last_row)
+            )
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         self._pre_opened = False
@@ -1160,8 +1180,15 @@ class _HtmlTextExtractor(HTMLParser):
             return
         self._in_rcdata = tag in _HTML_RCDATA_TAGS
         if tag in ("td", "th"):
-            self._start_cell()
+            self._start_cell(attrs)
         elif tag in _HTML_BLOCK_TAGS:
+            if tag == "table":
+                self._outer_tables.append((self._next_column, self._row, self._spanned))
+                self._row, self._spanned = 0, {}
+            elif tag == "tr":
+                self._row += 1
+            elif tag in _HTML_ROW_GROUPS:
+                self._spanned.clear()
             self._break_line(tag)
             if tag == "pre":
                 self._pre_depth += 1
@@ -1178,14 +1205,20 @@ class _HtmlTextExtractor(HTMLParser):
             self._in_rcdata = False
         if tag in _HTML_BLOCK_TAGS:
             self._break_line(tag)
+            if tag == "table" and self._outer_tables:
+                # The rest of the outer row goes on in its own columns.
+                self._next_column, self._row, self._spanned = self._outer_tables.pop()
+                self._column = self._next_column
             if tag == "pre":
                 self._pre_depth = max(self._pre_depth - 1, 0)
 
     def handle_data(self, data: str) -> None:
-        if self._skipped_depth or not data:
+        if self._skipped_depth:
             return
         if self._in_rcdata:
             data = unescape(data)
+        if not data:  # also when unescape() dropped an invalid reference
+            return
         if self._pre_depth:
             if self._pre_opened and data[0] == "\n":
                 # A newline right after <pre> is not part of its content.
@@ -1207,8 +1240,8 @@ def _extract_html(file_bytes: bytes) -> str:
     """Extract the text of an HTML page, without its markup, scripts and styles.
 
     The page title comes first. Each block element and table row is on its own
-    line, and the cells of a row are joined by tabs. Whitespace is collapsed as
-    a browser does, except inside ``<pre>``.
+    line, and the cells of a row are joined by tabs; the columns and rows a merged
+    cell covers stay empty. Whitespace is collapsed as a browser does, except inside ``<pre>``.
 
     Blocks inside one table cell keep their line breaks instead of being
     escaped like a DOCX cell: pages laid out with tables hold whole documents
