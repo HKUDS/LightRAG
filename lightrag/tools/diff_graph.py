@@ -23,6 +23,11 @@ Rules a caller must know:
   (a full disk), refuse the diff too: the CLI exits ``2``, never ``1``.
 - ``--ignore-field`` drops a property from the comparison (for example
   ``created_at``, which every re-index rewrites).
+- ``--ignore-backend-fields`` drops the properties MongoDB and OpenSearch add
+  to their own records (``BACKEND_NODE_KEYS`` on nodes, ``BACKEND_EDGE_KEYS``
+  on edges, the ones ``lightrag-import-graph`` drops). Without it an export
+  of either backend differs in every record from another backend's, and a
+  MongoDB export from its own re-import (a new ``_id`` on every edge).
 - The exit code follows ``diff(1)``: ``0`` same graph, ``1`` differences,
   ``2`` refused. The summary is JSON on stdout; errors go to stderr.
 
@@ -621,11 +626,11 @@ def diff_graph(
 
     Raises ``DiffError`` when an input is refused or the output exists. When
     ``output`` is given, every change is written there as JSON lines; the file
-    appears only once the whole diff succeeded. When ``ignore_backend_fields``
-    is true, backend-managed derived properties (``BACKEND_NODE_KEYS`` on nodes
-    and ``BACKEND_EDGE_KEYS`` on edges, matching ``lightrag-import-graph``) are
-    left out of the comparison so cross-backend migration exports compare only
-    logical graph properties.
+    appears only once the whole diff succeeded. With ``ignore_backend_fields``
+    the properties MongoDB and OpenSearch add to their own records
+    (``BACKEND_NODE_KEYS`` on nodes, ``BACKEND_EDGE_KEYS`` on edges, the ones
+    ``lightrag-import-graph`` drops) are left out of the comparison; use it
+    when either export comes from one of those backends.
     """
     base_ignored = frozenset(ignore_fields)
     node_ignored = (
@@ -728,9 +733,9 @@ def main(argv: list[str] | None = None) -> None:
         "--ignore-backend-fields",
         action="store_true",
         help=(
-            "ignore backend-managed derived properties (MongoDB / OpenSearch "
-            "_id, source_ids, and edge endpoint/index keys) for cross-backend "
-            "migration verification"
+            "leave out the properties MongoDB and OpenSearch add to their own "
+            "records (_id, source_ids, and the edge endpoint keys); use it when "
+            "either export comes from one of those backends"
         ),
     )
     parser.add_argument(

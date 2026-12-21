@@ -385,43 +385,22 @@ def test_cli_exit_codes_and_output_overwrite(tmp_path, capsys, monkeypatch):
         assert not list(tmp_path.glob("lightrag-diff-*"))
 
 
-@pytest.mark.parametrize(
-    ("backend_name", "node_extra", "edge_extra"),
-    [
-        (
-            "MongoGraphStorage",
-            {"_id": "a", "source_ids": ["c1"]},
-            {
-                "_id": "a_b",
-                "source_ids": ["c1"],
-                "source_node_id": "a",
-                "target_node_id": "b",
-                "edge_lo": "a",
-                "edge_hi": "b",
-            },
-        ),
-        (
-            "OpenSearchGraphStorage",
-            {"_id": "a", "source_ids": ["c1"]},
-            {
-                "_id": "a_b",
-                "source_ids": ["c1"],
-                "source_node_id": "a",
-                "target_node_id": "b",
-                "endpoints": ["a", "b"],
-            },
-        ),
-    ],
-    ids=["mongodb", "opensearch"],
-)
-def test_ignore_backend_fields_for_cross_backend_exports(
-    tmp_path, capsys, backend_name, node_extra, edge_extra
-):
-    """Cross-backend exports carry backend-derived keys on MongoDB/OpenSearch.
+def test_ignore_backend_fields_drops_the_keys_a_backend_adds(tmp_path, capsys):
+    """An export carrying every MongoDB and OpenSearch key equals a plain one.
 
-    New test function because existing tests compare single-backend or synthetic
-    records without backend-derived node/edge key sets.
+    One record with the union of both backends' keys: the flag reads no
+    backend name, so each key is one entry of the same two tables.
     """
+    node_extra = {"_id": "a", "source_ids": ["c1"]}
+    edge_extra = {
+        "_id": "a_b",
+        "source_ids": ["c1"],
+        "source_node_id": "a",
+        "target_node_id": "b",
+        "edge_lo": "a",
+        "edge_hi": "b",
+        "endpoints": ["a", "b"],
+    }
     old = _write(
         tmp_path / "old.jsonl",
         [
@@ -445,10 +424,10 @@ def test_ignore_backend_fields_for_cross_backend_exports(
                 **edge_extra,
             ),
         ],
-        {**_HEADER, "graph_storage": backend_name},
+        {**_HEADER, "graph_storage": "MongoGraphStorage"},
     )
 
-    # Default remains strict so same-backend internal field corruption is visible.
+    # Without the flag the backend keys are compared like any property.
     strict = dg.diff_graph(old, new)
     assert strict.identical is False
     assert "ignore_backend_fields" not in strict.as_dict()
@@ -470,7 +449,7 @@ def test_ignore_backend_fields_for_cross_backend_exports(
 def test_ignore_backend_fields_keeps_semantic_and_node_edge_only_changes(tmp_path):
     """Real property changes and edge-only backend keys on nodes still surface.
 
-    New test function paired with test_ignore_backend_fields_for_cross_backend_exports
+    New test function paired with test_ignore_backend_fields_drops_the_keys_a_backend_adds
     to pin scope boundaries (node vs edge keys and semantic fields).
     """
     old = _write(

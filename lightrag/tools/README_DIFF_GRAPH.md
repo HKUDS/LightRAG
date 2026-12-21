@@ -28,7 +28,7 @@ lightrag-diff-graph ./before/graph.jsonl ./after/graph.jsonl
 lightrag-diff-graph before.jsonl after.jsonl \
   --ignore-field created_at --output changes.jsonl
 
-# Verify a cross-backend migration (e.g. NetworkX -> MongoDB or OpenSearch)
+# Verify a migration or restore when either export comes from MongoDB or OpenSearch
 lightrag-diff-graph before.jsonl after.jsonl \
   --ignore-field created_at --ignore-backend-fields
 ```
@@ -38,7 +38,7 @@ lightrag-diff-graph before.jsonl after.jsonl \
 | `old`, `new` | required | the earlier and the later `graph.jsonl` |
 | `--output` | none | write every change to this file as JSON lines |
 | `--ignore-field` | none | property to leave out of the comparison; repeat for more |
-| `--ignore-backend-fields` | off | leave out backend-managed derived properties (`_id`, `source_ids` on nodes; plus `source_node_id`, `target_node_id`, `edge_lo`, `edge_hi`, `endpoints` on edges) for cross-backend diffs |
+| `--ignore-backend-fields` | off | leave out the properties MongoDB and OpenSearch add to their own records (`_id`, `source_ids` on nodes; plus `source_node_id`, `target_node_id`, `edge_lo`, `edge_hi`, `endpoints` on edges) |
 | `--overwrite` | off | replace an existing `--output` file |
 
 The exit code follows `diff(1)`, so the tool can gate a script or a CI job:
@@ -74,17 +74,24 @@ print(report.identical, report.nodes, report.edges)
   list or object of the same parts: the type changed, and code that splits
   the string would break.
 - Every other property is compared by value. A property present on one side
-  only is a change. When comparing exports from different graph backends (for
-  example, after migrating to or from `MongoGraphStorage` or
-  `OpenSearchGraphStorage`), pass `--ignore-backend-fields` to leave out the
-  same backend-managed derived keys that `lightrag-import-graph` strips on
-  import (`_id` and `source_ids` on nodes; plus `source_node_id`,
-  `target_node_id`, `edge_lo`, `edge_hi`, and `endpoints` on edges). The flag
-  is opt-in so same-backend diffs still surface corrupted internal fields. Numbers compare by value, at any depth inside a list or
+  only is a change. Numbers compare by value, at any depth inside a list or
   object property too, because backends do not agree on their
   representation: an integer equals the float that holds it exactly (`1` and
   `1.0`), and `-0.0` equals `0`. A boolean is not a number. Everything else
   is compared exactly as JSON, including a property's type.
+- `MongoGraphStorage` and `OpenSearchGraphStorage` add properties of their
+  own to every record they store, and their exports carry them: `_id` and
+  `source_ids` on nodes and edges, and on edges also `source_node_id`,
+  `target_node_id`, `edge_lo`, `edge_hi` (MongoDB) and `endpoints`
+  (OpenSearch). By default they are compared like any other property, so an
+  export of one of these backends differs in every record from an export of
+  another backend, and a MongoDB export differs in every edge from the same
+  graph re-imported into MongoDB, which gives each edge a new `_id`. Pass
+  `--ignore-backend-fields` when either file comes from one of these
+  backends: it leaves out exactly the properties `lightrag-import-graph`
+  drops on import, the node ones on nodes and the edge ones on edges. A node
+  property that only shares a name with an edge one (`endpoints`) is still
+  compared.
 - Several rows for the same node id, or for the same endpoint pair, in one
   file are all kept. The exporter writes such rows when the backend stores
   both directions of an edge. The extra rows are counted under `duplicates`,
