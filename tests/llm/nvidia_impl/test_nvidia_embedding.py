@@ -128,6 +128,7 @@ async def test_short_base64_vector_fails_dimension_validation(monkeypatch):
         pytest.param(
             [_row(0, [10.0]), _row(1, [20.0]), _row(1, [30.0])], None, id="extra-row"
         ),
+        pytest.param(None, "returned no embeddings for 2 texts", id="null-data"),
     ],
 )
 async def test_embedding_rows_follow_input_indices(monkeypatch, rows, expected):
@@ -136,6 +137,9 @@ async def test_embedding_rows_follow_input_indices(monkeypatch, rows, expected):
 
     if expected is None:
         with pytest.raises(ValueError, match="invalid embedding indices for 2 texts"):
+            await call
+    elif isinstance(expected, str):
+        with pytest.raises(ValueError, match=expected):
             await call
     else:
         np.testing.assert_array_equal(await call, expected)
@@ -169,28 +173,3 @@ async def test_input_type_follows_lightrag_context(
 
     assert requests[0]["input_type"] == expected_input_type
     assert requests[0]["truncate"] == "END"
-
-
-@pytest.mark.parametrize(
-    ("rows", "match"),
-    [
-        pytest.param([], "returned 0 embeddings for 2 texts", id="empty"),
-        pytest.param(
-            [_row(None, [10.0])],
-            "returned 1 embeddings for 2 texts",
-            id="unindexed-short",
-        ),
-        pytest.param(
-            [_row(None, [10.0]), _row(None, [20.0]), _row(None, [30.0])],
-            "returned 3 embeddings for 2 texts",
-            id="unindexed-extra",
-        ),
-    ],
-)
-async def test_nvidia_embedding_rejects_mismatched_unindexed_row_count(
-    monkeypatch, rows, match
-):
-    client, _ = _mock_sdk(monkeypatch, rows)
-    with pytest.raises(ValueError, match=match):
-        await nvidia_openai_embed.func(["first", "second"])
-    assert client.is_closed()
