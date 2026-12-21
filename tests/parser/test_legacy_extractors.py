@@ -881,18 +881,19 @@ def test_extract_text_docx_reads_runs_nested_in_a_paragraph():
         '<w:t>0.05 and A</w:t><w:sym w:font="Symbol" w:char="F0B1"/><w:t>B</w:t></w:r>',
         '<w:r><w:t>done </w:t><w:sym w:font="Wingdings" w:char="F0FC"/></w:r>',
         # An equation, inline or on its own line, is read as the LaTeX the
-        # native walkers write. Display equations go one per line, a blank
-        # one adds no line, and a Word run inside an equation (here a
-        # hyperlink) is still read, right after the LaTeX of its own equation.
+        # native walkers write, without their tag.
         _run("Energy ")
         + f"<m:oMath {_M_DECL}><m:r><m:t>E=m</m:t></m:r><m:sSup><m:e><m:r>"
         "<m:t>c</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup>"
         "</m:oMath>" + _run(" holds"),
-        # An equation wrapped in mc:AlternateContent is read from the branch
-        # a reader shows.
+        # The space that ends a LaTeX control word is kept before the next run.
+        _run("a")
+        + f"<m:oMath {_M_DECL}><m:r><m:t>\u2264</m:t></m:r></m:oMath>"
+        + _run("b"),
+        # Display equations go one per line, and a blank one adds no line. One
+        # wrapped in mc:AlternateContent is read from the branch a reader shows.
         f"<m:oMathPara {_M_DECL} {_MC_DECL}><mc:AlternateContent>"
-        '<mc:Choice Requires="w14"><m:oMath><m:r><m:t>x=</m:t></m:r>'
-        f'<w:hyperlink w:anchor="eq">{_run("2")}</w:hyperlink></m:oMath>'
+        '<mc:Choice Requires="w14"><m:oMath><m:r><m:t>x=2</m:t></m:r></m:oMath>'
         "</mc:Choice><mc:Fallback><m:oMath><m:r><m:t>FALLBACK</m:t></m:r>"
         "</m:oMath></mc:Fallback></mc:AlternateContent>"
         "<m:oMath/><m:oMath><m:r><m:t>x+y=3</m:t></m:r></m:oMath>"
@@ -907,6 +908,7 @@ def test_extract_text_docx_reads_runs_nested_in_a_paragraph():
         "Signed by Jane Doe\nDose: 20 mg\nUpdated 2024-05-01\nReutlingen"
         "\np\u22640.05 and A\u00b1B\ndone "
         "\nEnergy E=m{c}^{2} holds"
+        "\na\\leq b"
         "\nx=2\nx+y=3"
     )
 

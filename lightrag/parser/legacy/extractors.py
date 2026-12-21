@@ -160,27 +160,22 @@ def _collect_docx_inline_text(
                 from lightrag.parser.docx.ooxml import sym_text
 
                 parts.append(sym_text(child))
-        elif tag in (_M + "oMath", _M + "oMathPara"):
-            # An equation, read as the LaTeX the native walkers write. It is
-            # left bare: an <equation> tag would be cut in two where a chunk
-            # ends inside it. Display equations go one per line.
+        elif tag == _M + "oMath":
+            # An equation, read as the LaTeX the native walkers write and as
+            # a whole: what the converter leaves out of it is not read here
+            # either. It is left bare, since the readers of <equation> tags
+            # expect the native document format. The converter's own trailing
+            # space stays: it ends a control word ("a\leq b").
             from lightrag.parser.docx.omml import convert_omml_to_latex
 
+            latex = convert_omml_to_latex(child)
+            if latex.strip():
+                parts.append(latex)
+        elif tag == _M + "oMathPara":
+            # Display equations go one per line. This walk finds them, so a
+            # hidden or wrapped one is treated like any other content.
             equations: list[str] = []
-            omaths = [child] if tag == _M + "oMath" else _docx_display_equations(child)
-            for omath in omaths:
-                # An equation reached through an mc:AlternateContent can be a
-                # hidden nested field's result while its m:oMathPara is not.
-                if omath in hidden:
-                    continue
-                # A Word run inside an equation, such as a hyperlink's, is not
-                # part of its LaTeX; it is read as before, after the LaTeX of
-                # its own equation.
-                pieces = [convert_omml_to_latex(omath).strip()]
-                _collect_docx_inline_text(omath, pieces, hidden)
-                equation = "".join(pieces)
-                if equation.strip():
-                    equations.append(equation)
+            _collect_docx_inline_text(child, equations, hidden)
             parts.append("\n".join(equations))
         elif tag == _MC + "AlternateContent":
             from lightrag.parser.docx.ooxml import select_alternate_content_branch
@@ -194,20 +189,6 @@ def _collect_docx_inline_text(
             continue
         else:
             _collect_docx_inline_text(child, parts, hidden)
-
-
-def _docx_display_equations(math_para):
-    """The ``m:oMath`` children of an ``m:oMathPara``, in order, also those in
-    the branch a reader shows of an ``mc:AlternateContent`` among them."""
-    from lightrag.parser.docx.ooxml import select_alternate_content_branch
-
-    for child in math_para:
-        if child.tag == _M + "oMath":
-            yield child
-        elif child.tag == _MC + "AlternateContent":
-            branch = select_alternate_content_branch(child)
-            if branch is not None:
-                yield from _docx_display_equations(branch)
 
 
 def _docx_cell_text(tc, budget) -> str:
