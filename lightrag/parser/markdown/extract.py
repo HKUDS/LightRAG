@@ -80,10 +80,13 @@ DRAWING_MARKER_RE = re.compile(r'<mddrawing ref="([^"]+)"/>')
 #
 # An ATX heading. As in CommonMark, up to three spaces may precede the opening
 # ``#`` run; four (or a tab) make an indented code line, which stays text.
-# Group 2 is the text with surrounding whitespace dropped: it ends at the last
-# non-space character, found by one backtrack of ``.*``.
+# The ``#`` run ends at whitespace or at the end of the line, so a bare ``#`` is
+# an empty heading while ``#topic`` stays text. Group 2 is the text with
+# surrounding whitespace dropped: it ends at the last non-space character, found
+# by one backtrack of ``.*``.
 _HEADING_RE = re.compile(r"^ {0,3}(#{1,6})(?:\s+|$)((?:.*\S)?)\s*$")
-# Trailing closing-hash run of an ATX heading (``## Foo ##`` → ``Foo``). The
+# Trailing closing-hash run of an ATX heading (``## Foo ##`` → ``Foo``); a
+# title that is only such a run (``# ###``) leaves an empty heading. The
 # lookbehind starts a match only at the first space of a run, so a long run
 # that is not followed by ``#`` is scanned once rather than once per position.
 _HEADING_TRAILING_HASHES_RE = re.compile(r"(?:^|(?<!\s)\s++)#++\s*+$")

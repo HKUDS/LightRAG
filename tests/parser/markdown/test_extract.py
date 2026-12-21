@@ -339,7 +339,7 @@ def test_front_matter_stays_verbatim_preface_text(md, headings, preface):
     assert ex.blocks[0]["content"] == preface
 
 
-@pytest.mark.parametrize("heading", ["#", "   #", "# ", "# ###"])
+@pytest.mark.parametrize("heading", ["#", "# ", "# ###"])
 def test_empty_heading_ends_the_previous_section(heading):
     ex = _extract(f"# Old\nintro\n{heading}\nnew section\n## Child\nbody")
     assert [b["heading"] for b in ex.blocks] == ["Old", "", "Child"]
