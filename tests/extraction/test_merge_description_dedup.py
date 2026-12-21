@@ -246,6 +246,14 @@ async def test_node_merge_keeps_distinct_descriptions():
         # With no other vote the stored placeholder is kept, not an empty
         # Counter that raises IndexError.
         pytest.param("UNKNOWN", [], "UNKNOWN", id="placeholder-alone-kept"),
+        # A stored type list joined by a CJK comma votes with its first type,
+        # which then wins the tie, not the whole list or the new type.
+        pytest.param(
+            "person\u3001organization",
+            ["organization"],
+            "person",
+            id="stored-cjk-comma-list-takes-first",
+        ),
     ],
 )
 async def test_node_merge_entity_type_vote(stored_type, new_types, expected):

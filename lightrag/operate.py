@@ -3079,7 +3079,10 @@ async def _merge_nodes_then_upsert(
                 or not existing_entity_type.strip()
             ):
                 existing_entity_type = "UNKNOWN"
-            # Sanitize entity_type read back from DB to prevent dirty data from propagating
+            # Sanitize entity_type read back from DB to prevent dirty data from
+            # propagating; a type stored before the CJK and Arabic commas were
+            # read as commas still splits here.
+            existing_entity_type = existing_entity_type.translate(_LIST_COMMAS)
             if "," in existing_entity_type:
                 original = existing_entity_type
                 tokens = [t.strip() for t in existing_entity_type.split(",")]
