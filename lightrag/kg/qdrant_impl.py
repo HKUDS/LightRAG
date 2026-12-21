@@ -196,29 +196,19 @@ def _is_collection_already_exists_error(exc: Exception) -> bool:
     """Return True only when Qdrant rejected create_collection because another
     worker/instance concurrently created the same collection.
 
-    Matches HTTP 409 Conflict whose response body reports "already exists",
-    and gRPC StatusCode.ALREADY_EXISTS. Other 409 conflicts (e.g. a collection
-    being deleted) and all other status codes return False so they propagate.
+    Matches HTTP 409 Conflict whose response body reports "already exists".
+    Other 409 conflicts (e.g. a collection being deleted) and all other status
+    codes return False so they propagate.
     """
-    if isinstance(exc, UnexpectedResponse):
-        if exc.status_code != 409:
-            return False
-        raw = exc.content
-        text = (
-            raw.decode("utf-8", errors="ignore")
-            if isinstance(raw, (bytes, bytearray))
-            else str(raw or exc)
-        )
-        return "already exists" in text.lower()
-    code_fn = getattr(exc, "code", None)
-    if callable(code_fn):
-        try:
-            code = code_fn()
-            if getattr(code, "name", None) == "ALREADY_EXISTS":
-                return True
-        except Exception:
-            pass
-    return False
+    if not isinstance(exc, UnexpectedResponse) or exc.status_code != 409:
+        return False
+    raw = exc.content
+    text = (
+        raw.decode("utf-8", errors="ignore")
+        if isinstance(raw, (bytes, bytearray))
+        else str(raw or exc)
+    )
+    return "already exists" in text.lower()
 
 
 def _ensure_payload_indexes(
