@@ -263,50 +263,36 @@ _CLOSED = "<tr><td>A</td></tr>"
             id="comment-between-groups",
         ),
         pytest.param(
-            # A commented-out row is dropped, not resurrected as a live row.
+            # Row markup in a comment before the last ``</tr>`` declines the
+            # body: read as live, the commented-out row would come back.
             f"<tbody>{_CLOSED}<!-- <tr><td>old</td></tr> -->"
             "<tr><td>B</td></tr></tbody>",
-            [("tbody", _CLOSED), ("tbody", "<tr><td>B</td></tr>")],
-            id="commented-out-row",
-        ),
-        pytest.param(
-            # Commented wrapper tags switch nothing: the row after them
-            # keeps the group it sits in.
-            f"<tbody>{_CLOSED}<!-- </tbody><tfoot> --><tr><td>B</td></tr></tbody>",
-            [("tbody", _CLOSED), ("tbody", "<tr><td>B</td></tr>")],
-            id="commented-wrapper-tags",
-        ),
-        pytest.param(
-            # A row ends at its first ``</tr>`` outside a comment; the
-            # comment itself stays in the row.
-            "<tr><td>A<!-- </tr> --></td></tr><tr><td>B</td></tr>",
-            [
-                ("", "<tr><td>A<!-- </tr> --></td></tr>"),
-                ("", "<tr><td>B</td></tr>"),
-            ],
-            id="commented-end-tag",
-        ),
-        pytest.param(
-            # A commented-out nested table is not a nested table: the
-            # rows still split instead of falling back.
-            f"{_CLOSED}<!-- <table> -->",
-            [("", _CLOSED)],
-            id="commented-nested-table",
-        ),
-        pytest.param(
-            # Rows that exist only inside a comment are no rows at all.
-            "<!-- <tr><td>old</td></tr> -->",
             None,
-            id="only-commented-rows",
+            id="commented-out-row-falls-back",
         ),
         pytest.param(
-            # A ``<!--`` inside a tag is an attribute value, not a comment
-            # opener, also after a quoted ``>``: row A is read, and the real
-            # comment after it still drops.
-            "<tbody title='> <!--'><tr><td>A</td></tr><!-- c -->"
-            "<tr><td>B</td></tr></tbody>",
+            # ... the row after commented group tags would change group.
+            f"<tbody>{_CLOSED}<!-- </tbody><tfoot> --><tr><td>B</td></tr></tbody>",
+            None,
+            id="commented-group-tags-fall-back",
+        ),
+        pytest.param(
+            # ... the row would end at the commented ``</tr>``.
+            "<tr><td>A<!-- </tr> --> more</td></tr><tr><td>B</td></tr>",
+            None,
+            id="commented-end-tag-falls-back",
+        ),
+        pytest.param(
+            # A comment with no ``-->`` runs to the end of the body.
+            f"{_CLOSED}<!-- <tr><td>B</td></tr>",
+            None,
+            id="unterminated-comment-falls-back",
+        ),
+        pytest.param(
+            # ``<!-->`` is a whole, empty comment, so row B is not inside one.
+            f"<tbody>{_CLOSED}<!--><tr><td>B</td></tr><!-- c --></tbody>",
             [("tbody", _CLOSED), ("tbody", "<tr><td>B</td></tr>")],
-            id="comment-opener-inside-a-tag",
+            id="empty-comment-holds-no-rows",
         ),
         pytest.param(
             # Not recovered: an end tag omitted before a later ``</tr>``.

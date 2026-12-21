@@ -19,7 +19,6 @@ from __future__ import annotations
 import html as _html
 import json
 import re
-from bisect import bisect_right
 from typing import Any
 
 # Strict regex for a post-rewrite table tag emitted by the sidecar
@@ -72,6 +71,11 @@ HTML_ROW_PARTS_RE = re.compile(
 # the whole original text instead of serializing truncated rows.
 _HTML_NESTED_TABLE_RE = re.compile(r"<table\b", re.IGNORECASE)
 
+# Row markup that, inside a comment, makes ``split_html_rows`` decline the
+# body (see its docstring); ``</tr>`` alone finds where its tail starts.
+_HTML_ROW_MARKUP_RE = re.compile(r"</?(?:tr|thead|tbody|tfoot)\b", re.IGNORECASE)
+_HTML_TR_END_RE = re.compile(r"</tr>", re.IGNORECASE)
+
 # Where a tag may start in what follows the last complete row: a ``<tr>``
 # start tag, a row-group tag or a comment. Only the opening is matched here;
 # ``_tail_tags`` finds each closing ``>`` with ``str.find``.
@@ -81,16 +85,6 @@ _HTML_TAIL_TAG_OPEN_RE = re.compile(
 HTML_WRAPPER_TAG_RE = re.compile(
     r"<(?P<slash>/?)(?P<name>thead|tbody|tfoot)\b", re.IGNORECASE
 )
-
-# The start tags ``HTML_ROW_PARTS_RE`` opens with, and the row end tag on its
-# own, spelled as there. ``split_html_rows`` pairs them itself, skipping
-# comments: a search for the whole row from inside a comment would run to a
-# ``</tr>`` far beyond it, once per comment, which is quadratic.
-_HTML_ROW_START_RE = re.compile(
-    r"(?P<wrap></?(?:thead|tbody|tfoot)\b[^>]*>)|(?P<tr><tr\b[^>]*>)",
-    re.IGNORECASE,
-)
-_HTML_TR_END_RE = re.compile(r"</tr>", re.IGNORECASE)
 
 
 def escape_json_table_body(body: str) -> str:
@@ -231,84 +225,23 @@ def _tail_tags(body: str, start: int):
         pos = end + 1
 
 
-# Inside a tag: the ``>`` that may end it, or the ``=`` that may open a
-# quoted attribute value.
-_TAG_END_OR_VALUE_RE = re.compile(r"[>=]")
-_SPACES_RE = re.compile(r"\s*")
+def _comment_holds_row_markup(body: str, before: int) -> bool:
+    """Return whether a ``<!-- ... -->`` starting before ``before`` holds
+    row markup.
 
-
-def _tag_end(body: str, lt: int) -> int:
-    """Return the index of the ``>`` ending the tag at ``lt``, or ``-1``.
-
-    A ``>`` inside a quoted attribute value does not end the tag, so a
-    ``<!--`` after it in the same value is not read as a comment. A value
-    whose quote never closes holds the rest of the body: ``-1``.
+    ``before`` must be where a ``</tr>`` starts (``-1`` for none): a comment
+    with no ``-->`` runs to the end of the body, so it holds that ``</tr>``.
+    Not tag-aware on purpose: a ``<!--`` that is really text (an attribute
+    value, a script) only makes the body decline, never lose a row. Linear.
     """
-    pos = lt + 1
-    while (match := _TAG_END_OR_VALUE_RE.search(body, pos)) is not None:
-        if match.group() == ">":
-            return match.start()
-        pos = _SPACES_RE.match(body, match.end()).end()
-        quote = body[pos : pos + 1]
-        if quote in ("'", '"'):
-            close = body.find(quote, pos + 1)
-            if close < 0:
-                return -1
-            pos = close + 1
-    return -1
-
-
-def _comment_spans(body: str) -> list[tuple[int, int]]:
-    """Return the ``(start, end)`` span of each HTML comment in ``body``.
-
-    A ``<!--`` inside a tag (an attribute value, quoted or not) opens no
-    comment, and a comment with no ``-->`` is text. Spans are in order and
-    do not overlap. A quote opens a value only right after ``=``, as in
-    HTML; a misread tag end can still put a later value's ``<!--`` outside
-    the tag, so keep tag ends exactly as ``_tag_end`` finds them.
-    """
-    spans: list[tuple[int, int]] = []
     pos = 0
-    while (lt := body.find("<", pos)) >= 0:
-        if body.startswith("<!--", lt):
-            end = body.find("-->", lt + 4)
-            if end < 0:
-                break
-            spans.append((lt, end + 3))
-            pos = end + 3
-            continue
-        nxt = body[lt + 1 : lt + 2]
-        if nxt.isalpha() or nxt in "/!?":
-            gt = _tag_end(body, lt)
-            if gt < 0:
-                break
-            pos = gt + 1
-            continue
-        pos = lt + 1
-    return spans
-
-
-def _comment_span_at(
-    spans: list[tuple[int, int]], starts: list[int], pos: int
-) -> tuple[int, int] | None:
-    """Return the comment span holding ``pos``, or ``None``."""
-    idx = bisect_right(starts, pos) - 1
-    if idx >= 0 and pos < spans[idx][1]:
-        return spans[idx]
-    return None
-
-
-def _tr_end_outside_comments(
-    body: str, spans: list[tuple[int, int]], starts: list[int], pos: int
-) -> int | None:
-    """Return the end of the first ``</tr>`` at or after ``pos`` that no
-    comment holds, or ``None`` when there is none."""
-    while (match := _HTML_TR_END_RE.search(body, pos)) is not None:
-        span = _comment_span_at(spans, starts, match.start())
-        if span is None:
-            return match.end()
-        pos = span[1]
-    return None
+    while 0 <= (start := body.find("<!--", pos)) < before:
+        # ``<!-->`` and ``<!--->`` are complete, empty comments.
+        end = body.find("-->", start + 2)
+        if end < 0 or _HTML_ROW_MARKUP_RE.search(body, start, end):
+            return True
+        pos = end + 3
+    return False
 
 
 def split_html_rows(body: str) -> list[tuple[str, str]] | None:
@@ -333,10 +266,7 @@ def split_html_rows(body: str) -> list[tuple[str, str]] | None:
 
     Whitespace, captions, comments, ``<colgroup>`` and any other text
     outside the recognised row-wrappers is dropped — this is a regex
-    extractor, not a full DOM parser.  Markup inside a comment is not
-    read as rows or wrappers: a commented-out row stays dropped, a
-    commented wrapper tag switches nothing, and a row ends at its first
-    ``</tr>`` outside a comment.  Wrapper attributes (e.g.
+    extractor, not a full DOM parser.  Wrapper attributes (e.g.
     ``<thead class="…">``) are also dropped on re-emission; chunked
     output uses bare wrapper tags.
 
@@ -347,40 +277,34 @@ def split_html_rows(body: str) -> list[tuple[str, str]] | None:
     character-splits it).  The check must run on whatever body
     ``TABLE_TAG_RE`` returned, which for a nested table is already cut at
     the inner ``</table>``.
+
+    A body with a comment holding row markup (a ``tr`` or row-group tag)
+    before its last ``</tr>`` returns ``None`` too: the row scan would read
+    that markup as live, bringing a commented-out row back, moving rows to
+    a commented group or cutting a row at a commented ``</tr>``. Skipping
+    it instead is not safe: a ``<!--`` misread as a comment opener would
+    drop the live rows after it. After the last ``</tr>``, comments are
+    read as described above.
     """
     body = body or ""
-    comments = _comment_spans(body)
-    comment_starts = [start for start, _ in comments]
-    if any(
-        _comment_span_at(comments, comment_starts, match.start()) is None
-        for match in _HTML_NESTED_TABLE_RE.finditer(body)
-    ):
+    if _HTML_NESTED_TABLE_RE.search(body):
+        return None
+    last_tr_end = max((m.start() for m in _HTML_TR_END_RE.finditer(body)), default=-1)
+    if _comment_holds_row_markup(body, last_tr_end):
         return None
     rows: list[tuple[str, str]] = []
     current_wrapper = ""
     # Where the last complete row ended, and the row group open at that point.
     tail_start = 0
     tail_wrapper = ""
-    pos = 0
-    while (match := _HTML_ROW_START_RE.search(body, pos)) is not None:
-        span = _comment_span_at(comments, comment_starts, match.start())
-        if span is not None:
-            pos = span[1]
-            continue
+    for match in HTML_ROW_PARTS_RE.finditer(body):
         wrap = match.group("wrap")
         if wrap is not None:
             current_wrapper = _wrapper_after(current_wrapper, wrap)
-            pos = match.end()
-            continue
-        # A row runs to its first ``</tr>`` outside a comment; with none left,
-        # it and every row after it belong to the tail scan below.
-        end = _tr_end_outside_comments(body, comments, comment_starts, match.end())
-        if end is None:
-            break
-        rows.append((current_wrapper, body[match.start() : end]))
-        tail_start = end
-        tail_wrapper = current_wrapper
-        pos = end
+        else:
+            rows.append((current_wrapper, match.group("tr")))
+            tail_start = match.end()
+            tail_wrapper = current_wrapper
 
     # No ``<tr>`` start tag in the tail is followed by a ``</tr>``, or the
     # scan above would have taken it as a complete row.
