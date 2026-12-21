@@ -52,7 +52,8 @@ helm upgrade --install lightrag ./lightrag \
   --set-string env.LIGHTRAG_GRAPH_STORAGE=NetworkXStorage \
   --set-string env.LIGHTRAG_DOC_STATUS_STORAGE=JsonDocStatusStorage \
   --set-string env.LLM_BINDING=openai \
-  --set-string env.LLM_MODEL=gpt-4o-mini \
+  --set-string env.LLM_MODEL=gpt-6-luna \
+  --set-string env.OPENAI_LLM_REASONING_EFFORT=low \
   --set-string env.LLM_BINDING_HOST=$OPENAI_API_BASE \
   --set-string env.LLM_BINDING_API_KEY=$OPENAI_API_KEY \
   --set-string env.EMBEDDING_BINDING=openai \
@@ -218,7 +219,9 @@ env:
 
   # LLM配置
   LLM_BINDING: openai            # LLM服务提供商
-  LLM_MODEL: gpt-4o-mini         # LLM模型
+  LLM_MODEL: gpt-6-luna          # LLM模型
+  # GPT-6 默认为 medium；仅在所选服务器支持时取消注释。
+  # OPENAI_LLM_REASONING_EFFORT: low
   LLM_BINDING_HOST:              # API基础URL（可选）
   LLM_BINDING_API_KEY:           # API密钥
 

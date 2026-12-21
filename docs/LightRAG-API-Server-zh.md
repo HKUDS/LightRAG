@@ -145,7 +145,7 @@ LightRAG 支持以下 embedding 后端：
 
 ```
 LLM_BINDING=openai
-LLM_MODEL=gpt-4o
+LLM_MODEL=gpt-6-luna
 LLM_BINDING_HOST=https://api.openai.com/v1
 LLM_BINDING_API_KEY=your_api_key
 
@@ -179,7 +179,7 @@ EMBEDDING_DIM=1024
 
 ```
 LLM_BINDING=openai
-LLM_MODEL=gpt-4o
+LLM_MODEL=gpt-6-luna
 LLM_BINDING_HOST=https://api.openai.com/v1
 LLM_BINDING_API_KEY=your_api_key
 
@@ -1015,7 +1015,7 @@ VLM_LLM_MODEL=gpt-6.1-terra
 ```bash
 VLM_PROCESS_ENABLE=true
 VLM_LLM_BINDING=openai
-VLM_LLM_MODEL=gpt-4o
+VLM_LLM_MODEL=gpt-6-luna
 VLM_LLM_BINDING_HOST=https://api.openai.com/v1
 VLM_LLM_BINDING_API_KEY=your_vlm_api_key
 VLM_MAX_IMAGE_BYTES=5242880
@@ -1416,15 +1416,15 @@ TIMEOUT=150
 MAX_ASYNC_LLM=4
 
 LLM_BINDING=openai
-LLM_MODEL=gpt-4o-mini
+LLM_MODEL=gpt-6-luna
 LLM_BINDING_HOST=https://api.openai.com/v1
 LLM_BINDING_API_KEY=your-api-key
-KEYWORD_LLM_MODEL=gpt-4o-mini
-QUERY_LLM_MODEL=gpt-4o
+KEYWORD_LLM_MODEL=gpt-6-luna
+QUERY_LLM_MODEL=gpt-6-sol
 
 ### Optional VLM configuration for documents using i/t/e process options
 VLM_PROCESS_ENABLE=false
-# VLM_LLM_MODEL=gpt-4o
+# VLM_LLM_MODEL=gpt-6-luna
 # VLM_MAX_IMAGE_BYTES=5242880
 # SURROUNDING_LEADING_MAX_TOKENS=2000
 # SURROUNDING_TRAILING_MAX_TOKENS=2000
@@ -1481,7 +1481,7 @@ LIGHTRAG_PARSER=*:native-teP,*:legacy-R
 ```bash
 LIGHTRAG_PARSER=*:native-iteP,*:mineru-iteP,*:legacy-R
 VLM_PROCESS_ENABLE=true
-VLM_LLM_MODEL=gpt-4o
+VLM_LLM_MODEL=gpt-6-luna
 MINERU_API_MODE=official
 MINERU_API_TOKEN=your_mineru_api_token
 MINERU_OFFICIAL_ENDPOINT=https://mineru.net
