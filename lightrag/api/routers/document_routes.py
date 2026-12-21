@@ -2438,10 +2438,10 @@ async def _prefetch_source_resolutions(
     """Batch exact lookups where supported, then only the necessary fallbacks.
 
     ``resolve_doc_sources_strict`` is an optional capability outside the
-    ``DocStatusStorage`` contract (only ``JsonDocStatusStorage`` offers it):
-    a backend that adds it must return an entry for every requested key with
-    the same rules as ``resolve_doc_source_strict``. An exact spelling wins. Looking up every possible spelling up front
-    could fail on an unrelated, malformed row that a single lookup skips.
+    ``DocStatusStorage`` contract. It must return an entry for every requested
+    key with the same rules as ``resolve_doc_source_strict``. An exact spelling
+    wins. Looking up every possible spelling up front could fail on an
+    unrelated, malformed row that a single lookup skips.
     """
     batch = getattr(doc_status, "resolve_doc_sources_strict", None)
     if batch is None or len(names) < 2:

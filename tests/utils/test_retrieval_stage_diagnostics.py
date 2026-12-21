@@ -76,6 +76,9 @@ HIGH = [0.51, 0.8, 0.55, 0.9, 0.6, 0.7]
 RERANKED_TOP3 = ["c4", "c2", "c6"]
 
 CASES = {
+    # A graph-only context merges no chunks. The merge still ran, so it is an
+    # empty list: a lone empty final_context would mean a token-budget failure.
+    "nothing_merged": ({"n": 0}, {"merged": []}),
     # Without a reranker the chunk_top_k cut is its own step after after_rerank.
     "top_k_cut_without_reranker": (
         {},
@@ -153,7 +156,7 @@ CASES = {
 async def test_each_stage_records_its_own_survivors(kwargs, expected):
     diagnostics: dict = {}
     result = await _run(diagnostics, **kwargs)
-    assert diagnostics["stages"] == expected
+    assert diagnostics.get("stages") == expected
     last = list(expected.values())[-1]
     assert [c["chunk_id"] for c in result] == last
     # Recording must not change what the call returns.

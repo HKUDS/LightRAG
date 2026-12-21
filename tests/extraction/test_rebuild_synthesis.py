@@ -177,6 +177,10 @@ class DummyKV(BaseKVStorage):
 
 @pytest.mark.asyncio
 async def test_rebuild_single_entity_most_common_type():
+    """The rebuilt type is the most common record type, and file_path keeps
+    the file of every surviving chunk in chunk order: c0 names ALICE only as a
+    relation endpoint, so it has no ALICE record and its file comes from its
+    chunk row."""
     graph = DummyGraph()
     entities_vdb = DummyVector()
     llm_cache = DummyKV()
@@ -199,33 +203,43 @@ async def test_rebuild_single_entity_most_common_type():
         },
     )
 
+    def record(entity_type, description, file_path="f2.txt"):
+        return {
+            "entity_type": entity_type,
+            "description": description,
+            "file_path": file_path,
+        }
+
     chunk_entities = {
-        "c1": {
-            "ALICE": [{"entity_type": "PERSON", "description": "Alice is a person"}]
-        },
-        "c2": {
-            "ALICE": [{"entity_type": "ORGANIZATION", "description": "Alice Org 1"}]
-        },
-        "c3": {
-            "ALICE": [{"entity_type": "ORGANIZATION", "description": "Alice Org 2"}]
-        },
-        "c4": {
-            "ALICE": [{"entity_type": "ORGANIZATION", "description": "Alice Org 3"}]
-        },
+        "c0": {"BOB": [record("PERSON", "Bob", "f0.txt")]},
+        "c1": {"ALICE": [record("PERSON", "Alice is a person", "f1.txt")]},
+        "c2": {"ALICE": [record("ORGANIZATION", "Alice Org 1")]},
+        "c3": {"ALICE": [record("ORGANIZATION", "Alice Org 2")]},
+        "c4": {"ALICE": [record("ORGANIZATION", "Alice Org 3")]},
     }
 
     await _rebuild_single_entity(
         knowledge_graph_inst=graph,
         entities_vdb=entities_vdb,
         entity_name="ALICE",
-        chunk_ids=["c1", "c2", "c3", "c4"],
+        chunk_ids=["c0", "c1", "c2", "c3", "c4"],
         chunk_entities=chunk_entities,
         llm_response_cache=llm_cache,
         global_config=global_config,
+        chunk_data_by_id={
+            "c0": {"file_path": "f0.txt"},
+            "c1": {"file_path": "f1.txt"},
+            **{cid: {"file_path": "f2.txt"} for cid in ("c2", "c3", "c4")},
+        },
     )
 
     updated_node = await graph.get_node("ALICE")
     assert updated_node["entity_type"] == "ORGANIZATION"
+    assert updated_node["file_path"] == GRAPH_FIELD_SEP.join(
+        ["f0.txt", "f1.txt", "f2.txt"]
+    )
+    (row,) = entities_vdb.data.values()
+    assert row["file_path"] == updated_node["file_path"]
 
 
 @pytest.mark.asyncio

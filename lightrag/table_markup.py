@@ -71,6 +71,11 @@ HTML_ROW_PARTS_RE = re.compile(
 # the whole original text instead of serializing truncated rows.
 _HTML_NESTED_TABLE_RE = re.compile(r"<table\b", re.IGNORECASE)
 
+# Row markup that, inside a comment, makes ``split_html_rows`` decline the
+# body (see its docstring); ``</tr>`` alone finds where its tail starts.
+_HTML_ROW_MARKUP_RE = re.compile(r"</?(?:tr|thead|tbody|tfoot)\b", re.IGNORECASE)
+_HTML_TR_END_RE = re.compile(r"</tr>", re.IGNORECASE)
+
 # Where a tag may start in what follows the last complete row: a ``<tr>``
 # start tag, a row-group tag or a comment. Only the opening is matched here;
 # ``_tail_tags`` finds each closing ``>`` with ``str.find``.
@@ -220,6 +225,25 @@ def _tail_tags(body: str, start: int):
         pos = end + 1
 
 
+def _comment_holds_row_markup(body: str, before: int) -> bool:
+    """Return whether a ``<!-- ... -->`` starting before ``before`` holds
+    row markup.
+
+    ``before`` must be where a ``</tr>`` starts (``-1`` for none): a comment
+    with no ``-->`` runs to the end of the body, so it holds that ``</tr>``.
+    Not tag-aware on purpose: a ``<!--`` that is really text (an attribute
+    value, a script) only makes the body decline, never lose a row. Linear.
+    """
+    pos = 0
+    while 0 <= (start := body.find("<!--", pos)) < before:
+        # ``<!-->`` and ``<!--->`` are complete, empty comments.
+        end = body.find("-->", start + 2)
+        if end < 0 or _HTML_ROW_MARKUP_RE.search(body, start, end):
+            return True
+        pos = end + 3
+    return False
+
+
 def split_html_rows(body: str) -> list[tuple[str, str]] | None:
     """Extract ``<tr>...</tr>`` rows tagged with their wrapper context.
 
@@ -253,9 +277,20 @@ def split_html_rows(body: str) -> list[tuple[str, str]] | None:
     character-splits it).  The check must run on whatever body
     ``TABLE_TAG_RE`` returned, which for a nested table is already cut at
     the inner ``</table>``.
+
+    A body with a comment holding row markup (a ``tr`` or row-group tag)
+    before its last ``</tr>`` returns ``None`` too: the row scan would read
+    that markup as live, bringing a commented-out row back, moving rows to
+    a commented group or cutting a row at a commented ``</tr>``. Skipping
+    it instead is not safe: a ``<!--`` misread as a comment opener would
+    drop the live rows after it. After the last ``</tr>``, comments are
+    read as described above.
     """
     body = body or ""
     if _HTML_NESTED_TABLE_RE.search(body):
+        return None
+    last_tr_end = max((m.start() for m in _HTML_TR_END_RE.finditer(body)), default=-1)
+    if _comment_holds_row_markup(body, last_tr_end):
         return None
     rows: list[tuple[str, str]] = []
     current_wrapper = ""

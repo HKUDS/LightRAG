@@ -623,14 +623,25 @@ def _blocks(*contents: str) -> list[dict]:
     return [{"content": c, "heading": "", "level": 1} for c in contents]
 
 
-def test_i1_passes_on_faithful_output() -> None:
-    records = [
-        _para("第一章 绪论"),
-        _para("正文第一段。"),
-        _para("正文第二段。"),
-    ]
-    blocks = _blocks("# 第一章 绪论\n正文第一段。", "正文第二段。")
-    assert verify_content_preservation(records, blocks) == []
+@pytest.mark.parametrize(
+    "texts,contents",
+    [
+        (
+            ["第一章 绪论", "正文第一段。", "正文第二段。"],
+            ["# 第一章 绪论\n正文第一段。", "正文第二段。"],
+        ),
+        # The author's own "#" is not the rendered prefix.
+        (["#1 Safety procedures", "Body."], ["# #1 Safety procedures\nBody."]),
+        # Nor is a continuation line's, once a soft-break heading is joined.
+        (["Safety\n# Procedures", "Body."], ["# Safety # Procedures\nBody."]),
+        # The "#"-blind form reads the body "C#" as the merged heading's "C"
+        # and fails; the prefix-only form, tried first, accounts for it.
+        (["C", "Programming", "C#"], ["# C Programming\nC#"]),
+    ],
+)
+def test_i1_passes_on_faithful_output(texts: list[str], contents: list[str]) -> None:
+    records = [_para(t) for t in texts]
+    assert verify_content_preservation(records, _blocks(*contents)) == []
 
 
 def test_i1_detects_injected_loss() -> None:

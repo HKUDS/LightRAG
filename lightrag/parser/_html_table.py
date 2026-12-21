@@ -50,7 +50,8 @@ class _HTMLTableInfoParser(HTMLParser):
     tag inside one opens, widens or ends a row.
 
     As in HTML, a ``rowspan`` ends with its row group (``<thead>`` /
-    ``<tbody>`` / ``<tfoot>``) and with its table, however large its value.
+    ``<tbody>`` / ``<tfoot>``) and with its table, however large its value;
+    ``rowspan="0"`` runs exactly that far. A zero ``colspan`` counts as 1.
 
     Used only to recover ``num_rows`` / ``num_cols`` when the engine did not
     supply them; the ``<thead>`` header itself is preserved verbatim by
@@ -113,7 +114,7 @@ class _HTMLTableInfoParser(HTMLParser):
             colspan = _cell_span(attrs, "colspan")
             self._row_col_count += colspan
             rowspan = _cell_span(attrs, "rowspan")
-            if rowspan > 1:
+            if rowspan != 1:
                 self._row_spans.append((rowspan, colspan))
 
     def handle_endtag(self, tag: str) -> None:
@@ -161,8 +162,9 @@ class _HTMLTableInfoParser(HTMLParser):
         if width > 0:
             self.row_col_counts.append(width)
         for rowspan, colspan in self._row_spans:
-            # Covers this row and the next ``rowspan - 1``.
             self._carry_width += colspan
+            if rowspan == 0:  # Carries until _drop_spans ends the row group.
+                continue
             end = self._row_index + rowspan
             self._carry_ends[end] = self._carry_ends.get(end, 0) + colspan
         self._row_col_count = 0
@@ -172,12 +174,13 @@ class _HTMLTableInfoParser(HTMLParser):
 
 
 def _cell_span(attrs: list[tuple[str, str | None]], name: str) -> int:
-    """Read a ``colspan``/``rowspan`` attribute as an int ``>= 1`` (default 1)."""
+    """Read a span, allowing zero only for rowspan (the rest of the group)."""
     for key, value in attrs:
         if key.lower() != name:
             continue
         try:
-            return max(int(value or "1"), 1)
+            span = int(value or "1")
+            return span if span > 0 or (name == "rowspan" and span == 0) else 1
         except ValueError:
             return 1
     return 1
