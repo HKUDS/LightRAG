@@ -20,7 +20,12 @@ from unittest.mock import patch
 
 import pytest
 
-from lightrag.rerank import cohere_rerank, generic_rerank_api
+from lightrag.rerank import (
+    ali_rerank,
+    cohere_rerank,
+    generic_rerank_api,
+    jina_rerank,
+)
 from tests._rerank_session import mock_rerank_session
 
 pytestmark = pytest.mark.offline
@@ -117,3 +122,96 @@ async def test_top_n_none_and_zero_are_unaffected():
             top_n=0,
         )
     assert captured["kwargs"]["json"]["top_n"] == 0
+
+
+# --- blank api_key handling (shared by generic_rerank_api and the wrappers) ---
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("api_key", "expected"),
+    [
+        ("abc", "Bearer abc"),
+        (" abc", "Bearer  abc"),  # non-blank keys are sent verbatim, not stripped
+        (None, None),
+        ("", None),
+        ("   ", None),
+        ("\t\n ", None),  # any str.strip() whitespace counts as blank
+    ],
+)
+async def test_generic_rerank_api_authorization_header(api_key, expected):
+    session, captured = mock_rerank_session({"results": []})
+
+    with patch("lightrag.rerank.aiohttp.ClientSession", return_value=session):
+        await generic_rerank_api(
+            query="q",
+            documents=["a"],
+            model="m",
+            base_url="http://test.com/rerank",
+            api_key=api_key,
+        )
+
+    headers = captured["kwargs"]["headers"]
+    assert headers.get("Authorization") == expected
+    assert ("Authorization" in headers) == (expected is not None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("wrapper", "provider_env", "response"),
+    [
+        (cohere_rerank, "COHERE_API_KEY", {"results": []}),
+        (jina_rerank, "JINA_API_KEY", {"results": []}),
+        (ali_rerank, "DASHSCOPE_API_KEY", {"output": {"results": []}}),
+    ],
+    ids=["cohere", "jina", "ali"],
+)
+@pytest.mark.parametrize(
+    ("api_key", "provider_value", "binding_value", "expected"),
+    [
+        ("", "provider-key", "binding-key", "Bearer provider-key"),
+        ("   ", "provider-key", "binding-key", "Bearer provider-key"),
+        ("", "", "binding-key", "Bearer binding-key"),
+        ("   ", "   ", "binding-key", "Bearer binding-key"),
+        ("\t", "\n", "binding-key", "Bearer binding-key"),
+        (None, "provider-key", "binding-key", "Bearer provider-key"),
+        (None, "   ", "binding-key", "Bearer binding-key"),
+        ("", "", "", None),
+        ("   ", "   ", "   ", None),
+        ("explicit-key", "provider-key", "binding-key", "Bearer explicit-key"),
+    ],
+    ids=[
+        "empty-key->provider",
+        "blank-key->provider",
+        "empty-provider->binding",
+        "blank-provider->binding",
+        "tab-key+newline-provider->binding",
+        "none-key->provider",
+        "none-key+blank-provider->binding",
+        "all-empty->omit",
+        "all-blank->omit",
+        "explicit-wins",
+    ],
+)
+async def test_wrapper_blank_api_key_falls_back_to_env(
+    monkeypatch,
+    wrapper,
+    provider_env,
+    response,
+    api_key,
+    provider_value,
+    binding_value,
+    expected,
+):
+    """A blank explicit key, then a blank provider env var, fall through to the
+    next source; with every source blank no Authorization header is sent."""
+    monkeypatch.setenv(provider_env, provider_value)
+    monkeypatch.setenv("RERANK_BINDING_API_KEY", binding_value)
+    session, captured = mock_rerank_session(response)
+
+    with patch("lightrag.rerank.aiohttp.ClientSession", return_value=session):
+        await wrapper(query="q", documents=["a"], api_key=api_key)
+
+    headers = captured["kwargs"]["headers"]
+    assert headers.get("Authorization") == expected
+    assert ("Authorization" in headers) == (expected is not None)
