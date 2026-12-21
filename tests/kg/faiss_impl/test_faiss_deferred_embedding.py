@@ -878,8 +878,7 @@ async def test_overwrite_is_one_rebuild_and_all_or_nothing(tmp_path, monkeypatch
 @pytest.mark.offline
 @pytest.mark.asyncio
 async def test_insert_only_flush_does_not_rebuild(tmp_path, monkeypatch):
-    """Nothing is superseded when every id is new, so the flush appends
-    instead of rebuilding — the O(rows) pass belongs to overwrites only."""
+    """Check the batch for overwrites once and append without rebuilding."""
     embed = _CountingEmbed()
     storage = _make_storage(tmp_path, embed)
     await storage.initialize()
@@ -893,13 +892,24 @@ async def test_insert_only_flush_does_not_rebuild(tmp_path, monkeypatch):
         rebuilds.append(list(drop_fids))
         return original(drop_fids, add_records)
 
+    class CountingRows(dict):
+        scans = 0
+
+        def items(self):
+            self.scans += 1
+            return super().items()
+
+    rows = CountingRows(storage._id_to_meta)
+    storage._id_to_meta = rows
     monkeypatch.setattr(storage, "_rebuild_index_locked", counting)
-    await storage.upsert({"fresh": {"content": "brand new"}})
+    await storage.upsert({"fresh": {"content": "brand new"}, "more": {"content": "m"}})
     assert await storage.index_done_callback() is True
     monkeypatch.undo()
 
+    # One scan for the whole batch and one to serialize the metadata.
+    assert rows.scans <= 2
     assert rebuilds == [], "an insert-only flush must not rebuild the index"
-    assert storage._index.ntotal == 4
+    assert storage._index.ntotal == 5
     record = await storage.get_by_id("fresh")
     assert record is not None and record["content"] == "brand new"
     _assert_consistent(storage)
