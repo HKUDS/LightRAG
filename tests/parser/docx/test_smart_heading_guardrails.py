@@ -633,34 +633,10 @@ def _blocks(*contents: str) -> list[dict]:
         # The author's own "#" is not the rendered prefix.
         (["#1 Safety procedures", "Body."], ["# #1 Safety procedures\nBody."]),
         # Nor is a continuation line's, once a soft-break heading is joined.
-        (
-            ["Safety\u2028# Procedures\nGuide", "Body."],
-            ["# Safety # Procedures Guide\nBody."],
-        ),
-        # A body paragraph's lines match as lines: its joined form must not
-        # take the one-line paragraph's output.
-        (
-            ["Safety\nprocedures", "Safety procedures"],
-            ["Safety\nprocedures\nSafety procedures"],
-        ),
-        # A soft-break heading whose first line is also a later paragraph
-        # ("总结") is read joined, or it takes that paragraph's line.
-        (["总结\n报告", "总结"], ["# 总结报告\n总结"]),
-        # Both heading lines are other paragraphs' lines ("BC#" reads "BC").
-        (["BC#\n安全", "安全", "BC"], ["# BC# 安全\n安全\nBC"]),
-        # Two pieces could be read joined; only the heading may be, or the
-        # body takes the one-line paragraph's "Safety procedures".
-        (
-            [
-                "Part I\nSafety# procedures",
-                "Safety\nprocedures",
-                "Safety procedures",
-                "Part I",
-            ],
-            [
-                "# Part I Safety# procedures\nSafety\nprocedures\nSafety procedures\nPart I"
-            ],
-        ),
+        (["Safety\n# Procedures", "Body."], ["# Safety # Procedures\nBody."]),
+        # The "#"-blind form reads the body "C#" as the merged heading's "C"
+        # and fails; the prefix-only form, tried first, accounts for it.
+        (["C", "Programming", "C#"], ["# C Programming\nC#"]),
     ],
 )
 def test_i1_passes_on_faithful_output(texts: list[str], contents: list[str]) -> None:

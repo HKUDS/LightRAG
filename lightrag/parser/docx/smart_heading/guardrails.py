@@ -13,10 +13,9 @@ constants: DEFAULT_* lives in ``lightrag.constants``; the matching env var
 
 from __future__ import annotations
 
-import itertools
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -771,12 +770,13 @@ def is_toc_dot_leader_line(line: str) -> bool:
 
 
 def canonicalize_paragraph_text(text: str) -> str:
-    """Whitespace-free, markdown-prefix-free canonical form (TOC line matching).
+    """Whitespace-free, markdown-prefix-free canonical form (I1 comparisons).
 
     ALL whitespace goes (the sidecar-backfill lesson: collapsing to single
     spaces broke zero-width CJK splits), and a leading markdown ``#`` run is
-    stripped, with or without a space after it. Placeholder tokens are left
-    as-is. I1 does not use this: see :func:`_canonicalize_i1_line`.
+    stripped so rendered heading lines compare equal to their source
+    paragraphs. Placeholder tokens are left as-is — table/equation/drawing
+    payloads are covered by their own asset integrity checks, not I1.
     """
     stripped = _HEADING_PREFIX_RE.sub("", (text or "").strip())
     return re.sub(r"\s+", "", stripped)
@@ -786,13 +786,14 @@ _I1_IGNORED_RE = re.compile(r"[#\s]+")
 
 
 def _canonicalize_i1_line(text: str) -> str:
-    """Canonical form of one line for the I1 comparison: no whitespace, no ``#``.
+    """I1's second canonical form of a line: no whitespace and no ``#``.
 
     Pass 3 only ever adds ``#`` and spaces to a paragraph's text (the heading
     prefix, the joins of a soft-break heading), so dropping both everywhere
     makes a rendered line equal its source text wherever the prefix landed
-    and whatever ``#`` the author's own text carries. I1 therefore does not
-    see a lost ``#``; its job is lost paragraphs.
+    and whatever ``#`` the author's own text carries. It cannot see a lost
+    ``#``, and it reads ``C#`` and ``C`` as one line, which can misassign
+    them: I1 therefore tries :func:`canonicalize_paragraph_text` first.
     """
     return _I1_IGNORED_RE.sub("", text or "")
 
@@ -1083,20 +1084,19 @@ def verify_content_preservation(
     the union of the output blocks' content∪heading. Returns the canonical
     forms that are MISSING (empty list = pass).
 
-    Exact line-level multiset matching first. If that reports a loss, the
-    multi-line paragraphs whose joined form is in the output are re-read as
-    soft-break headings (rendered as their lines joined), in every mix up to
-    ``_I1_MAX_JOINED_CANDIDATES`` of them: a heading line that equals another
-    paragraph's line otherwise takes that paragraph's output. Any reading
-    that accounts for every paragraph passes. Leftovers of a reading get one
-    merge tolerance pass — every
-    leftover OUTPUT line must be exactly the concatenation of consecutive
-    leftover source paragraphs in document order, each consumed at most
-    once (covers heading merges).
+    Exact line-level multiset matching first; leftovers get one merge
+    tolerance pass — every leftover OUTPUT line must be exactly the
+    concatenation of consecutive leftover source paragraphs in document
+    order, each consumed at most once (covers heading merges).
     One-directional substring containment is not accepted: it would let a
     genuinely lost short paragraph hide inside an unrelated longer line.
     Only the TOC whitelist (indices from the three-channel judgment) may be
     absent entirely.
+
+    Two canonical forms are tried and either may account for the document.
+    :func:`canonicalize_paragraph_text` first, so its verdicts stand; then
+    :func:`_canonicalize_i1_line`, which also ignores a ``#`` the author's
+    own heading text carries (``#1 Safety`` is rendered ``# #1 Safety``).
 
     ``ignored_output_texts`` are output lines this call injected that do NOT
     come from any record (retained TOC lines + the ``TOC_ELLIPSIS`` marker);
@@ -1109,13 +1109,44 @@ def verify_content_preservation(
     multiple output content lines) compares symmetrically with the output;
     without the split the whole paragraph would canonicalize to one piece
     that no single output line equals, forcing a spurious fallback. Heading
-    merges still resolve through the tolerance pass (several source
-    paragraphs → one joined output line).
+    merges / soft-break heading joins still resolve through the tolerance
+    pass (several source lines → one joined output line).
     """
+    first: list[str] = []
+    for canonicalize in (canonicalize_paragraph_text, _canonicalize_i1_line):
+        missing = _i1_missing(
+            records, blocks, toc_indices, ignored_output_texts, canonicalize
+        )
+        if not missing:
+            return []
+        first = first or missing
+    return first
+
+
+def _i1_missing(
+    records: Sequence[Any],
+    blocks: Sequence[dict],
+    toc_indices: set[int],
+    ignored_output_texts: Sequence[str],
+    canonicalize: Callable[[str], str],
+) -> list[str]:
+    """One I1 accounting under ``canonicalize``: what stays unaccounted for."""
+    source: list[str] = []
+    for i, rec in enumerate(records):
+        if rec.kind != "para" or i in toc_indices:
+            continue
+        for piece in (rec.text, rec.demoted_body_text):
+            if not piece:
+                continue
+            for line in piece.split("\n"):
+                canon = canonicalize(line)
+                if canon:
+                    source.append(canon)
+
     out_lines: dict[str, int] = {}
     for block in blocks:
         for line in (block.get("content") or "").split("\n"):
-            canon = _canonicalize_i1_line(line)
+            canon = canonicalize(line)
             if canon:
                 out_lines[canon] = out_lines.get(canon, 0) + 1
 
@@ -1124,78 +1155,19 @@ def verify_content_preservation(
     # satisfy a source line the assembler actually lost.
     for text in ignored_output_texts:
         for line in (text or "").split("\n"):
-            canon = _canonicalize_i1_line(line)
+            canon = canonicalize(line)
             if canon and out_lines.get(canon, 0) > 0:
                 out_lines[canon] -= 1
 
-    # Canonical lines of every source piece, in document order.
-    pieces: list[list[str]] = []
-    for i, rec in enumerate(records):
-        if rec.kind != "para" or i in toc_indices:
-            continue
-        for piece in (rec.text, rec.demoted_body_text):
-            if not piece:
-                continue
-            canons = [_canonicalize_i1_line(line) for line in piece.split("\n")]
-            pieces.append([c for c in canons if c])
-
-    # A multi-line piece is either a body paragraph (its lines appear as
-    # lines) or a soft-break heading (its lines appear joined). Only a piece
-    # whose joined form is in the output can be the latter.
-    candidates = [
-        k
-        for k, canons in enumerate(pieces)
-        if len(canons) > 1 and out_lines.get("".join(canons), 0) > 0
-    ]
-    # No joined reading first: a document plain line matching accounts for is
-    # never re-read. Then every candidate joined, then the mixed readings.
-    readings: list[tuple[int, ...]] = [(), tuple(candidates)]
-    if len(candidates) <= _I1_MAX_JOINED_CANDIDATES:
-        for size in range(1, len(candidates)):
-            readings.extend(itertools.combinations(candidates, size))
-    first: list[str] = []
-    for reading in dict.fromkeys(readings):
-        missing = _i1_missing(pieces, dict(out_lines), frozenset(reading))
-        if not missing:
-            return []
-        first = first or missing
-    return first
-
-
-# Above this many pieces that could be soft-break headings, I1 tries only
-# "none joined" and "all joined" instead of every mix (2**n readings).
-_I1_MAX_JOINED_CANDIDATES = 6
-
-
-def _i1_missing(
-    pieces: Sequence[list[str]], out_lines: dict[str, int], joined: frozenset[int]
-) -> list[str]:
-    """One I1 accounting of ``pieces`` against ``out_lines`` (consumed).
-
-    The pieces in ``joined`` are read as soft-break headings and must appear
-    as their lines joined; every other piece line-by-line, exactly first and
-    then through the merge tolerance. Returns what is left unaccounted for.
-    """
-
-    def _take(canon: str) -> bool:
+    missing: list[str] = []
+    leftovers_src: list[str] = []
+    for canon in source:
         count = out_lines.get(canon, 0)
         if count > 0:
             out_lines[canon] = count - 1
-            return True
-        return False
+        else:
+            leftovers_src.append(canon)
 
-    leftovers_src: list[str] = []
-    for k in sorted(joined):
-        whole = "".join(pieces[k])
-        if not _take(whole):
-            leftovers_src.append(whole)
-    if leftovers_src:
-        return leftovers_src
-    for k, canons in enumerate(pieces):
-        if k not in joined:
-            leftovers_src.extend(c for c in canons if not _take(c))
-
-    missing: list[str] = []
     if leftovers_src:
         leftover_out: list[str] = []
         for line, count in out_lines.items():
