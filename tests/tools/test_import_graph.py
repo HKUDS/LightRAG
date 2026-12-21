@@ -98,10 +98,12 @@ async def test_round_trip_restores_every_property_durably(tmp_path):
 def _write(tmp_path, *records, header=None) -> str:
     header = header or {"type": "header", "format": "lightrag-graph", "version": 1}
     path = tmp_path / "graph.jsonl"
-    with open(path, "w", encoding="utf-8") as f:
+    with open(path, "wb") as f:
         for record in (header, *records):
-            f.write(record if isinstance(record, str) else json.dumps(record))
-            f.write("\n")
+            if not isinstance(record, bytes):
+                text = record if isinstance(record, str) else json.dumps(record)
+                record = text.encode("utf-8")
+            f.write(record + b"\n")
     return str(path)
 
 
@@ -152,6 +154,25 @@ def _bad_header(header, message, id):
     "header, records, message",
     [
         _bad_body(["{not json"], "line 3: not valid JSON", "bad-json"),
+        # Bytes that are not UTF-8, a lone surrogate the spool cannot store,
+        # an integer past Python's digit limit and nesting past the recursion
+        # limit are refused by line too, not raised as a traceback.
+        _bad_body(
+            [b'{"type": "node", "id": "caf\xe9"}'], "line 3: not UTF-8", "not-utf8"
+        ),
+        _bad_body(
+            [_node("a"), '{"type": "edge", "source": "a", "target": "b\\udc00"}'],
+            "line 4: unsupported JSON value",
+            "lone-surrogate-endpoint",
+        ),
+        _bad_body(
+            ['{"type": "node", "id": "a", "n": ' + "9" * 5000 + "}"],
+            "line 3: unsupported JSON value",
+            "int-too-long",
+        ),
+        _bad_body(
+            ["[" * 100000 + "]" * 100000], "line 3: unsupported JSON value", "too-deep"
+        ),
         _bad_body(
             [_node("b"), _edge("first", "b"), _node("c")],
             "line 5: a node after the first edge",
