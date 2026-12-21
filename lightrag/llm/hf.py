@@ -43,18 +43,16 @@ os.environ["TOKENIZERS_PARALLELISM"] = "false"
 _UNSET_TOKENIZER_MAX_LENGTH = 10**7
 
 
-def _resolve_tokenizer_max_length(tokenizer, model) -> int | None:
-    """Resolve the real token limit for this model's forward pass.
+def _resolve_tokenizer_max_length(
+    tokenizer, model, *, for_embedding: bool = False
+) -> int | None:
+    """Resolve the embedding truncation limit or generation context window.
 
-    Use the smaller of the tokenizer's configured limit and the model's
-    `max_position_embeddings`. A finite tokenizer limit can still exceed
-    the model's position table. Ignore the tokenizer's unset sentinel.
-    Composite models can keep the position limit on `config.text_config`.
-    `hf_embed` passes the result as `max_length` so truncation=True caps an embedding
-    input; `hf_model_if_cache` never truncates a chat prompt and uses it to
-    refuse a prompt that fills the context and to bound max_new_tokens.
-    `model` is whichever model runs that pass. Returns None when neither
-    source gives a limit; callers then apply none.
+    Embeddings must fit both the tokenizer limit and the model's position
+    table. For generation, prefer a finite tokenizer limit: rotary models
+    can support a longer context than `max_position_embeddings` suggests.
+    Ignore the tokenizer's unset sentinel and fall back to the model or
+    its nested text config. Return None when neither provides a limit.
     """
     tokenizer_limit = getattr(tokenizer, "model_max_length", None)
     if not (
@@ -62,6 +60,8 @@ def _resolve_tokenizer_max_length(tokenizer, model) -> int | None:
         and 0 < tokenizer_limit < _UNSET_TOKENIZER_MAX_LENGTH
     ):
         tokenizer_limit = None
+    elif not for_embedding:
+        return tokenizer_limit
 
     config = getattr(model, "config", None)
     for candidate in (config, getattr(config, "text_config", None)):
@@ -408,7 +408,9 @@ async def hf_embed(
     # which is a huge sentinel (not a real limit) when unset -- so an
     # explicit max_length is required to actually cap oversized inputs
     # before they reach the model's position embeddings.
-    max_length = _resolve_tokenizer_max_length(tokenizer, embed_model)
+    max_length = _resolve_tokenizer_max_length(
+        tokenizer, embed_model, for_embedding=True
+    )
     encoded_texts = tokenizer(
         texts,
         return_tensors="pt",
