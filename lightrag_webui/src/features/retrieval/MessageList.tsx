@@ -289,10 +289,6 @@ export default function MessageList({
               'retrievePanel.chatMessage.copySuccessLegacy',
               'Content copied (legacy method)'
             ),
-            'manual-select': t(
-              'retrievePanel.chatMessage.copySuccessManual',
-              'Content copied (manual method)'
-            ),
             fallback: t(
               'retrievePanel.chatMessage.copySuccess',
               'Content copied to clipboard'

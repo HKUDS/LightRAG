@@ -43,7 +43,8 @@ class SyncLLMBridge:
             or an ``(Event, exception_type)`` pair when callers need the
             cancellation source preserved. Any set event aborts the wait after
             at most one poll interval.
-        poll_interval: Seconds per ``future.result`` wait slice.
+        poll_interval: Seconds per wait slice while polling for completion or
+            cancellation.
     """
 
     def __init__(
@@ -100,9 +101,14 @@ class SyncLLMBridge:
                     except Exception:
                         pass
                 raise cancellation
-            try:
-                return future.result(timeout=self._poll_interval)
-            except concurrent.futures.TimeoutError:
+            # Use wait() instead of future.result(timeout=...): on Python 3.11+,
+            # concurrent.futures.TimeoutError is the builtin TimeoutError, so
+            # catching it around result() would swallow a TimeoutError raised
+            # by the LLM coroutine and spin forever on the finished future.
+            done, _ = concurrent.futures.wait((future,), timeout=self._poll_interval)
+            if not done:
                 continue
+            try:
+                return future.result()
             except concurrent.futures.CancelledError as exc:
                 raise ParseCancelled("LLM call cancelled") from exc

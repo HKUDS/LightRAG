@@ -413,7 +413,6 @@
       "copyEmpty": "コピーするコンテンツがありません",
       "copySuccess": "コンテンツがクリップボードにコピーされました",
       "copySuccessLegacy": "コンテンツがコピーされました（レガシーメソッド）",
-      "copySuccessManual": "コンテンツがコピーされました（手動メソッド）",
       "copyFailed": "コンテンツのコピーに失敗しました",
       "copyManualInstruction": "テキストを手動で選択してコピーしてください",
       "thinking": "思考中...",

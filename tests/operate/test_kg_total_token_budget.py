@@ -385,12 +385,17 @@ async def test_mix_vector_only_budget_exhaustion_does_not_call_answer(monkeypatc
     model = AsyncMock(return_value="answer")
     config["role_llm_funcs"] = {"query": model}
     param = QueryParam(
-        mode="mix", max_total_tokens=650, hl_keywords=["knows"], enable_rerank=False
+        mode="mix",
+        max_total_tokens=650,
+        hl_keywords=["knows"],
+        enable_rerank=False,
+        include_retrieval_diagnostics=True,
     )
     chunks = [{"chunk_id": "chunk", "content": "e" * 1000, "file_path": "e.txt"}]
-    monkeypatch.setattr(
-        operate, "_perform_kg_search", AsyncMock(return_value=_search([], [], chunks))
-    )
+    search = _search([], [], chunks)
+    search["chunk_tracking"]["chunk"] = {"source": "C", "order": 1, "frequency": 1}
+    monkeypatch.setattr(operate, "_perform_kg_search", AsyncMock(return_value=search))
+    diagnostics = {}
     result = await operate.kg_query(
         QUERY,
         None,
@@ -400,7 +405,10 @@ async def test_mix_vector_only_budget_exhaustion_does_not_call_answer(monkeypatc
         param,
         config,
         system_prompt=TEMPLATE,
+        diagnostics=diagnostics,
     )
+    # The graph prompt fits, but its fixed reserve leaves no chunk budget.
+    assert diagnostics["stages"] == {"merged": ["chunk"], "final_context": []}
     assert result is None
     model.assert_not_awaited()
 

@@ -56,13 +56,13 @@ import argparse
 import asyncio
 import configparser
 import datetime
-import json
 import os
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
 from lightrag.base import DocStatus
+from lightrag.tools._json_stdout import print_json
 from lightrag.tools.migrate_graph_storage import (
     find_non_jsonb_representable,
     payloads_equal,
@@ -851,7 +851,7 @@ def _report_dict(
 
 def _emit(report: dict[str, Any]) -> None:
     """Print the run's one report as JSON (stdout; logs go to stderr)."""
-    print(json.dumps(report, ensure_ascii=False, indent=2))
+    print_json(report, indent=2)
 
 
 async def _async_main(args: argparse.Namespace) -> int:
@@ -971,6 +971,8 @@ async def _async_main(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> None:
     from dotenv import load_dotenv
 
+    from lightrag.utils import normalize_server_workspace
+
     load_dotenv(dotenv_path=".env", override=False)
     parser = argparse.ArgumentParser(
         description=(
@@ -991,8 +993,12 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument(
         "--workspace",
-        default=os.getenv("WORKSPACE", ""),
-        help="Workspace to migrate (default: WORKSPACE env / the default one)",
+        default=None,
+        help=(
+            "Workspace to migrate (default: WORKSPACE env, sanitized as the "
+            "server does / the default one; an explicit --workspace keeps its "
+            "exact spelling)"
+        ),
     )
     parser.add_argument(
         "--force-empty-target",
@@ -1011,6 +1017,18 @@ def main(argv: list[str] | None = None) -> None:
         help="Rows per read page and per write batch (default: 200)",
     )
     args = parser.parse_args(argv)
+    if args.workspace is None:
+        # The server sanitizes WORKSPACE before naming its storage namespace
+        # (my-project -> my_project); read the same fallback it does. An
+        # explicit --workspace is kept verbatim.
+        try:
+            args.workspace = (
+                normalize_server_workspace(os.getenv("WORKSPACE", "")) or ""
+            )
+        except ValueError as exc:
+            mode = "apply" if args.apply else "verify" if args.verify else "dry-run"
+            _emit({"mode": mode, "error": str(exc)})
+            raise SystemExit(MigrationPreconditionError.exit_code) from None
     exit_code = asyncio.run(_async_main(args))
     if exit_code:
         raise SystemExit(exit_code)

@@ -752,6 +752,29 @@ When using LightRAG for content queries, avoid combining the search process with
 /mix[Use mermaid format for diagrams] Please draw a character relationship diagram for Scrooge
 ```
 
+## OpenAI-Compatible Chat API
+
+The server also exposes an OpenAI-compatible surface under `/v1` for clients that speak the OpenAI Chat Completions protocol instead of Ollama's:
+
+- `GET /v1/models` lists the simulated LightRAG model (`lightrag:latest` by default).
+- `POST /v1/chat/completions` runs the last user message through LightRAG and returns a `chat.completion` object, or Server-Sent Events (`chat.completion.chunk` deltas followed by `data: [DONE]`) when `stream: true`. `stream_options.include_usage` adds a final usage chunk with estimated token counts (the prompt count covers the messages sent, not the retrieved context).
+
+Query modes use the same message prefixes as the Ollama endpoints, and can also be selected with an optional `mode` field (for example via the OpenAI SDK's `extra_body`). System and developer messages become the query's `user_prompt` in RAG modes and the LLM's `system_prompt` in `/bypass` mode. As on the Ollama endpoints, Open WebUI's title and tag generation requests go to the LLM directly, without retrieval. Message content may be a string or a list of `text` parts; image parts are refused with 400.
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:9621/v1", api_key="<LIGHTRAG_API_KEY or anything>")
+r = client.chat.completions.create(
+    model="lightrag:latest",
+    messages=[{"role": "user", "content": "What are the top themes?"}],
+    extra_body={"mode": "hybrid"},
+)
+print(r.choices[0].message.content)
+```
+
+Like the Ollama routes, the `/v1` routes accept the API key as `Authorization: Bearer <key>` or `X-API-Key`. Unlike `/api/*`, `/v1/*` is not in the default `WHITELIST_PATHS`, so it follows the server's normal authentication settings (including account JWT bearer tokens). On a server with no API key and no `AUTH_ACCOUNTS`, any bearer value is accepted, so the SDK's placeholder key works. With `AUTH_ACCOUNTS` set, configure `LIGHTRAG_API_KEY` for OpenAI clients: a login JWT used as their key stops working when it expires.
+
 ## API Key and Authentication
 
 By default, the LightRAG Server can be accessed without any authentication. We can configure the server with an API Key or account credentials to secure it.
@@ -1361,8 +1384,10 @@ The `include_chunk_content` parameter (default: `false`) controls whether the ac
 
 **Notes**:
 - `retrieved` holds the chunks found by vector search (`C`), entity lookup (`E`) or relation lookup (`R`), with their source tag and order, before merging. Chunks are keyed by ID, so a chunk found by more than one source keeps the `source` and `order` of the last one written (`C`, then `E`, then `R`).
-- A stage that is missing from `stages` was not reached. An empty list means the stage ran and kept nothing. A query that returns no result at all (for example when no chunk survives the token budget) returns the usual `failure` response without `retrieval_diagnostics`.
-- `after_rerank_top_n` is recorded only when a reranker ran and its order was used. The reranker is called with `top_n=chunk_top_k`, so the `chunk_top_k` cut happens inside it. `after_rerank` is the list after the `min_rerank_score` filter, or the merged list when no reranker ran.
+- A missing stage was skipped. An empty list means the stage ran and kept nothing.
+- If retrieval ran but no evidence survived, the usual `failure` response includes `metadata.retrieval_diagnostics`. An empty search has `retrieved: []` and `stages: {}`. If the reranker returned IDs in `after_rerank_top_n` but `after_rerank` is empty, the score filter removed all of them. An empty `final_context` means no chunk reached the prompt. If an earlier stage is already empty (for example `after_rerank`), that stage removed the chunks. If every other stage still has IDs, or `final_context` is the only stage, the token budget is the cause: the rendered prompt had no room for the remaining chunks, or the prompt template, the query and any graph context alone used up `max_total_tokens`.
+- A query that stops before search, for example because no keywords could be extracted, has no `retrieval_diagnostics`.
+- `after_rerank_top_n` is recorded only when a reranker ran and its order was used. The reranker is called with `top_n=chunk_top_k`, and its result is cut to that many chunks even when it returns more, so the `chunk_top_k` cut happens at this stage. `after_rerank` is the list after the `min_rerank_score` filter, or the merged list when no reranker ran.
 - With a reranker: a chunk in `merged` but not in `after_rerank_top_n` was cut by `chunk_top_k`; a chunk in `after_rerank_top_n` but not in `after_rerank` was removed by `min_rerank_score`.
 - Without a reranker: a chunk in `after_rerank` but not in `after_top_k` was cut by `chunk_top_k`.
 - Only `/query/data` returns the diagnostics. `/query` and `/query/stream` accept the field but do not return them.
@@ -1370,19 +1395,61 @@ The `include_chunk_content` parameter (default: `false`) controls whether the ac
 
 ### Restricting a Query to Documents
 
-`/query`, `/query/stream` and `/query/data` accept an optional `doc_ids` list (at most 1000 ids). With `"mode": "naive"`, the vector search reads only the chunks of those documents and returns the selection's own `chunk_top_k` nearest chunks.
+`/query`, `/query/stream` and `/query/data` accept an optional `doc_ids` list (at most 1000 ids), in every mode except `bypass`. Every chunk and reference in the answer comes from those documents.
+
+- With `"mode": "naive"`, the vector search reads only the chunks of those documents and returns the selection's own `chunk_top_k` nearest chunks.
+- With `local`, `global`, `hybrid` or `mix`, the query starts from the selected documents' chunks and shows only the entities and relations those chunks name, each with only the selected documents' chunks and file paths. Entity and relation **descriptions are not filtered**: each is a summary across every document that mentions the object.
+- Documents indexed before the `chunk_kg_refs` forward index existed add no entities or relations in the graph modes until [`lightrag-rebuild-chunk-kg-refs`](../lightrag/tools/README_REBUILD_CHUNK_KG_REFS.md) has run; the server logs a warning when a query meets such chunks.
 
 ```json
 {
   "query": "your question",
-  "mode": "naive",
+  "mode": "mix",
   "doc_ids": ["doc-1f2e...", "doc-9a0b..."]
 }
 ```
 
-The request is refused with **400** before any retrieval when `doc_ids` is empty, when the mode is not `naive` (the graph modes do not support it yet), when an id names no document or a document that is not `processed`, or when the configured chunk vector storage cannot filter by document or by this selection (see [the storage table](ProgramingWithCore.md#restricting-a-query-to-documents-doc_ids): a MongoDB index created before `doc_ids` support until `lightrag-migrate-mongo-doc-filter` has run or `/documents/clear` has rebuilt it, or an OpenSearch selection its index cannot filter). `/query/data` returns the usual `failure` body with the reason; `/query` and `/query/stream` return it as `detail`, except that a stream with `include_progress=true` has already started and reports it as an `{"error": ...}` line.
+The request is refused with **400** before any retrieval when `doc_ids` is empty, when the mode is `bypass`, when an id names no document or a document that is not `processed`, or when the configured chunk vector storage cannot filter by document or by this selection (see [the storage table](ProgramingWithCore.md#restricting-a-query-to-documents-doc_ids): a MongoDB index created before `doc_ids` support until `lightrag-migrate-mongo-doc-filter` has run or `/documents/clear` has rebuilt it, or an OpenSearch selection its index cannot filter). `/query/data` returns the usual `failure` body with the reason; `/query` and `/query/stream` return it as `detail`, except that a stream with `include_progress=true` has already started and reports it as an `{"error": ...}` line.
 
 `doc_ids` narrows relevance; it is not access control. Omit it to search every document. Storage support and details: [Restricting a query to documents](ProgramingWithCore.md#restricting-a-query-to-documents-doc_ids).
+
+### Inspecting What a Document Contributed to the Graph
+
+`GET /graph/document?doc_id=<id>` lists, by name, the entities and relations that one document contributed, and says which of them deleting the document would remove. It is read-only.
+
+```bash
+curl -H "X-API-Key: <key>" "http://localhost:9621/graph/document?doc_id=doc-1f2e..."
+```
+
+```json
+{
+  "doc_id": "doc-1f2e...",
+  "file_path": "a.md",
+  "status": "processed",
+  "anchors_found": true,
+  "exclusive_entities": ["Bar"],
+  "shared_entities": ["Foo"],
+  "exclusive_relations": [["Bar", "Foo"]],
+  "shared_relations": [],
+  "removed_with_endpoint_relations": [["Bar", "Qux"]],
+  "missing_entities": [],
+  "missing_relations": []
+}
+```
+
+**Notes**:
+- Every entity and relation in the document's `full_entities` / `full_relations` rows (relation endpoints included) is in exactly one of three groups:
+  - `exclusive_*`: deleting the document removes it.
+  - `shared_*`: deleting the document keeps it.
+  - `missing_*`: the document recorded the name at extraction, but it is no longer in the graph, for example after a merge or a rename.
+- The sources of an object are classified with the rule deletion uses: the `entity_chunks` / `relation_chunks` row when it lists any chunk, otherwise the object's `source_id`.
+- `removed_with_endpoint_relations` lists the relations the rows do not name (for example a relation created by hand) that deleting the document also removes, because they touch an entity in `exclusive_entities`. Each pair is sorted by name.
+- `exclusive_*`, `shared_*` and `removed_with_endpoint_relations` are `null` when the document has no chunk list. `anchors_found` is `false` when the document has no `full_entities` / `full_relations` rows: it is not processed yet, or it was inserted without a knowledge graph.
+- The response is not truncated. When the rows name more than 100,000 entities and relations together, the request is refused with **413** before any graph read; `detail` reports `entity_count`, `relation_count` and `limit`. The relations in `removed_with_endpoint_relations` count toward the same limit (in `relation_count`), checked once they are read.
+- The result is a point-in-time snapshot: the reads are not locked against a running pipeline, so a document that is being processed or deleted can change right after.
+- An incident relation that still cites a stored chunk outside the document keeps the entity in `shared_entities`. A placeholder alone cannot save an endpoint. An anchored relation that loses either endpoint belongs to `exclusive_relations`, even if it has other sources.
+- Known difference from deletion: the preview omits chunks staged by an in-flight custom-chunk patch, which deletion also removes.
+- An unknown `doc_id` returns **404**. From Python, use `await rag.aget_document_graph(doc_id)`, which returns `None` for an unknown document and raises `DocumentGraphTooLargeError` over the bound.
 
 ### .env Examples
 
@@ -1553,6 +1620,8 @@ All supported backends (`lollms`, `ollama`, `openai` / OpenAI-compatible, `opena
 
 Set `ENABLE_API_DOCS=false` to disable the interactive documentation entirely — `/docs`, `/redoc`, `/openapi.json` and the bundled Swagger UI assets all return 404 (recommended for hardened production deployments). `/health` reports the state as `api_docs_available`, and the WebUI hides its API-docs entry point accordingly.
 
+Set `ENABLE_METRICS=true` to expose server-wide gauges and counters (documents per status, pipeline flags, LLM / embedding / rerank queue stats) at `GET /metrics` in the Prometheus text format. See [PrometheusMetrics.md](PrometheusMetrics.md).
+
 You can test the API endpoints using the provided curl commands or through the Swagger UI interface. Make sure to:
 
 1. Start the appropriate backend service or confirm the hosted provider credentials
@@ -1581,3 +1650,45 @@ This endpoint provides comprehensive status information including:
 * Content summary and metadata
 * Error messages if processing failed
 * Timestamps for creation and updates
+
+## Detecting Changed Source Files
+
+A same-name upload is always refused with 409, so keeping a workspace in step with a folder of edited files means finding the changed files, deleting their documents and uploading them again. The server supports the first step.
+
+**Recorded digest.** Every file uploaded or picked up by `/documents/scan` records the SHA-256 and byte size of the exact bytes it was enqueued from, in `doc_status.metadata.source_sha256` and `metadata.source_size` (shown in the document's metadata in `/documents/paginated` and `/documents/track_status`). The upload hashes the stream as it is written; the scan reads the file once. The digest is kept through every status change and a failed-document retry. Documents inserted as text (`/documents/text`, `/documents/texts`) have no source file and no digest. It is not `content_hash`, which hashes the parsed text and is used to detect the same content under another name.
+
+**`POST /documents/source_check`.** Read-only and allowed in every pipeline state. Send file names with their SHA-256 (and optionally their size), at most 1000 per request; no file bytes are sent:
+
+```bash
+curl -X POST http://localhost:9621/documents/source_check \
+  -H "X-API-Key: <key>" -H "Content-Type: application/json" \
+  -d '{"files": [{"name": "handbook.pdf", "sha256": "9f2c…", "size": 182733}]}'
+```
+
+The answer has one entry per request entry, in order, with `name`, `canonical_name` (the name the server stores: parser hint stripped, in Unicode NFC so every spelling of one name gets one key), `state`, and for an existing document `doc_id`, `doc_status`, `track_id`:
+
+| `state` | Meaning | What a sync does |
+| --- | --- | --- |
+| `new` | No document holds the name and no same-name file waits in the input directory: an upload would be accepted | upload |
+| `unchanged` | A processed document holds the name and its source bytes are the ones sent | nothing |
+| `changed` | A processed document holds the name and its source bytes differ, or cannot be determined | delete, then upload |
+| `failed` | A failed document holds the name | delete, then upload |
+| `in_progress` | A document holds the name and is queued, being processed or being deleted | skip, retry later |
+| `pending_file` | No document, but a same-name file waits in the input directory for a scan | skip; scan or remove the file |
+| `source_conflict` | Several primary documents share the name (`conflict_doc_ids` lists a sample); no single document can be named for replacement | skip; repair through `/documents/source_conflicts` first |
+
+`new` is answered exactly when `/documents/upload` would not refuse the name with a same-name 409 at that moment. Names are matched like uploads: `report.[mineru].pdf` and `report.pdf` are one document, and so are the NFC and NFD spellings of a name. Several request entries with one `canonical_name` are each answered; only one of those local files can ever be uploaded, so a client should report them as a conflict.
+
+For `unchanged` and `changed`, `basis` says what the local digest was compared with: `recorded` (the recorded digest), `stored_file` (a document processed before digests were recorded: its archived source in `__parsed__` is hashed for this answer, and nothing is written back), or `none` (no source could be identified, reported as `changed`). A needless replace costs a reparse and new embeddings; the LLM cache answers every unchanged chunk.
+
+**Comparing a document processed before digests were recorded.** A processed source is moved to `__parsed__` under its own name, or, when that name is taken, under `<stem>_001<suffix>` (up to `_999`, then `<stem>_<unix seconds><suffix>`). Copies are also written without any processing: a scan archives a same-name file of an already processed document without reindexing it, a duplicate upload is archived, and deleting a document without `delete_file` leaves its copy. The newest copy is therefore not necessarily the processed one, and `source_check` hashes an archive only when it is provably that document's:
+
+- The record names its source file (`metadata.source_file`). A record without it, such as a text insert that reuses the name of a deleted upload, is answered `changed` with `basis: "none"`.
+- The archive under that name is the **only** file in `__parsed__` that may be an archive of it: no `_NNN` or timestamp copy sits next to it. Otherwise the answer is `changed`, with a `warning` listing the files. A document of its own named like a copy (`report_001.pdf` next to `report.pdf`) counts as a possible copy too; the cost is one needless replace.
+- The source file is not still in the input directory. If it is, archiving it failed and the archive under its name is an earlier document's: `changed`, with a `warning`. Warnings are also logged on the server.
+
+Most documents are archived once, so they are compared without being replaced. **Accepted residue**, under the premise that `__parsed__` and the input directory are not edited by hand: if archiving a processed source failed and the file was then removed from the input directory by hand, an earlier document's lone archive is hashed, and a local file equal to it reads `unchanged`, so the sync does not update that document. Nothing is lost: delete the document and upload the file to bring it up to date. Every document ingested since digests were recorded is compared through its recorded digest instead.
+
+**Replacing a changed file.** Delete the `changed` and `failed` documents in one `DELETE /documents/delete_document` with `delete_file=true` and `delete_llm_cache=false`, wait until the pipeline is idle, call `source_check` again, and upload only the files that now read `new`. A changed file is absent from retrieval between the deletion and the processing of its upload. Running the whole sequence again repairs an interruption: a deleted file reads `new` and is uploaded. A file that reads `pending_file` after the deletion had its old source kept in the input directory (it is still referenced by another record, or could not be removed); the old document's graph contributions are gone, and the next scan would ingest the old bytes: remove or replace that file before syncing again.
+
+**Accepted residue.** A document still waiting to be parsed is read from its source file in the input directory when the parser runs. If that file is replaced in place under the same name before then (outside the upload API), the record keeps the digest of the bytes it was enqueued from, which are not the bytes processed. Replace files through delete-then-upload, not by overwriting them in the input directory.

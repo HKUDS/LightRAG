@@ -600,18 +600,16 @@ def test_explicit_V_dispatches_to_semantic_vector(tmp_path, monkeypatch):
     """``process_options=V`` must invoke
     :func:`chunking_by_semantic_vector` and bypass the legacy
     ``chunking_func``.  The test installs a stub embedding (the spy
-    short-circuits before the real LangChain SemanticChunker runs) so
+    short-circuits before the real semantic grouping runs) so
     the assertion is purely about dispatch routing, not chunk quality.
     """
-
-    pytest.importorskip("langchain_experimental")
 
     import lightrag.chunker as chunker_pkg
 
     captured = {"calls": 0}
 
     async def _v_spy(*args, **kwargs):
-        # Short-circuit: skip langchain SemanticChunker entirely and
+        # Short-circuit: skip the semantic grouping entirely and
         # return one synthetic chunk.  We're only verifying that the
         # dispatcher routed here with the right keyword args.
         captured["calls"] += 1

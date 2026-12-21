@@ -315,6 +315,74 @@ def _legacy_collection_has_workspace_field(
     )
 
 
+def _check_legacy_vector_dimension(
+    client: QdrantClient,
+    legacy_collection: str,
+    collection_name: str,
+    workspace: str,
+    workspace_count_filter: models.Filter,
+    vectors_config: models.VectorParams,
+    legacy_count: int | None = None,
+) -> int:
+    """Raise VectorSpaceMismatchError if migratable legacy rows differ in dimension."""
+    if legacy_count is None:
+        legacy_count = client.count(collection_name=legacy_collection, exact=True).count
+    if legacy_count > 0:
+        legacy_info = client.get_collection(legacy_collection)
+        legacy_dim = legacy_info.config.params.vectors.size
+
+        if vectors_config.size and legacy_dim != vectors_config.size:
+            # Scope the refusal to what THIS workspace would
+            # actually migrate. A workspace-tagged legacy collection
+            # is shared, and its other tenants' points are none of
+            # this workspace's business: counting them would refuse a
+            # workspace with nothing to migrate, and -- worse -- with
+            # a refusal its own drop() cannot clear, since drop()
+            # only ever removes this workspace's legacy points. The
+            # untagged case keeps the whole-collection count on
+            # purpose: the migration below reads ALL of it with no
+            # workspace filter, so all of it really is this
+            # workspace's migration source. ``None`` (tagging
+            # undetermined) keeps the whole count too, matching
+            # drop()'s own refusal to guess. Probed only here, on the
+            # mismatch path, so the ordinary migration pays nothing
+            # for it.
+            migratable_count = legacy_count
+            if _legacy_collection_has_workspace_field(client, legacy_collection):
+                migratable_count = client.count(
+                    collection_name=legacy_collection,
+                    count_filter=workspace_count_filter,
+                    exact=True,
+                ).count
+
+            if migratable_count > 0:
+                logger.error(
+                    f"Qdrant: Dimension mismatch detected! "
+                    f"Legacy collection '{legacy_collection}' has {legacy_dim}d vectors, "
+                    f"but new embedding model expects {vectors_config.size}d."
+                )
+
+                # Typed refusal, not DataMigrationError: nothing is
+                # being migrated, and `lightrag-rebuild-vdb` recovers
+                # from exactly this condition by dropping the
+                # container and rebuilding it from the graph. It can
+                # only do that if the refusal is distinguishable from
+                # a cluster outage. See
+                # docs/design/VectorSpaceProvenance.md.
+                raise VectorSpaceMismatchError(
+                    backend="QdrantVectorDBStorage",
+                    container=legacy_collection,
+                    expected_dim=vectors_config.size,
+                    stored_dim=legacy_dim,
+                    detail=(
+                        f"Its {migratable_count} record(s) for "
+                        f"workspace '{workspace}' would otherwise be "
+                        f"migrated into '{collection_name}'."
+                    ),
+                )
+    return legacy_count
+
+
 @final
 @dataclass
 class QdrantVectorDBStorage(BaseVectorStorage):
@@ -344,9 +412,10 @@ class QdrantVectorDBStorage(BaseVectorStorage):
         Setup Qdrant collection with migration support from legacy collections.
 
         Ensure final collection has workspace isolation index.
-        Check vector dimension compatibility before new collection creation.
+        Check vector dimension compatibility before migrating legacy rows, whether
+        the new collection is created here or already exists.
         Drop legacy collection if it exists and is empty.
-        Only migrate data from legacy collection to new collection when new collection first created and legacy collection is not empty.
+        Only migrate data from legacy collection to new collection when legacy collection is not empty and new collection holds nothing for this workspace.
 
         Args:
             client: QdrantClient instance
@@ -393,64 +462,14 @@ class QdrantVectorDBStorage(BaseVectorStorage):
         if not new_collection_exists:
             # Check vector dimension compatibility before creating new collection
             if legacy_collection:
-                legacy_count = client.count(
-                    collection_name=legacy_collection, exact=True
-                ).count
-                if legacy_count > 0:
-                    legacy_info = client.get_collection(legacy_collection)
-                    legacy_dim = legacy_info.config.params.vectors.size
-
-                    if vectors_config.size and legacy_dim != vectors_config.size:
-                        # Scope the refusal to what THIS workspace would
-                        # actually migrate. A workspace-tagged legacy collection
-                        # is shared, and its other tenants' points are none of
-                        # this workspace's business: counting them would refuse a
-                        # workspace with nothing to migrate, and -- worse -- with
-                        # a refusal its own drop() cannot clear, since drop()
-                        # only ever removes this workspace's legacy points. The
-                        # untagged case keeps the whole-collection count on
-                        # purpose: the migration below reads ALL of it with no
-                        # workspace filter, so all of it really is this
-                        # workspace's migration source. ``None`` (tagging
-                        # undetermined) keeps the whole count too, matching
-                        # drop()'s own refusal to guess. Probed only here, on the
-                        # mismatch path, so the ordinary migration pays nothing
-                        # for it.
-                        migratable_count = legacy_count
-                        if _legacy_collection_has_workspace_field(
-                            client, legacy_collection
-                        ):
-                            migratable_count = client.count(
-                                collection_name=legacy_collection,
-                                count_filter=workspace_count_filter,
-                                exact=True,
-                            ).count
-
-                        if migratable_count > 0:
-                            logger.error(
-                                f"Qdrant: Dimension mismatch detected! "
-                                f"Legacy collection '{legacy_collection}' has {legacy_dim}d vectors, "
-                                f"but new embedding model expects {vectors_config.size}d."
-                            )
-
-                            # Typed refusal, not DataMigrationError: nothing is
-                            # being migrated, and `lightrag-rebuild-vdb` recovers
-                            # from exactly this condition by dropping the
-                            # container and rebuilding it from the graph. It can
-                            # only do that if the refusal is distinguishable from
-                            # a cluster outage. See
-                            # docs/design/VectorSpaceProvenance.md.
-                            raise VectorSpaceMismatchError(
-                                backend="QdrantVectorDBStorage",
-                                container=legacy_collection,
-                                expected_dim=vectors_config.size,
-                                stored_dim=legacy_dim,
-                                detail=(
-                                    f"Its {migratable_count} record(s) for "
-                                    f"workspace '{workspace}' would otherwise be "
-                                    f"migrated into '{collection_name}'."
-                                ),
-                            )
+                legacy_count = _check_legacy_vector_dimension(
+                    client,
+                    legacy_collection,
+                    collection_name,
+                    workspace,
+                    workspace_count_filter,
+                    vectors_config,
+                )
 
             client.create_collection(
                 collection_name, vectors_config=vectors_config, hnsw_config=hnsw_config
@@ -490,6 +509,21 @@ class QdrantVectorDBStorage(BaseVectorStorage):
                     f"{legacy_count} records in {legacy_collection} require manual deletion after migration verification."
                 )
                 return
+
+            # A target that already existed was never dimension-checked above, but
+            # Case 3 below migrates the legacy rows into it all the same. Refuse
+            # only here, after the empty-legacy and already-migrated returns,
+            # which migrate nothing.
+            if new_collection_exists:
+                _check_legacy_vector_dimension(
+                    client,
+                    legacy_collection,
+                    collection_name,
+                    workspace,
+                    workspace_count_filter,
+                    vectors_config,
+                    legacy_count=legacy_count,
+                )
 
             # Case 3: Only legacy exists - migrate data from legacy collection to new collection
             # Check if legacy collection has workspace_id to determine migration strategy

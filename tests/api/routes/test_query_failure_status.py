@@ -16,6 +16,7 @@ whose retrieval succeeds and whose answering LLM times out.
 from __future__ import annotations
 
 import importlib
+import inspect
 import json
 import re
 import sys
@@ -24,6 +25,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+
+import lightrag.operate as operate
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -37,6 +40,9 @@ _ollama_api = importlib.import_module("lightrag.api.routers.ollama_api")
 _query_routes = importlib.import_module("lightrag.api.routers.query_routes")
 _utils_api = importlib.import_module("lightrag.api.utils_api")
 sys.argv = _original_argv
+
+# Taken before any test patches it, to read the mocked call's arguments by name.
+_KG_SEARCH_SIGNATURE = inspect.signature(operate._perform_kg_search)
 
 pytestmark = pytest.mark.offline
 
@@ -107,6 +113,7 @@ def failing_rag(monkeypatch):
         chunk_entity_relation_graph=None,
         entities_vdb=None,
         relationships_vdb=None,
+        chunk_kg_refs=SimpleNamespace(),  # handed over, never read: search is stubbed
         text_chunks=SimpleNamespace(global_config=config),
         # The stubbed search ignores doc_ids and returns chunk-1 of doc-1.
         chunks_vdb=SimpleNamespace(
@@ -137,8 +144,6 @@ def failing_rag(monkeypatch):
             LIGHTRAG_DIGEST="sha",
         ),
         role_llm_funcs=config["role_llm_funcs"],
-        role_llm_kwargs={"query": None},
-        llm_model_kwargs={},
     )
     rag.aquery_llm = partial(LightRAG.aquery_llm, rag)
     rag.aquery = partial(LightRAG.aquery, rag)
@@ -241,6 +246,13 @@ def test_query_stream_with_progress_reports_the_failure_as_an_error_line(
         pytest.param("/query/data", {"doc_ids": ["doc-1"]}, 200, id="data-valid"),
         # The answering LLM still times out; the search happens before it.
         pytest.param("/query", {"doc_ids": ["doc-1", "doc-1"]}, 500, id="query-valid"),
+        # A graph mode hands the search the forward index.
+        pytest.param(
+            "/query/data", {"mode": "mix", "doc_ids": ["doc-1"]}, 200, id="data-mix"
+        ),
+        pytest.param(
+            "/query", {"mode": "mix", "doc_ids": ["doc-1"]}, 500, id="query-mix"
+        ),
     ],
 )
 def test_query_doc_ids_are_checked_before_retrieval(failing_rag, path, body, expected):
@@ -253,7 +265,13 @@ def test_query_doc_ids_are_checked_before_retrieval(failing_rag, path, body, exp
     assert response.status_code == expected
     if expected != 400 and "doc-x" not in body["doc_ids"]:
         wanted = body["doc_ids"][-1]
-        assert rag.chunks_vdb.query.call_args.kwargs["doc_ids"] == (wanted,)
+        if body.get("mode") == "mix":
+            call = operate._perform_kg_search.call_args
+            search = _KG_SEARCH_SIGNATURE.bind(*call.args, **call.kwargs).arguments
+            assert search["chunk_kg_refs"] is rag.chunk_kg_refs
+            assert search["query_param"].doc_ids == [wanted]
+        else:
+            assert rag.chunks_vdb.query.call_args.kwargs["doc_ids"] == (wanted,)
         if path == "/query/data":
             assert "Retrieved evidence" in response.text
         return

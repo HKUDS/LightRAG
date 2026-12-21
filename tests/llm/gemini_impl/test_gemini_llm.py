@@ -146,11 +146,12 @@ def _make_fake_gemini_response(
     (None), as the SDK returns them, and prompt_feedback carries the reason.
     ``total`` sets the usage total (prompt 1, candidates ``total - 1``).
     """
+    # A list models one candidate whose text arrives split over several parts
     parts = []
-    if thought_text:
-        parts.append(SimpleNamespace(text=thought_text, thought=True))
-    if regular_text:
-        parts.append(SimpleNamespace(text=regular_text, thought=False))
+    for text, thought in ((thought_text, True), (regular_text, False)):
+        for piece in [text] if isinstance(text, str) else text:
+            if piece:
+                parts.append(SimpleNamespace(text=piece, thought=thought))
 
     if block_reason is not None:
         candidates = None
@@ -444,7 +445,9 @@ async def test_gemini_streaming_structured_output_disables_cot(
     [
         pytest.param(
             [
-                _make_fake_gemini_response(thought_text=r"think \ud83d"),
+                # One chunk whose thought text is split over two parts,
+                # joined as-is
+                _make_fake_gemini_response(thought_text=["think ", r"\ud83d"]),
                 _make_fake_gemini_response(thought_text=r"\ude00 \u4f"),
                 _make_fake_gemini_response(regular_text=r"ans\u00"),
                 _make_fake_gemini_response(
@@ -665,7 +668,14 @@ async def test_gemini_returns_text_with_partial_token_counts(
         pytest.param(
             "MAX_TOKENS", '{"entities":[{"name":"Ali', True, None, id="max-tokens"
         ),
-        pytest.param("STOP", '{"entities":[]}', False, None, id="stop"),
+        # One candidate's text parts are pieces of one answer: no separator
+        pytest.param(
+            "STOP",
+            ['{"entities":[{"name":"Al', 'i"}]}'],
+            False,
+            None,
+            id="stop-json-split-across-parts",
+        ),
         # The text of every candidate is joined, so a later candidate cut off
         # by the token limit truncates the result too.
         pytest.param(
@@ -701,8 +711,31 @@ async def test_gemini_finish_reason_sets_truncation_marker(
         api_key="test-key",
     )
 
-    assert result == raw_json
+    assert result == "".join(raw_json)
     assert is_truncated_response(result) is truncated
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_gemini_separate_candidates_stay_on_separate_lines(monkeypatch, request):
+    """Only the parts of one candidate are joined as-is; candidates are separate answers."""
+    gemini_module = _load_gemini_module(monkeypatch, request)
+    response = _make_fake_gemini_response(finish_reason="STOP")
+    response.candidates = [
+        SimpleNamespace(
+            content=SimpleNamespace(parts=[SimpleNamespace(text=text, thought=False)]),
+            finish_reason="STOP",
+        )
+        for text in ("first", "second")
+    ]
+    fake_client = _make_nonstreaming_client(response)
+    monkeypatch.setattr(gemini_module, "_get_gemini_client", lambda *args: fake_client)
+
+    result = await gemini_module.gemini_complete_if_cache(
+        model="gemini-model", prompt="Question", api_key="test-key"
+    )
+
+    assert result == "first\nsecond"
 
 
 @pytest.mark.offline

@@ -11,6 +11,7 @@ import pytest
 
 from lightrag import LightRAG
 from lightrag.base import QueryParam
+from lightrag.constants import GRAPH_FIELD_SEP
 from lightrag.prompt import PROMPTS
 from lightrag.utils import Tokenizer
 
@@ -66,6 +67,7 @@ def query_setup(monkeypatch):
         chunk_entity_relation_graph=None,
         entities_vdb=None,
         relationships_vdb=None,
+        chunk_kg_refs=None,
         text_chunks=SimpleNamespace(global_config=config),
         chunks_vdb=SimpleNamespace(
             cosine_better_than_threshold=0.0, query=AsyncMock(return_value=[chunk])
@@ -117,20 +119,41 @@ async def test_all_final_evidence_removed_returns_no_results(
         reranker.assert_awaited_once()
 
 
-@pytest.mark.parametrize("mode", ["naive", "mix"])
-@pytest.mark.parametrize("cause", ["rerank", "budget"])
-async def test_data_only_query_reports_final_empty_evidence(query_setup, mode, cause):
-    rag, _, model, cache, _ = query_setup
-    result = await LightRAG.aquery_data(
-        rag,
-        "Find evidence",
-        param=QueryParam(
-            mode=mode,
-            ll_keywords=["evidence"],
-            enable_rerank=cause == "rerank",
-            max_total_tokens=4096 if cause == "rerank" else 120,
-        ),
+_IDS = ["chunk-1"]
+_SCORE_CUT = {"merged": _IDS, "after_rerank_top_n": _IDS, "after_rerank": []}
+_TOP_K = {"merged": _IDS, "after_rerank": _IDS, "after_top_k": _IDS}
+_REFERENCE_CUT = {**_TOP_K, "after_token_truncation": _IDS, "final_context": []}
+
+
+@pytest.mark.parametrize(
+    ("mode", "cause", "stages"),
+    [
+        ("naive", "rerank", _SCORE_CUT),
+        # Graph context is still fitted when there are no chunks left.
+        ("mix", "rerank", {**_SCORE_CUT, "final_context": []}),
+        ("naive", "budget", {**_TOP_K, "after_token_truncation": []}),
+        # The empty graph prompt alone exceeds the budget, before the merge.
+        ("mix", "budget", {"final_context": []}),
+        ("naive", "reference", _REFERENCE_CUT),
+        ("mix", "reference", _REFERENCE_CUT),
+    ],
+)
+async def test_data_only_query_reports_final_empty_evidence(
+    query_setup, mode, cause, stages
+):
+    rag, search, model, cache, reranker = query_setup
+    if cause == "reference":
+        # Both stores serve the same chunk. Only its rendered reference
+        # pushes the prompt over the limit.
+        search["vector_chunks"][0]["file_path"] = "archive/" * 600 + "source.md"
+    param = QueryParam(
+        mode=mode,
+        ll_keywords=["evidence"],
+        enable_rerank=cause == "rerank",
+        max_total_tokens=120 if cause == "budget" else 4096,
+        include_retrieval_diagnostics=True,
     )
+    result = await LightRAG.aquery_data(rag, "Find evidence", param=param)
 
     assert result["status"] == "failure"
     assert result["metadata"]["failure_reason"] == "no_results"
@@ -138,6 +161,11 @@ async def test_data_only_query_reports_final_empty_evidence(query_setup, mode, c
     model.assert_not_awaited()
     cache.get_by_id.assert_not_awaited()
     cache.upsert.assert_not_awaited()
+    if cause == "rerank":
+        reranker.assert_awaited_once()
+    diag = result["metadata"]["retrieval_diagnostics"]
+    assert diag["retrieved"] == [{"chunk_id": "chunk-1", "source": "C", "order": 1}]
+    assert diag["stages"] == stages
 
 
 @pytest.mark.parametrize("mode", ["hybrid", "mix"])
@@ -208,6 +236,37 @@ async def test_cached_answer_matches_reranked_evidence(query_setup, mode):
         assert result["llm_response"]["content"] == answer
 
     assert model.await_count == 2
+
+
+async def test_cached_answer_after_vector_read_timeout(query_setup):
+    rag, search, model, _, _ = query_setup
+    chunks = {
+        "first": {"content": "18 kg", "file_path": "original.md"},
+        "best": {"content": "35 kg", "file_path": "revised.md"},
+    }
+    search["vector_chunks"] = []
+    search["final_entities"] = [
+        {"entity_name": "Product", "source_id": GRAPH_FIELD_SEP.join(chunks)}
+    ]
+    rag.text_chunks.global_config["related_chunk_number"] = 1
+    rag.text_chunks.embedding_func = AsyncMock(return_value=[[1, 0]])
+    rag.text_chunks.get_by_ids = AsyncMock(
+        side_effect=lambda ids: [chunks[i] for i in ids]
+    )
+    vectors = {"first": [0, 1], "best": [1, 0]}
+    rag.chunks_vdb.get_vectors_by_ids = AsyncMock(
+        side_effect=[TimeoutError(), vectors, vectors]
+    )
+    model.side_effect = ["18 kg [1]", "35 kg [1]"]
+
+    for key, calls in [("first", 1), ("best", 2), ("best", 2)]:
+        result = await _query(rag, "local", enable_rerank=False)
+        assert result["data"]["references"][0]["file_path"] == chunks[key]["file_path"]
+        assert result["data"]["chunks"][0]["content"] == chunks[key]["content"]
+        assert result["llm_response"]["content"] == chunks[key]["content"] + " [1]"
+        assert model.await_count == calls
+
+    assert rag.chunks_vdb.get_vectors_by_ids.await_count == 3
 
 
 @pytest.mark.parametrize("mode", ["naive", "mix"])

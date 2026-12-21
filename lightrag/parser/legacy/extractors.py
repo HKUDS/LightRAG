@@ -86,11 +86,12 @@ def _is_skipped_docx_control(sdt) -> bool:
 def _iter_docx_children(container, tags=_DOCX_BLOCK_TAGS):
     """Yield the children of ``container`` whose tag is in ``tags``, in order.
 
-    Unlike a loop over the container's own children, this includes the ones
-    inside content controls and custom XML markup, except the controls
-    :func:`_is_skipped_docx_control` names.
+    Read through custom XML, visible content controls and the selected
+    branch of each ``mc:AlternateContent``.
     """
-    for child in container:
+    from lightrag.parser.docx.ooxml import iter_selected_children
+
+    for child in iter_selected_children(container):
         if child.tag in tags:
             yield child
         elif child.tag in _DOCX_BLOCK_WRAPPERS and not (
@@ -106,9 +107,9 @@ def _iter_docx_row_cells(container, hidden: bool = False):
     cell or one inside a control that :func:`_is_skipped_docx_control` names
     keeps its grid columns with ``hidden`` set so only its text is left out.
     """
-    from lightrag.parser.docx.ooxml import is_deleted_table_cell
+    from lightrag.parser.docx.ooxml import is_deleted_table_cell, iter_selected_children
 
-    for child in container:
+    for child in iter_selected_children(container):
         if child.tag == _W + "tc":
             yield child, hidden or is_deleted_table_cell(child)
         elif child.tag in _DOCX_BLOCK_WRAPPERS:
@@ -129,14 +130,22 @@ def _docx_paragraph_text(paragraph) -> str:
     Text comes out in document order, also when a run holds ruby text between
     its own pieces. Of an ``mc:AlternateContent``, only the branch a reader
     shows is read: the first ``mc:Choice``, or the ``mc:Fallback`` without one.
+    A field nested inside another field's code has its cached result hidden:
+    Word shows the outer result alone.
     """
+    from lightrag.parser.docx.fields import nested_field_results
+
     parts: list[str] = []
-    _collect_docx_inline_text(paragraph, parts)
+    _collect_docx_inline_text(paragraph, parts, nested_field_results(paragraph))
     return "".join(parts)
 
 
-def _collect_docx_inline_text(element, parts: list[str]) -> None:
+def _collect_docx_inline_text(
+    element, parts: list[str], hidden: frozenset = frozenset()
+) -> None:
     for child in element:
+        if child in hidden:
+            continue
         tag = child.tag
         if tag in _DOCX_RUN_TEXT_TAGS:
             # A w:tab outside a run is a tab stop of the paragraph properties.
@@ -150,17 +159,17 @@ def _collect_docx_inline_text(element, parts: list[str]) -> None:
 
                 parts.append(sym_text(child))
         elif tag == _MC + "AlternateContent":
-            branch = child.find(_MC + "Choice")
-            if branch is None:
-                branch = child.find(_MC + "Fallback")
+            from lightrag.parser.docx.ooxml import select_alternate_content_branch
+
+            branch = select_alternate_content_branch(child)
             if branch is not None:
-                _collect_docx_inline_text(branch, parts)
+                _collect_docx_inline_text(branch, parts, hidden)
         elif tag in _DOCX_SKIPPED_INLINE or (
             tag == _W + "sdt" and _is_skipped_docx_control(child)
         ):
             continue
         else:
-            _collect_docx_inline_text(child, parts)
+            _collect_docx_inline_text(child, parts, hidden)
 
 
 def _docx_cell_text(tc, budget) -> str:
@@ -255,8 +264,9 @@ def _docx_table_grid_rows(tbl, budget) -> Iterator[list[str]]:
       column and leaves the other spanned columns empty.
     - A vertically merged cell repeats the text of the row above at the same
       grid column; with no cell there, the slot is empty.
-    - Rows and cells inside a content control or custom XML markup (a
-      repeating section) count like direct ones. A cell inside a table of
+    - Rows and cells inside a content control, custom XML markup (a
+      repeating section) or the selected branch of an ``mc:AlternateContent``
+      count like direct ones. A cell inside a table of
       contents or placeholder control keeps its grid columns but no text.
 
     The two merge rules are the native table extractor's.
@@ -298,6 +308,42 @@ def _docx_table_grid_rows(tbl, budget) -> Iterator[list[str]]:
         yield row
 
 
+# The shapes of a slide or group whose text the PPTX extractor reads: shapes
+# with a text body, groups, and the frames of tables and charts. python-pptx
+# also builds pictures and connectors, which hold no text, and fails on ink
+# (p:contentPart) at the top of a slide.
+_PPTX_TEXT_SHAPE_TAGS = frozenset(
+    "{http://schemas.openxmlformats.org/presentationml/2006/main}" + tag
+    for tag in ("sp", "grpSp", "graphicFrame")
+)
+
+
+def _unwrap_pptx_alternate_content(shape_tree) -> None:
+    """Put the shapes of each ``mc:AlternateContent`` in ``shape_tree`` (a
+    ``p:spTree`` or ``p:grpSp``) in the wrapper's place.
+
+    python-pptx skips the wrapper, and PowerPoint saves a shape whose text
+    holds an equation in one: the shape in ``mc:Choice``, a picture of it in
+    ``mc:Fallback``. As in a DOCX paragraph, only the branch a reader shows is
+    read: the first ``mc:Choice``, or the ``mc:Fallback`` without one. Of its
+    shapes, only those in ``_PPTX_TEXT_SHAPE_TAGS`` are kept. Edits the tree
+    in place, so call it on a deck loaded for this extraction only.
+    """
+    from lightrag.parser.docx.ooxml import (
+        MC_ALTERNATE_CONTENT,
+        iter_selected_children,
+        select_alternate_content_branch,
+    )
+
+    for alternate in shape_tree.findall(MC_ALTERNATE_CONTENT):
+        branch = select_alternate_content_branch(alternate)
+        if branch is not None:
+            for shape in list(iter_selected_children(branch)):
+                if shape.tag in _PPTX_TEXT_SHAPE_TAGS:
+                    alternate.addprevious(shape)
+        shape_tree.remove(alternate)
+
+
 def _extract_pptx(file_bytes: bytes) -> str:
     """Extract slide text, including tables and stored chart titles, in shape order.
 
@@ -315,6 +361,11 @@ def _extract_pptx(file_bytes: bytes) -> str:
     A chart frame that does not resolve to a chart part (no relationship, an
     external or non-chart target) contributes no text, as before charts were
     read: PowerPoint repairs such a frame rather than refusing the deck.
+
+    A shape inside ``mc:AlternateContent``, where PowerPoint saves one whose
+    text holds an equation, is read from the branch a reader shows (see
+    :func:`_unwrap_pptx_alternate_content`). The equation itself is not read,
+    as the DOCX extractor does not read one either.
     """
     from pptx import Presentation  # type: ignore
     from pptx.exc import InvalidXmlError
@@ -352,6 +403,7 @@ def _extract_pptx(file_bytes: bytes) -> str:
         return line
 
     def iter_text(shapes: SlideShapes | GroupShapes) -> Iterator[str]:
+        _unwrap_pptx_alternate_content(shapes.element)
         for shape in shapes:
             # Groups have no text of their own; their children can include groups.
             # Test the class, not ``shape_type``: python-pptx raises

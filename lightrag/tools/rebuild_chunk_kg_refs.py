@@ -24,6 +24,9 @@ Rules a caller must know:
   ``LIGHTRAG_GRAPH_STORAGE`` or ``WORKSPACE`` would otherwise give every chunk
   an empty row), unless ``--allow-empty-graph``.
 * Dry run by default; ``--apply`` writes.
+* An applied run that wrote a row moves the workspace's corpus version once,
+  a failed run included, so answers cached before it are not served after it
+  (the rows decide what a ``doc_ids`` query retrieves).
 """
 
 from __future__ import annotations
@@ -40,6 +43,11 @@ from typing import Any
 from dotenv import load_dotenv
 
 from lightrag.base import CURSOR_END, CURSOR_START, DocStatus
+from lightrag.config_store import (
+    CORPUS_VERSION_REMEDY,
+    UPDATED_BY_REBUILD_CHUNK_KG_REFS,
+    advance_corpus_version,
+)
 from lightrag.constants import (
     DEFAULT_WORKING_DIR,
     GRAPH_FIELD_SEP,
@@ -84,6 +92,7 @@ class ChunkKgRefsReport:
     rows_extended: int = 0
     rows_unchanged: int = 0
     applied: bool = False
+    rows_written: int = 0
 
     @property
     def untracked(self) -> int:
@@ -271,7 +280,25 @@ async def rebuild_chunk_kg_refs(
                 await _write_batch(rag, spool, batch, report, apply)
         finally:
             spool.close()
+            await _move_corpus_version(rag, report)
     return report
+
+
+async def _move_corpus_version(rag, report: ChunkKgRefsReport) -> None:
+    """Once per applied run that wrote a row, whether or not it finished: a
+    failed write is reported and changes nothing else."""
+    if not report.rows_written:
+        return
+    if not await advance_corpus_version(
+        rag.configuration_storage,
+        rag.workspace,
+        source=UPDATED_BY_REBUILD_CHUNK_KG_REFS,
+    ):
+        print(
+            f"The corpus version could not be updated (see the log). "
+            f"{CORPUS_VERSION_REMEDY}",
+            file=sys.stderr,
+        )
 
 
 async def _spool_indexed_chunks(rag, spool: _Spool, report: ChunkKgRefsReport) -> None:
@@ -321,6 +348,8 @@ async def _write_batch(rag, spool, batch, report, apply) -> None:
             "relation_pairs": [list(p) for p in sorted(pairs | old_pairs)],
         }
     if apply and writes:
+        # Counted before the flush: a failed flush may still have landed rows.
+        report.rows_written += len(writes)
         await rag.chunk_kg_refs.upsert(writes)
         await rag._flush_storages([rag.chunk_kg_refs])
         if await rag.chunk_kg_refs.has_retained_writes():
