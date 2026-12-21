@@ -1313,6 +1313,7 @@ class OpenSearchKVStorage(BaseKVStorage):
                     self.final_namespace,
                 )
                 await _verify_mirrored_id_mapping(self.client, self._index_name)
+                await self._disable_date_detection()
         except RequestError as e:
             if "resource_already_exists_exception" not in str(e):
                 raise
@@ -1327,6 +1328,36 @@ class OpenSearchKVStorage(BaseKVStorage):
         await _claim_index_for_workspace(
             self.client, self._index_name, self.workspace, self.final_namespace
         )
+
+    async def _disable_date_detection(self) -> None:
+        """Turn date detection off on a KV index created by an older release.
+
+        ``date_detection`` is updatable in place and the update keeps
+        ``_meta``, so this protects every field the index has not mapped yet.
+        A field already typed ``date`` keeps its type: recover it by
+        reindexing the rows through an index created by this release, never by
+        clearing the namespace (in ``full_entities`` / ``full_relations`` that
+        drops the purge anchors). A failed update only logs a warning.
+        """
+        try:
+            mapping = await self.client.indices.get_mapping(index=self._index_name)
+        except OpenSearchException:
+            return
+        mappings = mapping.get(self._index_name, {}).get("mappings", {})
+        if mappings.get("date_detection") is False:
+            return
+        try:
+            await self.client.indices.put_mapping(
+                index=self._index_name, body={"date_detection": False}
+            )
+            logger.info(
+                f"[{self.workspace}] Disabled date detection on {self._index_name}"
+            )
+        except OpenSearchException as e:
+            logger.warning(
+                f"[{self.workspace}] Failed to disable date detection on "
+                f"{self._index_name}: {e}"
+            )
 
     async def finalize(self):
         """Flush pending writes and release the OpenSearch client connection.

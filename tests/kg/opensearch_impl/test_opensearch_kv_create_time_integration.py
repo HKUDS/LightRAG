@@ -178,12 +178,27 @@ async def test_null_create_time_records_zero(storage):
 async def test_date_shaped_names_do_not_type_the_field(storage):
     """Dynamic date detection typed a string field from its first value: a
     first row naming "2024-01-15" with another entity was refused, and one
-    naming it alone made every later row with an ordinary name fail. Each
-    case gets a fresh index, since the first row decides the field's type."""
+    naming it alone made every later row with an ordinary name fail. The
+    second case runs on an index created as older releases did, with date
+    detection on, which ``initialize`` must turn off."""
+    from lightrag.kg.opensearch_impl import _workspace_index_meta
+
     await _write(storage, {"M": {"entity_names": ["2024-01-15", "Atlas"]}})
     assert (await storage.get_by_id("M"))["entity_names"] == ["2024-01-15", "Atlas"]
 
     await storage.drop()
+    await storage.client.indices.create(
+        index=storage._index_name,
+        body={
+            "mappings": {
+                "dynamic": True,
+                "_meta": _workspace_index_meta(
+                    storage.workspace, storage.final_namespace
+                ),
+                "properties": {"__mirrored_id": {"type": "keyword"}},
+            }
+        },
+    )
     await storage.initialize()
     await _write(storage, {"D": {"entity_names": ["2024-01-15"]}})
     await _write(storage, {"T": {"entity_names": ["Atlas"]}})
