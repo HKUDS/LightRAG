@@ -124,6 +124,7 @@ async def score_vdb_ids(
 # sub-graph keeps at most MAX_SUBGRAPH_OBJECTS entities and as many relations.
 POOL_WIDENING = 5
 MAX_SUBGRAPH_OBJECTS = 2000
+STRICT_CHUNKS_PER_OBJECT = 5
 
 REBUILD_TOOL = "lightrag-rebuild-chunk-kg-refs"
 
@@ -271,7 +272,8 @@ class DocScope:
 
     ``chunk_docs`` caches the ``full_doc_id`` of every chunk read so far
     (``None`` for a chunk ``text_chunks`` does not hold), and ``chunk_files``
-    its ``file_path``, so each chunk is read at most once per query.
+    its ``file_path``, so scoping reads each chunk at most once. Strict mode
+    reads the nearest chunks again for their current extraction keys.
     """
 
     doc_ids: frozenset[str]
@@ -279,6 +281,8 @@ class DocScope:
     sub_graph: SubGraph
     chunk_docs: dict[str, str | None] = field(default_factory=dict)
     chunk_files: dict[str, str] = field(default_factory=dict)
+    source_less: set[tuple[str, Any]] = field(default_factory=set)
+    chunk_scores: dict[str, float] | None = None
 
     def __post_init__(self) -> None:
         self.pool_id_set = frozenset(self.pool_ids)
@@ -508,9 +512,14 @@ async def scope_records(
     write time). A record left with no chunk is dropped. The originals are
     never changed.
     """
-    candidates = [
-        list(dict.fromkeys(source_chunk_ids(r) + _support(scope, r))) for r in records
-    ]
+    candidates = []
+    for record in records:
+        ids = source_chunk_ids(record)
+        # Forward support can give a re-created manual object chunks.
+        # Remember its provenance before replacing source_id.
+        if not ids:
+            scope.source_less.add(_record_key(record))
+        candidates.append(list(dict.fromkeys(ids + _support(scope, record))))
     await read_chunk_docs(text_chunks, scope, (c for cs in candidates for c in cs))
     scoped = []
     for record, chunk_ids in zip(records, candidates):
@@ -533,6 +542,66 @@ async def scope_records(
             "records no chunk of the selected documents names"
         )
     return scoped
+
+
+async def strict_sources(
+    records: list[dict],
+    scope: DocScope,
+    chunks_vdb: BaseVectorStorage,
+    query_embedding: list[float] | None,
+) -> dict[tuple[str, Any], list[str]]:
+    """Nearest selected chunks per sourced object, with stable source-order ties."""
+    sources = {}
+    # Include manual objects' forward support in the scores reused by VECTOR.
+    all_ids = set()
+    for record in records:
+        key = _record_key(record)
+        ids = source_chunk_ids(record)
+        all_ids.update(ids)
+        if key not in scope.source_less:
+            sources[key] = ids
+    if sources and query_embedding is not None:
+        scope.chunk_scores = await score_vdb_ids(chunks_vdb, all_ids, query_embedding)
+    scores = scope.chunk_scores or {}
+    for key, ids in sources.items():
+        # Missing vectors follow scored chunks, preserving candidate order.
+        ids.sort(key=lambda cid: scores.get(cid, -float("inf")), reverse=True)
+        sources[key] = ids[:STRICT_CHUNKS_PER_OBJECT]
+    return sources
+
+
+def strict_records(
+    records: list[dict],
+    sources: dict,
+    evidence: dict,
+) -> tuple[list[dict], list[dict]]:
+    """Split scoped copies into prompt records and chunk-only candidates."""
+    kept, omitted = [], []
+    for record in records:
+        key = _record_key(record)
+        if key not in sources:  # source-less before forward support was added
+            kept.append(record)
+            continue
+        matches = [
+            item
+            for cid in sources[key]
+            for item in evidence[cid, key]
+            if item.get("description")
+        ]
+        if not matches:
+            omitted.append(record)
+            continue
+        record["description"] = "\n".join(
+            dict.fromkeys(m["description"] for m in matches)
+        )
+        if key[0] == "entity":
+            record["entity_type"] = matches[0]["entity_type"]
+        else:
+            record["keywords"] = ", ".join(
+                dict.fromkeys(m["keywords"] for m in matches if m.get("keywords"))
+            )
+        kept.append(record)
+    return kept, omitted
 
 
 def drop_chunks_outside(

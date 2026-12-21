@@ -83,9 +83,34 @@ few thousand rows while only a few dozen relations reach the context. With the
 limit disabled (`ENABLE_RELATION_CANDIDATE_LIMIT=false`) nothing bounds it,
 just as nothing bounds the edge read itself.
 
-## What the filter does not do
+## Strict descriptions
 
-- **Descriptions are not filtered.** An entity or relation description is a
+With `doc_ids_strict=True`, step 5 also scores the selected source chunks
+against the question in batches. The VECTOR picker reuses those scores.
+Each object contributes its nearest five chunks, breaking ties in source
+order and placing missing vectors last. If the query embedding is unavailable,
+source order determines the five. The limit applies before cache lookup.
+
+The query reads these chunks again for their current `llm_cache_list` and
+checks their document IDs before parsing. Identical chunks can share a cache
+row whose first writer belongs to another document. The selected chunk's
+cache list establishes attribution. The deletion rebuild parser reads each
+initial extraction and gleaning. Matching uses the normalized entity name or
+unordered endpoint pair. Distinct descriptions follow similarity order, then
+extraction order. The first matching type and distinct relation keyword strings
+replace merged metadata before token fitting.
+
+A cache miss or rename can leave no matching record. The query reports the
+counts once, omits those objects and keeps their selected chunks eligible.
+It never summarizes or re-extracts. Only objects whose original source list
+was empty or contained just `manual_creation` or `UNKNOWN` retain stored text,
+even when a forward row supplies support. Edits to sourced objects cannot be
+separated from merged text. Strict answers have a separate cache key, including
+the rendered graph context so changes to extraction availability take effect.
+
+## Limits
+
+- **Default descriptions span documents.** An entity or relation description is a
   summary written across every document that mentions the object. The filter
   decides which objects and which chunks reach the context, not what a
   description says; a description can mention facts from an unselected

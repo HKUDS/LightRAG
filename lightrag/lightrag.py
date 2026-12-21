@@ -6978,7 +6978,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             validate_query_top_k(param.top_k, param.chunk_top_k)
         doc_ids = (
             None
-            if param.doc_ids is None
+            if param.doc_ids is None and not param.doc_ids_strict
             else await validate_query_doc_ids(param, self.doc_status, self.chunks_vdb)
         )
 
@@ -7004,6 +7004,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             enable_rerank=param.enable_rerank,
             include_retrieval_diagnostics=param.include_retrieval_diagnostics,
             doc_ids=list(doc_ids) if doc_ids is not None else None,
+            doc_ids_strict=param.doc_ids_strict,
         )
 
         # Both retrieval paths return None when all evidence is lost. Keep
@@ -7132,7 +7133,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             validate_query_top_k(param.top_k, param.chunk_top_k)
         doc_ids = (
             None
-            if param.doc_ids is None
+            if param.doc_ids is None and not param.doc_ids_strict
             else await validate_query_doc_ids(param, self.doc_status, self.chunks_vdb)
         )
         if doc_ids is not None:

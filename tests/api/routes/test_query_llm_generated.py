@@ -20,7 +20,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from fastapi.testclient import TestClient
 
-from lightrag.base import QueryResult
+from lightrag.base import QueryParam, QueryResult
 from lightrag.prompt import PROMPTS
 
 
@@ -117,7 +117,7 @@ async def test_canned_no_context_result_is_not_llm_generated():
         None,
         None,
         None,
-        MagicMock(doc_ids=None),
+        QueryParam(),
         {},
     )
 

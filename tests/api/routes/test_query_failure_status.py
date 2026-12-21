@@ -234,6 +234,13 @@ def test_query_stream_with_progress_reports_the_failure_as_an_error_line(
 @pytest.mark.parametrize(
     "path, body, expected",
     [
+        pytest.param("/query", {"doc_ids_strict": True}, 400, id="strict-needs-ids"),
+        pytest.param(
+            "/query/data",
+            {"mode": "mix", "doc_ids": ["doc-1"], "doc_ids_strict": True},
+            200,
+            id="strict-data",
+        ),
         pytest.param("/query", {"doc_ids": ["doc-x"]}, 400, id="query-unknown"),
         pytest.param("/query/stream", {"doc_ids": ["doc-x"]}, 400, id="stream-unknown"),
         pytest.param("/query/data", {"doc_ids": ["doc-x"]}, 400, id="data-unknown"),
@@ -270,6 +277,9 @@ def test_query_doc_ids_are_checked_before_retrieval(failing_rag, path, body, exp
             search = _KG_SEARCH_SIGNATURE.bind(*call.args, **call.kwargs).arguments
             assert search["chunk_kg_refs"] is rag.chunk_kg_refs
             assert search["query_param"].doc_ids == [wanted]
+            assert search["query_param"].doc_ids_strict is body.get(
+                "doc_ids_strict", False
+            )
         else:
             assert rag.chunks_vdb.query.call_args.kwargs["doc_ids"] == (wanted,)
         if path == "/query/data":

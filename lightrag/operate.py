@@ -5577,7 +5577,9 @@ async def kg_query(
             ``validate_query_doc_ids`` is the caller's job, as for
             ``naive_query``.
     """
-    doc_ids = normalize_query_doc_ids(query_param.doc_ids)
+    doc_ids = normalize_query_doc_ids(
+        query_param.doc_ids, strict=query_param.doc_ids_strict
+    )
     if doc_ids is not None and (chunks_vdb is None or chunk_kg_refs is None):
         raise QueryDocFilterError(
             "doc_ids needs the chunk vector storage and the chunk_kg_refs forward index"
@@ -5648,6 +5650,7 @@ async def kg_query(
         user_prompt_prefix=global_config.get("user_prompt_prefix", ""),
         diagnostics=diagnostics,
         chunk_kg_refs=chunk_kg_refs,
+        extraction_cache=hashing_kv,
     )
 
     if context_result is None:
@@ -5756,6 +5759,9 @@ async def kg_query(
     # returned reference list. WEIGHT has no such fallback and keeps its key.
     # A KG answer cached under VECTOR before this component existed misses
     # once, which is why _ANSWER_CACHE_POLICY_VERSION does not need a bump.
+    if not evidence_key and query_param.doc_ids_strict:
+        # Extraction rows can disappear without a corpus version change.
+        evidence_key = ("\n<strict_evidence>\n", context_result.context)
     if not evidence_key and kg_chunk_pick_method == "VECTOR":
         evidence_key = ("\n<vector_evidence>\n", context_result.context)
 
@@ -5816,6 +5822,7 @@ async def kg_query(
         # which is why _ANSWER_CACHE_POLICY_VERSION does not need a bump.
         *(("\n<kg_keyword_fallback>\n", keyword_fallback) if keyword_fallback else ()),
         # Present only with doc_ids, so every other key is unchanged.
+        *(("\n<doc_ids_strict>\n",) if query_param.doc_ids_strict else ()),
         *(("\n<doc_ids>\n", *doc_ids) if doc_ids else ()),
         *evidence_key,
         # The corpus version, so an answer computed against an older corpus is
@@ -6292,7 +6299,9 @@ async def extract_keywords_only(
     return hl_keywords, ll_keywords
 
 
-def normalize_query_doc_ids(doc_ids: Any) -> tuple[str, ...] | None:
+def normalize_query_doc_ids(
+    doc_ids: Any, *, strict: bool = False
+) -> tuple[str, ...] | None:
     """``QueryParam.doc_ids`` deduplicated and sorted; ``None`` if unset.
 
     Ids are kept exactly as given, never stripped: a custom document id is
@@ -6301,6 +6310,8 @@ def normalize_query_doc_ids(doc_ids: Any) -> tuple[str, ...] | None:
     or holds no id, so a typo can never be answered from every document.
     """
     if doc_ids is None:
+        if strict:
+            raise QueryDocFilterError("doc_ids_strict requires doc_ids")
         return None
     if isinstance(doc_ids, str) or not isinstance(
         doc_ids, (list, tuple, set, frozenset)
@@ -6328,7 +6339,9 @@ async def validate_query_doc_ids(
     ``doc_ids`` is set, strictly: a failed read raises its own error and is
     never reported as an unknown id. Returns ``None`` when ``doc_ids`` is unset.
     """
-    wanted = normalize_query_doc_ids(query_param.doc_ids)
+    wanted = normalize_query_doc_ids(
+        query_param.doc_ids, strict=query_param.doc_ids_strict
+    )
     if wanted is None:
         return None
     if query_param.mode not in _DOC_IDS_MODES:
@@ -6513,7 +6526,9 @@ async def _perform_kg_search(
     question's filtered search, and every record carries only the selected
     documents' chunks. The result then holds the ``doc_scope``.
     """
-    doc_ids = normalize_query_doc_ids(query_param.doc_ids)
+    doc_ids = normalize_query_doc_ids(
+        query_param.doc_ids, strict=query_param.doc_ids_strict
+    )
 
     # Pre-compute embeddings needed by the selected mode in a single batch call.
     # Only embed texts that the active retrieval branches will actually use:
@@ -7224,6 +7239,7 @@ async def _merge_all_chunks(
             chunks_vdb,
             chunk_tracking=chunk_tracking,
             query_embedding=query_embedding,
+            chunk_scores=doc_scope.chunk_scores if doc_scope else None,
         )
 
     # Get chunks from relations
@@ -7238,6 +7254,7 @@ async def _merge_all_chunks(
             chunks_vdb,
             chunk_tracking=chunk_tracking,
             query_embedding=query_embedding,
+            chunk_scores=doc_scope.chunk_scores if doc_scope else None,
         )
 
     # Round-robin merge chunks from different sources with deduplication
@@ -7583,6 +7600,62 @@ def _record_kg_retrieval(diagnostics: dict | None, search_result: dict) -> None:
         ]
 
 
+async def _rebuild_strict_descriptions(
+    search_result: dict,
+    chunks_vdb: BaseVectorStorage,
+    text_chunks: BaseKVStorage,
+    cache: BaseKVStorage | None,
+) -> tuple[list[dict], list[dict]]:
+    """Replace scoped descriptions before token fitting. Never re-extract on a miss."""
+    scope = search_result["doc_scope"]
+    entities = search_result["final_entities"]
+    relations = search_result["final_relations"]
+    sources = await query_doc_scope.strict_sources(
+        entities + relations, scope, chunks_vdb, search_result["query_embedding"]
+    )
+    # Retain only requested records, even when a shared chunk names many
+    # other objects. Each chunk's initial extraction and gleanings parse once.
+    evidence = {(cid, key): [] for key, ids in sources.items() for cid in ids}
+    if cache is not None and evidence:
+        chunk_ids = {cid for cid, _ in evidence}
+        rows, chunks = await _load_chunk_extract_rows(cache, chunk_ids, text_chunks)
+        for i, (cid, extracts) in enumerate(rows.items()):
+            await _cooperative_yield(i, every=8)
+            # Recheck the row supplying llm_cache_list. A cache entry's own
+            # chunk_id can name another document with identical chunk text.
+            if chunks[cid].get("full_doc_id") not in scope.doc_ids:
+                continue
+            for _, row in extracts:
+                result = row.get("return") if row else None
+                if not isinstance(result, str) or not result.strip():
+                    continue
+                nodes, edges = await _rebuild_from_extraction_result(
+                    text_chunks, result, cid, row.get("create_time", 0), chunks[cid]
+                )
+                for name, items in nodes.items():
+                    key = (cid, ("entity", name))
+                    if key in evidence:
+                        evidence[key].extend(items)
+                for pair, items in edges.items():
+                    key = (cid, ("relation", tuple(sorted(pair))))
+                    if key in evidence:
+                        evidence[key].extend(items)
+
+    search_result["final_entities"], omitted_entities = query_doc_scope.strict_records(
+        entities, sources, evidence
+    )
+    search_result["final_relations"], omitted_relations = (
+        query_doc_scope.strict_records(relations, sources, evidence)
+    )
+    if omitted_entities or omitted_relations:
+        logger.warning(
+            "doc_ids_strict: omitted %d entities and %d relations without cached extraction evidence",
+            len(omitted_entities),
+            len(omitted_relations),
+        )
+    return omitted_entities, omitted_relations
+
+
 async def _build_query_context(
     query: str,
     ll_keywords: str,
@@ -7599,6 +7672,7 @@ async def _build_query_context(
     *,
     diagnostics: dict | None = None,
     chunk_kg_refs: BaseKVStorage | None = None,
+    extraction_cache: BaseKVStorage | None = None,
 ) -> QueryContextResult | None:
     """
     Main query context building function using the new 4-stage architecture:
@@ -7646,6 +7720,14 @@ async def _build_query_context(
     # the fitter only reads/writes it inside the tokenizer executor.
     token_memo: dict[str, int] = {}
 
+    ranked_entities = search_result["final_entities"]
+    ranked_relations = search_result["final_relations"]
+    omitted_entities, omitted_relations = [], []
+    if query_param.doc_ids_strict and (ranked_entities or ranked_relations):
+        omitted_entities, omitted_relations = await _rebuild_strict_descriptions(
+            search_result, chunks_vdb, text_chunks_db, extraction_cache
+        )
+
     # Stage 2: Apply token truncation for LLM efficiency
     truncation_result = await _apply_token_truncation(
         search_result,
@@ -7662,10 +7744,23 @@ async def _build_query_context(
         record_chunk_stage(diagnostics, "final_context", [])
         return None
 
-    # Stage 3: Merge chunks using filtered entities/relations
+    # Stage 3: Missing descriptions exclude graph text only. The chunk
+    # pickers use the scoped source IDs, never the omitted descriptions.
+    def chunk_candidates(ranked, filtered, omitted):
+        if not omitted:
+            return filtered
+        # Truncation returns the original scoped copies. Restore omitted
+        # objects at their retrieval rank without restoring truncated ones.
+        eligible = {id(record) for record in filtered + omitted}
+        return [record for record in ranked if id(record) in eligible]
+
     merged_chunks = await _merge_all_chunks(
-        filtered_entities=truncation_result["filtered_entities"],
-        filtered_relations=truncation_result["filtered_relations"],
+        filtered_entities=chunk_candidates(
+            ranked_entities, truncation_result["filtered_entities"], omitted_entities
+        ),
+        filtered_relations=chunk_candidates(
+            ranked_relations, truncation_result["filtered_relations"], omitted_relations
+        ),
         vector_chunks=search_result["vector_chunks"],
         query=query,
         knowledge_graph_inst=knowledge_graph_inst,
@@ -7930,6 +8025,7 @@ async def _find_related_text_unit_from_entities(
     chunks_vdb: BaseVectorStorage = None,
     chunk_tracking: dict = None,
     query_embedding=None,
+    chunk_scores: dict[str, float] | None = None,
 ):
     """
     Find text chunks related to entities using configurable chunk selection method.
@@ -8050,6 +8146,7 @@ async def _find_related_text_unit_from_entities(
                     entity_info=entities_with_chunks,
                     embedding_func=actual_embedding_func,
                     query_embedding=query_embedding,
+                    chunk_scores=chunk_scores,
                 )
 
                 if selected_chunk_ids == []:
@@ -8234,6 +8331,7 @@ async def _find_related_text_unit_from_relations(
     chunks_vdb: BaseVectorStorage = None,
     chunk_tracking: dict = None,
     query_embedding=None,
+    chunk_scores: dict[str, float] | None = None,
 ):
     """
     Find text chunks related to relationships using configurable chunk selection method.
@@ -8377,6 +8475,7 @@ async def _find_related_text_unit_from_relations(
                     entity_info=relations_with_chunks,
                     embedding_func=actual_embedding_func,
                     query_embedding=query_embedding,
+                    chunk_scores=chunk_scores,
                 )
 
                 if selected_chunk_ids == []:
@@ -8565,7 +8664,9 @@ async def naive_query(
         await progress_callback(QueryProgress.RETRIEVING_CHUNKS)
     # Storage kwargs can override the top-level threshold.
     cosine_threshold = chunks_vdb.cosine_better_than_threshold
-    doc_ids = normalize_query_doc_ids(query_param.doc_ids)
+    doc_ids = normalize_query_doc_ids(
+        query_param.doc_ids, strict=query_param.doc_ids_strict
+    )
     chunks = await _get_vector_context(
         query, chunks_vdb, query_param, None, doc_ids=doc_ids
     )
@@ -8764,6 +8865,7 @@ async def naive_query(
         *(("\n<system_prompt>\n", system_prompt) if system_prompt else ()),
         *_rerank_cache_key(rerank_applied, global_config, context_content),
         # Present only with doc_ids, so every other key is unchanged.
+        *(("\n<doc_ids_strict>\n",) if query_param.doc_ids_strict else ()),
         *(("\n<doc_ids>\n", *doc_ids) if doc_ids else ()),
         # The corpus version -- see kg_query. Only the answer cache carries it.
         "\n<corpus_version>\n",

@@ -223,8 +223,8 @@ class QueryParam:
     ``naive`` mode the chunk vector storage filters its own search. The graph
     modes start from the selected documents' chunks and show only the
     entities and relations those chunks name, each with only their chunks
-    and file paths; entity and relation descriptions are not filtered, since
-    each summarizes every document that mentions the object. Data indexed
+    and file paths. Descriptions summarize every document that mentions the
+    object unless ``doc_ids_strict`` is enabled. Data indexed
     before the ``chunk_kg_refs`` forward index existed adds no entities or
     relations until ``lightrag-rebuild-chunk-kg-refs`` has run. See
     docs/design/DocIdsGraphQueries.md.
@@ -235,6 +235,13 @@ class QueryParam:
 
     A relevance filter, not access control: it limits which chunks are
     retrieved, and workspaces remain the isolation mechanism.
+    """
+
+    doc_ids_strict: bool = False
+    """With doc_ids, rebuild graph descriptions from selected chunks' cached
+    extractions. Omit unsupported objects but keep their chunks eligible.
+    Source-less objects keep their hand-written text. Ranking still uses
+    shared graph vectors. Requires doc_ids even in naive mode.
     """
 
 

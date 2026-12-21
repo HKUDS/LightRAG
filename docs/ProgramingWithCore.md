@@ -300,6 +300,9 @@ class QueryParam:
 
     doc_ids: list[str] | None = None
     """Restrict retrieval to these documents. Every mode except bypass; see below."""
+
+    doc_ids_strict: bool = False
+    """Rebuild descriptions from selected documents. Requires doc_ids."""
 ```
 
 > The default value of `top_k` can be changed by the environment variable `TOP_K`.
@@ -361,10 +364,20 @@ comes from them.
   the context lists only the selected documents' chunks and file paths. In
   `mix`, the vector chunks come from the question's filtered search.
 
-What the graph modes do not filter: an entity or relation **description** is a
-summary written across every document that mentions the object, so it can
-mention facts from an unselected document. The filter decides which objects
-and chunks reach the context, not what a description says.
+By default, graph descriptions summarize every document that mentions an
+object. They can include facts from outside the selection. To limit descriptions
+as well, pass `QueryParam(doc_ids=["doc-a"], doc_ids_strict=True)` or set both
+fields in a REST query. Strict mode requires a nonempty selection. In `naive`
+mode there are no graph descriptions to rebuild.
+
+For each object, strict mode joins cached extractions from up to five of its
+selected chunks nearest to the question. It makes no extra LLM calls. If no
+matching record survives, the query omits that object and can still use its
+chunks. With the extraction cache cleared, only chunks and objects without
+source chunks can supply evidence. Such objects keep their hand-written text.
+Edits to objects with source chunks are lost from the strict context.
+
+Ranking still uses shared graph vectors and degrees. Use workspaces for isolation.
 
 Data indexed before the forward index existed has no `chunk_kg_refs` rows: its
 chunks can still be retrieved, but they add no entities or relations, and the
