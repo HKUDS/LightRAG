@@ -1,8 +1,8 @@
 """Legacy text extractors (moved from the API layer).
 
-``extract_text`` dispatches on file suffix: office/pdf/notebook formats use the
-dedicated ``_extract_*`` helpers; everything else is decoded as text (UTF-8,
-or UTF-16 / UTF-32 with a byte order mark; see
+``extract_text`` dispatches on file suffix: office/pdf/notebook/HTML/JSON
+formats use the dedicated ``_extract_*`` helpers; everything else is decoded
+as text (UTF-8, or UTF-16 / UTF-32 with a byte order mark; see
 :mod:`lightrag.parser.text_decoding`) with the same validation (empty /
 binary-looking / undecodable) the API upload path used to enforce — now
 raised as :class:`LegacyExtractionError` so a bad file fails the parse stage
@@ -14,12 +14,16 @@ from __future__ import annotations
 import codecs
 import json
 import re
+import sys
 from collections.abc import Iterator
 from contextlib import ExitStack
 from dataclasses import dataclass
+from html import unescape
+from html.parser import HTMLParser
 from io import BytesIO
 from itertools import zip_longest
 
+from lightrag.parser._html_table import _cell_span
 from lightrag.parser.text_decoding import TextDecodeError, decode_text_bytes
 
 
@@ -50,6 +54,7 @@ _DOCX_BLOCK_TAGS = frozenset({_W + "p", _W + "tbl"})
 # are such controls.
 _DOCX_BLOCK_WRAPPERS = frozenset({_W + "sdt", _W + "sdtContent", _W + "customXml"})
 _MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+_M = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
 # Content below these is not text of its paragraph: deleted and moved-away
 # revisions, the pronunciation guide of ruby text, and text boxes.
 _DOCX_SKIPPED_INLINE = frozenset(
@@ -131,7 +136,8 @@ def _docx_paragraph_text(paragraph) -> str:
     its own pieces. Of an ``mc:AlternateContent``, only the branch a reader
     shows is read: the first ``mc:Choice``, or the ``mc:Fallback`` without one.
     A field nested inside another field's code has its cached result hidden:
-    Word shows the outer result alone.
+    Word shows the outer result alone. An OMML equation is read as the LaTeX
+    the native walkers write, without their ``<equation>`` tag.
     """
     from lightrag.parser.docx.fields import nested_field_results
 
@@ -158,6 +164,29 @@ def _collect_docx_inline_text(
                 from lightrag.parser.docx.ooxml import sym_text
 
                 parts.append(sym_text(child))
+        elif tag == _M + "oMath":
+            # An equation, read as the LaTeX the native walkers write and as
+            # a whole: what the converter leaves out of it is not read here
+            # either. It is left bare, since the readers of <equation> tags
+            # expect the native document format.
+            from lightrag.parser.docx.omml import (
+                control_word_gap,
+                convert_omml_to_latex,
+            )
+
+            latex = convert_omml_to_latex(child)
+            if latex.strip():
+                # Without a tag, a control word at the end would take the
+                # letters of the next run into its name ("a\triangleqb"), so
+                # it gets the space the converter puts after one inside an
+                # equation; the converter's own trailing space stays as well.
+                parts.append(latex + control_word_gap(latex))
+        elif tag == _M + "oMathPara":
+            # Display equations go one per line. This walk finds them, so a
+            # hidden or wrapped one is treated like any other content.
+            equations: list[str] = []
+            _collect_docx_inline_text(child, equations, hidden)
+            parts.append("\n".join(equations))
         elif tag == _MC + "AlternateContent":
             from lightrag.parser.docx.ooxml import select_alternate_content_branch
 
@@ -345,7 +374,7 @@ def _unwrap_pptx_alternate_content(shape_tree) -> None:
 
 
 def _extract_pptx(file_bytes: bytes) -> str:
-    """Extract slide text, including tables and stored chart titles, in shape order.
+    """Extract slide text and speaker notes, including tables and chart titles.
 
     A table yields one line per row that has text, its cells joined by tabs
     and escaped by :func:`_escape_table_cell`. A merged cell keeps its text in
@@ -364,8 +393,11 @@ def _extract_pptx(file_bytes: bytes) -> str:
 
     A shape inside ``mc:AlternateContent``, where PowerPoint saves one whose
     text holds an equation, is read from the branch a reader shows (see
-    :func:`_unwrap_pptx_alternate_content`). The equation itself is not read,
-    as the DOCX extractor does not read one either.
+    :func:`_unwrap_pptx_alternate_content`). The equation itself is not read.
+
+    A slide's speaker notes follow its own text: the notes page's body
+    placeholder only, so its slide number, header, footer and date are left
+    out. A slide without a notes page, or with empty notes, adds nothing.
     """
     from pptx import Presentation  # type: ignore
     from pptx.exc import InvalidXmlError
@@ -431,7 +463,22 @@ def _extract_pptx(file_bytes: bytes) -> str:
                 # the pipeline's sanitizer deletes, gluing the words together.
                 yield shape.text.replace("\v", "\n") + "\n"
 
-    return "".join(text for slide in prs.slides for text in iter_text(slide.shapes))
+    def slide_text(slide) -> Iterator[str]:
+        yield from iter_text(slide.shapes)
+        # Speaker notes often hold the explanation behind a slide's keywords;
+        # index them right after that slide's own text. ``has_notes_slide``
+        # avoids creating a notes slide for decks that have none. Notes whose
+        # text holds an equation are wrapped like slide shapes, and the body
+        # placeholder is not found until the wrapper is unwrapped.
+        if slide.has_notes_slide:
+            notes_slide = slide.notes_slide
+            _unwrap_pptx_alternate_content(notes_slide.shapes.element)
+            frame = notes_slide.notes_text_frame
+            notes = frame.text if frame is not None else ""
+            if notes:
+                yield notes.replace("\v", "\n") + "\n"
+
+    return "".join(text for slide in prs.slides for text in slide_text(slide))
 
 
 def _xlsx_empty_cached_formula_cells(sheet) -> set[tuple[int, int]]:
@@ -659,6 +706,9 @@ _RTF_TEXT_CONTROLS = {
     "lquote": "\u2018", "rquote": "\u2019", "ldblquote": "\u201c",
     "rdblquote": "\u201d", "zwnj": "\u200c", "zwj": "\u200d",
 }  # fmt: skip
+# Table structure, not text: hidden formatting on a cell or row mark hides
+# nothing, so these stay when the text around them is hidden.
+_RTF_TABLE_MARKS = frozenset({"cell", "nestcell", "row"})
 _RTF_SYMBOLS = {
     "\\": "\\",
     "{": "{",
@@ -713,7 +763,12 @@ class _RtfGroup:
     dbch: bool = False  # a \dbch (double-byte) run is selected
     dbfont: int | None = None  # the \af font of that run
     deleted: bool = False  # \deleted marks a tracked deletion
+    hidden: bool = False  # \v hides text independently of tracked deletions
     closer: str = ""  # separator to emit when this group closes
+
+    @property
+    def suppress_text(self) -> bool:
+        return self.deleted or self.hidden
 
 
 class _RtfReader:
@@ -778,7 +833,7 @@ class _RtfReader:
     def _flush(self) -> None:
         """End the current run: decode it and restart the double-byte scan."""
         if self.pending:
-            if not self.group.deleted:
+            if not self.group.suppress_text:
                 self.out.append(self.pending.decode(self._codepage(), errors="replace"))
             self.pending.clear()
         self.scan = None
@@ -798,7 +853,13 @@ class _RtfReader:
         group = self.group
         self.stack.append(group)
         self.group = _RtfGroup(
-            group.dest, group.uc, group.font, group.dbch, group.dbfont, group.deleted
+            group.dest,
+            group.uc,
+            group.font,
+            group.dbch,
+            group.dbfont,
+            group.deleted,
+            group.hidden,
         )
         self.skip = 0
 
@@ -850,7 +911,7 @@ class _RtfReader:
             return
         if self.skip:
             self.skip -= 1
-        elif not self.group.deleted and symbol in _RTF_SYMBOLS:
+        elif not self.group.suppress_text and symbol in _RTF_SYMBOLS:
             self._flush()
             self.out.append(_RTF_SYMBOLS[symbol])
 
@@ -879,8 +940,8 @@ class _RtfReader:
             group.dest = "*" + word
         elif word in _RTF_SKIPPED_DESTINATIONS and not group.dest:
             group.dest = word
-        elif group.deleted and not self.skip and word in ("footnote", "shptxt"):
-            # A deleted note or text box can reset formatting inside its own flow.
+        elif group.suppress_text and not self.skip and word in ("footnote", "shptxt"):
+            # A hidden or deleted note or text box can reset its own formatting.
             group.dest = word
         elif word == "shptxt" and group.dest == "*shpinst":
             # A text box's text is body text, in a flow of its own.
@@ -902,6 +963,7 @@ class _RtfReader:
             elif word == "plain":
                 group.font, group.dbch, group.dbfont = None, False, None
                 group.deleted = False
+                group.hidden = False
             elif word == "af":
                 if group.dbch:
                     group.dbfont = n
@@ -912,12 +974,15 @@ class _RtfReader:
             return
         if self.skip:
             self.skip -= 1  # a control word is a fallback character too
+        elif word == "v":
+            self._flush()
+            group.hidden = n != 0
         elif word == "deleted":
             self._flush()
             group.deleted = n != 0
         elif word == "u" and n is not None:
             self._flush()
-            if not group.deleted:
+            if not group.suppress_text:
                 self.out.append(chr((n + 0x10000) % 0x10000))
             self.skip = group.uc
         elif word == "uc":
@@ -933,7 +998,7 @@ class _RtfReader:
             self.cocoa = True
         elif word in _RTF_DOCUMENT_CODEPAGES:
             self.doc_cp = _RTF_DOCUMENT_CODEPAGES[word]
-        elif group.deleted:
+        elif group.deleted or (group.hidden and word not in _RTF_TABLE_MARKS):
             return
         elif word == "lbr":  # text-wrapping break; Word follows it with \line
             self._flush()
@@ -960,7 +1025,11 @@ def _extract_rtf(file_bytes: bytes) -> str:
     trail byte that reads as ``\\``, ``{`` or ``}``.
     ``\\uN`` is a signed 16-bit code unit; the ``\\ucN`` fallback characters
     after it (default 1, scoped to the group) are dropped, control words
-    included. Tracked deletions (``\\deleted``) are omitted and insertions stay.
+    included. Tracked deletions (``\\deleted``) and hidden text (``\\v``) are
+    omitted. ``\\v0`` restores visibility without undoing a deletion, and
+    ``\\plain`` resets both properties. Visible insertions stay, and so do the
+    cell and row marks inside hidden text, so the cells around it keep their
+    columns.
     The document ends where its root group closes; an unclosed group
     is read to the end of the file. Spec: RTF 1.9.1, "Unicode RTF" and "Font
     Table".
@@ -1087,6 +1156,276 @@ def _extract_ipynb(file_bytes: bytes) -> str:
     return "\n\n".join(parts)
 
 
+# Elements whose content a browser does not show as page text.
+_HTML_SKIPPED_TAGS = frozenset(
+    "iframe noembed noframes noscript script style template".split()
+)
+# Elements that start and end on a line of their own. Table cells are handled
+# separately: they are joined by tabs.
+_HTML_BLOCK_TAGS = frozenset(
+    "address article aside blockquote body br caption center dd details dialog "
+    "dir div dl dt fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 "
+    "head header hgroup hr legend li main menu nav ol option p pre search "
+    "section summary table tbody tfoot thead title tr ul".split()
+)
+_HTML_ROW_BOUNDARIES = frozenset({"table", "tr"})
+_HTML_ROW_GROUPS = frozenset({"thead", "tbody", "tfoot"})
+# Merged cells are followed up to this column. A few bytes of markup can claim
+# any number of columns, so the tabs written for them need a bound.
+_HTML_MAX_SPANNED_COLUMNS = 100
+# RCDATA elements: their content is text, never markup.
+_HTML_RCDATA_TAGS = ("textarea", "title")
+# The whitespace a browser collapses (ASCII whitespace), plus the no-break
+# space, which renders as one space. Other spaces, such as the ideographic
+# space U+3000 that indents CJK paragraphs, are text and are kept.
+_HTML_SPACES = " \t\n\r\f\u00a0"
+_HTML_SPACE_RE = re.compile(f"[{_HTML_SPACES}]+")
+
+
+class _HtmlTextExtractor(HTMLParser):
+    """Collect the text of a page, holding back the separator before each run.
+
+    A separator is written only once text follows it, so empty elements and
+    indentation between tags leave no blank lines behind.
+    """
+
+    # Python patch releases without HTMLParser's RCDATA support read <title>
+    # and <textarea> content as markup, so a literal ``<!--`` in a textarea
+    # swallows the rest of the page. Reading them as raw text on every version
+    # (as lightrag.parser._html_table does) and resolving their character
+    # references in handle_data gives the same text everywhere.
+    # <noscript> is raw text too, as in a browser with scripting on: its
+    # content is left out anyway, and read as markup a ``<!--`` inside it
+    # swallows the </noscript> and the page after it. The rest are listed here
+    # because older patch releases treat only script and style as raw text.
+    CDATA_CONTENT_ELEMENTS = (
+        "iframe",
+        "noembed",
+        "noframes",
+        "noscript",
+        "script",
+        "style",
+        "xmp",
+        *_HTML_RCDATA_TAGS,
+    )
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        # The pending separator is _separator ("", " " or a newline) followed
+        # by _tabs tabs. The tabs are a count, not a string, so a row of empty
+        # cells costs one increment per cell.
+        self._separator = ""
+        self._tabs = 0
+        self._skipped_depth = 0
+        self._pre_depth = 0
+        self._pre_opened = False
+        self._in_rcdata = False
+        self._row_has_text = False
+        self._column = 0  # column of the current cell
+        self._next_column = 0
+        self._row = 0
+        self._spanned: dict[int, int] = {}  # column -> last row a cell covers
+        # (column, next column, row, spanned) of each enclosing table's open
+        # cell, then the state to resume if the inner table has no text:
+        # (len(parts), separator, tabs, row has text)
+        self._outer_tables: list[
+            tuple[int, int, int, dict[int, int], tuple[int, str, int, bool]]
+        ] = []
+
+    def _break_line(self, tag: str) -> None:
+        if tag in _HTML_ROW_BOUNDARIES:
+            self._column = self._next_column = 0
+            self._row_has_text = False
+            self._separator = "\n"
+            self._tabs = 0
+        elif not self._tabs:
+            # A block that opens a cell must not push the cell off its row.
+            self._separator = "\n"
+
+    def _start_cell(self, attrs: list[tuple[str, str | None]]) -> None:
+        column = self._next_column
+        while self._spanned.get(column, 0) >= self._row > 0:
+            column += 1
+        if column > self._column:
+            # Text already in the row ends its cell here, whatever break the
+            # last block left; before any text the row still needs its newline.
+            self._tabs += column - self._column
+            self._separator = "" if self._row_has_text else "\n"
+        room = max(_HTML_MAX_SPANNED_COLUMNS - column, 1)
+        self._column = column
+        self._next_column = column + min(_cell_span(attrs, "colspan"), room)
+        rowspan = _cell_span(attrs, "rowspan")
+        if rowspan != 1 and column < _HTML_MAX_SPANNED_COLUMNS:
+            # rowspan="0" runs to the end of the row group, which clears
+            # _spanned, as any larger value does.
+            last_row = self._row + rowspan - 1 if rowspan else sys.maxsize
+            self._spanned.update(
+                dict.fromkeys(range(column, self._next_column), last_row)
+            )
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._pre_opened = False
+        if tag in _HTML_SKIPPED_TAGS:
+            self._skipped_depth += 1
+            return
+        if self._skipped_depth:
+            return
+        self._in_rcdata = tag in _HTML_RCDATA_TAGS
+        if tag in ("td", "th"):
+            self._start_cell(attrs)
+        elif tag in _HTML_BLOCK_TAGS:
+            if tag == "table":
+                self._outer_tables.append(
+                    (
+                        self._column,
+                        self._next_column,
+                        self._row,
+                        self._spanned,
+                        (
+                            len(self.parts),
+                            self._separator,
+                            self._tabs,
+                            self._row_has_text,
+                        ),
+                    )
+                )
+                self._row, self._spanned = 0, {}
+            elif tag == "tr":
+                self._row += 1
+            elif tag in _HTML_ROW_GROUPS:
+                self._spanned.clear()
+            self._break_line(tag)
+            if tag == "pre":
+                self._pre_depth += 1
+                self._pre_opened = True
+
+    def handle_endtag(self, tag: str) -> None:
+        self._pre_opened = False
+        if tag in _HTML_SKIPPED_TAGS:
+            self._skipped_depth = max(self._skipped_depth - 1, 0)
+            return
+        if self._skipped_depth:
+            return
+        if tag in _HTML_RCDATA_TAGS:
+            self._in_rcdata = False
+        if tag in _HTML_BLOCK_TAGS:
+            self._break_line(tag)
+            if tag in _HTML_ROW_GROUPS:
+                # The next group's start tag may be omitted, so a rowspan
+                # ends at its group's end tag as well.
+                self._spanned.clear()
+            if tag == "table" and self._outer_tables:
+                # The outer cell goes on: text after the inner table stays in
+                # it, and the next cell is tabbed off from it.
+                (
+                    self._column,
+                    self._next_column,
+                    self._row,
+                    self._spanned,
+                    (parts, separator, tabs, row_has_text),
+                ) = self._outer_tables.pop()
+                if len(self.parts) == parts:
+                    # An inner table without text leaves the outer row as it was.
+                    self._row_has_text = row_has_text
+                    if tabs:
+                        self._separator, self._tabs = separator, tabs
+            if tag == "pre":
+                self._pre_depth = max(self._pre_depth - 1, 0)
+
+    def handle_data(self, data: str) -> None:
+        if self._skipped_depth:
+            return
+        if self._in_rcdata:
+            data = unescape(data)
+        if not data:  # also when unescape() dropped an invalid reference
+            return
+        if self._pre_depth:
+            if self._pre_opened and data[0] == "\n":
+                # A newline right after <pre> is not part of its content.
+                data = data[1:]
+            text, trailing = data, ""
+        else:
+            text = _HTML_SPACE_RE.sub(" ", data).strip(" ")
+            if data[0] in _HTML_SPACES:
+                if not self._separator and not self._tabs:
+                    self._separator = " "
+            trailing = " " if data[-1] in _HTML_SPACES else ""
+        self._pre_opened = False
+        if text:
+            self.parts += (self._separator + "\t" * self._tabs, text)
+            self._separator = trailing
+            self._tabs = 0
+            self._row_has_text = True
+
+
+def _extract_html(file_bytes: bytes) -> str:
+    """Extract the text of an HTML page, without its markup, scripts and styles.
+
+    The page title comes first. Each block element and table row is on its own
+    line, and the cells of a row are joined by tabs; the columns and rows a merged
+    cell covers stay empty. Whitespace is collapsed as a browser does, except inside ``<pre>``.
+
+    Blocks inside one table cell keep their line breaks instead of being
+    escaped like a DOCX cell: pages laid out with tables hold whole documents
+    in a cell.
+
+    Character references are decoded, in <title> and <textarea> too. The first
+    line keeps its indentation when it comes from a ``<pre>``.
+
+    A page without text returns an empty string, so the parser's no-usable-text
+    guard fails it.
+
+    This follows a browser's rules for the common cases only; it does not build
+    the document tree, so in malformed markup (a table with misplaced or
+    overlapping cells, say) text is kept but may land in another column.
+    """
+    # An HTML parser turns CR LF and lone CR into LF before tokenizing; without
+    # it a <pre> would keep the CRs of a page saved with Windows line endings.
+    markup = _decode_text(file_bytes).replace("\r\n", "\n").replace("\r", "\n")
+    extractor = _HtmlTextExtractor()
+    extractor.feed(markup)
+    extractor.close()
+    parts = extractor.parts
+    if parts:
+        # Only the separator before the first text is dropped: the text itself
+        # may be indented <pre> content.
+        parts[0] = parts[0].lstrip(" \n")
+    return "".join(parts).rstrip()
+
+
+# An escaped backslash is matched first, so ``\\u4f60`` (a literal backslash
+# followed by "u4f60") is left alone.
+_JSON_UNICODE_ESCAPES = re.compile(r"\\\\|(?:\\u[0-9a-fA-F]{4})+")
+
+
+def _extract_json(file_bytes: bytes) -> str:
+    """JSON text with its non-ASCII ``\\uXXXX`` escapes turned into characters.
+
+    Serializers such as Python's ``json.dump`` escape every non-ASCII character
+    by default. ASCII, control (C0 and C1) and lone-surrogate escapes stay as
+    written, so the result is still the same JSON document.
+    """
+
+    def unescape(match: re.Match[str]) -> str:
+        run = match.group()
+        if run == "\\\\":
+            return run
+        parts: list[str] = []
+        start = 0
+        for char in json.loads(f'"{run}"'):
+            # A character outside the BMP was written as a surrogate pair.
+            end = start + (12 if char > "\uffff" else 6)
+            if char >= "\xa0" and not "\ud800" <= char <= "\udfff":
+                parts.append(char)
+            else:
+                parts.append(run[start:end])
+            start = end
+        return "".join(parts)
+
+    return _JSON_UNICODE_ESCAPES.sub(unescape, _decode_text(file_bytes))
+
+
 # Suffixes (without dot) routed to a dedicated extractor instead of the
 # plain-text decoder.
 _BINARY_EXTRACTORS = {
@@ -1096,6 +1435,9 @@ _BINARY_EXTRACTORS = {
     "xlsx": _extract_xlsx,
     "rtf": _extract_rtf,
     "ipynb": _extract_ipynb,
+    "html": _extract_html,
+    "htm": _extract_html,
+    "json": _extract_json,
 }
 
 # OPC/OOXML formats — all ZIP archives, all parsed locally by a library that

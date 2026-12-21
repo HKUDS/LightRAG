@@ -504,6 +504,34 @@ async def test_upload_file_rejects_missing_directory_or_unreadable_path(
         await client.upload_file(locked)
 
 
+async def test_status_failure_drains_other_requests(monkeypatch):
+    client = LightRAGClient(LightRAGClientConfig())
+    ready = asyncio.Event()
+    release = asyncio.Event()
+    pending: set[str] = set()
+
+    async def request(method, path):
+        if path == "/health":
+            await ready.wait()
+            raise LightRAGAPIError(503, "maintenance", path)
+        pending.add(path)
+        if len(pending) == 2:
+            ready.set()
+        try:
+            await release.wait()
+        finally:
+            pending.remove(path)
+
+    monkeypatch.setattr(client, "_request", request)
+    try:
+        async with asyncio.timeout(5):
+            with pytest.raises(LightRAGAPIError, match="maintenance"):
+                await client.status()
+        assert not pending
+    finally:
+        release.set()
+
+
 async def test_client_maps_http_and_timeout_errors_and_respects_external_session():
     async def handle_401(_request: web.Request) -> web.Response:
         return web.json_response({"detail": "Invalid API Key"}, status=401)

@@ -658,6 +658,38 @@ def test_extract_text_pptx_counts_repeated_chart_titles_across_slides(monkeypatc
         extract_text(deck_bytes(3), "pptx")
 
 
+@pytest.mark.offline
+def test_extract_text_pptx_includes_speaker_notes_after_each_slide():
+    presentation = Presentation()
+    slide = presentation.slides.add_slide(presentation.slide_layouts[1])
+    slide.shapes.title.text = "Q3 results"
+    slide.placeholders[1].text = "Revenue up 12%"
+    # The soft break comes out as "\n", as in slide text.
+    slide.notes_slide.notes_text_frame.text = (
+        "Growth came from the Pune launch,\vnot from pricing."
+    )
+    # A slide without notes (and one with an empty notes slide) adds nothing.
+    bare = presentation.slides.add_slide(presentation.slide_layouts[6])
+    bare.shapes.add_textbox(0, 0, Inches(2), Inches(1)).text = "No notes"
+    empty = presentation.slides.add_slide(presentation.slide_layouts[6])
+    empty.shapes.add_textbox(0, 0, Inches(2), Inches(1)).text = "Empty notes"
+    empty.notes_slide.notes_text_frame.text = ""
+    # Notes whose text holds an equation sit in mc:AlternateContent, as a
+    # slide shape does; the chosen branch is read.
+    wrapped = presentation.slides.add_slide(presentation.slide_layouts[6])
+    wrapped.shapes.add_textbox(0, 0, Inches(2), Inches(1)).text = "Wrapped notes"
+    wrapped.notes_slide.notes_text_frame.text = "Mass and energy"
+    wrap_alternate(wrapped.notes_slide.notes_placeholder.element, requires="a14")
+    file_bytes = BytesIO()
+    presentation.save(file_bytes)
+
+    assert extract_text(file_bytes.getvalue(), "pptx") == (
+        "Q3 results\nRevenue up 12%\n"
+        "Growth came from the Pune launch,\nnot from pricing.\n"
+        "No notes\nEmpty notes\nWrapped notes\nMass and energy\n"
+    )
+
+
 def _docx_bytes(document) -> bytes:
     file_bytes = BytesIO()
     document.save(file_bytes)
@@ -797,6 +829,10 @@ def _append_xml(document, xml: str) -> None:
     body.insert(len(body) - 1, parse_xml(xml))
 
 
+_M_DECL = 'xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"'
+_MC_DECL = 'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"'
+
+
 def _run(text: str) -> str:
     return f'<w:r><w:t xml:space="preserve">{text}</w:t></w:r>'
 
@@ -844,6 +880,31 @@ def test_extract_text_docx_reads_runs_nested_in_a_paragraph():
         '<w:r><w:t>p</w:t><w:sym w:font="Symbol" w:char="F0A3"/>'
         '<w:t>0.05 and A</w:t><w:sym w:font="Symbol" w:char="F0B1"/><w:t>B</w:t></w:r>',
         '<w:r><w:t>done </w:t><w:sym w:font="Wingdings" w:char="F0FC"/></w:r>',
+        # An equation, inline or on its own line, is read as the LaTeX the
+        # native walkers write, without their tag.
+        _run("Energy ")
+        + f"<m:oMath {_M_DECL}><m:r><m:t>E=m</m:t></m:r><m:sSup><m:e><m:r>"
+        "<m:t>c</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup>"
+        "</m:oMath>" + _run(" holds"),
+        # A control word is kept apart from the next run: by the converter's
+        # own trailing space, or by one added after a bare control word.
+        _run("a")
+        + f"<m:oMath {_M_DECL}><m:r><m:t>\u2264</m:t></m:r></m:oMath>"
+        + _run("b")
+        + f"<m:oMath {_M_DECL}><m:r><m:t>\u225c</m:t></m:r></m:oMath>"
+        + _run("c"),
+        # Display equations go one per line, and a blank one adds no line. One
+        # wrapped in mc:AlternateContent is read from the branch a reader
+        # shows. Word-level content inside an equation is read in place: the
+        # hyperlinked run is part of the formula.
+        f"<m:oMathPara {_M_DECL} {_MC_DECL}><mc:AlternateContent>"
+        '<mc:Choice Requires="w14"><m:oMath><m:r><m:t>x=2</m:t></m:r></m:oMath>'
+        "</mc:Choice><mc:Fallback><m:oMath><m:r><m:t>FALLBACK</m:t></m:r>"
+        "</m:oMath></mc:Fallback></mc:AlternateContent>"
+        "<m:oMath/><m:oMath><m:r><m:t>x+</m:t></m:r>"
+        f'<w:hyperlink w:anchor="eq">{_run("9")}</w:hyperlink>'
+        "<m:r><m:t>=3</m:t></m:r></m:oMath>"
+        "</m:oMathPara>",
     ]
 
     def build(document):
@@ -853,6 +914,9 @@ def test_extract_text_docx_reads_runs_nested_in_a_paragraph():
     assert extract_text(_built_docx_bytes(build), "docx") == (
         "Signed by Jane Doe\nDose: 20 mg\nUpdated 2024-05-01\nReutlingen"
         "\np\u22640.05 and A\u00b1B\ndone "
+        "\nEnergy E=m{c}^{2} holds"
+        "\na\\leq b\\triangleq c"
+        "\nx=2\nx+9=3"
     )
 
 
@@ -893,13 +957,28 @@ def test_extract_text_docx_leaves_out_runs_that_are_not_the_paragraph_text():
         f"{_run('one')}"
         '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
         f"{_run(' tail')}"
+        # The same with a display equation as the nested result, wrapped in
+        # AlternateContent inside its m:oMathPara: the equation is hidden.
+        '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+        "<w:r><w:instrText> IF </w:instrText></w:r>"
+        '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+        "<w:r><w:instrText> REF a </w:instrText></w:r>"
+        '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+        f'<m:oMathPara {_M_DECL}><mc:AlternateContent xmlns:mc="{mc}">'
+        '<mc:Choice Requires="w14"><m:oMath><m:r><m:t>x=2</m:t></m:r></m:oMath>'
+        "</mc:Choice></mc:AlternateContent></m:oMathPara>"
+        '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+        '<w:r><w:instrText> = 1 "two" "none" </w:instrText></w:r>'
+        '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+        f"{_run(' two')}"
+        '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
     )
 
     def build(document):
         _append_xml(document, f"<w:p {_W_DECL}>{content}</w:p>")
 
     assert extract_text(_built_docx_bytes(build), "docx") == (
-        "NEW PLACE漢CHOICEone tail"
+        "NEW PLACE漢CHOICEone tail two"
     )
 
 
@@ -1355,6 +1434,19 @@ _RTF_CASES = {
         rb"{\rtf1 A\deleted old{\deleted0 B}more\deleted0 C\deleted1 x\plain D}",
         "ABCD",
     ),
+    "hidden_price": (
+        rb"{\rtf1 Price: \v 120{\b \'30\u8364?\~\tab}{\v0 90}old\v0  USD}",
+        "Price: 90 USD",
+    ),
+    "hidden_and_deleted_toggle_independently": (
+        rb"{\rtf1 A{\deleted\v\v0 old}{\v1\deleted\deleted0 draft\plain B}"
+        rb"\u67\v D}",
+        "ABCD",
+    ),
+    "hidden_text_keeps_table_marks": (
+        rb"{\rtf1\trowd a{\v x\cell}b{\v y\nestcell}c\cell{\v z\row}d\cell\row}",
+        "a\tb\tc\nd",
+    ),
     "destination_word_as_unicode_fallback": (
         rb"{\rtf1 A\deleted\u66\shptxt\deleted0 B\deleted\u67\footnote\deleted0 C"
         rb"\u68\footnote E}",
@@ -1495,6 +1587,10 @@ def test_extract_text_rtf_decodes_text_instead_of_indexing_the_source(
             rb"{\*\shpinst{\shptxt\plain box}}}",
             "no content",
         ),
+        (
+            rb"{\rtf1\v draft{\footnote\plain note}{\*\shpinst{\shptxt\plain box}}}",
+            "no content",
+        ),
     ],
 )
 def test_extract_text_rtf_rejects_input_without_text(file_bytes, message):
@@ -1559,3 +1655,117 @@ def test_extract_text_ipynb_without_any_source_extracts_nothing():
 def test_extract_text_ipynb_rejects_malformed(file_bytes, match):
     with pytest.raises(LegacyExtractionError, match=match):
         extract_text(file_bytes, "ipynb")
+
+
+# Each case is (suffix, page source, expected text); the suffix is "htm" in one
+# case so that both registered suffixes reach the extractor.
+_HTML_CASES = {
+    "markup_scripts_and_styles_are_left_out": (
+        "html",
+        "<html><head><title>Leave policy</title><style>.a{color:red}</style>"
+        "<script>var tracker = '<p>x1</p>';</script></head><body>\n"
+        "  <noscript><!-- <img src='a.png'>Enable JS</noscript>\n"
+        "  <p>Staff get <b>24</b> days &amp;\n  2 floating holidays.</p>\n"
+        "  <!-- draft -->"
+        "<template><p>row</p></template></body></html>",
+        "Leave policy\nStaff get 24 days & 2 floating holidays.",
+    ),
+    # A no-break space renders as a space; the ideographic space that indents
+    # a CJK paragraph is text, not collapsible whitespace.
+    "inline_tags_do_not_split_words": (
+        "htm",
+        "<p>a<i>b</i>c, <a href='x'>link</a>.<br>1 &lt; 2&nbsp;&nbsp;3</p>"
+        "<p>\u3000\u3000\u6bb5\u3000\u843d</p>",
+        "abc, link.\n1 < 2 3\n\u3000\u3000\u6bb5\u3000\u843d",
+    ),
+    "table_rows_keep_their_columns": (
+        "html",
+        "<table><tr><th>Name<th>Team<th>Note"
+        "<tr><td>\n <p>Asha</p>\n </td>\n <td></td>\n <td><p>Lead</p></td></tr>"
+        "<tr><td></td><td>Ops</td></tr></table><p>End",
+        "Name\tTeam\tNote\nAsha\t\tLead\n\tOps\nEnd",
+    ),
+    # A merged cell keeps the columns it covers, up to the end of its row
+    # group; rowspan="0" runs exactly that far. The group after </thead> has
+    # no start tag, so the header's rowspan ends at the end tag.
+    "merged_cells_hold_their_columns": (
+        "html",
+        "<table><thead><tr><th rowspan=2>Product<th>Status<th>Price</thead>"
+        "<tr><td>Basic<td rowspan=9>In stock<td>10"
+        "<tr><td>Plus<td>15<tr><td colspan=2>Total<td>25"
+        "<tbody><tr><td>Pro<td rowspan=0>Sold out<td>20<tr><td>Max<td>30</tbody>"
+        "<tfoot><tr><td>All<td>-<td>85</tfoot></table>",
+        "Product\tStatus\tPrice\nBasic\tIn stock\t10\nPlus\t\t15\n"
+        "Total\t\t25\nPro\tSold out\t20\nMax\t\t30\nAll\t-\t85",
+    ),
+    "nested_table_starts_its_own_rows": (
+        "html",
+        "<table><tr><td>L0<td>Left<table><tr><td>1</td><td>2</td></tr></table>more</td>"
+        "<td>Right</td></tr></table>",
+        "L0\tLeft\n1\t2\nmore\tRight",
+    ),
+    "nested_table_without_text_keeps_the_outer_columns": (
+        "html",
+        "<table><tr><td></td><td><table></table></td><td>15</td></tr>"
+        "<tr><td>a<table><tr><td></table></td><td>16</td></tr></table>",
+        "\t\t15\na\t16",
+    ),
+    # Raw text on every Python patch release, not only the newer ones.
+    "embedded_fallbacks_are_left_out": (
+        "html",
+        "<iframe><!-- a</iframe><noembed><!-- b</noembed>"
+        "<noframes><!-- c</noframes><xmp><!-- d</xmp><p>Body</p>",
+        "<!-- d\nBody",
+    ),
+    # The newline right after <pre> is dropped, CR LF becomes LF, and the
+    # page's first line keeps its indentation.
+    "pre_keeps_its_whitespace": (
+        "html",
+        "<pre>\r\n  def f():\r\n    <b>return</b> 1</pre><p>Done</p>",
+        "  def f():\n    return 1\nDone",
+    ),
+    # <title> and <textarea> content is text: references are decoded and a
+    # tag or comment opener inside it stays literal.
+    "title_and_textarea_are_text": (
+        "html",
+        "<title>A &amp; B &lt;x&gt; &amp;lt;</title>"
+        "<textarea>t &amp; <p>u</p> <!-- v</textarea><p>after</p>",
+        "A & B <x> &lt;\nt & <p>u</p> <!-- v\nafter",
+    ),
+    # html.unescape drops an invalid reference, which leaves no title text.
+    "title_of_an_invalid_reference_is_empty": (
+        "html",
+        "<title>&#x0b;</title><p>Body</p>",
+        "Body",
+    ),
+    "page_without_text": ("html", "<body><script>app()</script></body>", ""),
+}
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("suffix", "source", "expected"), _HTML_CASES.values(), ids=_HTML_CASES.keys()
+)
+def test_extract_text_html_reads_the_page_text_only(suffix, source, expected):
+    assert extract_text(source.encode("utf-8"), suffix) == expected
+
+
+@pytest.mark.offline
+def test_extract_text_json_decodes_non_ascii_escapes_only():
+    """``json.dump`` escapes non-ASCII text by default; index the characters.
+
+    Escapes that are JSON syntax (a quote, a C0 or C1 control character), an
+    escaped backslash before ``u`` and a lone surrogate stay as written, in
+    the case they were written in, and so does the file's layout.
+    """
+    data = {"title": "公司 Café 😀", "path": "C:\\u4f60", "n": [1.50, None]}
+    file_bytes = json.dumps(data, indent=2).encode("utf-8")
+
+    text = extract_text(file_bytes, "json")
+
+    assert text == json.dumps(data, indent=2, ensure_ascii=False)
+    kept = r'{"a": "\u0022\u000A\u009f\uD83D\\\u0041\ud83dx\u004a"}'
+    assert extract_text(kept.encode("utf-8"), "json") == kept
+    # U+00A0 is the first character decoded, and an upper-case pair is one.
+    mixed = r'["\u009F\u00A0\uD83D\uDE00\uDE01"]'
+    assert extract_text(mixed.encode("utf-8"), "json") == '["\\u009F\xa0😀\\uDE01"]'

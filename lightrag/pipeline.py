@@ -7108,10 +7108,12 @@ class _PipelineMixin:
         mm_truncation_tally = TokenLimitTruncationTally()
         task_meta: dict[asyncio.Task, tuple[str, dict]] = {}
         try:
-            lines = block_file.read_text(encoding="utf-8").splitlines()
-            if not lines:
+            # A title can contain U+2028 without ending the JSONL record.
+            with block_file.open(encoding="utf-8") as stream:
+                header = stream.readline()
+            if not header:
                 return parsed_data
-            meta = json.loads(lines[0])
+            meta = json.loads(header)
             if not isinstance(meta, dict) or meta.get("type") != "meta":
                 return parsed_data
 

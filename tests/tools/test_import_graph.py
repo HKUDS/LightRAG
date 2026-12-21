@@ -7,6 +7,7 @@ recording fake, because what they pin is that nothing reaches the storage.
 
 import argparse
 import json
+import sqlite3
 
 import pytest
 
@@ -15,6 +16,8 @@ from lightrag.kg.shared_storage import initialize_share_data
 from lightrag.tools import export_graph as eg
 from lightrag.tools import import_graph as ig
 from lightrag.utils import EmbeddingFunc
+
+from .test_export_graph import _limit_spool_to_one_page
 
 pytestmark = pytest.mark.offline
 
@@ -78,12 +81,21 @@ def _pair(a, b):
     return tuple(sorted((a, b)))
 
 
-async def test_round_trip_restores_every_property_durably(tmp_path):
+async def test_round_trip_restores_every_property_durably(tmp_path, monkeypatch):
     path = await _exported(tmp_path)
     target = await _networkx(tmp_path, "dst")
 
+    # A failed spool setup must leave no files behind before a retry.
+    monkeypatch.setattr(ig.tempfile, "tempdir", str(tmp_path))
+    with monkeypatch.context() as patch:
+        _limit_spool_to_one_page(patch)
+        with pytest.raises(sqlite3.OperationalError, match="database or disk is full"):
+            await ig.import_graph(target, path)
+    assert not list(tmp_path.glob("lightrag-import-*"))
+
     # batch_size 1 drives the multi-batch path of both write phases.
     report = await ig.import_graph(target, path, batch_size=1)
+    assert not list(tmp_path.glob("lightrag-import-*"))
 
     assert (report.nodes_written, report.edges_written) == (4, 2)
     assert report.source["workspace"] == "src"
@@ -98,10 +110,12 @@ async def test_round_trip_restores_every_property_durably(tmp_path):
 def _write(tmp_path, *records, header=None) -> str:
     header = header or {"type": "header", "format": "lightrag-graph", "version": 1}
     path = tmp_path / "graph.jsonl"
-    with open(path, "w", encoding="utf-8") as f:
+    with open(path, "wb") as f:
         for record in (header, *records):
-            f.write(record if isinstance(record, str) else json.dumps(record))
-            f.write("\n")
+            if not isinstance(record, bytes):
+                text = record if isinstance(record, str) else json.dumps(record)
+                record = text.encode("utf-8")
+            f.write(record + b"\n")
     return str(path)
 
 
@@ -152,6 +166,25 @@ def _bad_header(header, message, id):
     "header, records, message",
     [
         _bad_body(["{not json"], "line 3: not valid JSON", "bad-json"),
+        # Bytes that are not UTF-8, a lone surrogate the spool cannot store,
+        # an integer past Python's digit limit and nesting past the recursion
+        # limit are refused by line too, not raised as a traceback.
+        _bad_body(
+            [b'{"type": "node", "id": "caf\xe9"}'], "line 3: not UTF-8", "not-utf8"
+        ),
+        _bad_body(
+            [_node("a"), '{"type": "edge", "source": "a", "target": "b\\udc00"}'],
+            "line 4: unsupported JSON value",
+            "lone-surrogate-endpoint",
+        ),
+        _bad_body(
+            ['{"type": "node", "id": "a", "n": ' + "9" * 5000 + "}"],
+            "line 3: unsupported JSON value",
+            "int-too-long",
+        ),
+        _bad_body(
+            ["[" * 100000 + "]" * 100000], "line 3: unsupported JSON value", "too-deep"
+        ),
         _bad_body(
             [_node("b"), _edge("first", "b"), _node("c")],
             "line 5: a node after the first edge",

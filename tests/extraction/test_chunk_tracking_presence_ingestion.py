@@ -71,8 +71,11 @@ class _MemGraph:
 
 
 class _MemVdb:
+    def __init__(self):
+        self.rows: dict[str, dict] = {}
+
     async def upsert(self, data):
-        pass
+        self.rows.update(data)
 
     async def delete(self, ids):
         pass
@@ -120,13 +123,13 @@ def _node(source_id: str) -> dict:
     }
 
 
-def _rel(source_id: str) -> dict:
+def _rel(source_id: str, file_path: str = "doc.txt") -> dict:
     return {
         "weight": 1.0,
         "source_id": source_id,
         "description": "rel",
         "keywords": "k",
-        "file_path": "doc.txt",
+        "file_path": file_path,
     }
 
 
@@ -269,20 +272,53 @@ async def test_edge_endpoint_update_does_not_reseed_present_but_empty_row():
 
 
 @pytest.mark.asyncio
-async def test_edge_endpoint_update_seeds_from_graph_when_row_absent():
+@pytest.mark.parametrize(
+    ("limits", "source_id", "file_path"),
+    [
+        ({}, "c-node<SEP>c-new<SEP>c-late", "doc.txt<SEP>new.txt<SEP>late.txt"),
+        # KEEP leaves the chunk past the endpoint cap out of source_id, so its
+        # file stays out of file_path although its tracking row records it.
+        ({"max_source_ids_per_entity": 2}, "c-node<SEP>c-new", "doc.txt<SEP>new.txt"),
+        # The appended files are bounded by max_file_paths like any other.
+        (
+            {"max_file_paths": 1},
+            "c-node<SEP>c-new<SEP>c-late",
+            "doc.txt<SEP>.........(KEEP Old)",
+        ),
+        (
+            {
+                "max_file_paths": 1,
+                "source_ids_limit_method": operate.SOURCE_IDS_LIMIT_METHOD_FIFO,
+            },
+            "c-node<SEP>c-new<SEP>c-late",
+            "late.txt<SEP>.........(FIFO)",
+        ),
+    ],
+)
+async def test_edge_endpoint_update_seeds_from_graph_when_row_absent(
+    limits, source_id, file_path
+):
     g = await _graph_with_edge_endpoints("c-node")
     ecs = _MemKV()
+    entity_vdb = _MemVdb()
 
     await _merge_edges_then_upsert(
         "A",
         "B",
-        [_rel("c-new")],
+        [_rel("c-new", "new.txt"), _rel("c-late", "late.txt")],
         g,
         _MemVdb(),
-        _MemVdb(),
-        _cfg(),
+        entity_vdb,
+        {**_cfg(), **limits},
         entity_chunks_storage=ecs,
     )
 
-    assert ecs.data["A"]["chunk_ids"] == ["c-node", "c-new"]
-    assert ecs.data["B"]["chunk_ids"] == ["c-node", "c-new"]
+    assert ecs.data["A"]["chunk_ids"] == ["c-node", "c-new", "c-late"]
+    assert ecs.data["B"]["chunk_ids"] == ["c-node", "c-new", "c-late"]
+    # The relation's chunks come from other files than the endpoints' own:
+    # file_path names the files of the chunks source_id lists, in the graph
+    # and in the entity vector rows alike.
+    for name in ("A", "B"):
+        assert g.nodes[name]["source_id"] == source_id
+        assert g.nodes[name]["file_path"] == file_path
+    assert [row["file_path"] for row in entity_vdb.rows.values()] == [file_path] * 2

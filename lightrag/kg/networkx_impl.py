@@ -1146,7 +1146,8 @@ class NetworkXStorage(BaseGraphStorage):
             List of matching labels sorted by relevance
         """
         graph = await self._get_graph()
-        query_lower = query.lower().strip()
+        query = query.strip()
+        query_lower = query.lower()
 
         if not query_lower:
             return []
@@ -1162,9 +1163,10 @@ class NetworkXStorage(BaseGraphStorage):
                 continue
 
             # Calculate relevance score
-            # Exact match gets highest score
+            # Node IDs are case-sensitive. Keep the requested node ahead of
+            # other spellings when the result limit cuts through a tie.
             if node_lower == query_lower:
-                score = 1000
+                score = 1001 if node_str == query else 1000
             # Prefix match gets high score
             elif node_lower.startswith(query_lower):
                 score = 500

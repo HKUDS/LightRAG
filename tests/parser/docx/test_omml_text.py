@@ -59,3 +59,132 @@ def _fraction(num: str | tuple[str, ...], den: str) -> ET.Element:
 )
 def test_latex_special_characters_in_text_are_escaped(num, den, expected):
     assert convert_omml_to_latex(_fraction(num, den)) == expected
+
+
+_W_NS = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+_MC_NS = 'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"'
+
+
+def _word_content(inner: str) -> ET.Element:
+    return ET.fromstring(f"<m:oMath {MATH_NS} {_W_NS} {_MC_NS}>{inner}</m:oMath>")
+
+
+def _math_run(text: str) -> str:
+    return f"<m:r><m:t>{text}</m:t></m:r>"
+
+
+def _word_run(text: str) -> str:
+    return f"<w:r><w:t>{text}</w:t></w:r>"
+
+
+@pytest.mark.parametrize(
+    ("inner", "expected"),
+    [
+        pytest.param(
+            _math_run("a")
+            + '<w:ins w:id="1" w:author="a">'
+            + _math_run("+b")
+            + "</w:ins>"
+            + _math_run("=c"),
+            "a+b=c",
+            id="tracked-insertion",
+        ),
+        pytest.param(
+            _math_run("E=mc#(")
+            + '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+            + "<w:r><w:instrText> SEQ Eq \\* ARABIC </w:instrText></w:r>"
+            + '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+            + _word_run("1")
+            + '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+            + _math_run(")"),
+            r"E=mc\#(1)",
+            id="complex-field-result",
+        ),
+        pytest.param(
+            _math_run("x=")
+            + '<w:fldSimple w:instr=" PAGE ">'
+            + _word_run("7")
+            + "</w:fldSimple>"
+            + _math_run("+1"),
+            "x=7+1",
+            id="simple-field-result",
+        ),
+        pytest.param(
+            _math_run("x+")
+            + '<w:hyperlink w:anchor="eq">'
+            + _word_run("2")
+            + "</w:hyperlink>"
+            + _math_run("=3"),
+            "x+2=3",
+            id="hyperlinked-run",
+        ),
+        pytest.param(
+            _math_run("a")
+            + '<w:moveTo w:id="2" w:author="a">'
+            + _word_run("+b")
+            + "</w:moveTo>"
+            + _math_run("=c"),
+            "a+b=c",
+            id="moved-to-content",
+        ),
+        pytest.param(
+            _math_run("a")
+            + '<w:del w:id="3" w:author="a">'
+            + _word_run(" OLD ")
+            + "</w:del>"
+            + '<w:moveFrom w:id="4" w:author="a">'
+            + _word_run(" GONE ")
+            + "</w:moveFrom>"
+            + _math_run("=c"),
+            "a=c",
+            id="deleted-and-moved-from-skipped",
+        ),
+        pytest.param(
+            _math_run("x=1")
+            + '<mc:AlternateContent><mc:Choice Requires="w14">'
+            + _word_run("+2")
+            + "</mc:Choice><mc:Fallback>"
+            + _word_run("+9")
+            + "</mc:Fallback></mc:AlternateContent>",
+            "x=1+2",
+            id="alternate-content-choice",
+        ),
+        pytest.param(
+            _math_run("x")
+            + "<w:sdt><w:sdtPr><w:showingPlcHdr/></w:sdtPr><w:sdtContent>"
+            + _word_run("+placeholder")
+            + "</w:sdtContent></w:sdt>"
+            + _math_run("=1"),
+            "x=1",
+            id="placeholder-control-skipped",
+        ),
+        pytest.param(
+            _math_run("x")
+            + "<w:sdt><w:sdtPr/><w:sdtContent>"
+            + _word_run("+2")
+            + "</w:sdtContent></w:sdt>"
+            + _math_run("=3"),
+            "x+2=3",
+            id="content-control-read",
+        ),
+        pytest.param(
+            _math_run("x")
+            + '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+            + "<w:r><w:instrText> IF </w:instrText></w:r>"
+            + '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+            + "<w:r><w:instrText> PAGE </w:instrText></w:r>"
+            + '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+            + _word_run("9")
+            + '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+            + '<w:r><w:instrText> = 1 "y" "n" </w:instrText></w:r>'
+            + '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+            + _word_run("+1")
+            + '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+            + _math_run("=2"),
+            "x+1=2",
+            id="hidden-nested-field-result-skipped",
+        ),
+    ],
+)
+def test_word_level_content_inside_equation(inner: str, expected: str) -> None:
+    assert convert_omml_to_latex(_word_content(inner)) == expected

@@ -5674,6 +5674,10 @@ async def aexport_data(
             - md: Markdown tables
             - txt: Plain text formatted output
         include_vector_data: Whether to include data from the vector database.
+
+    Raises:
+        ValueError: If the format is unsupported or a cell exceeds Excel's
+            32,767 UTF-16 code unit limit. Both checks precede opening the file.
     """
     # Collect data
     entities_data = []
@@ -5855,29 +5859,41 @@ async def aexport_data(
         # Excel export
         import pandas as pd
 
-        entities_df = pd.DataFrame(entities_data) if entities_data else pd.DataFrame()
-        relations_df = (
-            pd.DataFrame(relations_data) if relations_data else pd.DataFrame()
-        )
-        relationships_df = (
-            pd.DataFrame(relationships_data) if relationships_data else pd.DataFrame()
-        )
+        sheets = {
+            "Entities": entities_data,
+            "Relations": relations_data,
+            "Relationships": relationships_data,
+        }
 
-        # Entity names are text. xlsxwriter reads a string that starts with "="
-        # as a formula by default, so a name like "=> arrow" lost its text.
+        # Check every sheet before ExcelWriter opens and truncates the target.
+        max_cell_length = 32_767
+        for sheet_name, rows in sheets.items():
+            for row_num, row in enumerate(rows, start=2):
+                for column, value in row.items():
+                    if not isinstance(value, str):
+                        continue
+                    length = len(value.encode("utf-16-le")) // 2
+                    if length > max_cell_length:
+                        raise ValueError(
+                            f"Excel sheet '{sheet_name}', row {row_num}, column "
+                            f"'{column}' contains {length} UTF-16 code units "
+                            f"(limit {max_cell_length}). Use CSV to export the full data."
+                        )
+
+        # Keep names literal. XlsxWriter treats "=> arrow" as a formula
+        # and writes "internal:ALICE" as a link labelled "ALICE".
         with pd.ExcelWriter(
             output_path,
             engine="xlsxwriter",
-            engine_kwargs={"options": {"strings_to_formulas": False}},
+            engine_kwargs={
+                "options": {"strings_to_formulas": False, "strings_to_urls": False}
+            },
         ) as writer:
-            if not entities_df.empty:
-                entities_df.to_excel(writer, sheet_name="Entities", index=False)
-            if not relations_df.empty:
-                relations_df.to_excel(writer, sheet_name="Relations", index=False)
-            if not relationships_df.empty:
-                relationships_df.to_excel(
-                    writer, sheet_name="Relationships", index=False
-                )
+            for sheet_name, rows in sheets.items():
+                if rows:
+                    pd.DataFrame(rows).to_excel(
+                        writer, sheet_name=sheet_name, index=False
+                    )
 
     elif file_format == "md":
         # Markdown export
@@ -8672,11 +8688,14 @@ async def process_chunks_unified(
     """
     if rerank_outcome is not None:
         rerank_outcome["applied"] = False
+    # Recorded before the empty exit: a graph-only context merges no chunks,
+    # and without ``merged: []`` its lone empty final_context would read as
+    # a token-budget failure.
+    record_chunk_stage(diagnostics, "merged", unique_chunks)
     if not unique_chunks:
         return []
 
     origin_count = len(unique_chunks)
-    record_chunk_stage(diagnostics, "merged", unique_chunks)
     # ``QueryParam.chunk_top_k=None`` means "use ``top_k``", as in
     # ``_get_vector_context``. In the graph modes the merged list also holds the
     # entity and relation chunks, so treating None as "no limit" here would let

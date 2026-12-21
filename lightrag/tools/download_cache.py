@@ -371,6 +371,12 @@ def main():
     """Main entry point for the CLI command"""
     import argparse
 
+    # A cp1252 or GBK stdout (Windows output redirected to a file or pipe)
+    # cannot encode the status marks. Escape what it cannot encode, so printing
+    # never turns a finished download into a failure.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
+
     parser = argparse.ArgumentParser(
         prog="lightrag-download-cache",
         description="Download cache files for LightRAG offline deployment",

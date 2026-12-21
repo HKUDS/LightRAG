@@ -2,6 +2,9 @@ import re
 import unicodedata
 from xml.etree.cElementTree import Element
 
+from ..content_controls import is_hidden_inline_control
+from ..fields import nested_field_results
+from ..ooxml import select_alternate_content_branch
 from .utils import qn
 
 # A delimiter character selects the glyph; the side it lands on selects \left or
@@ -77,6 +80,24 @@ _NARY_GLYPH_ESCAPES = {
 # one this module writes has 14 letters (\leftrightarrow); a longer run of
 # letters is equation text, not a command name.
 _CONTROL_WORD_WINDOW = 32
+
+# WordprocessingML wrappers that may sit around math content inside an
+# ``m:oMath``. Insertions and moved-to content are read, deletions and
+# moved-from content skipped; the rest are transparent containers.
+_W_SKIP_TAGS = frozenset({qn("w:del"), qn("w:moveFrom")})
+_W_WRAPPER_TAGS = frozenset(
+    {
+        qn("w:ins"),
+        qn("w:moveTo"),
+        qn("w:fldSimple"),
+        qn("w:hyperlink"),
+        qn("w:sdt"),
+        qn("w:sdtContent"),
+        qn("w:customXml"),
+        qn("w:smartTag"),
+    }
+)
+_MC_ALTERNATE_CONTENT = qn("mc:AlternateContent")
 
 
 def _normalize_delimiter(char: str | None) -> str | None:
@@ -198,6 +219,8 @@ class OMMLParser:
     Parser class for reading OMML and converting it into LaTeX.
     """
 
+    _hidden: frozenset = frozenset()
+
     FUNCTION_MAP = {
         "sin": "\\sin",
         "cos": "\\cos",
@@ -234,9 +257,56 @@ class OMMLParser:
         step, :meth:`_parse_element`, leaves text specials unescaped and emits
         alignment tabs and literal text braces as internal sentinels.
         """
-        return restore_text_braces(
-            restore_alignment_tabs(escape_text_specials(self._parse_element(root)))
+        self._hidden = nested_field_results(root)
+        try:
+            return restore_text_braces(
+                restore_alignment_tabs(escape_text_specials(self._parse_element(root)))
+            )
+        finally:
+            self._hidden = frozenset()
+
+    def _is_skipped(self, node) -> bool:
+        return (
+            node in self._hidden
+            or node.tag in _W_SKIP_TAGS
+            or is_hidden_inline_control(node)
         )
+
+    def _parse_word_run(self, root: Element) -> str:
+        """Read a ``w:r`` inside an equation as its ``w:t`` text."""
+        text = ""
+        for child in root:
+            if child.tag == qn("w:t") and child.text:
+                piece = self.parse_t(child)
+                text += _gap(text, piece) + piece
+        return text
+
+    def _iter_content(self, root: Element):
+        """Yield the children of ``root`` an equation is made of, in order.
+
+        A Word wrapper is opened in place, so its children come out as if
+        they were children of ``root``: of an ``mc:AlternateContent`` those of
+        the branch a reader shows. What Word does not show is left out.
+        """
+        for child in root:
+            if self._is_skipped(child):
+                continue
+            if child.tag == _MC_ALTERNATE_CONTENT:
+                branch = select_alternate_content_branch(child)
+                if branch is not None:
+                    yield from self._iter_content(branch)
+            elif child.tag in _W_WRAPPER_TAGS:
+                yield from self._iter_content(child)
+            else:
+                yield child
+
+    def _parse_child(self, child: Element) -> str:
+        """LaTeX of one child :meth:`_iter_content` yields."""
+        if child.tag in self.parsers:
+            return self.parsers[child.tag](self, child)
+        if child.tag == qn("w:r"):
+            return self._parse_word_run(child)
+        return ""
 
     def _parse_element(self, root: Element) -> str:
         """Recursive step behind :meth:`parse`; not valid LaTeX on its own."""
@@ -244,10 +314,9 @@ class OMMLParser:
         try:
             if root.tag == qn("m:t"):
                 return self.parse_t(root)
-            for child in root:
-                if child.tag in self.parsers:
-                    piece = self.parsers[child.tag](self, child)
-                    text += _gap(text, piece) + piece
+            for child in self._iter_content(root):
+                piece = self._parse_child(child)
+                text += _gap(text, piece) + piece
         except AttributeError:
             # In case of missing attributes on OMML tags,
             # we return an empty string (ref:issue_14)
@@ -544,21 +613,20 @@ class OMMLParser:
         # run's leading "&" is escaped, as escape_text_specials will count it.
         trailing = 0
         try:
-            for child in row:
-                if child.tag in self.parsers:
-                    piece = self.parsers[child.tag](self, child)
-                    gap = _gap(text, piece)
-                    if gap:
-                        trailing = 0
-                    if child.tag == qn("m:r") and "&" in piece:
-                        lead = "\\" * (trailing % 2)
-                        piece = _UNESCAPED_AMPERSAND.sub(
-                            lambda m: m.group(1) + _ALIGNMENT_TAB, lead + piece
-                        )[len(lead) :]
-                    stripped = piece.rstrip("\\")
-                    run = len(piece) - len(stripped)
-                    trailing = trailing + run if not stripped else run
-                    text += gap + piece
+            for child in self._iter_content(row):
+                piece = self._parse_child(child)
+                gap = _gap(text, piece)
+                if gap:
+                    trailing = 0
+                if child.tag == qn("m:r") and "&" in piece:
+                    lead = "\\" * (trailing % 2)
+                    piece = _UNESCAPED_AMPERSAND.sub(
+                        lambda m: m.group(1) + _ALIGNMENT_TAB, lead + piece
+                    )[len(lead) :]
+                stripped = piece.rstrip("\\")
+                run = len(piece) - len(stripped)
+                trailing = trailing + run if not stripped else run
+                text += gap + piece
         except AttributeError:
             # Same fallback as _parse_element for an OMML tag missing attributes.
             return ""

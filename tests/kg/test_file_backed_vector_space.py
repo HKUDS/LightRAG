@@ -710,6 +710,9 @@ async def test_a_refusal_names_files_and_not_a_placeholder(backend, tmp_path):
 _DOC_ROWS = {
     "a1": ("doc-a", [1.0, 0.0, 0.0, 0.0]),
     "a2": ("doc-a", [0.99, 0.14, 0.0, 0.0]),
+    # A zero row has no cosine similarity. It must not displace a real
+    # match, even when the search is restricted to doc-b.
+    "b0": ("doc-b", [0.0, 0.0, 0.0, 0.0]),
     "b1": ("doc-b", [0.9, 0.0, 0.44, 0.0]),
     "b2": ("doc-b", [0.8, 0.0, 0.6, 0.0]),
     "b3": ("doc-b", [0.0, 0.0, 0.0, 1.0]),  # below the 0.2 threshold
@@ -736,36 +739,63 @@ async def _doc_store(backend, working_dir, namespace="chunks"):
             for cid, (doc, _) in _DOC_ROWS.items()
         }
     )
-    await storage.index_done_callback()
+    # nano-vectordb normalizes the zero vector to NaNs during upsert.
+    with np.errstate(invalid="ignore"):
+        await storage.index_done_callback()
     return storage
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize(
-    "doc_ids, top_k, expected",
+    "doc_ids, top_k, query, expected",
     [
-        pytest.param(None, 2, ["a1", "a2"], id="unfiltered"),
+        pytest.param(None, 2, _DOC_QUERY, ["a1", "a2"], id="unfiltered"),
         # The selection's own top_k, though doc-a ranks above every row of it.
-        pytest.param(["doc-b"], 2, ["b1", "b2"], id="one-doc"),
+        pytest.param(["doc-b"], 2, _DOC_QUERY, ["b1", "b2"], id="one-doc"),
         # b3 is below the threshold, so fewer rows than top_k come back.
-        pytest.param(["doc-b"], 5, ["b1", "b2"], id="threshold"),
-        pytest.param(["doc-c", "doc-b"], 5, ["b1", "b2", "c1"], id="two-docs"),
-        pytest.param(["doc-x"], 5, [], id="no-row"),
-        pytest.param([], 5, [], id="empty"),
+        pytest.param(["doc-b"], 5, _DOC_QUERY, ["b1", "b2"], id="threshold"),
+        pytest.param(
+            ["doc-c", "doc-b"], 5, _DOC_QUERY, ["b1", "b2", "c1"], id="two-docs"
+        ),
+        pytest.param(["doc-x"], 5, _DOC_QUERY, [], id="no-row"),
+        pytest.param([], 5, _DOC_QUERY, [], id="empty"),
+        pytest.param(None, 2, [0.0] * 4, [], id="zero-query"),
     ],
 )
 @pytest.mark.asyncio
 async def test_doc_ids_search_ranks_only_the_selected_documents_rows(
-    backend, tmp_path, doc_ids, top_k, expected
+    backend, tmp_path, doc_ids, top_k, query, expected
 ):
     storage = await _doc_store(backend, tmp_path)
 
-    rows = await storage.query(
-        "q", top_k=top_k, query_embedding=_DOC_QUERY, doc_ids=doc_ids
-    )
+    rows = await storage.query("q", top_k=top_k, query_embedding=query, doc_ids=doc_ids)
 
     assert [r["id"] for r in rows] == expected
     assert all(r["full_doc_id"] == _DOC_ROWS[r["id"]][0] for r in rows)
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        pytest.param(np.full(4, 1e30, dtype=np.float32), id="norm-overflow"),
+        pytest.param(np.full(4, 1e-30, dtype=np.float32), id="norm-underflow"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_nano_skips_scoring_when_the_query_norm_is_unusable(
+    tmp_path, query, lightrag_log_records
+):
+    storage = await _doc_store(_Backend("nano"), tmp_path)
+    lightrag_log_records.clear()
+
+    # Empty results alone would also pass after repeatedly widening the search.
+    with patch.object(storage._client, "query", wraps=storage._client.query) as score:
+        assert await storage.query("q", top_k=2, query_embedding=query) == []
+    score.assert_not_called()
+    # The empty answer is reported, not passed off as "nothing matched".
+    assert [
+        r.levelname for r in lightrag_log_records if "unusable norm" in r.getMessage()
+    ] == ["WARNING"]
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
