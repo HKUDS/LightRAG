@@ -1600,8 +1600,9 @@ _HTML_CASES = {
         "html",
         "<html><head><title>Leave policy</title><style>.a{color:red}</style>"
         "<script>var tracker = '<p>x1</p>';</script></head><body>\n"
+        "  <noscript><!-- <img src='a.png'>Enable JS</noscript>\n"
         "  <p>Staff get <b>24</b> days &amp;\n  2 floating holidays.</p>\n"
-        "  <!-- draft --><noscript><img src='a.png'>Enable JS</noscript>"
+        "  <!-- draft -->"
         "<template><p>row</p></template></body></html>",
         "Leave policy\nStaff get 24 days & 2 floating holidays.",
     ),
@@ -1621,12 +1622,13 @@ _HTML_CASES = {
         "Name\tTeam\tNote\nAsha\t\tLead\n\tOps\nEnd",
     ),
     # A merged cell keeps the columns it covers, up to the end of its row
-    # group; rowspan="0" runs exactly that far.
+    # group; rowspan="0" runs exactly that far. The group after </thead> has
+    # no start tag, so the header's rowspan ends at the end tag.
     "merged_cells_hold_their_columns": (
         "html",
-        "<table><thead><tr><th>Product<th>Status<th>Price</thead>"
-        "<tbody><tr><td>Basic<td rowspan=9>In stock<td>10"
-        "<tr><td>Plus<td>15<tr><td colspan=2>Total<td>25</tbody>"
+        "<table><thead><tr><th rowspan=2>Product<th>Status<th>Price</thead>"
+        "<tr><td>Basic<td rowspan=9>In stock<td>10"
+        "<tr><td>Plus<td>15<tr><td colspan=2>Total<td>25"
         "<tbody><tr><td>Pro<td rowspan=0>Sold out<td>20<tr><td>Max<td>30</tbody>"
         "<tfoot><tr><td>All<td>-<td>85</tfoot></table>",
         "Product\tStatus\tPrice\nBasic\tIn stock\t10\nPlus\t\t15\n"

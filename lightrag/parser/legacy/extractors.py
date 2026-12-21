@@ -1146,12 +1146,21 @@ class _HtmlTextExtractor(HTMLParser):
     # swallows the rest of the page. Reading them as raw text on every version
     # (as lightrag.parser._html_table does) and resolving their character
     # references in handle_data gives the same text everywhere.
-    CDATA_CONTENT_ELEMENTS = HTMLParser.CDATA_CONTENT_ELEMENTS + _HTML_RCDATA_TAGS
+    # <noscript> is raw text too, as in a browser with scripting on: its
+    # content is left out anyway, and read as markup a ``<!--`` inside it
+    # swallows the </noscript> and the page after it.
+    CDATA_CONTENT_ELEMENTS = (
+        HTMLParser.CDATA_CONTENT_ELEMENTS + _HTML_RCDATA_TAGS + ("noscript",)
+    )
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
+        # The pending separator is _separator ("", " " or a newline) followed
+        # by _tabs tabs. The tabs are a count, not a string, so a row of empty
+        # cells costs one increment per cell.
         self._separator = ""
+        self._tabs = 0
         self._skipped_depth = 0
         self._pre_depth = 0
         self._pre_opened = False
@@ -1169,7 +1178,8 @@ class _HtmlTextExtractor(HTMLParser):
             self._column = self._next_column = 0
             self._row_has_text = False
             self._separator = "\n"
-        elif "\t" not in self._separator:
+            self._tabs = 0
+        elif not self._tabs:
             # A block that opens a cell must not push the cell off its row.
             self._separator = "\n"
 
@@ -1180,8 +1190,8 @@ class _HtmlTextExtractor(HTMLParser):
         if column > self._column:
             # Text already in the row ends its cell here, whatever break the
             # last block left; before any text the row still needs its newline.
-            tabs = "\t" * (self._separator.count("\t") + column - self._column)
-            self._separator = tabs if self._row_has_text else "\n" + tabs
+            self._tabs += column - self._column
+            self._separator = "" if self._row_has_text else "\n"
         room = max(_HTML_MAX_SPANNED_COLUMNS - column, 1)
         self._column = column
         self._next_column = column + min(_cell_span(attrs, "colspan"), room)
@@ -1230,6 +1240,10 @@ class _HtmlTextExtractor(HTMLParser):
             self._in_rcdata = False
         if tag in _HTML_BLOCK_TAGS:
             self._break_line(tag)
+            if tag in _HTML_ROW_GROUPS:
+                # The next group's start tag may be omitted, so a rowspan
+                # ends at its group's end tag as well.
+                self._spanned.clear()
             if tag == "table" and self._outer_tables:
                 # The outer cell goes on: text after the inner table stays in
                 # it, and the next cell is tabbed off from it.
@@ -1257,12 +1271,14 @@ class _HtmlTextExtractor(HTMLParser):
         else:
             text = _HTML_SPACE_RE.sub(" ", data).strip(" ")
             if data[0] in _HTML_SPACES:
-                self._separator = self._separator or " "
+                if not self._separator and not self._tabs:
+                    self._separator = " "
             trailing = " " if data[-1] in _HTML_SPACES else ""
         self._pre_opened = False
         if text:
-            self.parts += (self._separator, text)
+            self.parts += (self._separator + "\t" * self._tabs, text)
             self._separator = trailing
+            self._tabs = 0
             self._row_has_text = True
 
 
@@ -1282,6 +1298,10 @@ def _extract_html(file_bytes: bytes) -> str:
 
     A page without text returns an empty string, so the parser's no-usable-text
     guard fails it.
+
+    This follows a browser's rules for the common cases only; it does not build
+    the document tree, so in malformed markup (a table with misplaced or
+    overlapping cells, say) text is kept but may land in another column.
     """
     # An HTML parser turns CR LF and lone CR into LF before tokenizing; without
     # it a <pre> would keep the CRs of a page saved with Windows line endings.
