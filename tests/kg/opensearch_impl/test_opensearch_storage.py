@@ -3899,6 +3899,49 @@ class TestGraphStorage:
             mock_client.search.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_search_labels_clauses_are_case_insensitive_with_ranking_boosts(
+        self, global_config, embed_func, mock_client
+    ):
+        # entity_id is a case-sensitive keyword field. Without case_insensitive,
+        # term only matched exact-case input and prefix (fed query.lower()) only
+        # matched all-lowercase ids, so "Al" reached "Alice" solely through the
+        # boost-2 wildcard instead of the boost-5 prefix.
+        mock_client.search = AsyncMock(
+            return_value={"hits": {"hits": [{"_id": "Alice"}, {"_id": "Alex"}]}}
+        )
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            s = self._make(global_config, embed_func)
+            await s.initialize()
+
+            result = await s.search_labels("  Al  ", limit=15)
+
+            assert result == ["Alice", "Alex"]
+            kwargs = mock_client.search.await_args.kwargs
+            assert kwargs["index"] == s._nodes_index
+            body = kwargs["body"]
+            assert body["size"] == 15
+            assert body["_source"] is False
+            should = body["query"]["bool"]["should"]
+            assert len(should) == 3
+            clauses = {next(iter(c)): c[next(iter(c))]["entity_id"] for c in should}
+            assert set(clauses) == {"term", "prefix", "wildcard"}
+            assert clauses["term"] == {
+                "value": "Al",
+                "case_insensitive": True,
+                "boost": 10,
+            }
+            assert clauses["prefix"] == {
+                "value": "Al",
+                "case_insensitive": True,
+                "boost": 5,
+            }
+            assert clauses["wildcard"] == {
+                "value": "*al*",
+                "case_insensitive": True,
+                "boost": 2,
+            }
+
+    @pytest.mark.asyncio
     async def test_drop_partial_error_marks_indices_not_ready_and_next_upsert_recreates_indices(
         self, global_config, embed_func, mock_client
     ):
