@@ -1214,9 +1214,10 @@ def _check_resolved_workspace(requested: str, source: Any, target: Any) -> None:
         )
     if requested and resolved_target != requested:
         raise MigrationPreconditionError(
-            f"requested workspace {requested!r} but the backends resolved to "
-            f"{resolved_target!r} (POSTGRES_WORKSPACE overrides --workspace); "
-            "refusing to operate on a workspace that was not named"
+            f"requested workspace {requested!r} but the storage resolved to "
+            f"{resolved_target!r} (an environment or config.ini workspace "
+            "override outranks --workspace); refusing to operate on a "
+            "workspace that was not named"
         )
 
 

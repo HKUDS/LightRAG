@@ -59,6 +59,10 @@ from lightrag.tools.export_graph import (
     _build_graph_storage,
     _workspace_argument,
 )
+from lightrag.tools.migrate_graph_storage import (
+    MigrationPreconditionError,
+    _check_resolved_workspace,
+)
 
 
 class ImportRefused(RuntimeError):
@@ -568,6 +572,12 @@ async def _async_main(args: argparse.Namespace) -> int:
         print(json.dumps({"error": f"graph storage initialization failed: {exc}"}))
         return 1
     try:
+        # A backend workspace override (NEO4J_WORKSPACE, a config.ini setting,
+        # ...) outranks the constructor argument. Refuse before the first
+        # graph write instead of writing one workspace and reporting another.
+        # This is the same resolved-workspace rule migrate_graph_storage uses;
+        # an empty request means the backend default and stays allowed.
+        _check_resolved_workspace(workspace, storage, storage)
         report = await import_graph(
             storage,
             args.input,
@@ -578,6 +588,9 @@ async def _async_main(args: argparse.Namespace) -> int:
             graph_storage_name=backend,
             workspace_name=workspace,
         )
+    except MigrationPreconditionError as exc:
+        print_json({"error": str(exc)})
+        return 2
     except ImportRefused as exc:
         print_json({"error": str(exc)})
         return 2

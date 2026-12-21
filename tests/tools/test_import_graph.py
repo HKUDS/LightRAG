@@ -116,8 +116,8 @@ def _edge(source, target, **props):
 class RecordingGraph:
     """Empty-or-not fake that records every write and commit."""
 
-    def __init__(self, labels=(), edges=()):
-        self.workspace = "fake"
+    def __init__(self, labels=(), edges=(), workspace="fake"):
+        self.workspace = workspace
         self._labels = list(labels)
         self._edges = [{"source": s, "target": t} for s, t in edges]
         self.writes = []
@@ -138,6 +138,9 @@ class RecordingGraph:
 
     async def index_done_callback(self):
         self.writes.append(("commit", None))
+
+    async def finalize(self):
+        pass
 
 
 def _bad_body(records, message, id):
@@ -350,3 +353,66 @@ async def test_cli_imports_into_the_configured_networkx_workspace(
         2,
     )
     assert resumed["target_was_empty"] is False
+
+
+async def test_cli_rejects_a_mismatched_backend_workspace_before_writing(
+    tmp_path, monkeypatch, capsys
+):
+    """A backend env/config override outranks --workspace; an import must not
+    write prod while its report says staging."""
+    path = _write(tmp_path, _node("a"))
+    storage = RecordingGraph(workspace="prod")
+
+    async def _build(backend, workspace):
+        assert workspace == "staging"
+        return storage
+
+    monkeypatch.setattr(ig, "_build_graph_storage", _build)
+    args = argparse.Namespace(
+        input=path,
+        workspace="staging",
+        graph_storage=None,
+        resume=False,
+        skip_dangling_edges=False,
+        batch_size=ig.DEFAULT_BATCH_SIZE,
+        dry_run=False,
+    )
+
+    code = await ig._async_main(args)
+    out = json.loads(capsys.readouterr().out)
+
+    assert code == 2
+    assert storage.writes == []
+    assert "requested workspace 'staging'" in out["error"]
+    assert "'prod'" in out["error"]
+    assert "workspace" not in out
+
+
+async def test_cli_empty_workspace_still_accepts_the_backend_default(
+    tmp_path, monkeypatch, capsys
+):
+    path = _write(tmp_path, _node("a"))
+    storage = RecordingGraph(workspace="base")
+
+    async def _build(backend, workspace):
+        assert workspace == ""
+        return storage
+
+    monkeypatch.setattr(ig, "_build_graph_storage", _build)
+    args = argparse.Namespace(
+        input=path,
+        workspace="",
+        graph_storage=None,
+        resume=False,
+        skip_dangling_edges=False,
+        batch_size=ig.DEFAULT_BATCH_SIZE,
+        dry_run=False,
+    )
+
+    code = await ig._async_main(args)
+    out = json.loads(capsys.readouterr().out)
+
+    assert code == 0
+    assert out["workspace"] == ""
+    assert out["nodes_written"] == 1
+    assert storage.writes == [("nodes", [("a", {"entity_id": "a"})]), ("commit", None)]
