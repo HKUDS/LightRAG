@@ -1640,6 +1640,19 @@ _HTML_CASES = {
         "<td>Right</td></tr></table>",
         "L0\tLeft\n1\t2\nmore\tRight",
     ),
+    "nested_table_without_text_keeps_the_outer_columns": (
+        "html",
+        "<table><tr><td></td><td><table></table></td><td>15</td></tr>"
+        "<tr><td>a<table><tr><td></table></td><td>16</td></tr></table>",
+        "\t\t15\na\t16",
+    ),
+    # Raw text on every Python patch release, not only the newer ones.
+    "embedded_fallbacks_are_left_out": (
+        "html",
+        "<iframe><!-- a</iframe><noembed><!-- b</noembed>"
+        "<noframes><!-- c</noframes><xmp><!-- d</xmp><p>Body</p>",
+        "<!-- d\nBody",
+    ),
     # The newline right after <pre> is dropped, CR LF becomes LF, and the
     # page's first line keeps its indentation.
     "pre_keeps_its_whitespace": (

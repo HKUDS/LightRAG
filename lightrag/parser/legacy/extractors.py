@@ -1111,7 +1111,9 @@ def _extract_ipynb(file_bytes: bytes) -> str:
 
 
 # Elements whose content a browser does not show as page text.
-_HTML_SKIPPED_TAGS = frozenset({"script", "style", "template", "noscript"})
+_HTML_SKIPPED_TAGS = frozenset(
+    "iframe noembed noframes noscript script style template".split()
+)
 # Elements that start and end on a line of their own. Table cells are handled
 # separately: they are joined by tabs.
 _HTML_BLOCK_TAGS = frozenset(
@@ -1148,9 +1150,17 @@ class _HtmlTextExtractor(HTMLParser):
     # references in handle_data gives the same text everywhere.
     # <noscript> is raw text too, as in a browser with scripting on: its
     # content is left out anyway, and read as markup a ``<!--`` inside it
-    # swallows the </noscript> and the page after it.
+    # swallows the </noscript> and the page after it. The rest are listed here
+    # because older patch releases treat only script and style as raw text.
     CDATA_CONTENT_ELEMENTS = (
-        HTMLParser.CDATA_CONTENT_ELEMENTS + _HTML_RCDATA_TAGS + ("noscript",)
+        "iframe",
+        "noembed",
+        "noframes",
+        "noscript",
+        "script",
+        "style",
+        "xmp",
+        *_HTML_RCDATA_TAGS,
     )
 
     def __init__(self) -> None:
@@ -1170,8 +1180,12 @@ class _HtmlTextExtractor(HTMLParser):
         self._next_column = 0
         self._row = 0
         self._spanned: dict[int, int] = {}  # column -> last row a cell covers
-        # (column, next column, row, spanned) of each enclosing table's open cell
-        self._outer_tables: list[tuple[int, int, int, dict[int, int]]] = []
+        # (column, next column, row, spanned) of each enclosing table's open
+        # cell, then the state to resume if the inner table has no text:
+        # (len(parts), separator, tabs, row has text)
+        self._outer_tables: list[
+            tuple[int, int, int, dict[int, int], tuple[int, str, int, bool]]
+        ] = []
 
     def _break_line(self, tag: str) -> None:
         if tag in _HTML_ROW_BOUNDARIES:
@@ -1217,7 +1231,18 @@ class _HtmlTextExtractor(HTMLParser):
         elif tag in _HTML_BLOCK_TAGS:
             if tag == "table":
                 self._outer_tables.append(
-                    (self._column, self._next_column, self._row, self._spanned)
+                    (
+                        self._column,
+                        self._next_column,
+                        self._row,
+                        self._spanned,
+                        (
+                            len(self.parts),
+                            self._separator,
+                            self._tabs,
+                            self._row_has_text,
+                        ),
+                    )
                 )
                 self._row, self._spanned = 0, {}
             elif tag == "tr":
@@ -1252,7 +1277,13 @@ class _HtmlTextExtractor(HTMLParser):
                     self._next_column,
                     self._row,
                     self._spanned,
+                    (parts, separator, tabs, row_has_text),
                 ) = self._outer_tables.pop()
+                if len(self.parts) == parts:
+                    # An inner table without text leaves the outer row as it was.
+                    self._row_has_text = row_has_text
+                    if tabs:
+                        self._separator, self._tabs = separator, tabs
             if tag == "pre":
                 self._pre_depth = max(self._pre_depth - 1, 0)
 
