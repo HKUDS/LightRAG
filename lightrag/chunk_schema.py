@@ -235,12 +235,23 @@ def normalize_chunk_sidecar(dp: dict[str, Any]) -> dict[str, Any] | None:
     return {"type": sidecar_type, "id": sidecar_id, "refs": refs}
 
 
+# What may stand between a tag name and its closing ``>`` or ``/>``: complete
+# ``name="value"`` pairs and nothing else. Neither prose nor a tag body is
+# escaped, so a literal ``<table`` or ``<drawing`` is ordinary input; with a
+# looser rule ("anything up to the next ``>``") such an opener takes the text
+# after it for its attributes, and rewriting the tag deletes that text. With
+# this one a match holds only attribute pairs, so that is all a rewrite can
+# remove. Writers escape ``<``, ``>`` and ``"`` in a value; the optional
+# backslash accepts a tag quoted inside a JSON table cell (``id=\"eq-…\"``).
+# A tag written any other way (single quotes, a bare value, a raw ``<`` in a
+# value) is not matched and stays as it is.
+_TAG_ATTRS = r"""(?:\s+[\w:-]+\s*=\s*\\?"[^"<>]*")*\s*"""
+
 # `<cite type="..." refid="...">visible text</cite>` → `visible text`.
-# Attributes stop at the next ``<`` or ``>`` and the body at the next
-# ``<cite`` opener, so a literal ``<cite`` in prose does not pair with a
-# later real cite.
+# The body stops at the next ``<cite`` opener, so a literal ``<cite>`` in
+# prose does not pair with a later real cite.
 _CITE_RE = re.compile(
-    r"<cite\b[^<>]*>((?:(?!<cite\b|</cite>).)*)</cite>",
+    rf"<cite{_TAG_ATTRS}>((?:(?!<cite\b|</cite>).)*)</cite>",
     flags=re.IGNORECASE | re.DOTALL,
 )
 
@@ -256,15 +267,8 @@ _CITE_REFID_ATTR_RE = re.compile(
 # Self-closing `<drawing ...>` placeholder.  We keep `caption` (visible) and
 # drop `id`, `path`, `src`, `format`, etc.  Tags without any caption are
 # removed entirely so they don't pollute extraction input.
-#
-# Prose is not escaped, so a literal ``<drawing`` that never closes is
-# ordinary input. As in the paragraph chunker's tag pattern, attributes stop
-# at the next ``<`` or ``>`` (writers escape both in attribute values), so
-# such an opener fails there instead of reaching a later real tag's ``/>``
-# and dropping the prose in between. A tag whose attribute value holds a raw
-# ``<`` (no writer here emits one) is therefore left as it is.
 _DRAWING_RE = re.compile(
-    r"<drawing\b([^<>]*)/>",
+    rf"<drawing({_TAG_ATTRS})/>",
     flags=re.IGNORECASE,
 )
 
@@ -274,15 +278,15 @@ _DRAWING_RE = re.compile(
 # otherwise leak into the entity-extraction prompt and become a noisy entity.
 # Only ``format`` and ``caption`` are kept.
 #
-# The opening tag is rewritten on its own and the body is never matched.
-# A body is not escaped (LaTeX, a nested HTML table, a JSON cell) and neither
-# is prose, so any rule that pairs an opener with a closer can be made to
-# pair a literal ``<table>`` with a later real tag, or to give up on a real
-# tag whose body holds one. Accepted in exchange: a nested table of an HTML
-# body and a literal opener in prose lose their other attributes as well, in
-# the extraction input only.
+# The opening tag is rewritten on its own and the body is never matched: a
+# body is not escaped either (LaTeX, a nested HTML table, a JSON cell), so
+# any rule that pairs an opener with a closer can be made to pair a literal
+# ``<table>`` with a later real tag, or to give up on a real tag whose body
+# holds one. Accepted in exchange: a nested table of an HTML body and a
+# literal opener in prose lose their other attributes as well, in the
+# extraction input only.
 _CONTAINER_OPEN_RE = re.compile(
-    r"<(table|equation)\b([^<>]*)>",
+    rf"<(table|equation)({_TAG_ATTRS})>",
     flags=re.IGNORECASE,
 )
 

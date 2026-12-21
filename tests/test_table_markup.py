@@ -176,6 +176,32 @@ _MARKUP_ROWS = [
             "HTML uses <cite> tags.\n\nSee Table 1.",
             id="literal-cite-opener",
         ),
+        # A literal opener takes no later text for its attributes: neither
+        # prose up to a ``>`` or ``/>``, nor the cells that follow it. A real
+        # tag quoted inside a JSON cell is still cleaned.
+        pytest.param(
+            "Use <table tags when x > 3, a <drawing with a 16/9 ratio />, "
+            "or a <cite closed by > and </cite>.\n\n"
+            '<table id="tb-doc-0001" format="json">'
+            + dumps_json_table_body(
+                [
+                    ["<equation", "Revenue grew 12%", ">"],
+                    ['<equation id="eq-doc-0002" format="latex">z</equation>'],
+                ]
+            )
+            + "</table>",
+            "Use <table tags when x > 3, a <drawing with a 16/9 ratio />, "
+            "or a <cite closed by > and </cite>.\n\n"
+            '<table format="json">'
+            + dumps_json_table_body(
+                [
+                    ["<equation", "Revenue grew 12%", ">"],
+                    ["<equation>z</equation>"],
+                ]
+            )
+            + "</table>",
+            id="literal-opener-before-a-closing-bracket",
+        ),
         # Opener-like text inside a real body must not keep the real tag's
         # id either: a nested table whose own id looks writer-assigned, and
         # LaTeX that spells the tag out.
