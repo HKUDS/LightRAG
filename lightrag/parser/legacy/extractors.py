@@ -1,8 +1,8 @@
 """Legacy text extractors (moved from the API layer).
 
-``extract_text`` dispatches on file suffix: office/pdf/notebook formats use the
-dedicated ``_extract_*`` helpers; everything else is decoded as text (UTF-8,
-or UTF-16 / UTF-32 with a byte order mark; see
+``extract_text`` dispatches on file suffix: office/pdf/notebook/HTML formats
+use the dedicated ``_extract_*`` helpers; everything else is decoded as text
+(UTF-8, or UTF-16 / UTF-32 with a byte order mark; see
 :mod:`lightrag.parser.text_decoding`) with the same validation (empty /
 binary-looking / undecodable) the API upload path used to enforce — now
 raised as :class:`LegacyExtractionError` so a bad file fails the parse stage
@@ -17,6 +17,7 @@ import re
 from collections.abc import Iterator
 from contextlib import ExitStack
 from dataclasses import dataclass
+from html import unescape
 from html.parser import HTMLParser
 from io import BytesIO
 from itertools import zip_longest
@@ -1099,6 +1100,13 @@ _HTML_BLOCK_TAGS = frozenset(
     "section summary table tbody tfoot thead title tr ul".split()
 )
 _HTML_ROW_BOUNDARIES = frozenset({"table", "tr"})
+# RCDATA elements: their content is text, never markup.
+_HTML_RCDATA_TAGS = ("textarea", "title")
+# The whitespace a browser collapses (ASCII whitespace), plus the no-break
+# space, which renders as one space. Other spaces, such as the ideographic
+# space U+3000 that indents CJK paragraphs, are text and are kept.
+_HTML_SPACES = " \t\n\r\f\u00a0"
+_HTML_SPACE_RE = re.compile(f"[{_HTML_SPACES}]+")
 
 
 class _HtmlTextExtractor(HTMLParser):
@@ -1108,12 +1116,21 @@ class _HtmlTextExtractor(HTMLParser):
     indentation between tags leave no blank lines behind.
     """
 
+    # Python patch releases without HTMLParser's RCDATA support read <title>
+    # and <textarea> content as markup, so a literal ``<!--`` in a textarea
+    # swallows the rest of the page. Reading them as raw text on every version
+    # (as lightrag.parser._html_table does) and resolving their character
+    # references in handle_data gives the same text everywhere.
+    CDATA_CONTENT_ELEMENTS = HTMLParser.CDATA_CONTENT_ELEMENTS + _HTML_RCDATA_TAGS
+
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
         self._separator = ""
         self._skipped_depth = 0
         self._pre_depth = 0
+        self._pre_opened = False
+        self._in_rcdata = False
         self._row_cells = 0
         self._row_has_text = False
 
@@ -1135,37 +1152,51 @@ class _HtmlTextExtractor(HTMLParser):
         self._row_cells += 1
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._pre_opened = False
         if tag in _HTML_SKIPPED_TAGS:
             self._skipped_depth += 1
-        elif self._skipped_depth:
             return
-        elif tag in ("td", "th"):
+        if self._skipped_depth:
+            return
+        self._in_rcdata = tag in _HTML_RCDATA_TAGS
+        if tag in ("td", "th"):
             self._start_cell()
         elif tag in _HTML_BLOCK_TAGS:
             self._break_line(tag)
             if tag == "pre":
                 self._pre_depth += 1
+                self._pre_opened = True
 
     def handle_endtag(self, tag: str) -> None:
+        self._pre_opened = False
         if tag in _HTML_SKIPPED_TAGS:
             self._skipped_depth = max(self._skipped_depth - 1, 0)
-        elif self._skipped_depth:
             return
-        elif tag in _HTML_BLOCK_TAGS:
+        if self._skipped_depth:
+            return
+        if tag in _HTML_RCDATA_TAGS:
+            self._in_rcdata = False
+        if tag in _HTML_BLOCK_TAGS:
             self._break_line(tag)
             if tag == "pre":
                 self._pre_depth = max(self._pre_depth - 1, 0)
 
     def handle_data(self, data: str) -> None:
-        if self._skipped_depth:
+        if self._skipped_depth or not data:
             return
+        if self._in_rcdata:
+            data = unescape(data)
         if self._pre_depth:
+            if self._pre_opened and data[0] == "\n":
+                # A newline right after <pre> is not part of its content.
+                data = data[1:]
             text, trailing = data, ""
         else:
-            text = " ".join(data.split())
-            if data[:1].isspace():
+            text = _HTML_SPACE_RE.sub(" ", data).strip(" ")
+            if data[0] in _HTML_SPACES:
                 self._separator = self._separator or " "
-            trailing = " " if data[-1:].isspace() else ""
+            trailing = " " if data[-1] in _HTML_SPACES else ""
+        self._pre_opened = False
         if text:
             self.parts += (self._separator, text)
             self._separator = trailing
@@ -1183,13 +1214,24 @@ def _extract_html(file_bytes: bytes) -> str:
     escaped like a DOCX cell: pages laid out with tables hold whole documents
     in a cell.
 
+    Character references are decoded, in <title> and <textarea> too. The first
+    line keeps its indentation when it comes from a ``<pre>``.
+
     A page without text returns an empty string, so the parser's no-usable-text
     guard fails it.
     """
+    # An HTML parser turns CR LF and lone CR into LF before tokenizing; without
+    # it a <pre> would keep the CRs of a page saved with Windows line endings.
+    markup = _decode_text(file_bytes).replace("\r\n", "\n").replace("\r", "\n")
     extractor = _HtmlTextExtractor()
-    extractor.feed(_decode_text(file_bytes))
+    extractor.feed(markup)
     extractor.close()
-    return "".join(extractor.parts).strip()
+    parts = extractor.parts
+    if parts:
+        # Only the separator before the first text is dropped: the text itself
+        # may be indented <pre> content.
+        parts[0] = parts[0].lstrip(" \n")
+    return "".join(parts).rstrip()
 
 
 # Suffixes (without dot) routed to a dedicated extractor instead of the

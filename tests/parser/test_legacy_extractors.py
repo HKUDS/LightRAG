@@ -1561,8 +1561,11 @@ def test_extract_text_ipynb_rejects_malformed(file_bytes, match):
         extract_text(file_bytes, "ipynb")
 
 
+# Each case is (suffix, page source, expected text); the suffix is "htm" in one
+# case so that both registered suffixes reach the extractor.
 _HTML_CASES = {
     "markup_scripts_and_styles_are_left_out": (
+        "html",
         "<html><head><title>Leave policy</title><style>.a{color:red}</style>"
         "<script>var tracker = '<p>x1</p>';</script></head><body>\n"
         "  <p>Staff get <b>24</b> days &amp;\n  2 floating holidays.</p>\n"
@@ -1570,33 +1573,49 @@ _HTML_CASES = {
         "<template><p>row</p></template></body></html>",
         "Leave policy\nStaff get 24 days & 2 floating holidays.",
     ),
+    # A no-break space renders as a space; the ideographic space that indents
+    # a CJK paragraph is text, not collapsible whitespace.
     "inline_tags_do_not_split_words": (
-        "<p>a<i>b</i>c, <a href='x'>link</a>.<br>1 &lt; 2</p>",
-        "abc, link.\n1 < 2",
+        "htm",
+        "<p>a<i>b</i>c, <a href='x'>link</a>.<br>1 &lt; 2&nbsp;&nbsp;3</p>"
+        "<p>\u3000\u3000\u6bb5\u3000\u843d</p>",
+        "abc, link.\n1 < 2 3\n\u3000\u3000\u6bb5\u3000\u843d",
     ),
     "table_rows_keep_their_columns": (
+        "html",
         "<table><tr><th>Name<th>Team<th>Note"
         "<tr><td>\n <p>Asha</p>\n </td>\n <td></td>\n <td><p>Lead</p></td></tr>"
         "<tr><td></td><td>Ops</td></tr></table><p>End",
         "Name\tTeam\tNote\nAsha\t\tLead\n\tOps\nEnd",
     ),
     "nested_table_starts_its_own_rows": (
+        "html",
         "<table><tr><td>Left<table><tr><td>1</td><td>2</td></tr></table></td>"
         "<td>Right</td></tr></table>",
         "Left\n1\t2\nRight",
     ),
+    # The newline right after <pre> is dropped, CR LF becomes LF, and the
+    # page's first line keeps its indentation.
     "pre_keeps_its_whitespace": (
-        "<p>Run:</p><pre>def f():\n    <b>return</b> 1</pre><p>Done</p>",
-        "Run:\ndef f():\n    return 1\nDone",
+        "html",
+        "<pre>\r\n  def f():\r\n    <b>return</b> 1</pre><p>Done</p>",
+        "  def f():\n    return 1\nDone",
     ),
-    "page_without_text": ("<body><script>app()</script></body>", ""),
+    # <title> and <textarea> content is text: references are decoded and a
+    # tag or comment opener inside it stays literal.
+    "title_and_textarea_are_text": (
+        "html",
+        "<title>A &amp; B &lt;x&gt; &amp;lt;</title>"
+        "<textarea>t &amp; <p>u</p> <!-- v</textarea><p>after</p>",
+        "A & B <x> &lt;\nt & <p>u</p> <!-- v\nafter",
+    ),
+    "page_without_text": ("html", "<body><script>app()</script></body>", ""),
 }
 
 
 @pytest.mark.offline
-@pytest.mark.parametrize("suffix", ["html", "htm"])
 @pytest.mark.parametrize(
-    ("source", "expected"), _HTML_CASES.values(), ids=_HTML_CASES.keys()
+    ("suffix", "source", "expected"), _HTML_CASES.values(), ids=_HTML_CASES.keys()
 )
-def test_extract_text_html_reads_the_page_text_only(source, expected, suffix):
+def test_extract_text_html_reads_the_page_text_only(suffix, source, expected):
     assert extract_text(source.encode("utf-8"), suffix) == expected
