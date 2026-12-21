@@ -6981,15 +6981,18 @@ class PGDocStatusStorage(DocStatusStorage):
         rows = await self.db.query(sql, [self.workspace, keys], multirows=True)
         for row in rows:
             key = row["file_path"]
-            if row["candidate_count"] == 1:
+            candidate_count = int(row["candidate_count"])
+            if candidate_count == 1:
                 result[key] = SourceUnique(
                     doc_id=str(row["id"]),
                     doc=self._pg_scheduling_record_from_row(row, strict=True),
                 )
             else:
                 result[key] = SourceConflict(
-                    candidate_count=row["candidate_count"],
-                    sample_doc_ids=tuple(sorted((row["id"], row["second_id"]))),
+                    candidate_count=candidate_count,
+                    sample_doc_ids=tuple(
+                        sorted((str(row["id"]), str(row["second_id"])))
+                    ),
                 )
         return result
 
