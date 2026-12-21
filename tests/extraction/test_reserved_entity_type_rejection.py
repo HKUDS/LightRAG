@@ -28,9 +28,14 @@ _RESERVED = ["__proto__", "constructor", "prototype"]
 # --- shared helper -----------------------------------------------------------
 
 
-def test_shared_helper_takes_first_token_of_comma_list() -> None:
+# The fullwidth, ideographic (full and halfwidth) and Arabic commas separate
+# types too.
+@pytest.mark.parametrize("comma", [",", "\uff0c", "\u3001", "\uff64", "\u060c"])
+def test_shared_helper_takes_first_token_of_comma_list(comma: str) -> None:
     # Comma handling is now unified across both extraction paths.
-    assert _normalize_and_validate_entity_type("person, extra", "ctx") == "person"
+    assert (
+        _normalize_and_validate_entity_type(f"person{comma} extra", "ctx") == "person"
+    )
 
 
 # --- text (delimited-record) path -------------------------------------------

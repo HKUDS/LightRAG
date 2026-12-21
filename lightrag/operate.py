@@ -788,6 +788,15 @@ async def _summarize_descriptions(
 # They are never valid entity types, so reject them at the extraction source.
 _RESERVED_ENTITY_TYPES = frozenset({"__proto__", "constructor", "prototype"})
 
+# The commas an LLM writes instead of ``,`` between list items in an entity
+# type or a relation's keywords: the fullwidth comma, the ideographic comma
+# (full and halfwidth) and the Arabic comma. Both fields are read as ``,``
+# lists downstream (the first-type rule, the edge merge and the deletion
+# rebuild), so a list joined by any of these would stay one value there.
+_LIST_COMMAS = str.maketrans(
+    {"\uff0c": ",", "\u3001": ",", "\uff64": ",", "\u060c": ","}
+)
+
 
 def _normalize_and_validate_entity_type(entity_type: str, context: str) -> str | None:
     """Validate and normalize a sanitized entity_type extracted from an LLM.
@@ -799,7 +808,8 @@ def _normalize_and_validate_entity_type(entity_type: str, context: str) -> str |
     Returns the cleaned, space-stripped, lowercased type, or ``None`` when the
     entity must be dropped:
     - empty, or containing a structural delimiter character;
-    - all-empty after a comma split;
+    - all-empty after a comma split (the fullwidth, ideographic and Arabic
+      commas count as commas);
     - a reserved JavaScript prototype member name (see ``_RESERVED_ENTITY_TYPES``).
 
     ``context`` is a short caller-supplied descriptor included in warning logs.
@@ -811,6 +821,7 @@ def _normalize_and_validate_entity_type(entity_type: str, context: str) -> str |
         return None
 
     # Handle comma-separated entity types by finding the first non-empty token
+    entity_type = entity_type.translate(_LIST_COMMAS)
     if "," in entity_type:
         original = entity_type
         tokens = [t.strip() for t in entity_type.split(",")]
@@ -948,7 +959,7 @@ def _handle_single_relationship_extraction(
         edge_keywords = sanitize_and_normalize_extracted_text(
             record_attributes[3], remove_inner_quotes=True
         )
-        edge_keywords = edge_keywords.replace("，", ",").replace("،", ",")
+        edge_keywords = edge_keywords.translate(_LIST_COMMAS)
 
         # Process relationship description with same cleaning pipeline
         edge_description = sanitize_and_normalize_extracted_text(
@@ -1260,7 +1271,7 @@ async def _process_json_extraction_result(
                 _json_extraction_field_text(rel_data.get("keywords"), ", "),
                 remove_inner_quotes=True,
             )
-            edge_keywords = edge_keywords.replace("，", ",").replace("،", ",")
+            edge_keywords = edge_keywords.translate(_LIST_COMMAS)
 
             edge_description = sanitize_and_normalize_extracted_text(
                 _json_extraction_field_text(rel_data.get("description"), "\n"),
@@ -3068,7 +3079,10 @@ async def _merge_nodes_then_upsert(
                 or not existing_entity_type.strip()
             ):
                 existing_entity_type = "UNKNOWN"
-            # Sanitize entity_type read back from DB to prevent dirty data from propagating
+            # Sanitize entity_type read back from DB to prevent dirty data from
+            # propagating; a type stored before the CJK and Arabic commas were
+            # read as commas still splits here.
+            existing_entity_type = existing_entity_type.translate(_LIST_COMMAS)
             if "," in existing_entity_type:
                 original = existing_entity_type
                 tokens = [t.strip() for t in existing_entity_type.split(",")]
