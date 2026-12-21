@@ -2,6 +2,9 @@ import re
 import unicodedata
 from xml.etree.cElementTree import Element
 
+from ..content_controls import is_hidden_inline_control
+from ..fields import nested_field_results
+from ..ooxml import select_alternate_content_branch
 from .utils import qn
 
 # A delimiter character selects the glyph; the side it lands on selects \left or
@@ -77,6 +80,24 @@ _NARY_GLYPH_ESCAPES = {
 # one this module writes has 14 letters (\leftrightarrow); a longer run of
 # letters is equation text, not a command name.
 _CONTROL_WORD_WINDOW = 32
+
+# WordprocessingML wrappers that may sit around math content inside an
+# ``m:oMath``. Insertions and moved-to content are read, deletions and
+# moved-from content skipped; the rest are transparent containers.
+_W_SKIP_TAGS = frozenset({qn("w:del"), qn("w:moveFrom")})
+_W_WRAPPER_TAGS = frozenset(
+    {
+        qn("w:ins"),
+        qn("w:moveTo"),
+        qn("w:fldSimple"),
+        qn("w:hyperlink"),
+        qn("w:sdt"),
+        qn("w:sdtContent"),
+        qn("w:customXml"),
+        qn("w:smartTag"),
+    }
+)
+_MC_ALTERNATE_CONTENT = qn("mc:AlternateContent")
 
 
 def _normalize_delimiter(char: str | None) -> str | None:
@@ -198,6 +219,8 @@ class OMMLParser:
     Parser class for reading OMML and converting it into LaTeX.
     """
 
+    _hidden: frozenset = frozenset()
+
     FUNCTION_MAP = {
         "sin": "\\sin",
         "cos": "\\cos",
@@ -234,20 +257,62 @@ class OMMLParser:
         step, :meth:`_parse_element`, leaves text specials unescaped and emits
         alignment tabs and literal text braces as internal sentinels.
         """
-        return restore_text_braces(
-            restore_alignment_tabs(escape_text_specials(self._parse_element(root)))
+        self._hidden = nested_field_results(root)
+        try:
+            return restore_text_braces(
+                restore_alignment_tabs(
+                    escape_text_specials(self._parse_element(root))
+                )
+            )
+        finally:
+            self._hidden = frozenset()
+
+    def _is_skipped(self, node) -> bool:
+        return (
+            node in self._hidden
+            or node.tag in _W_SKIP_TAGS
+            or is_hidden_inline_control(node)
         )
+
+    def _parse_word_run(self, root: Element) -> str:
+        """Read a ``w:r`` inside an equation as its ``w:t`` text."""
+        text = ""
+        for child in root:
+            if child.tag == qn("w:t") and child.text:
+                piece = self.parse_t(child)
+                text += _gap(text, piece) + piece
+        return text
+
+    def _parse_child(self, child: Element) -> str:
+        if self._is_skipped(child):
+            return ""
+        tag = child.tag
+        if tag in self.parsers:
+            return self.parsers[tag](self, child)
+        if tag == qn("w:r"):
+            return self._parse_word_run(child)
+        if tag == _MC_ALTERNATE_CONTENT:
+            branch = select_alternate_content_branch(child)
+            if branch is None:
+                return ""
+            return self._parse_element(branch)
+        if tag in _W_WRAPPER_TAGS:
+            return self._parse_element(child)
+        return ""
 
     def _parse_element(self, root: Element) -> str:
         """Recursive step behind :meth:`parse`; not valid LaTeX on its own."""
         text = ""
         try:
+            if self._is_skipped(root):
+                return ""
             if root.tag == qn("m:t"):
                 return self.parse_t(root)
+            if root.tag == qn("w:r"):
+                return self._parse_word_run(root)
             for child in root:
-                if child.tag in self.parsers:
-                    piece = self.parsers[child.tag](self, child)
-                    text += _gap(text, piece) + piece
+                piece = self._parse_child(child)
+                text += _gap(text, piece) + piece
         except AttributeError:
             # In case of missing attributes on OMML tags,
             # we return an empty string (ref:issue_14)
@@ -279,6 +344,8 @@ class OMMLParser:
             "≤": "\\leq ",
             "≥": "\\geq ",
         }
+        if root.text is None:
+            return ""
         text = root.text.split()
         if not text:
             return " "
@@ -520,6 +587,18 @@ class OMMLParser:
             start = "\\left. " + start
         return start + text + end
 
+    def _contains_math_run(self, node) -> bool:
+        if self._is_skipped(node):
+            return False
+        if node.tag == qn("m:r"):
+            return True
+        if node.tag == _MC_ALTERNATE_CONTENT:
+            branch = select_alternate_content_branch(node)
+            return branch is not None and self._contains_math_run(branch)
+        if node.tag in _W_WRAPPER_TAGS or node.tag == qn("mc:Choice"):
+            return any(self._contains_math_run(child) for child in node)
+        return False
+
     def parse_eq_arr(self, root: Element, *, cases: bool = False) -> str:
         rows = " \\\\ ".join(
             self._parse_eq_arr_row(child) for child in root if child.tag == qn("m:e")
@@ -545,20 +624,21 @@ class OMMLParser:
         trailing = 0
         try:
             for child in row:
-                if child.tag in self.parsers:
-                    piece = self.parsers[child.tag](self, child)
-                    gap = _gap(text, piece)
-                    if gap:
-                        trailing = 0
-                    if child.tag == qn("m:r") and "&" in piece:
-                        lead = "\\" * (trailing % 2)
-                        piece = _UNESCAPED_AMPERSAND.sub(
-                            lambda m: m.group(1) + _ALIGNMENT_TAB, lead + piece
-                        )[len(lead) :]
-                    stripped = piece.rstrip("\\")
-                    run = len(piece) - len(stripped)
-                    trailing = trailing + run if not stripped else run
-                    text += gap + piece
+                if self._is_skipped(child):
+                    continue
+                piece = self._parse_child(child)
+                gap = _gap(text, piece)
+                if gap:
+                    trailing = 0
+                if self._contains_math_run(child) and "&" in piece:
+                    lead = "\\" * (trailing % 2)
+                    piece = _UNESCAPED_AMPERSAND.sub(
+                        lambda m: m.group(1) + _ALIGNMENT_TAB, lead + piece
+                    )[len(lead) :]
+                stripped = piece.rstrip("\\")
+                run = len(piece) - len(stripped)
+                trailing = trailing + run if not stripped else run
+                text += gap + piece
         except AttributeError:
             # Same fallback as _parse_element for an OMML tag missing attributes.
             return ""

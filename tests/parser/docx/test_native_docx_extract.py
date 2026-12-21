@@ -695,6 +695,34 @@ def test_table_cell_converts_block_equation() -> None:
     assert extract_paragraph_content_table(para, qn) == "<equation>E=mc^2</equation>"
 
 
+@pytest.mark.offline
+@pytest.mark.parametrize("walker", [_paragraph_walker, _table_cell_walker])
+def test_equation_walkers_read_word_content_inside_math(walker) -> None:
+    para = _pm(
+        "<m:oMath><m:r><m:t>a</m:t></m:r>"
+        '<w:ins w:id="1" w:author="a"><w:r><w:t>+b</w:t></w:r></w:ins>'
+        "<m:r><m:t>=c</m:t></m:r></m:oMath>"
+    )
+
+    assert walker(para) == "<equation>a+b=c</equation>"
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize("walker", [_paragraph_walker, _table_cell_walker])
+def test_equation_walkers_read_alternate_content_in_display_math(walker) -> None:
+    para = _pm(
+        "<m:oMathPara>"
+        '<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/'
+        'markup-compatibility/2006">'
+        '<mc:Choice Requires="w14"><m:oMath><m:r><m:t>x=2</m:t></m:r>'
+        "</m:oMath></mc:Choice>"
+        "<mc:Fallback><m:oMath><m:r><m:t>x=9</m:t></m:r></m:oMath></mc:Fallback>"
+        "</mc:AlternateContent></m:oMathPara>"
+    )
+
+    assert walker(para) == "<equation>x=2</equation>"
+
+
 # --- end-to-end: empty tables vanish from blocks output --------------------
 
 

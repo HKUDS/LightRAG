@@ -49,7 +49,10 @@ def nested_field_results(paragraph) -> frozenset:
     is hidden only when every piece of its content is. Anything left open or
     malformed keeps its text, as it reads without this check.
     """
-    if next(paragraph.iter(_FLD_CHAR, _FLD_SIMPLE), None) is None:
+    if (
+        next(paragraph.iter(_FLD_CHAR), None) is None
+        and next(paragraph.iter(_FLD_SIMPLE), None) is None
+    ):
         return frozenset()
 
     # Document-order tokens: ("begin" | "separate" | "end", None) for field
@@ -143,3 +146,31 @@ def nested_field_results(paragraph) -> frozenset:
         if equations and all(eq in hidden for eq in equations):
             hidden.add(math_para)
     return frozenset(hidden)
+
+
+def iter_math_elements(container, hidden: frozenset = frozenset()):
+    """Yield each ``m:oMath`` under ``container`` in document order.
+
+    Shared by the native paragraph/table walkers and the legacy extractor so
+    display equations follow one set of wrapper rules: insertions and
+    moved-to content read, deletions and moved-from content skipped, only the
+    selected ``mc:AlternateContent`` branch, hidden nested-field results and
+    placeholder controls left out.
+    """
+    for child in container:
+        if not isinstance(child.tag, str):
+            continue
+        if child in hidden:
+            continue
+        tag = child.tag
+        if tag in _SKIP or is_hidden_inline_control(child):
+            continue
+        if tag == _OMATH:
+            yield child
+            continue
+        if tag == _MC_ALTERNATE_CONTENT:
+            branch = select_alternate_content_branch(child)
+            if branch is not None:
+                yield from iter_math_elements(branch, hidden)
+            continue
+        yield from iter_math_elements(child, hidden)
