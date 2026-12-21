@@ -1434,6 +1434,19 @@ _RTF_CASES = {
         rb"{\rtf1 A\deleted old{\deleted0 B}more\deleted0 C\deleted1 x\plain D}",
         "ABCD",
     ),
+    "hidden_price": (
+        rb"{\rtf1 Price: \v 120{\b \'30\u8364?\~\tab}{\v0 90}old\v0  USD}",
+        "Price: 90 USD",
+    ),
+    "hidden_and_deleted_toggle_independently": (
+        rb"{\rtf1 A{\deleted\v\v0 old}{\v1\deleted\deleted0 draft\plain B}"
+        rb"\u67\v D}",
+        "ABCD",
+    ),
+    "hidden_text_keeps_table_marks": (
+        rb"{\rtf1\trowd a{\v x\cell}b{\v y\nestcell}c\cell{\v z\row}d\cell\row}",
+        "a\tb\tc\nd",
+    ),
     "destination_word_as_unicode_fallback": (
         rb"{\rtf1 A\deleted\u66\shptxt\deleted0 B\deleted\u67\footnote\deleted0 C"
         rb"\u68\footnote E}",
@@ -1572,6 +1585,10 @@ def test_extract_text_rtf_decodes_text_instead_of_indexing_the_source(
         (
             rb"{\rtf1\deleted obsolete{\footnote\plain note}"
             rb"{\*\shpinst{\shptxt\plain box}}}",
+            "no content",
+        ),
+        (
+            rb"{\rtf1\v draft{\footnote\plain note}{\*\shpinst{\shptxt\plain box}}}",
             "no content",
         ),
     ],
