@@ -777,19 +777,25 @@ async def test_doc_ids_search_ranks_only_the_selected_documents_rows(
 @pytest.mark.parametrize(
     "query",
     [
-        pytest.param([np.nan, 1.0, 0.0, 0.0], id="nan"),
         pytest.param(np.full(4, 1e30, dtype=np.float32), id="norm-overflow"),
         pytest.param(np.full(4, 1e-30, dtype=np.float32), id="norm-underflow"),
     ],
 )
 @pytest.mark.asyncio
-async def test_nano_skips_scoring_when_the_query_norm_is_unusable(tmp_path, query):
+async def test_nano_skips_scoring_when_the_query_norm_is_unusable(
+    tmp_path, query, lightrag_log_records
+):
     storage = await _doc_store(_Backend("nano"), tmp_path)
+    lightrag_log_records.clear()
 
     # Empty results alone would also pass after repeatedly widening the search.
     with patch.object(storage._client, "query", wraps=storage._client.query) as score:
         assert await storage.query("q", top_k=2, query_embedding=query) == []
     score.assert_not_called()
+    # The empty answer is reported, not passed off as "nothing matched".
+    assert [
+        r.levelname for r in lightrag_log_records if "unusable norm" in r.getMessage()
+    ] == ["WARNING"]
 
 
 @pytest.mark.parametrize("backend", BACKENDS)

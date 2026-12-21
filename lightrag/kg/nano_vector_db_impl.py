@@ -1003,6 +1003,12 @@ class NanoVectorDBStorage(BaseVectorStorage):
         with np.errstate(over="ignore", under="ignore", invalid="ignore"):
             norm = float(np.linalg.norm(embedding))
         if not isfinite(norm) or norm == 0.0:
+            # An embedder that returns such a vector is broken; say so rather
+            # than let the empty result read as "nothing matched".
+            logger.warning(
+                f"[{self.workspace}] {self.namespace}: query embedding has an "
+                f"unusable norm ({norm}); no vector search was run"
+            )
             return []
 
         client = await self._get_client()
