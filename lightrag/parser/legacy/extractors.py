@@ -169,8 +169,10 @@ def _collect_docx_inline_text(
             # a whole: what the converter leaves out of it is not read here
             # either. It is left bare, since the readers of <equation> tags
             # expect the native document format.
-            from lightrag.parser.docx.omml import convert_omml_to_latex
-            from lightrag.parser.docx.omml.ommlparser import _gap
+            from lightrag.parser.docx.omml import (
+                control_word_gap,
+                convert_omml_to_latex,
+            )
 
             latex = convert_omml_to_latex(child)
             if latex.strip():
@@ -178,7 +180,7 @@ def _collect_docx_inline_text(
                 # letters of the next run into its name ("a\triangleqb"), so
                 # it gets the space the converter puts after one inside an
                 # equation; the converter's own trailing space stays as well.
-                parts.append(latex + _gap(latex, "a"))
+                parts.append(latex + control_word_gap(latex))
         elif tag == _M + "oMathPara":
             # Display equations go one per line. This walk finds them, so a
             # hidden or wrapped one is treated like any other content.
