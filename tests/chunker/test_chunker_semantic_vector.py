@@ -6,6 +6,7 @@ import hashlib
 import logging
 import re
 import threading
+from unittest.mock import AsyncMock
 
 import numpy as np
 import pytest
@@ -154,7 +155,8 @@ def test_v_chunker_empty_input_returns_empty_list():
 
 
 @pytest.mark.offline
-def test_v_chunker_spans_repeated_sentences_and_number_of_chunks():
+@pytest.mark.parametrize("count", [1, 2])
+def test_v_chunker_spans_repeated_sentences_and_number_of_chunks(count):
     body = (
         "Repeat sentence.\n"
         "Repeat sentence. "
@@ -162,17 +164,26 @@ def test_v_chunker_spans_repeated_sentences_and_number_of_chunks():
         "Another distant topic appears."
     )
 
+    embedding = _make_deterministic_embedding()
+    embed = AsyncMock(wraps=embedding.func)
+    embedding.func = embed
+
     async def _run():
         return await chunking_by_semantic_vector(
             _tok(),
             body,
             chunk_token_size=400,
-            embedding_func=_make_deterministic_embedding(),
-            number_of_chunks=2,
+            embedding_func=embedding,
+            number_of_chunks=count,
         )
 
     chunks = asyncio.run(_run())
 
+    if count == 1:
+        embed.assert_not_called()
+        assert [chunk["content"] for chunk in chunks] == [body]
+    else:
+        embed.assert_awaited()
     assert chunks
     for chunk in chunks:
         span = chunk["_source_span"]

@@ -521,6 +521,11 @@ def _semantic_groups_with_spans(
         return [g for i in range(2) if (g := _group(i, i)) is not None]
 
     sentences = single_sentences_list
+    if splitter.number_of_chunks == 1:
+        # The threshold is the maximum distance, so no distance can exceed it.
+        group = _group(0, len(sentences) - 1)
+        return [group] if group else []
+
     distances = splitter.sentence_distances(sentences)
     if splitter.number_of_chunks is not None:
         breakpoint_distance_threshold = splitter.threshold_from_chunk_count(distances)
