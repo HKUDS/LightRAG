@@ -684,6 +684,17 @@ class TestImmediateWriteBackendsRemoveTheNodeInsideTheRegion:
         assert _rows_without_live_objects(immediate_rag) == []
         assert _live_objects_without_rows(immediate_rag) == []
 
+        # The retry the error asks for finishes the merge. It reads back the
+        # target the failed attempt already wrote, and every node and edge
+        # carries the description "d", which the merge must not repeat.
+        immediate_rag.entities_vdb.delete_error = None
+        await immediate_rag.merge()
+
+        persisted = immediate_rag.persisted_graph()
+        assert SOURCE not in persisted.nodes()
+        assert persisted.nodes[TARGET]["description"] == "d"
+        assert persisted.edges[TARGET, OTHER]["description"] == "d"
+
     @pytest.mark.asyncio
     async def test_rename_keeps_the_old_name_when_the_vector_delete_fails(
         self, immediate_rag
