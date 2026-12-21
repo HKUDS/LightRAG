@@ -624,24 +624,34 @@ def _blocks(*contents: str) -> list[dict]:
 
 
 @pytest.mark.parametrize(
-    "texts,contents",
+    "texts,contents,joined",
     [
         (
             ["第一章 绪论", "正文第一段。", "正文第二段。"],
             ["# 第一章 绪论\n正文第一段。", "正文第二段。"],
+            (),
         ),
         # The author's own "#" is not the rendered prefix.
-        (["#1 Safety procedures", "Body."], ["# #1 Safety procedures\nBody."]),
+        (["#1 Safety procedures", "Body."], ["# #1 Safety procedures\nBody."], ()),
         # Nor is a continuation line's, once a soft-break heading is joined.
-        (["Safety\n# Procedures", "Body."], ["# Safety # Procedures\nBody."]),
+        (["Safety\n# Procedures", "Body."], ["# Safety # Procedures\nBody."], ()),
         # The "#"-blind form reads the body "C#" as the merged heading's "C"
         # and fails; the prefix-only form, tried first, accounts for it.
-        (["C", "Programming", "C#"], ["# C Programming\nC#"]),
+        (["C", "Programming", "C#"], ["# C Programming\nC#"], ()),
+        # Split, the soft-break heading's "总结" takes the later paragraph's
+        # line and the leftovers no longer concatenate in order; as the one
+        # line it was rendered as, it is accounted for.
+        (["总结\n报告", "总结"], ["# 总结报告\n总结"], (0,)),
     ],
 )
-def test_i1_passes_on_faithful_output(texts: list[str], contents: list[str]) -> None:
+def test_i1_passes_on_faithful_output(
+    texts: list[str], contents: list[str], joined: tuple[int, ...]
+) -> None:
     records = [_para(t) for t in texts]
-    assert verify_content_preservation(records, _blocks(*contents)) == []
+    missing = verify_content_preservation(
+        records, _blocks(*contents), joined_heading_indices=joined
+    )
+    assert missing == []
 
 
 def test_i1_detects_injected_loss() -> None:

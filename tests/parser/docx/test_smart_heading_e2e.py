@@ -799,6 +799,9 @@ def test_softbreak_heading_lands_single_line(monkeypatch, tmp_path) -> None:
     lvl.set(qn("w:val"), "0")
     para._p.get_or_add_pPr().append(lvl)
     _body_filler(doc, 4)
+    # A later paragraph equal to the soft-break heading's first line: split
+    # into lines, the heading would take this paragraph's output in I1.
+    _p(doc, "年度工作总结")
     path = tmp_path / "softbreak.docx"
     doc.save(str(path))
 
