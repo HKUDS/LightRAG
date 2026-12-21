@@ -6978,6 +6978,60 @@ class PGDocStatusStorage(DocStatusStorage):
             sample_doc_ids=tuple(sorted(str(r["id"]) for r in rows)),
         )
 
+    async def resolve_doc_sources_strict(
+        self, canonical_source_keys: Sequence[str]
+    ) -> dict[str, SourceResolution]:
+        """Resolve exact basenames in one query for a source check batch.
+
+        Count all primaries before DISTINCT ON keeps the first row per name.
+        LEAD supplies the second id in the same order as the single lookup,
+        so even a large conflict returns just one row and two sample ids.
+        """
+        result: dict[str, SourceResolution] = dict.fromkeys(
+            canonical_source_keys, SourceAbsent()
+        )
+        keys = [key for key in result if key and key != "unknown_source"]
+        if not keys:
+            return result
+
+        # PostgreSQL can reorder WHERE predicates on a sequential scan. Fence
+        # the requested rows before casting is_duplicate so malformed metadata
+        # on an unrelated file (or workspace) cannot fail this batch.
+        sql = f"""
+            WITH requested AS MATERIALIZED (
+                SELECT file_path, id, status, created_at, updated_at, track_id, metadata
+                FROM LIGHTRAG_DOC_STATUS
+                WHERE workspace = $1 AND file_path = ANY($2::text[])
+            )
+            SELECT DISTINCT ON (file_path) requested.*,
+                COUNT(*) OVER candidates AS candidate_count,
+                LEAD(id) OVER candidates AS second_id
+            FROM requested
+            WHERE {self._PRIMARY_PREDICATE}
+            WINDOW candidates AS (
+                PARTITION BY file_path ORDER BY created_at, id
+                ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+            )
+            ORDER BY file_path, created_at, id
+        """
+        rows = await self.db.query(sql, [self.workspace, keys], multirows=True)
+        for row in rows:
+            key = row["file_path"]
+            candidate_count = int(row["candidate_count"])
+            if candidate_count == 1:
+                result[key] = SourceUnique(
+                    doc_id=str(row["id"]),
+                    doc=self._pg_scheduling_record_from_row(row, strict=True),
+                )
+            else:
+                result[key] = SourceConflict(
+                    candidate_count=candidate_count,
+                    sample_doc_ids=tuple(
+                        sorted((str(row["id"]), str(row["second_id"])))
+                    ),
+                )
+        return result
+
     async def get_by_id_strict(self, id: str) -> Union[dict[str, Any], None]:
         """Strict point read: complete-or-raise (base contract).
 
