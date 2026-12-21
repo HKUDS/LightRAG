@@ -1364,6 +1364,10 @@ _RTF_CASES = {
         rb"\u67\v D}",
         "ABCD",
     ),
+    "hidden_text_keeps_table_marks": (
+        rb"{\rtf1\trowd a{\v x\cell}b{\v y\nestcell}c\cell{\v z\row}d\cell\row}",
+        "a\tb\tc\nd",
+    ),
     "destination_word_as_unicode_fallback": (
         rb"{\rtf1 A\deleted\u66\shptxt\deleted0 B\deleted\u67\footnote\deleted0 C"
         rb"\u68\footnote E}",

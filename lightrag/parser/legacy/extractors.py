@@ -659,6 +659,9 @@ _RTF_TEXT_CONTROLS = {
     "lquote": "\u2018", "rquote": "\u2019", "ldblquote": "\u201c",
     "rdblquote": "\u201d", "zwnj": "\u200c", "zwj": "\u200d",
 }  # fmt: skip
+# Table structure, not text: hidden formatting on a cell or row mark hides
+# nothing, so these stay when the text around them is hidden.
+_RTF_TABLE_MARKS = frozenset({"cell", "nestcell", "row"})
 _RTF_SYMBOLS = {
     "\\": "\\",
     "{": "{",
@@ -948,7 +951,7 @@ class _RtfReader:
             self.cocoa = True
         elif word in _RTF_DOCUMENT_CODEPAGES:
             self.doc_cp = _RTF_DOCUMENT_CODEPAGES[word]
-        elif group.suppress_text:
+        elif group.deleted or (group.hidden and word not in _RTF_TABLE_MARKS):
             return
         elif word == "lbr":  # text-wrapping break; Word follows it with \line
             self._flush()
@@ -977,7 +980,9 @@ def _extract_rtf(file_bytes: bytes) -> str:
     after it (default 1, scoped to the group) are dropped, control words
     included. Tracked deletions (``\\deleted``) and hidden text (``\\v``) are
     omitted. ``\\v0`` restores visibility without undoing a deletion, and
-    ``\\plain`` resets both properties. Visible insertions stay.
+    ``\\plain`` resets both properties. Visible insertions stay, and so do the
+    cell and row marks inside hidden text, so the cells around it keep their
+    columns.
     The document ends where its root group closes; an unclosed group
     is read to the end of the file. Spec: RTF 1.9.1, "Unicode RTF" and "Font
     Table".
