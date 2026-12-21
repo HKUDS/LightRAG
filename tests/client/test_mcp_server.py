@@ -170,6 +170,23 @@ async def test_write_tools_disabled_by_default_and_never_exposes_destructive_too
         assert {
             tool.name for tool in listed_rw.tools if tool.annotations.read_only_hint
         } == _READ_ONLY_TOOLS
+        # The arguments a model misreads from their names alone carry a
+        # description in the schema a host without a shell relies on.
+        described = {
+            (tool.name, arg)
+            for tool in listed_rw.tools
+            for arg, spec in tool.input_schema["properties"].items()
+            if spec.get("description")
+        }
+        assert described >= {
+            ("lightrag_query", "top_k"),
+            ("lightrag_query", "chunk_top_k"),
+            ("lightrag_query", "response_type"),
+            ("lightrag_retrieve", "top_k"),
+            ("lightrag_retrieve", "chunk_top_k"),
+            ("lightrag_documents_list", "page_size"),
+            ("lightrag_documents_failed", "page_size"),
+        }
 
 
 @pytest.mark.parametrize(
