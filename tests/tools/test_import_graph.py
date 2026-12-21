@@ -162,15 +162,17 @@ def _bad_header(header, message, id):
         ),
         _bad_body(
             [_node("a"), '{"type": "edge", "source": "a", "target": "b\\udc00"}'],
-            "line 4: not valid JSON",
+            "line 4: unsupported JSON value",
             "lone-surrogate-endpoint",
         ),
         _bad_body(
             ['{"type": "node", "id": "a", "n": ' + "9" * 5000 + "}"],
-            "line 3: not valid JSON",
+            "line 3: unsupported JSON value",
             "int-too-long",
         ),
-        _bad_body(["[" * 100000 + "]" * 100000], "line 3: not valid JSON", "too-deep"),
+        _bad_body(
+            ["[" * 100000 + "]" * 100000], "line 3: unsupported JSON value", "too-deep"
+        ),
         _bad_body(
             [_node("b"), _edge("first", "b"), _node("c")],
             "line 5: a node after the first edge",

@@ -201,10 +201,13 @@ def _records(path: str) -> Iterator[tuple[int, dict[str, Any]]]:
             except json.JSONDecodeError as exc:
                 raise ImportRefused(f"line {number}: not valid JSON ({exc.msg})")
             except (ValueError, RecursionError) as exc:
-                # ValueError covers an integer past Python's digit limit and
-                # UnicodeEncodeError; RecursionError is nesting deeper than
-                # the interpreter's limit.
-                raise ImportRefused(f"line {number}: not valid JSON ({exc})") from None
+                # The line holds a value this tool cannot carry: ValueError
+                # covers an integer past Python's digit limit, a bare NaN /
+                # Infinity and UnicodeEncodeError; RecursionError is nesting
+                # deeper than the interpreter's limit.
+                raise ImportRefused(
+                    f"line {number}: unsupported JSON value ({exc})"
+                ) from None
             if not isinstance(record, dict):
                 raise ImportRefused(f"line {number}: expected a JSON object")
             yield number, record
