@@ -479,13 +479,56 @@ async def test_gemini_streaming_structured_output_disables_cot(
             True,
             id="thought-only-max-tokens",
         ),
+        # A chunk carrying both thought and answer parts emits its thought
+        # before </think> closes the section, as the non-streaming path does.
+        pytest.param(
+            [
+                _make_fake_gemini_response(
+                    thought_text="Plan.", regular_text="Answer.", finish_reason="STOP"
+                ),
+            ],
+            ["<think>", "Plan.", "</think>", "Answer."],
+            False,
+            id="first-chunk-thought-and-answer",
+        ),
+        # The thought's surrogate escape is split across the chunk that also
+        # carries the answer: the thought is fed before </think> closes it.
+        pytest.param(
+            [
+                _make_fake_gemini_response(thought_text=r"Step 1 \ud83d"),
+                _make_fake_gemini_response(
+                    thought_text=r"\ude00 Step 2.",
+                    regular_text="Answer.",
+                    finish_reason="STOP",
+                ),
+            ],
+            ["<think>", "Step 1 ", "😀 Step 2.", "</think>", "Answer."],
+            False,
+            id="transition-chunk-thought-and-answer",
+        ),
+        # A thought arriving after the answer began is dropped, not wrapped in
+        # a stray <think> section.
+        pytest.param(
+            [
+                _make_fake_gemini_response(regular_text="Answer A. "),
+                _make_fake_gemini_response(
+                    thought_text="late thought",
+                    regular_text="Answer B.",
+                    finish_reason="STOP",
+                ),
+            ],
+            ["Answer A. ", "Answer B."],
+            False,
+            id="late-thought-after-answer",
+        ),
     ],
 )
-async def test_gemini_streaming_decodes_escapes_split_across_chunks(
+async def test_gemini_streaming_cot_chunk_sequence(
     monkeypatch, request, responses, expected_chunks, truncated
 ):
     # Thoughts and answer are two texts; the thought's open escape is flushed
-    # before </think>, the answer's at the end of the stream.
+    # before </think>, the answer's at the end of the stream. Within one chunk
+    # the thought is emitted before the answer closes the COT section.
     gemini_module = _load_gemini_module(monkeypatch, request)
 
     async def _chunks():
