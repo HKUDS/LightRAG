@@ -260,9 +260,7 @@ class OMMLParser:
         self._hidden = nested_field_results(root)
         try:
             return restore_text_braces(
-                restore_alignment_tabs(
-                    escape_text_specials(self._parse_element(root))
-                )
+                restore_alignment_tabs(escape_text_specials(self._parse_element(root)))
             )
         finally:
             self._hidden = frozenset()
@@ -344,8 +342,6 @@ class OMMLParser:
             "≤": "\\leq ",
             "≥": "\\geq ",
         }
-        if root.text is None:
-            return ""
         text = root.text.split()
         if not text:
             return " "

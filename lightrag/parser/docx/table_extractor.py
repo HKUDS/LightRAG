@@ -11,7 +11,7 @@ from docx.oxml.ns import qn
 from typing import List
 
 from .content_controls import is_hidden_inline_control, iter_blocks, iter_cells
-from .fields import iter_math_elements, nested_field_results
+from .fields import nested_field_results
 from .ooxml import (
     MC_ALTERNATE_CONTENT,
     is_on,
@@ -179,16 +179,8 @@ def extract_paragraph_content_table(
             from .omml import convert_omml_to_latex
 
             latex = convert_omml_to_latex(node)
-            if latex.strip():
+            if latex:
                 parts.append(f"<equation>{latex}</equation>")
-            return
-        if tag == "oMathPara":
-            from .omml import convert_omml_to_latex
-
-            for omath in iter_math_elements(node, hidden):
-                latex = convert_omml_to_latex(omath)
-                if latex.strip():
-                    parts.append(f"<equation>{latex}</equation>")
             return
         if node.tag == MC_ALTERNATE_CONTENT:
             branch = select_alternate_content_branch(node)

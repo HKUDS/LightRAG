@@ -146,31 +146,3 @@ def nested_field_results(paragraph) -> frozenset:
         if equations and all(eq in hidden for eq in equations):
             hidden.add(math_para)
     return frozenset(hidden)
-
-
-def iter_math_elements(container, hidden: frozenset = frozenset()):
-    """Yield each ``m:oMath`` under ``container`` in document order.
-
-    Shared by the native paragraph/table walkers and the legacy extractor so
-    display equations follow one set of wrapper rules: insertions and
-    moved-to content read, deletions and moved-from content skipped, only the
-    selected ``mc:AlternateContent`` branch, hidden nested-field results and
-    placeholder controls left out.
-    """
-    for child in container:
-        if not isinstance(child.tag, str):
-            continue
-        if child in hidden:
-            continue
-        tag = child.tag
-        if tag in _SKIP or is_hidden_inline_control(child):
-            continue
-        if tag == _OMATH:
-            yield child
-            continue
-        if tag == _MC_ALTERNATE_CONTENT:
-            branch = select_alternate_content_branch(child)
-            if branch is not None:
-                yield from iter_math_elements(branch, hidden)
-            continue
-        yield from iter_math_elements(child, hidden)

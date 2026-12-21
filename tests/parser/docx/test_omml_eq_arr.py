@@ -11,6 +11,7 @@ from lightrag.parser.docx.omml import convert_omml_to_latex
 pytestmark = pytest.mark.offline
 
 MATH_NS = 'xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"'
+WORD_NS = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
 ROWS = "<m:e><m:r><m:t>a=1</m:t></m:r></m:e><m:e><m:r><m:t>b=2</m:t></m:r></m:e>"
 
 
@@ -79,6 +80,15 @@ def _omath(body: str) -> ET.Element:
             "<m:r><m:t>&amp;=1</m:t></m:r></m:e></m:eqArr>",
             r"\begin{aligned}\frac{R\&D}{n}&=1\end{aligned}",
             id="nested-ampersand-is-text",
+        ),
+        # An "&" in a math run under a Word wrapper (here a tracked insertion)
+        # is an alignment point too; one in a Word run is text.
+        pytest.param(
+            "<m:eqArr><m:e><m:r><m:t>x</m:t></m:r>"
+            f'<w:ins {WORD_NS} w:id="1" w:author="a"><m:r><m:t>&amp;=1</m:t></m:r>'
+            f"</w:ins><w:r {WORD_NS}><w:t>R&amp;D</w:t></w:r></m:e></m:eqArr>",
+            r"\begin{aligned}x&=1R\&D\end{aligned}",
+            id="alignment-point-under-a-word-wrapper",
         ),
     ],
 )

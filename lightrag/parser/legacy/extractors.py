@@ -176,16 +176,10 @@ def _collect_docx_inline_text(
                 # equation; the converter's own trailing space stays as well.
                 parts.append(latex + _gap(latex, "a"))
         elif tag == _M + "oMathPara":
-            # Display equations go one per line, using the same wrapper and
-            # hidden-field rules as the native walkers.
-            from lightrag.parser.docx.fields import iter_math_elements
-            from lightrag.parser.docx.omml import convert_omml_to_latex
-
-            equations = [
-                latex
-                for omath in iter_math_elements(child, hidden)
-                if (latex := convert_omml_to_latex(omath)).strip()
-            ]
+            # Display equations go one per line. This walk finds them, so a
+            # hidden or wrapped one is treated like any other content.
+            equations: list[str] = []
+            _collect_docx_inline_text(child, equations, hidden)
             parts.append("\n".join(equations))
         elif tag == _MC + "AlternateContent":
             from lightrag.parser.docx.ooxml import select_alternate_content_branch
