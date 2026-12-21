@@ -182,13 +182,16 @@ def test_cell_markup_does_not_capture_a_later_real_tag() -> None:
             "Table 1</cite>.",
             "HTML uses <cite> tags.\n\nSee Table 1.",
         ),
-        # A nested table in an HTML body has no id and still belongs to the
-        # outer table, whose id is stripped.
+        # A nested table in an HTML body keeps the source's own attributes
+        # and still belongs to the outer table: only the outer, writer-assigned
+        # id is stripped.
         (
             '<table id="tb-doc-0001" format="html"><tr><td>'
-            "<table><tr><td>x</td></tr></table></td></tr></table>",
+            '<table id="q3" data-id="7"><tr><td>x</td></tr></table>'
+            "</td></tr></table>",
             '<table format="html"><tr><td>'
-            "<table><tr><td>x</td></tr></table></td></tr></table>",
+            '<table id="q3" data-id="7"><tr><td>x</td></tr></table>'
+            "</td></tr></table>",
         ),
     ],
 )

@@ -262,7 +262,8 @@ _CITE_REFID_ATTR_RE = re.compile(
 # values) and an equation body at the next ``<equation`` opener, so such an
 # opener fails there instead of pairing with a later real tag: that would drop
 # the prose in between with a caption-less drawing, or keep a real equation's
-# internal ``id``.
+# internal ``id``. A tag whose attribute value holds a raw ``<`` (no writer
+# here emits one) is therefore left as it is.
 _DRAWING_RE = re.compile(
     r"<drawing\b([^<>]*)/>",
     flags=re.IGNORECASE,
@@ -282,11 +283,14 @@ _EQUATION_RE = re.compile(
 # entity. Strip ``id``; keep ``format`` / ``caption`` (and the body verbatim)
 # so the extractor still recognizes the element as a structured table.
 # Attributes are bounded like `_EQUATION_RE` below. The body stops only at
-# another table opener that carries an ``id``: an HTML body can hold a nested
-# table, which has none, while a literal ``<table>`` in prose must not pair
-# with a later real table and keep its internal ``id``.
+# another table opener that carries a writer-assigned ``id="tb-…"``, so a
+# literal ``<table>`` in prose cannot pair with a later real table and keep
+# its internal ``id``. Any other opener is body text: an HTML body can hold a
+# nested table with the source's own attributes (``id="summary"``,
+# ``data-id="7"``), and a JSON cell can hold a literal ``<table id="x">``.
 _TABLE_RE = re.compile(
-    r"<table\b([^<>]*)>((?:(?!<table\b[^<>]*\bid\s*=|</table>).)*)</table>",
+    r"<table\b([^<>]*)>"
+    r'((?:(?!<table\b[^<>]*(?<![\w-])id\s*=\s*"tb-|</table>).)*)</table>',
     flags=re.IGNORECASE | re.DOTALL,
 )
 
