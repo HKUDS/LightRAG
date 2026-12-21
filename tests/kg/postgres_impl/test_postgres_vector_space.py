@@ -176,7 +176,7 @@ class TestPostgresVectorSpaceRefusal:
         ("target_rows", "in_progress", "refuses"),
         [
             pytest.param(0, False, True, id="fresh-workspace"),
-            pytest.param(0, True, True, id="stale-in-progress-marker"),
+            pytest.param(50, True, True, id="stale-in-progress-marker"),
             pytest.param(50, False, False, id="already-migrated-workspace"),
         ],
     )
@@ -186,10 +186,10 @@ class TestPostgresVectorSpaceRefusal:
         """The refusal does not depend on the target table being newly created.
 
         A shared target that already exists but holds nothing for this workspace
-        (or carries an interrupted-migration marker) would receive the legacy
-        rows, so a legacy table in another embedding space is refused before any
-        marker or copy runs. A workspace already migrated migrates nothing and
-        is not probed.
+        (or carries an interrupted-migration marker, which outranks its row
+        count) would receive the legacy rows, so a legacy table in another
+        embedding space is refused before any marker or copy runs. A workspace
+        already migrated migrates nothing and is not probed.
         """
         from lightrag.kg.postgres_impl import PGVectorStorage
 
