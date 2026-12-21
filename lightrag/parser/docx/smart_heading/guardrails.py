@@ -1111,7 +1111,9 @@ def verify_content_preservation(
     without the split the whole paragraph would canonicalize to one piece
     that no single output line equals, forcing a spurious fallback. Heading
     merges / soft-break heading joins still resolve through the tolerance
-    pass (several source lines → one joined output line).
+    pass (several source lines → one joined output line). Every side splits
+    with ``splitlines()``, the boundaries ``flatten_heading_line`` joins on,
+    so a ``"#"`` run before a U+2028 break is dropped as on ``"\n"``.
     """
     source: list[str] = []
     for i, rec in enumerate(records):
@@ -1120,23 +1122,23 @@ def verify_content_preservation(
         for piece in (rec.text, rec.demoted_body_text):
             if not piece:
                 continue
-            for line in piece.split("\n"):
+            for line in piece.splitlines():
                 canon = _canonicalize_i1_line(line)
                 if canon:
                     source.append(canon)
 
     out_lines: dict[str, int] = {}
     for block in blocks:
-        for line in (block.get("content") or "").split("\n"):
+        for line in (block.get("content") or "").splitlines():
             canon = _canonicalize_i1_line(line)
             if canon:
                 out_lines[canon] = out_lines.get(canon, 0) + 1
 
     # Subtract the lines this call injected (retained TOC body + the ellipsis)
-    # at the same \n-split granularity as out_lines, so an injected copy cannot
+    # at the same line granularity as out_lines, so an injected copy cannot
     # satisfy a source line the assembler actually lost.
     for text in ignored_output_texts:
-        for line in (text or "").split("\n"):
+        for line in (text or "").splitlines():
             canon = _canonicalize_i1_line(line)
             if canon and out_lines.get(canon, 0) > 0:
                 out_lines[canon] -= 1

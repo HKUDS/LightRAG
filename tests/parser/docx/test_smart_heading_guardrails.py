@@ -623,13 +623,26 @@ def _blocks(*contents: str) -> list[dict]:
     return [{"content": c, "heading": "", "level": 1} for c in contents]
 
 
-def test_i1_passes_on_faithful_output() -> None:
+@pytest.mark.parametrize(
+    "heading,rendered",
+    [
+        ("第一章 绪论", "# 第一章 绪论"),
+        # The author's "#" stays; only the rendered prefix goes.
+        ("#1 Safety procedures", "# #1 Safety procedures"),
+        # A soft-break heading whose first line is a "#" run is joined into
+        # "# Safety procedures", which the renderer keeps as its own prefix.
+        ("#\nSafety procedures", "# Safety procedures"),
+        # The flattener splits on every line boundary (splitlines), not "\n".
+        ("#\u2028Safety\nprocedures", "# Safety procedures"),
+    ],
+)
+def test_i1_passes_on_faithful_output(heading: str, rendered: str) -> None:
     records = [
-        _para("第一章 绪论"),
+        _para(heading),
         _para("正文第一段。"),
         _para("正文第二段。"),
     ]
-    blocks = _blocks("# 第一章 绪论\n正文第一段。", "正文第二段。")
+    blocks = _blocks(f"{rendered}\n正文第一段。", "正文第二段。")
     assert verify_content_preservation(records, blocks) == []
 
 
@@ -643,24 +656,6 @@ def test_i1_detects_injected_loss() -> None:
     blocks = _blocks("# 第一章 绪论\n正文第一段。")
     missing = verify_content_preservation(records, blocks)
     assert missing == [canonicalize_paragraph_text("被丢失的段落。")]
-
-
-@pytest.mark.parametrize(
-    "source,rendered",
-    [
-        # The author's "#" stays; only the rendered prefix goes.
-        ("#1 Safety procedures", "# #1 Safety procedures"),
-        # A soft-break heading whose first line is a "#" run is joined into
-        # "# Safety procedures", which the renderer keeps as its own prefix.
-        ("#\nSafety procedures", "# Safety procedures"),
-    ],
-)
-def test_i1_matches_heading_text_starting_with_hash(source: str, rendered: str) -> None:
-    """test_i1_passes_on_faithful_output covers headings without a "#" of their
-    own; these differ in how the rendered prefix meets the author's text."""
-    records = [_para(source), _para("Body.")]
-    blocks = _blocks(f"{rendered}\nBody.")
-    assert verify_content_preservation(records, blocks) == []
 
 
 def test_i1_tolerates_heading_merge_and_oversize_rebuild() -> None:
