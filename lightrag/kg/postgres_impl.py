@@ -4963,6 +4963,92 @@ class PGVectorStorage(BaseVectorStorage):
         return scanned
 
     @staticmethod
+    async def _check_legacy_vector_dimension(
+        db: PostgreSQLDB,
+        legacy_table_name: str,
+        table_name: str,
+        workspace: str,
+        embedding_dim: int,
+        legacy_count: int,
+    ) -> None:
+        """Refuse legacy rows whose vectors are in another embedding space.
+
+        Raises ``VectorSpaceMismatchError`` when this workspace's legacy rows
+        have a dimension other than ``embedding_dim``; call it before anything
+        is created or migrated. A sample with no vector never refuses, and a
+        failed probe is a ``DataMigrationError``, never the refusal.
+        """
+        if legacy_count <= 0:
+            return
+        legacy_dim = None
+        try:
+            sample_query = f"SELECT content_vector FROM {legacy_table_name} WHERE workspace = $1 LIMIT 1"
+            sample_result = await db.query(sample_query, [workspace])
+            # Fix: Use 'is not None' instead of truthiness check to avoid
+            # NumPy array boolean ambiguity error
+            if sample_result and sample_result.get("content_vector") is not None:
+                vector_data = sample_result["content_vector"]
+                # pgvector returns list directly, but may also return NumPy arrays
+                # when register_vector codec is active on the connection
+                if isinstance(vector_data, (list, tuple)):
+                    legacy_dim = len(vector_data)
+                elif hasattr(vector_data, "__len__") and not isinstance(
+                    vector_data, str
+                ):
+                    # Handle NumPy arrays and other array-like objects
+                    legacy_dim = len(vector_data)
+                elif hasattr(vector_data, "dimensions") and callable(
+                    vector_data.dimensions
+                ):
+                    # pgvector HalfVector / SparseVector expose dimensions()
+                    legacy_dim = vector_data.dimensions()
+                elif isinstance(vector_data, str):
+                    import json
+
+                    vector_list = json.loads(vector_data)
+                    legacy_dim = len(vector_list)
+
+            # Only the STORED side needs a presence check here:
+            # `embedding_dim` is non-None by the guard at the top of
+            # setup_table, so an undeclared dimension can never
+            # reach the typed refusal below.
+            if legacy_dim and legacy_dim != embedding_dim:
+                logger.error(
+                    f"PostgreSQL: Dimension mismatch detected! "
+                    f"Legacy table '{legacy_table_name}' has {legacy_dim}d vectors, "
+                    f"but new embedding model expects {embedding_dim}d."
+                )
+                # Typed refusal, not DataMigrationError: nothing is
+                # being migrated, and `lightrag-rebuild-vdb` recovers
+                # from exactly this condition by dropping the
+                # container and rebuilding it from the graph. It can
+                # only do that if the refusal is distinguishable from
+                # a database outage. See
+                # docs/design/VectorSpaceProvenance.md.
+                raise VectorSpaceMismatchError(
+                    backend="PGVectorStorage",
+                    container=legacy_table_name,
+                    expected_dim=embedding_dim,
+                    stored_dim=legacy_dim,
+                    detail=(
+                        f"Its {legacy_count} row(s) for workspace "
+                        f"'{workspace}' would otherwise be migrated "
+                        f"into '{table_name}'."
+                    ),
+                )
+
+        except (DataMigrationError, VectorSpaceMismatchError):
+            # Re-raise as-is to preserve specific error messages --
+            # and, for the refusal, its type: reframing it as a
+            # migration failure below would hide it from the only
+            # tool that can clear it.
+            raise
+        except Exception as e:
+            raise DataMigrationError(
+                f"Could not verify legacy table vector dimension: {e}"
+            ) from e
+
+    @staticmethod
     async def setup_table(
         db: PostgreSQLDB,
         table_name: str,
@@ -4975,9 +5061,9 @@ class PGVectorStorage(BaseVectorStorage):
         Setup PostgreSQL table with migration support from legacy tables.
 
         Ensure final table has workspace isolation index.
-        Check vector dimension compatibility before new table creation.
+        Check vector dimension compatibility before creating the target table or migrating workspace rows into an existing one.
         Drop legacy table if it exists and is empty.
-        Only migrate data from legacy table to new table when new table first created and legacy table is not empty.
+        Migrate data from legacy table to new table when the target table holds no rows for this workspace (or an earlier migration was interrupted).
         This function must be call ClientManager.get_client() to legacy table is migrated to latest schema.
 
         Args:
@@ -5060,78 +5146,14 @@ class PGVectorStorage(BaseVectorStorage):
                 count_result = await db.query(count_query, [workspace])
                 legacy_count = count_result.get("count", 0) if count_result else 0
 
-                if legacy_count > 0:
-                    legacy_dim = None
-                    try:
-                        sample_query = f"SELECT content_vector FROM {legacy_table_name} WHERE workspace = $1 LIMIT 1"
-                        sample_result = await db.query(sample_query, [workspace])
-                        # Fix: Use 'is not None' instead of truthiness check to avoid
-                        # NumPy array boolean ambiguity error
-                        if (
-                            sample_result
-                            and sample_result.get("content_vector") is not None
-                        ):
-                            vector_data = sample_result["content_vector"]
-                            # pgvector returns list directly, but may also return NumPy arrays
-                            # when register_vector codec is active on the connection
-                            if isinstance(vector_data, (list, tuple)):
-                                legacy_dim = len(vector_data)
-                            elif hasattr(vector_data, "__len__") and not isinstance(
-                                vector_data, str
-                            ):
-                                # Handle NumPy arrays and other array-like objects
-                                legacy_dim = len(vector_data)
-                            elif hasattr(vector_data, "dimensions") and callable(
-                                vector_data.dimensions
-                            ):
-                                # pgvector HalfVector / SparseVector expose dimensions()
-                                legacy_dim = vector_data.dimensions()
-                            elif isinstance(vector_data, str):
-                                import json
-
-                                vector_list = json.loads(vector_data)
-                                legacy_dim = len(vector_list)
-
-                        # Only the STORED side needs a presence check here:
-                        # `embedding_dim` is non-None by the guard at the top of
-                        # this function, so an undeclared dimension can never
-                        # reach the typed refusal below.
-                        if legacy_dim and legacy_dim != embedding_dim:
-                            logger.error(
-                                f"PostgreSQL: Dimension mismatch detected! "
-                                f"Legacy table '{legacy_table_name}' has {legacy_dim}d vectors, "
-                                f"but new embedding model expects {embedding_dim}d."
-                            )
-                            # Typed refusal, not DataMigrationError: nothing is
-                            # being migrated, and `lightrag-rebuild-vdb` recovers
-                            # from exactly this condition by dropping the
-                            # container and rebuilding it from the graph. It can
-                            # only do that if the refusal is distinguishable from
-                            # a database outage. See
-                            # docs/design/VectorSpaceProvenance.md.
-                            raise VectorSpaceMismatchError(
-                                backend="PGVectorStorage",
-                                container=legacy_table_name,
-                                expected_dim=embedding_dim,
-                                stored_dim=legacy_dim,
-                                detail=(
-                                    f"Its {legacy_count} row(s) for workspace "
-                                    f"'{workspace}' would otherwise be migrated "
-                                    f"into '{table_name}'."
-                                ),
-                            )
-
-                    except (DataMigrationError, VectorSpaceMismatchError):
-                        # Re-raise as-is to preserve specific error messages --
-                        # and, for the refusal, its type: reframing it as a
-                        # migration failure below would hide it from the only
-                        # tool that can clear it.
-                        raise
-                    except Exception as e:
-                        raise DataMigrationError(
-                            f"Could not verify legacy table vector dimension: {e}. "
-                            f"Proceeding with caution..."
-                        )
+                await PGVectorStorage._check_legacy_vector_dimension(
+                    db,
+                    legacy_table_name,
+                    table_name,
+                    workspace,
+                    embedding_dim,
+                    legacy_count,
+                )
 
             await PGVectorStorage._pg_create_table(
                 db, table_name, base_table, embedding_dim
@@ -5215,6 +5237,20 @@ class PGVectorStorage(BaseVectorStorage):
                         "version; see docs/design/PostgresLegacyVectorMigration.md."
                     )
                 return
+
+            # A target table that already existed was never dimension-checked
+            # above, but Case 3 below migrates legacy rows into it all the same.
+            # Refuse only here, after the empty-legacy and already-migrated
+            # returns, which migrate nothing.
+            if new_table_exists:
+                await PGVectorStorage._check_legacy_vector_dimension(
+                    db,
+                    legacy_table_name,
+                    table_name,
+                    workspace,
+                    embedding_dim,
+                    legacy_count,
+                )
 
             # Case 3: Legacy has workspace data and the new table is empty for
             #         the workspace, or an earlier migration was interrupted

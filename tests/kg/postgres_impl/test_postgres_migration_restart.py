@@ -66,6 +66,13 @@ class FakeDB:
             return self._copy_segment(sql, params)
         if "AS cleared" in sql:
             return self._verify_and_clear(params)
+        if "content_vector" in sql:
+            # Single-workspace fixture: params ignored.
+            return (
+                {"content_vector": next(iter(server.source.values()))}
+                if server.source
+                else None
+            )
         assert "COUNT(*)" in sql, sql
         if "FROM legacy" in sql:
             return {"count": len(server.source)}
