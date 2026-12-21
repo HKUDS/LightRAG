@@ -5880,12 +5880,14 @@ async def aexport_data(
                             f"(limit {max_cell_length}). Use CSV to export the full data."
                         )
 
-        # Entity names are text. xlsxwriter reads a string that starts with "="
-        # as a formula by default, so a name like "=> arrow" lost its text.
+        # Keep names literal. XlsxWriter treats "=> arrow" as a formula
+        # and writes "internal:ALICE" as a link labelled "ALICE".
         with pd.ExcelWriter(
             output_path,
             engine="xlsxwriter",
-            engine_kwargs={"options": {"strings_to_formulas": False}},
+            engine_kwargs={
+                "options": {"strings_to_formulas": False, "strings_to_urls": False}
+            },
         ) as writer:
             for sheet_name, rows in sheets.items():
                 if rows:
