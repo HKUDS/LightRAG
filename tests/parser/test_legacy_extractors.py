@@ -1754,9 +1754,9 @@ def test_extract_text_html_reads_the_page_text_only(suffix, source, expected):
 def test_extract_text_json_decodes_non_ascii_escapes_only():
     """``json.dump`` escapes non-ASCII text by default; index the characters.
 
-    Escapes that are JSON syntax (a quote, a control character), an escaped
-    backslash before ``u`` and a lone surrogate stay as written, and so does
-    the file's layout.
+    Escapes that are JSON syntax (a quote, a C0 or C1 control character), an
+    escaped backslash before ``u`` and a lone surrogate stay as written, in
+    the case they were written in, and so does the file's layout.
     """
     data = {"title": "公司 Café 😀", "path": "C:\\u4f60", "n": [1.50, None]}
     file_bytes = json.dumps(data, indent=2).encode("utf-8")
@@ -1764,5 +1764,8 @@ def test_extract_text_json_decodes_non_ascii_escapes_only():
     text = extract_text(file_bytes, "json")
 
     assert text == json.dumps(data, indent=2, ensure_ascii=False)
-    kept = r'{"a": "\u0022\u000a\ud83d\\\u0041"}'
+    kept = r'{"a": "\u0022\u000A\u009f\uD83D\\\u0041\ud83dx\u004a"}'
     assert extract_text(kept.encode("utf-8"), "json") == kept
+    # U+00A0 is the first character decoded, and an upper-case pair is one.
+    mixed = r'["\u009F\u00A0\uD83D\uDE00\uDE01"]'
+    assert extract_text(mixed.encode("utf-8"), "json") == '["\\u009F\xa0😀\\uDE01"]'

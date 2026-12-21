@@ -1403,20 +1403,25 @@ def _extract_json(file_bytes: bytes) -> str:
     """JSON text with its non-ASCII ``\\uXXXX`` escapes turned into characters.
 
     Serializers such as Python's ``json.dump`` escape every non-ASCII character
-    by default. ASCII, control and lone-surrogate escapes stay escaped, so the
-    result is still the same JSON document.
+    by default. ASCII, control (C0 and C1) and lone-surrogate escapes stay as
+    written, so the result is still the same JSON document.
     """
 
     def unescape(match: re.Match[str]) -> str:
         run = match.group()
         if run == "\\\\":
             return run
-        return "".join(
-            char
-            if char >= "\xa0" and not "\ud800" <= char <= "\udfff"
-            else f"\\u{ord(char):04x}"
-            for char in json.loads(f'"{run}"')
-        )
+        parts: list[str] = []
+        start = 0
+        for char in json.loads(f'"{run}"'):
+            # A character outside the BMP was written as a surrogate pair.
+            end = start + (12 if char > "\uffff" else 6)
+            if char >= "\xa0" and not "\ud800" <= char <= "\udfff":
+                parts.append(char)
+            else:
+                parts.append(run[start:end])
+            start = end
+        return "".join(parts)
 
     return _JSON_UNICODE_ESCAPES.sub(unescape, _decode_text(file_bytes))
 
