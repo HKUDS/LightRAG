@@ -281,34 +281,40 @@ class OMMLParser:
                 text += _gap(text, piece) + piece
         return text
 
+    def _iter_content(self, root: Element):
+        """Yield the children of ``root`` an equation is made of, in order.
+
+        A Word wrapper is opened in place, so its children come out as if
+        they were children of ``root``: of an ``mc:AlternateContent`` those of
+        the branch a reader shows. What Word does not show is left out.
+        """
+        for child in root:
+            if self._is_skipped(child):
+                continue
+            if child.tag == _MC_ALTERNATE_CONTENT:
+                branch = select_alternate_content_branch(child)
+                if branch is not None:
+                    yield from self._iter_content(branch)
+            elif child.tag in _W_WRAPPER_TAGS:
+                yield from self._iter_content(child)
+            else:
+                yield child
+
     def _parse_child(self, child: Element) -> str:
-        if self._is_skipped(child):
-            return ""
-        tag = child.tag
-        if tag in self.parsers:
-            return self.parsers[tag](self, child)
-        if tag == qn("w:r"):
+        """LaTeX of one child :meth:`_iter_content` yields."""
+        if child.tag in self.parsers:
+            return self.parsers[child.tag](self, child)
+        if child.tag == qn("w:r"):
             return self._parse_word_run(child)
-        if tag == _MC_ALTERNATE_CONTENT:
-            branch = select_alternate_content_branch(child)
-            if branch is None:
-                return ""
-            return self._parse_element(branch)
-        if tag in _W_WRAPPER_TAGS:
-            return self._parse_element(child)
         return ""
 
     def _parse_element(self, root: Element) -> str:
         """Recursive step behind :meth:`parse`; not valid LaTeX on its own."""
         text = ""
         try:
-            if self._is_skipped(root):
-                return ""
             if root.tag == qn("m:t"):
                 return self.parse_t(root)
-            if root.tag == qn("w:r"):
-                return self._parse_word_run(root)
-            for child in root:
+            for child in self._iter_content(root):
                 piece = self._parse_child(child)
                 text += _gap(text, piece) + piece
         except AttributeError:
@@ -583,18 +589,6 @@ class OMMLParser:
             start = "\\left. " + start
         return start + text + end
 
-    def _contains_math_run(self, node) -> bool:
-        if self._is_skipped(node):
-            return False
-        if node.tag == qn("m:r"):
-            return True
-        if node.tag == _MC_ALTERNATE_CONTENT:
-            branch = select_alternate_content_branch(node)
-            return branch is not None and self._contains_math_run(branch)
-        if node.tag in _W_WRAPPER_TAGS or node.tag == qn("mc:Choice"):
-            return any(self._contains_math_run(child) for child in node)
-        return False
-
     def parse_eq_arr(self, root: Element, *, cases: bool = False) -> str:
         rows = " \\\\ ".join(
             self._parse_eq_arr_row(child) for child in root if child.tag == qn("m:e")
@@ -619,14 +613,12 @@ class OMMLParser:
         # run's leading "&" is escaped, as escape_text_specials will count it.
         trailing = 0
         try:
-            for child in row:
-                if self._is_skipped(child):
-                    continue
+            for child in self._iter_content(row):
                 piece = self._parse_child(child)
                 gap = _gap(text, piece)
                 if gap:
                     trailing = 0
-                if self._contains_math_run(child) and "&" in piece:
+                if child.tag == qn("m:r") and "&" in piece:
                     lead = "\\" * (trailing % 2)
                     piece = _UNESCAPED_AMPERSAND.sub(
                         lambda m: m.group(1) + _ALIGNMENT_TAB, lead + piece

@@ -622,6 +622,18 @@ _PARAGRAPH_AC_CASES = [
         ),
         "5",
     ),
+    # A display equation wrapped inside its m:oMathPara is found as well.
+    (
+        "display-equation",
+        '<m:oMathPara xmlns:m="http://schemas.openxmlformats.org/officeDocument/'
+        '2006/math">'
+        + _ac(
+            _choice("<m:oMath><m:r><m:t>x=2</m:t></m:r></m:oMath>"),
+            _fallback("<m:oMath><m:r><m:t>x=9</m:t></m:r></m:oMath>"),
+        )
+        + "<m:oMath><m:r><m:t>y=3</m:t></m:r></m:oMath></m:oMathPara>",
+        "<equation>x=2</equation><equation>y=3</equation>",
+    ),
 ]
 
 
@@ -693,22 +705,6 @@ def test_table_cell_converts_block_equation() -> None:
     )
 
     assert extract_paragraph_content_table(para, qn) == "<equation>E=mc^2</equation>"
-
-
-@pytest.mark.offline
-@pytest.mark.parametrize("walker", [_paragraph_walker, _table_cell_walker])
-def test_equation_walkers_read_alternate_content_in_display_math(walker) -> None:
-    para = _pm(
-        "<m:oMathPara>"
-        '<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/'
-        'markup-compatibility/2006">'
-        '<mc:Choice Requires="w14"><m:oMath><m:r><m:t>x=2</m:t></m:r>'
-        "</m:oMath></mc:Choice>"
-        "<mc:Fallback><m:oMath><m:r><m:t>x=9</m:t></m:r></m:oMath></mc:Fallback>"
-        "</mc:AlternateContent></m:oMathPara>"
-    )
-
-    assert walker(para) == "<equation>x=2</equation>"
 
 
 # --- end-to-end: empty tables vanish from blocks output --------------------
