@@ -8672,11 +8672,14 @@ async def process_chunks_unified(
     """
     if rerank_outcome is not None:
         rerank_outcome["applied"] = False
+    # Recorded before the empty exit: a graph-only context merges no chunks,
+    # and without ``merged: []`` its lone empty final_context would read as
+    # a token-budget failure.
+    record_chunk_stage(diagnostics, "merged", unique_chunks)
     if not unique_chunks:
         return []
 
     origin_count = len(unique_chunks)
-    record_chunk_stage(diagnostics, "merged", unique_chunks)
     # ``QueryParam.chunk_top_k=None`` means "use ``top_k``", as in
     # ``_get_vector_context``. In the graph modes the merged list also holds the
     # entity and relation chunks, so treating None as "no limit" here would let
