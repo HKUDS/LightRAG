@@ -18,7 +18,11 @@ pytestmark = pytest.mark.offline
         # TIMEOUT=None asks for an infinite worker timeout (Gunicorn's 0).
         ("None", ["lightrag-gunicorn"], 0),
         ("150", ["lightrag-gunicorn"], 180),
-        (None, ["lightrag-gunicorn"], 330),  # DEFAULT_TIMEOUT + 30 when TIMEOUT is unset
+        (
+            None,
+            ["lightrag-gunicorn"],
+            330,
+        ),  # DEFAULT_TIMEOUT + 30 when TIMEOUT is unset
         ("None", ["lightrag-gunicorn", "--timeout", "120"], 150),
     ],
     ids=["none", "explicit", "default", "cli_overrides_none"],
