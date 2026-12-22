@@ -337,6 +337,37 @@ def test_semantic_groups_match_langchain_semantic_chunker(
 
 
 @pytest.mark.offline
+def test_one_target_group_still_embeds_when_the_percentile_rounds_below_100():
+    """With 98 distances the interpolation for ``number_of_chunks=1`` gives
+    99.99999999999999, so the threshold sits just under a dominant maximum
+    and the last sentence is its own group, as in the upstream class. The
+    no-embedding shortcut must leave that case to the distance path."""
+    from lightrag.chunker.semantic_vector import (
+        _semantic_groups_with_spans,
+        _SemanticSplitter,
+    )
+
+    class _LastSentenceOpposite:
+        calls = 0
+
+        def embed_documents(self, texts):
+            self.calls += 1
+            return [[-1.0, 0.0] if t == "Sentence 98." else [1.0, 0.0] for t in texts]
+
+    text = " ".join(f"Sentence {i}." for i in range(99))
+    embeddings = _LastSentenceOpposite()
+    splitter = _SemanticSplitter(embeddings, buffer_size=0, number_of_chunks=1)
+
+    groups = _semantic_groups_with_spans(splitter, text)
+
+    assert embeddings.calls == 1
+    assert [(start, end) for _, start, end in groups] == [
+        (0, len(text) - 13),
+        (len(text) - 12, len(text)),
+    ]
+
+
+@pytest.mark.offline
 @pytest.mark.parametrize(
     ("kind", "expected"),
     [
