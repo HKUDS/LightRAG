@@ -1495,6 +1495,13 @@ async def openai_embed(
         )
 
         rows = response.data
+        if rows is None:
+            # A gateway can answer 200 with an error body and no ``data``.
+            error = getattr(response, "error", None)
+            raise ValueError(
+                f"OpenAI-compatible API returned no embeddings for {len(texts)} texts"
+                + (f": {error}" if error else "")
+            )
         # Some compatible endpoints omit indices entirely. Preserve their
         # response order, but never accept an ambiguous partially indexed batch.
         indices = [getattr(row, "index", None) for row in rows]
