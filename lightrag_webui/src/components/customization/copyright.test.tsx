@@ -3,7 +3,6 @@ import { act, cleanup, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 
 import { renderWithProviders } from '@/test/render'
-import { useAuthStore } from '@/stores/state'
 import { resetCustomization, seedCustomization } from '@/test/customization'
 import CustomizedCopyright from './CustomizedCopyright'
 
@@ -11,12 +10,14 @@ const COPYRIGHT = '© 2025 ACME Inc.'
 
 /**
  * Both pre-login pages reconcile the session against `/auth-status` on
- * mount, through the axios-based API module. Import ORDER is what makes the
- * stub effective: `mock.module` only reaches importers that have not been
- * evaluated yet, so the pages are imported dynamically AFTER it. Restored in
- * afterAll so later test files get the real module.
+ * mount, through the axios-based API module. Import ORDER keeps one store
+ * instance shared by the test and the pages: on Bun 1.5.0 a dynamic import
+ * after `mock.module` evaluates its importers again, so both the store and
+ * the pages are imported dynamically AFTER the mock. Restored in afterAll so
+ * later test files get the real module.
  */
 let realApiModule: Record<string, unknown>
+let useAuthStore: typeof import('@/stores/state').useAuthStore
 let LoginPage: typeof import('@/features/LoginPage').default
 let WorkspaceWelcome: typeof import('@/features/workspace/WorkspaceWelcome').default
 
@@ -26,6 +27,7 @@ beforeAll(async () => {
     ...realApiModule,
     getAuthStatus: mock(async () => ({ auth_configured: true }))
   }))
+  useAuthStore = (await import('@/stores/state')).useAuthStore
   LoginPage = (await import('@/features/LoginPage')).default
   WorkspaceWelcome = (await import('@/features/workspace/WorkspaceWelcome')).default
 })
