@@ -221,6 +221,14 @@ _MARKUP_ROWS = [
             r'<equation format="latex">\text{<equation>}</equation>',
             id="equation-text-in-latex",
         ),
+        # A cite whose label spells the tag out is still unwrapped; one that
+        # never closes does not take the next cite's label for its own.
+        pytest.param(
+            '<cite type="table" refid="tb-1">The <cite> tag</cite>, '
+            '<cite type="table">open, <cite type="table" refid="tb-2">Table 2</cite>.',
+            'The <cite> tag, <cite type="table">open, Table 2.',
+            id="cite-text-in-label",
+        ),
     ],
 )
 def test_cleaner_does_not_pair_markup_with_a_later_real_tag(

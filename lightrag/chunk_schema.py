@@ -259,10 +259,15 @@ _TAG_ATTR_RE = re.compile(
 _TAG_ATTRS = rf"(?:\s+{_TAG_ATTR})*\s*"
 
 # `<cite type="..." refid="...">visible text</cite>` → `visible text`.
-# The body stops at the next ``<cite`` opener, so a literal ``<cite>`` in
-# prose does not pair with a later real cite.
+# Unlike the tags below, the wrapper goes away, so its two ends must be
+# paired. Only an opener with at least one attribute counts as a cite, both
+# to start a match and to end the visible text early: a literal ``<cite`` or
+# ``<cite>`` neither pairs with a later real cite nor, inside a label, keeps
+# the real cite around it from matching. An attribute-less ``<cite>`` of the
+# source text carries no internal id and stays as it is.
+_CITE_OPEN = rf"<cite(?:\s+{_TAG_ATTR})+\s*>"
 _CITE_RE = re.compile(
-    rf"<cite{_TAG_ATTRS}>((?:(?!<cite\b|</cite>).)*)</cite>",
+    rf"{_CITE_OPEN}((?:(?!{_CITE_OPEN}|</cite>).)*)</cite>",
     flags=re.IGNORECASE | re.DOTALL,
 )
 
