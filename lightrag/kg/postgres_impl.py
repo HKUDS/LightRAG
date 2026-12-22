@@ -3,6 +3,7 @@ import time
 import hashlib
 import json
 import os
+import random
 import re
 import datetime
 from datetime import timezone
@@ -8642,43 +8643,165 @@ class PGGraphStorage(BaseGraphStorage):
             # plain CREATE INDEX on an existing index is an ERROR the server
             # logs before the client can ignore it, while IF NOT EXISTS
             # downgrades it to a NOTICE that never reaches the log.
-            queries = [
+            queries: list[tuple[str, str | None]] = [
                 *(
-                    [f"SELECT create_vlabel('{self.graph_name}', 'base');"]
+                    [(f"SELECT create_vlabel('{self.graph_name}', 'base');", None)]
                     if "base" not in present_labels
                     else []
                 ),
                 *(
-                    [f"SELECT create_elabel('{self.graph_name}', 'DIRECTED');"]
+                    [(f"SELECT create_elabel('{self.graph_name}', 'DIRECTED');", None)]
                     if "DIRECTED" not in present_labels
                     else []
                 ),
                 # f'CREATE INDEX CONCURRENTLY IF NOT EXISTS vertex_p_idx ON {self.graph_name}."_ag_label_vertex" (id)',
-                f'CREATE INDEX CONCURRENTLY IF NOT EXISTS vertex_idx_node_id ON {self.graph_name}."_ag_label_vertex" (ag_catalog.agtype_access_operator(properties, \'"entity_id"\'::agtype))',
+                (
+                    f'CREATE INDEX CONCURRENTLY IF NOT EXISTS vertex_idx_node_id ON {self.graph_name}."_ag_label_vertex" (ag_catalog.agtype_access_operator(properties, \'"entity_id"\'::agtype))',
+                    "vertex_idx_node_id",
+                ),
                 # f'CREATE INDEX CONCURRENTLY IF NOT EXISTS edge_p_idx ON {self.graph_name}."_ag_label_edge" (id)',
-                f'CREATE INDEX CONCURRENTLY IF NOT EXISTS edge_sid_idx ON {self.graph_name}."_ag_label_edge" (start_id)',
-                f'CREATE INDEX CONCURRENTLY IF NOT EXISTS edge_eid_idx ON {self.graph_name}."_ag_label_edge" (end_id)',
-                f'CREATE INDEX CONCURRENTLY IF NOT EXISTS edge_seid_idx ON {self.graph_name}."_ag_label_edge" (start_id,end_id)',
-                f'CREATE INDEX CONCURRENTLY IF NOT EXISTS directed_p_idx ON {self.graph_name}."DIRECTED" (id)',
-                f'CREATE INDEX CONCURRENTLY IF NOT EXISTS directed_eid_idx ON {self.graph_name}."DIRECTED" (end_id)',
-                f'CREATE INDEX CONCURRENTLY IF NOT EXISTS directed_sid_idx ON {self.graph_name}."DIRECTED" (start_id)',
-                f'CREATE INDEX CONCURRENTLY IF NOT EXISTS directed_seid_idx ON {self.graph_name}."DIRECTED" (start_id,end_id)',
-                f'CREATE INDEX CONCURRENTLY IF NOT EXISTS entity_p_idx ON {self.graph_name}."base" (id)',
-                f'CREATE INDEX CONCURRENTLY IF NOT EXISTS entity_idx_node_id ON {self.graph_name}."base" (ag_catalog.agtype_access_operator(properties, \'"entity_id"\'::agtype))',
-                f'CREATE INDEX CONCURRENTLY IF NOT EXISTS entity_node_id_gin_idx ON {self.graph_name}."base" using gin(properties)',
-                f'ALTER TABLE {self.graph_name}."DIRECTED" CLUSTER ON directed_sid_idx',
+                (
+                    f'CREATE INDEX CONCURRENTLY IF NOT EXISTS edge_sid_idx ON {self.graph_name}."_ag_label_edge" (start_id)',
+                    "edge_sid_idx",
+                ),
+                (
+                    f'CREATE INDEX CONCURRENTLY IF NOT EXISTS edge_eid_idx ON {self.graph_name}."_ag_label_edge" (end_id)',
+                    "edge_eid_idx",
+                ),
+                (
+                    f'CREATE INDEX CONCURRENTLY IF NOT EXISTS edge_seid_idx ON {self.graph_name}."_ag_label_edge" (start_id,end_id)',
+                    "edge_seid_idx",
+                ),
+                (
+                    f'CREATE INDEX CONCURRENTLY IF NOT EXISTS directed_p_idx ON {self.graph_name}."DIRECTED" (id)',
+                    "directed_p_idx",
+                ),
+                (
+                    f'CREATE INDEX CONCURRENTLY IF NOT EXISTS directed_eid_idx ON {self.graph_name}."DIRECTED" (end_id)',
+                    "directed_eid_idx",
+                ),
+                (
+                    f'CREATE INDEX CONCURRENTLY IF NOT EXISTS directed_sid_idx ON {self.graph_name}."DIRECTED" (start_id)',
+                    "directed_sid_idx",
+                ),
+                (
+                    f'CREATE INDEX CONCURRENTLY IF NOT EXISTS directed_seid_idx ON {self.graph_name}."DIRECTED" (start_id,end_id)',
+                    "directed_seid_idx",
+                ),
+                (
+                    f'CREATE INDEX CONCURRENTLY IF NOT EXISTS entity_p_idx ON {self.graph_name}."base" (id)',
+                    "entity_p_idx",
+                ),
+                (
+                    f'CREATE INDEX CONCURRENTLY IF NOT EXISTS entity_idx_node_id ON {self.graph_name}."base" (ag_catalog.agtype_access_operator(properties, \'"entity_id"\'::agtype))',
+                    "entity_idx_node_id",
+                ),
+                (
+                    f'CREATE INDEX CONCURRENTLY IF NOT EXISTS entity_node_id_gin_idx ON {self.graph_name}."base" using gin(properties)',
+                    "entity_node_id_gin_idx",
+                ),
+                (
+                    f'ALTER TABLE {self.graph_name}."DIRECTED" CLUSTER ON directed_sid_idx',
+                    None,
+                ),
             ]
 
-            for query in queries:
-                # Use the new flag to silently ignore "already exists" errors
-                # at the source, preventing log spam.
+            for query, index_name in queries:
+                await self._execute_age_init_ddl(query, index_name=index_name)
+
+    _AGE_INIT_DDL_MAX_RETRIES: ClassVar[int] = 6
+
+    @staticmethod
+    def _is_retryable_age_init_ddl_error(exc: Exception) -> bool:
+        """Return True for concurrent PostgreSQL catalog/index DDL conflicts.
+
+        - ``DeadlockDetectedError``: parallel ``CREATE INDEX CONCURRENTLY``
+          statements on the same AGE table deadlock on
+          ``ShareUpdateExclusiveLock`` vs ``ShareLock`` on virtual transaction.
+        - ``InternalServerError("tuple concurrently updated")``: parallel
+          ``ALTER TABLE ... CLUSTER ON`` or concurrent index catalog updates
+          modifying the same ``pg_index``/``pg_class`` tuple under
+          ``ShareUpdateExclusiveLock``.
+        """
+        if isinstance(exc, asyncpg.exceptions.DeadlockDetectedError):
+            return True
+        if (
+            isinstance(exc, asyncpg.exceptions.InternalServerError)
+            and "tuple concurrently updated" in str(exc).lower()
+        ):
+            return True
+        return False
+
+    async def _execute_age_init_ddl(
+        self, query: str, *, index_name: str | None = None
+    ) -> None:
+        """Run one AGE initialization DDL statement, recovering from concurrent conflicts.
+
+        When multiple server instances initialize the same graph concurrently,
+        parallel ``CREATE INDEX CONCURRENTLY`` statements can deadlock with
+        ``DeadlockDetectedError`` (leaving behind an ``INVALID`` index stub),
+        and concurrent catalog updates (such as ``ALTER TABLE ... CLUSTER ON``)
+        can raise ``InternalServerError("tuple concurrently updated")``. On a
+        retryable conflict we check ``pg_index.indisvalid``: a valid index
+        built by a peer ends the retry immediately, while an ``INVALID`` stub
+        is dropped before retrying so ``IF NOT EXISTS`` does not silently keep
+        a broken index. Unrelated errors propagate untouched.
+        """
+        valid_sql = (
+            "SELECT i.indisvalid AS valid "
+            "FROM pg_index i "
+            "JOIN pg_class c ON c.oid = i.indexrelid "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = $1 AND c.relname = $2"
+        )
+        for attempt in range(1, self._AGE_INIT_DDL_MAX_RETRIES + 1):
+            try:
+                # Use ignore_if_exists=True to silently ignore "already exists"
+                # errors at the source, preventing log spam.
                 await self.db.execute(
                     query,
                     upsert=True,
-                    ignore_if_exists=True,  # Pass the new flag
+                    ignore_if_exists=True,
                     with_age=True,
                     graph_name=self.graph_name,
                 )
+                return
+            except Exception as exc:
+                if not self._is_retryable_age_init_ddl_error(exc):
+                    raise
+                if attempt >= self._AGE_INIT_DDL_MAX_RETRIES:
+                    raise
+                delay = random.uniform(0.05, 0.25) * attempt
+                logger.warning(
+                    f"[{self.workspace}] Concurrent DDL conflict during AGE graph "
+                    f"init ({index_name or 'statement'}, {type(exc).__name__}, "
+                    f"attempt {attempt}/{self._AGE_INIT_DDL_MAX_RETRIES}); "
+                    f"retrying in {delay:.2f}s"
+                )
+                await asyncio.sleep(delay)
+                if index_name is not None:
+                    row = await self.db.query(
+                        valid_sql,
+                        [self.graph_name, index_name],
+                        with_age=True,
+                        graph_name=self.graph_name,
+                    )
+                    if row and row.get("valid"):
+                        return
+                    if row:
+                        try:
+                            await self.db.execute(
+                                f'DROP INDEX CONCURRENTLY IF EXISTS {self.graph_name}."{index_name}"',
+                                upsert=True,
+                                ignore_if_exists=True,
+                                with_age=True,
+                                graph_name=self.graph_name,
+                            )
+                        except Exception as drop_exc:
+                            if not self._is_retryable_age_init_ddl_error(drop_exc):
+                                raise
+                            # Peer is still holding a conflicting lock; let the
+                            # next outer retry re-check and drop if needed.
 
     async def finalize(self):
         if self.db is not None:
