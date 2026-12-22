@@ -973,7 +973,7 @@ def extract_markdown(
 
         # --- block equation ($$ … $$) --------------------------------------
         if i not in code_lines and stripped.startswith("$$"):
-            consumed, latex = _consume_block_equation(lines, i)
+            consumed, latex, trailing = _consume_block_equation(lines, i)
             if consumed > 0:
                 if i + consumed <= html_block_end:
                     cur_lines.extend(lines[i : i + consumed])
@@ -982,6 +982,8 @@ def extract_markdown(
                     out.equations[ref] = latex
                     cur_lines.append(equation_marker(ref))
                     has_block_payload = True
+                    if trailing:
+                        _emit_inline(trailing)
                 i += consumed
                 continue
 
@@ -1281,11 +1283,13 @@ def _indented_code_lines(
 _FENCE_MAX_INDENT = 3
 
 
-def _consume_block_equation(lines: list[str], start: int) -> tuple[int, str]:
+def _consume_block_equation(lines: list[str], start: int) -> tuple[int, str, str]:
     """Parse a ``$$``-delimited block equation starting at ``lines[start]``.
 
-    Returns ``(lines_consumed, latex)``, or ``(0, "")`` when the line does not
-    open a block: the ``$$`` is never closed, or it closes on the opening line
+    Returns ``(lines_consumed, latex, trailing)``, where ``trailing`` is the
+    text after a closing ``$$`` that starts its line, such as a Quarto label
+    (``$$ {#eq-energy}``), or ``(0, "", "")`` when the line does not open a
+    block: the ``$$`` is never closed, or it closes on the opening line
     with anything after it (prose, or a second ``$$`` span). The caller then
     keeps the line as plain text. Only paragraph-level math is recognised: the
     opening line's stripped text must start with ``$$``.
@@ -1301,13 +1305,14 @@ def _consume_block_equation(lines: list[str], start: int) -> tuple[int, str]:
         closer = latex.find("$$")
         while closer >= 0:
             if not _is_escaped_at(latex, closer):
-                return 0, ""
+                return 0, "", ""
             closer = latex.find("$$", closer + 1)
-        return 1, latex
+        return 1, latex, ""
     # ``$$ … $$`` followed by prose closes on its own line: not a block.
     if "$$" in inner_first:
-        return 0, ""
-    # Multi-line: collect until a line whose stripped text ends with ``$$``.
+        return 0, "", ""
+    # Multi-line: collect until a line that ends with ``$$``, or that starts
+    # with its only ``$$``.
     body: list[str] = []
     if inner_first.strip():
         body.append(inner_first.strip())
@@ -1323,16 +1328,18 @@ def _consume_block_equation(lines: list[str], start: int) -> tuple[int, str]:
         # followed by a ``~~~`` fence that contains ``$$`` still swallows it.
         fence_match = _FENCE_RE.match(lines[j].rstrip())
         if fence_match and fence_match.group(2)[0] == "`":
-            return 0, ""
+            return 0, "", ""
         s = lines[j].strip()
         if s.endswith("$$"):
             tail = s[:-2].strip()
             if tail:
                 body.append(tail)
-            return (j - start + 1), "\n".join(body).strip()
+            return (j - start + 1), "\n".join(body).strip(), ""
+        if s.startswith("$$") and "$$" not in s[2:]:
+            return (j - start + 1), "\n".join(body).strip(), s[2:].strip()
         body.append(lines[j])
         j += 1
-    return 0, ""
+    return 0, "", ""
 
 
 class _HTMLTableBoundaryFinder(HTMLParser):
