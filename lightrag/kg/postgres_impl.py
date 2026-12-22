@@ -10736,8 +10736,8 @@ class PGGraphStorage(BaseGraphStorage):
 
     async def search_labels(self, query: str, limit: int = 50) -> list[str]:
         """Search labels with fuzzy matching using native, parameterized SQL for performance and security."""
-        query_lower = query.lower().strip()
-        if not query_lower:
+        query_stripped = query.strip()
+        if not query_stripped:
             return []
 
         try:
@@ -10745,11 +10745,18 @@ class PGGraphStorage(BaseGraphStorage):
             # word-boundary bonus applies only to the contains branch, never
             # to an exact or prefix match.
             #
+            # Fold case on the database side (LOWER($...)) rather than with
+            # Python str.lower(). PostgreSQL LOWER() maps one character to one
+            # character, whereas Python applies full Unicode case mapping
+            # ('İ'.lower() == 'i\u0307', 'ΝΙΚΟΣ'.lower() == 'νικος'); folding
+            # the query in Python while folding entity_id in SQL made exact
+            # searches for labels like 'İstanbul' or 'ΝΙΚΟΣ' return no rows.
+            #
             # '%' and '_' are LIKE wildcards, so the query is escaped before it
             # goes into any pattern; otherwise "a_b" matches "axb", "50%"
             # matches every label starting with "50", and the "_query"
             # boundary probe matches any character before the query.
-            # $2 is the raw lowercased query (compared with =, so it must not
+            # $2 is the raw stripped query (compared with =, so it must not
             # carry LIKE escapes). ESCAPE uses an E'' literal so the backslash
             # is one character regardless of standard_conforming_strings.
             sql_query = f"""
@@ -10761,7 +10768,7 @@ class PGGraphStorage(BaseGraphStorage):
                     {self.graph_name}._ag_label_vertex
                 WHERE
                     ag_catalog.agtype_access_operator(VARIADIC ARRAY[properties, '"entity_id"'::agtype]) IS NOT NULL
-                    AND LOWER((ag_catalog.agtype_access_operator(VARIADIC ARRAY[properties, '"entity_id"'::agtype]))::text) ILIKE $1 ESCAPE E'\\\\'
+                    AND LOWER((ag_catalog.agtype_access_operator(VARIADIC ARRAY[properties, '"entity_id"'::agtype]))::text) LIKE LOWER($1) ESCAPE E'\\\\'
             )
             SELECT
                 label
@@ -10769,12 +10776,12 @@ class PGGraphStorage(BaseGraphStorage):
                 SELECT
                     label,
                     CASE
-                        WHEN label_lower = $2 THEN 1000
-                        WHEN label_lower LIKE $3 ESCAPE E'\\\\' THEN 500
+                        WHEN label_lower = LOWER($2) THEN 1000
+                        WHEN label_lower LIKE LOWER($3) ESCAPE E'\\\\' THEN 500
                         ELSE (100 - LENGTH(label))
                             + CASE
-                                  WHEN label_lower LIKE $4 ESCAPE E'\\\\'
-                                    OR label_lower LIKE $5 ESCAPE E'\\\\'
+                                  WHEN label_lower LIKE LOWER($4) ESCAPE E'\\\\'
+                                    OR label_lower LIKE LOWER($5) ESCAPE E'\\\\'
                                   THEN 50
                                   ELSE 0
                               END
@@ -10788,13 +10795,13 @@ class PGGraphStorage(BaseGraphStorage):
             LIMIT $6;
             """
             escaped = (
-                query_lower.replace("\\", "\\\\")
+                query_stripped.replace("\\", "\\\\")
                 .replace("%", "\\%")
                 .replace("_", "\\_")
             )
             params = (
-                f"%{escaped}%",  # For the main ILIKE clause ($1)
-                query_lower,  # For exact match ($2)
+                f"%{escaped}%",  # For the main LIKE clause ($1)
+                query_stripped,  # For exact match ($2)
                 f"{escaped}%",  # For prefix match ($3)
                 f"% {escaped}%",  # For word boundary (space) ($4)
                 rf"%\_{escaped}%",  # For word boundary (literal underscore) ($5)

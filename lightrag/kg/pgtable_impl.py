@@ -998,7 +998,7 @@ class PGTableGraphStorage(BaseGraphStorage):
         return [r["id"] for r in rows]
 
     async def search_labels(self, query: str, limit: int = 50) -> list[str]:
-        q = query.strip().lower()
+        q = query.strip()
         if not q:
             return []
         escaped = self._escape_like(q)
@@ -1020,13 +1020,12 @@ class PGTableGraphStorage(BaseGraphStorage):
         # str.lower(). LOWER() maps one character to one character, while Python
         # applies full Unicode case mapping, so the two disagree on a small set
         # of code points: LOWER('İ') = 'i' but 'İ'.lower() == 'i̇', and
-        # LOWER('ΟΣ') = 'οσ' but 'ΟΣ'.lower() == 'ος' (final sigma). Where they
-        # disagree, a label can land in a different score tier than
-        # _search_score would give it. That is deliberate and unchanged in
-        # authority: the pre-scoring version already folded with LOWER() in this
-        # same WHERE clause, so which labels MATCH has always been the
-        # database's call — this only extends it to which tier they match in.
-        # PGGraphStorage scores with LOWER() the same way, so the whole
+        # LOWER('ΟΣ') = 'οσ' but 'ΟΣ'.lower() == 'ος' (final sigma). Both sides
+        # (id and the query parameters) are therefore folded with SQL LOWER() so
+        # one folding authority applies throughout; folding the query in Python
+        # while folding id in SQL caused exact searches for labels like
+        # 'İstanbul' or 'ΝΙΚΟΣ' to return no rows.
+        # PGGraphStorage folds with LOWER() the same way, so the whole
         # PostgreSQL family shares one folding authority while NetworkX/JSON
         # storages use Python's;
         # test_search_labels_folds_case_with_the_database_not_python in the
@@ -1038,7 +1037,7 @@ class PGTableGraphStorage(BaseGraphStorage):
         # sides (which is every label whose characters fold 1:1 — i.e. all but
         # that handful).
         #
-        # $3 is the RAW lowercased query (compared with =, so it must not carry
+        # $3 is the RAW stripped query (compared with =, so it must not carry
         # LIKE escapes); $4..$7 are LIKE patterns built from the escaped form.
         # ESCAPE uses an E'' literal so the backslash escape char is unambiguously
         # one character regardless of standard_conforming_strings; a plain '\'
@@ -1050,12 +1049,12 @@ class PGTableGraphStorage(BaseGraphStorage):
             FROM (
                 SELECT id,
                        CASE
-                           WHEN LOWER(id) = $3 THEN 1000
-                           WHEN LOWER(id) LIKE $4 ESCAPE E'\\\\' THEN 500
+                           WHEN LOWER(id) = LOWER($3) THEN 1000
+                           WHEN LOWER(id) LIKE LOWER($4) ESCAPE E'\\\\' THEN 500
                            ELSE 100 - LENGTH(id)
                                 + CASE
-                                      WHEN LOWER(id) LIKE $5 ESCAPE E'\\\\'
-                                        OR LOWER(id) LIKE $6 ESCAPE E'\\\\'
+                                      WHEN LOWER(id) LIKE LOWER($5) ESCAPE E'\\\\'
+                                        OR LOWER(id) LIKE LOWER($6) ESCAPE E'\\\\'
                                       THEN 50
                                       ELSE 0
                                   END
@@ -1063,7 +1062,7 @@ class PGTableGraphStorage(BaseGraphStorage):
                 FROM lightrag_graph_nodes
                 WHERE workspace = $1
                   AND namespace = $2
-                  AND LOWER(id) LIKE $7 ESCAPE E'\\\\'
+                  AND LOWER(id) LIKE LOWER($7) ESCAPE E'\\\\'
             ) scored
             ORDER BY score DESC, id COLLATE "C" ASC
             LIMIT $8
