@@ -9,7 +9,9 @@ docs/design/ConfigurationStorageContract.md.
 
 from __future__ import annotations
 
+import io
 import os
+import sys
 
 import pytest
 
@@ -1011,6 +1013,35 @@ class TestCommandLine:
         assert "Switched" in out
         assert "LIGHTRAG_CONFIG_STORAGE=MongoKVStorage" in out
         assert "kept" in out
+        assert ca.read_anchor(working_dir).backend == "MongoKVStorage"
+
+    def test_main_reports_the_switch_on_stdout_that_cannot_encode_status_marks(
+        self, monkeypatch, tmp_path
+    ):
+        """A cp1252 pipe (Windows output redirected to a file) cannot encode
+        the status marks. The first one used to raise after the anchor had
+        switched, so a finished migration exited 1 without its next step.
+        ``test_a_migration_prints_the_next_step_and_exits_0`` cannot take the
+        case: it awaits ``async_main``, and ``main`` starts its own event loop."""
+        working_dir = os.environ["WORKING_DIR"]
+        _anchor(working_dir)
+        self._wire(monkeypatch, Container(_source_rows()), Container())
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(mc, "setup_logger", lambda *args, **kwargs: None)
+        stdout = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", write_through=True)
+        monkeypatch.setattr(sys, "stdout", stdout)
+        # --assume-exclusive is how the command runs on Windows, which has no
+        # shared file lock; where the lock is available it changes nothing.
+        argv = ["--target-backend", "MongoKVStorage", "--yes", "--assume-exclusive"]
+        monkeypatch.setattr(sys, "argv", ["lightrag-migrate-config", *argv])
+
+        with pytest.raises(SystemExit) as excinfo:
+            mc.main()
+
+        output = stdout.buffer.getvalue().decode("cp1252")
+        assert excinfo.value.code == 0
+        assert "\\u2713 Switched" in output
+        assert "LIGHTRAG_CONFIG_STORAGE=MongoKVStorage" in output
         assert ca.read_anchor(working_dir).backend == "MongoKVStorage"
 
     async def test_declining_the_prompt_writes_nothing(self, monkeypatch, capsys):

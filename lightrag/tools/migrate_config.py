@@ -1457,6 +1457,11 @@ async def async_main(argv: list[str] | None = None) -> int:
 
 
 def main() -> None:
+    # A cp1252 or GBK stdout (Windows output redirected to a file or pipe)
+    # cannot encode the status marks. Escape what it cannot encode, so printing
+    # never turns a finished migration into a failure.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
     load_dotenv(dotenv_path=".env", override=False)
     setup_logger("lightrag", level="INFO")
     raise SystemExit(asyncio.run(async_main(sys.argv[1:])))
