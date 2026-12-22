@@ -700,7 +700,8 @@ _RTF_SKIPPED_DESTINATIONS = frozenset(
 _RTF_TEXT_CONTROLS = {
     "par": "\n", "line": "\n", "sect": "\n", "page": "\n", "row": "\n",
     "softline": "\n", "softpage": "\n", "column": "\n", "softcol": "\n",
-    "tab": "\t", "cell": "\t", "nestcell": "\t", "emspace": " ", "enspace": " ",
+    "tab": "\t", "cell": "\t", "nestcell": "\t", "nestrow": "\n",
+    "emspace": " ", "enspace": " ",
     "qmspace": " ",
     "emdash": "\u2014", "endash": "\u2013", "bullet": "\u2022",
     "lquote": "\u2018", "rquote": "\u2019", "ldblquote": "\u201c",
@@ -708,7 +709,7 @@ _RTF_TEXT_CONTROLS = {
 }  # fmt: skip
 # Table structure, not text: hidden formatting on a cell or row mark hides
 # nothing, so these stay when the text around them is hidden.
-_RTF_TABLE_MARKS = frozenset({"cell", "nestcell", "row"})
+_RTF_TABLE_MARKS = frozenset({"cell", "nestcell", "row", "nestrow"})
 _RTF_SYMBOLS = {
     "\\": "\\",
     "{": "{",
@@ -794,6 +795,7 @@ class _RtfReader:
         self.font_cp: dict[int, str] = {}  # font -> code page of its bytes
         self.defining = 0  # font the font table is describing
         self.lbr_at = -1  # len(out) right after a \lbr, which a \line repeats
+        self.after_nestrow = False  # suppress enclosing cell/row marks after \nestrow
 
     def read(self) -> str:
         data = self.data
@@ -876,6 +878,7 @@ class _RtfReader:
         raw = text.replace("\r", "").replace("\n", "").encode("latin-1")
         if not raw:
             return  # a source line break is not text
+        self.after_nestrow = False
         data = self.data
         if (
             self._mid_character(raw)
@@ -898,6 +901,7 @@ class _RtfReader:
 
     def _take_byte(self, byte: int) -> None:
         # An escaped lead byte may be followed by a raw trail byte.
+        self.after_nestrow = False
         self._mid_character(bytes((byte,)))
         if self.group.dest:
             return
@@ -909,6 +913,7 @@ class _RtfReader:
     def _take_symbol(self, symbol: str) -> None:
         if self.group.dest:
             return
+        self.after_nestrow = False
         if self.skip:
             self.skip -= 1
         elif not self.group.suppress_text and symbol in _RTF_SYMBOLS:
@@ -917,6 +922,13 @@ class _RtfReader:
 
     def _take_word(self, word: str, n: int | None, naming: bool) -> None:
         group = self.group
+        if self.after_nestrow:
+            if word in ("cell", "nestcell", "row"):
+                # \nestrow ends the nested row; the enclosing cell/row marks
+                # that may immediately follow belong to that outer container,
+                # not to a new empty row.
+                return
+            self.after_nestrow = False
         if group.dest == "fonttbl":
             if word == "f":
                 self.defining = n or 0
@@ -1008,6 +1020,8 @@ class _RtfReader:
             self._flush()
             if not (word == "line" and self.lbr_at == len(self.out)):
                 self.out.append(_RTF_TEXT_CONTROLS[word])
+            if word == "nestrow":
+                self.after_nestrow = True
 
 
 def _extract_rtf(file_bytes: bytes) -> str:
