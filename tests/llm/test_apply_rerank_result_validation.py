@@ -10,8 +10,12 @@ pytestmark = pytest.mark.offline
 
 @pytest.mark.parametrize(
     "rerank_results",
-    [[{"index": True, "relevance_score": 0.9}], [{}, {"relevance_score": 0.99}]],
-    ids=["boolean-index", "no-usable-records"],
+    [
+        [{"index": True, "relevance_score": 0.9}],
+        [{}, {"relevance_score": 0.99}],
+        [{"content": "second", "rerank_score": "high"}],
+    ],
+    ids=["boolean-index", "no-usable-records", "non-numeric-legacy-score"],
 )
 @pytest.mark.asyncio
 async def test_malformed_results_fall_back_to_the_original_documents(rerank_results):
@@ -35,8 +39,14 @@ async def test_malformed_results_fall_back_to_the_original_documents(rerank_resu
         None,
         {"content": None, "relevance_score": 0.99},
         {"index": True, "relevance_score": 0.9, "content": "echoed text"},
+        {"content": "first", "rerank_score": True},
     ],
-    ids=["null", "no-index-no-text", "invalid-index-with-echoed-text"],
+    ids=[
+        "null",
+        "no-index-no-text",
+        "invalid-index-with-echoed-text",
+        "bad-legacy-score",
+    ],
 )
 @pytest.mark.asyncio
 async def test_valid_results_survive_malformed_items(malformed):
@@ -58,19 +68,31 @@ async def test_valid_results_survive_malformed_items(malformed):
     assert result == [{"content": "second", "rerank_score": 0.8}]
 
 
-@pytest.mark.asyncio
-async def test_duplicate_index_keeps_its_best_score_and_one_chunk_top_k_slot():
-    """A repeated index must take one chunk_top_k slot, with its highest score
-    even when a lower one comes first: keeping the first would sort the
-    document down and let min_rerank_score drop it."""
-
-    async def rerank_func(**_kwargs):
-        return [
+@pytest.mark.parametrize(
+    "rerank_results",
+    [
+        # Keep the highest score for a repeated index, even if it comes later.
+        [
             {"index": 0, "relevance_score": 0.3},
             {"index": 1, "relevance_score": 0.78},
+            # A document row after an indexed one must not end the indexed format.
+            {"content": "second"},
             {"index": 0, "relevance_score": 0.99},
             {"index": 0, "relevance_score": 0.85},
-        ]
+        ],
+        # A bad score must not consume the second slot or break the cutoff.
+        [
+            {"content": "first", "rerank_score": "0.99"},
+            {"content": "bad", "rerank_score": float("inf")},
+            {"content": "second", "rerank_score": 0.78},
+        ],
+    ],
+    ids=["duplicate-index", "legacy-scores"],
+)
+@pytest.mark.asyncio
+async def test_only_usable_results_take_chunk_top_k_slots(rerank_results):
+    async def rerank_func(**_kwargs):
+        return rerank_results
 
     result = await process_chunks_unified(
         query="query",
@@ -122,7 +144,7 @@ _MALFORMED_INDEXED_ROW = {
 @pytest.mark.parametrize(
     ("leading", "metadata_at", "trailing"),
     [
-        ({}, 1, {"relevance_score": 0.99}),
+        ({}, 1, {"index": 0, "relevance_score": 0.99}),
         ({}, 0, {"relevance_score": 0.99}),
         (_MALFORMED_INDEXED_ROW, 1, {"relevance_score": 0.99}),
         ({}, 1, _MALFORMED_INDEXED_ROW),
@@ -160,7 +182,8 @@ async def test_legacy_documents_keep_their_order_with_index_metadata(
         # A field the provider supplies wins over the recovered chunk's.
         {"content": "ranked first", "content_headings": "Provider"},
         {"content": "ranked second"},
-        {"content": "rewritten text"},
+        # A null score means unscored: the row keeps its rank.
+        {"content": "rewritten text", "rerank_score": None},
         # Either identifier disagreeing with the chunk keeps the row as sent.
         {"content": "attributed", "file_path": "provider.md"},
         {"content": "relabelled", "chunk_id": "chunk-provider", "file_path": "same.md"},
@@ -179,7 +202,12 @@ async def test_legacy_documents_keep_their_order_with_index_metadata(
     )
 
     # Only the first row has an unambiguous, consistent original source.
-    assert result == [{**unique, **legacy_results[0]}, *legacy_results[1:]]
+    assert result == [
+        {**unique, **legacy_results[0]},
+        legacy_results[1],
+        {"content": "rewritten text"},
+        *legacy_results[3:],
+    ]
 
 
 @pytest.mark.parametrize(
