@@ -592,6 +592,7 @@ LightRAG は、農業、コンピュータサイエンス、法律、混合ド�
 | [LLMProviderOptions.md](./docs/LLMProviderOptions.md) | provider 生成オプションの完全リファレンス（`OPENAI_LLM_*`、`OLLAMA_LLM_*`、`GEMINI_LLM_*`、`BEDROCK_LLM_*`、`*_EMBEDDING_*`、英語） |
 | [AsymmetricEmbedding.md](./docs/AsymmetricEmbedding.md) | クエリ／文書の非対称 embedding（`EMBEDDING_ASYMMETRIC`）とモデルごとのプレフィックス |
 | [MilvusConfigurationGuide.md](./docs/MilvusConfigurationGuide.md) | `vector_db_storage_cls_kwargs` を通じた Milvus インデックスパラメータのチューニング |
+| [QdrantTuningGuide.md](./docs/QdrantTuningGuide.md) | `QDRANT_*` 環境変数による Qdrant の量子化・ディスクベクトル・検索チューニング |
 
 **SDK と開発**
 

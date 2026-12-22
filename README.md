@@ -592,6 +592,7 @@ Entries marked 🇨🇳 also ship a Chinese translation as `*-zh.md` in the same
 | [LLMProviderOptions.md](./docs/LLMProviderOptions.md) | Complete reference for provider generation options (`OPENAI_LLM_*`, `OLLAMA_LLM_*`, `GEMINI_LLM_*`, `BEDROCK_LLM_*`, `*_EMBEDDING_*`) |
 | [AsymmetricEmbedding.md](./docs/AsymmetricEmbedding.md) | Query/document asymmetric embedding (`EMBEDDING_ASYMMETRIC`) and per-model prefixes |
 | [MilvusConfigurationGuide.md](./docs/MilvusConfigurationGuide.md) | Tuning Milvus index parameters through `vector_db_storage_cls_kwargs` |
+| [QdrantTuningGuide.md](./docs/QdrantTuningGuide.md) | Opt-in Qdrant quantization, on-disk vectors and search tuning through `QDRANT_*` environment variables |
 
 **SDK and Development**
 

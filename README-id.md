@@ -592,6 +592,7 @@ Entri yang ditandai 🇨🇳 juga menyediakan terjemahan bahasa Mandarin sebagai
 | [LLMProviderOptions.md](./docs/LLMProviderOptions.md) | Referensi lengkap opsi generation provider (`OPENAI_LLM_*`, `OLLAMA_LLM_*`, `GEMINI_LLM_*`, `BEDROCK_LLM_*`, `*_EMBEDDING_*`) |
 | [AsymmetricEmbedding.md](./docs/AsymmetricEmbedding.md) | Embedding asymmetric query/document (`EMBEDDING_ASYMMETRIC`) dan prefix per model |
 | [MilvusConfigurationGuide.md](./docs/MilvusConfigurationGuide.md) | Tuning parameter index Milvus melalui `vector_db_storage_cls_kwargs` |
+| [QdrantTuningGuide.md](./docs/QdrantTuningGuide.md) | Kuantisasi Qdrant, vektor on-disk, dan tuning pencarian melalui variabel lingkungan `QDRANT_*` |
 
 **SDK dan Development**
 

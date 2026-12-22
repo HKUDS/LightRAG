@@ -2,13 +2,14 @@ import asyncio
 import configparser
 import hashlib
 import json
+import math
 import os
 import re
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any, Callable, Collection, List, Optional, final
+from typing import Any, Callable, ClassVar, Collection, List, Optional, final
 
 import numpy as np
 import pipmaster as pm
@@ -152,6 +153,307 @@ ID_FIELD = "id"
 DEFAULT_QDRANT_UPSERT_MAX_PAYLOAD_BYTES = 16 * 1024 * 1024  # 16MB
 DEFAULT_QDRANT_UPSERT_MAX_POINTS_PER_BATCH = 128
 DEFAULT_QDRANT_DELETE_MAX_POINTS_PER_BATCH = 1000
+
+# ---------------------------------------------------------------------------
+# Opt-in collection tuning (quantization, on-disk vectors, search params)
+# ---------------------------------------------------------------------------
+#
+# QDRANT_QUANTIZATION / QDRANT_QUANTIZATION_ALWAYS_RAM / QDRANT_VECTORS_ON_DISK
+# configure the collection itself; QDRANT_SEARCH_HNSW_EF / QDRANT_SEARCH_RESCORE
+# / QDRANT_SEARCH_OVERSAMPLING configure every query. All six are unset by
+# default. An unset variable leaves an existing collection exactly as it is,
+# so a second server with an older .env does not undo another one's setting; a
+# set variable is enforced -- ``setup_collection`` applies it to new collections
+# and ``_reconcile_collection_tuning`` updates existing ones in place with
+# ``update_collection`` (Qdrant re-quantizes in the background and keeps
+# serving). The collection is shared by every workspace that uses the same
+# embedding model, so the tuning is per collection, not per workspace.
+
+QDRANT_QUANTIZATION_MODES = ("none", "scalar", "binary")
+QDRANT_SCALAR_QUANTILE = 0.99
+
+
+def _parse_env_bool_strict(name: str) -> Optional[bool]:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return None
+    value = raw.strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{name} must be true or false, got {raw!r}")
+
+
+def _parse_env_int_strict(name: str, minimum: int) -> Optional[int]:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return None
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        raise ValueError(
+            f"{name} must be an integer >= {minimum}, got {raw!r}"
+        ) from None
+    if value < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum}, got {raw!r}")
+    return value
+
+
+def _parse_env_float_strict(name: str, minimum: float) -> Optional[float]:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return None
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        value = math.nan
+    # ``float`` accepts "nan" and "inf"; neither is a usable setting.
+    if not math.isfinite(value) or value < minimum:
+        raise ValueError(f"{name} must be a finite number >= {minimum}, got {raw!r}")
+    return value
+
+
+@dataclass(frozen=True)
+class _QdrantTuning:
+    """Parsed QDRANT_* tuning variables; ``None`` means the variable is unset."""
+
+    quantization: Optional[str]
+    always_ram: Optional[bool]
+    vectors_on_disk: Optional[bool]
+    search_hnsw_ef: Optional[int]
+    search_rescore: Optional[bool]
+    search_oversampling: Optional[float]
+
+
+def _load_qdrant_tuning() -> _QdrantTuning:
+    """Parse and validate the QDRANT_* tuning variables.
+
+    Invalid values raise ``ValueError`` naming the offending variable, at
+    storage construction (server startup), never at the first query.
+    """
+    raw_quantization = os.environ.get("QDRANT_QUANTIZATION")
+    quantization: Optional[str] = None
+    if raw_quantization is not None and raw_quantization.strip():
+        quantization = raw_quantization.strip().lower()
+        if quantization not in QDRANT_QUANTIZATION_MODES:
+            raise ValueError(
+                "QDRANT_QUANTIZATION must be one of "
+                f"{QDRANT_QUANTIZATION_MODES}, got {raw_quantization!r}"
+            )
+
+    return _QdrantTuning(
+        quantization=quantization,
+        always_ram=_parse_env_bool_strict("QDRANT_QUANTIZATION_ALWAYS_RAM"),
+        vectors_on_disk=_parse_env_bool_strict("QDRANT_VECTORS_ON_DISK"),
+        search_hnsw_ef=_parse_env_int_strict("QDRANT_SEARCH_HNSW_EF", 1),
+        search_rescore=_parse_env_bool_strict("QDRANT_SEARCH_RESCORE"),
+        search_oversampling=_parse_env_float_strict("QDRANT_SEARCH_OVERSAMPLING", 1.0),
+    )
+
+
+# The storage is constructed once per namespace per workspace, so the tuning
+# notices would otherwise repeat for chunks, entities and relations with
+# identical values. Once per process is enough.
+_TUNING_NOTICES_EMITTED = False
+
+
+def _log_tuning_notices_once(tuning: _QdrantTuning) -> None:
+    """Emit the tuning startup notices once per process."""
+    global _TUNING_NOTICES_EMITTED
+    if _TUNING_NOTICES_EMITTED:
+        return
+    _TUNING_NOTICES_EMITTED = True
+    if tuning.vectors_on_disk and tuning.quantization not in ("scalar", "binary"):
+        logger.warning(
+            "Qdrant: QDRANT_VECTORS_ON_DISK=true without "
+            "QDRANT_QUANTIZATION=scalar|binary: the original vectors move to "
+            "disk with no RAM-resident quantized copy, so every search reads "
+            "them from disk. Set QDRANT_QUANTIZATION=scalar or binary to keep "
+            "a quantized copy in RAM."
+        )
+    if tuning.quantization == "binary" and tuning.search_rescore is False:
+        logger.warning(
+            "Qdrant: QDRANT_SEARCH_RESCORE=false with QDRANT_QUANTIZATION=binary: "
+            "scores are binary approximations that are not on the cosine scale, "
+            "so cosine_better_than_threshold does not filter as configured. "
+            "Leave QDRANT_SEARCH_RESCORE unset or set it to true."
+        )
+    if (
+        tuning.quantization is not None
+        or tuning.vectors_on_disk is not None
+        or tuning.search_hnsw_ef is not None
+        or tuning.search_rescore is not None
+        or tuning.search_oversampling is not None
+    ):
+        logger.info(
+            "Qdrant: QDRANT_* tuning active for every collection this process "
+            f"manages: quantization={tuning.quantization} "
+            f"always_ram={tuning.always_ram} "
+            f"vectors_on_disk={tuning.vectors_on_disk} "
+            f"search_hnsw_ef={tuning.search_hnsw_ef} "
+            f"search_rescore={tuning.search_rescore} "
+            f"search_oversampling={tuning.search_oversampling} "
+            f"(None = variable unset, existing collections untouched)"
+        )
+
+
+def _build_quantization_config(
+    tuning: _QdrantTuning,
+) -> Optional[models.ScalarQuantization | models.BinaryQuantization]:
+    """The ``quantization_config`` to send when creating a collection.
+
+    ``None`` (variable unset, or ``none``) creates the collection without
+    quantization. Disabling quantization on an existing collection needs
+    ``models.Disabled.DISABLED`` instead -- a ``None`` sent to
+    ``update_collection`` leaves the collection unchanged -- and is handled by
+    ``_reconcile_collection_tuning``. An unset QDRANT_QUANTIZATION_ALWAYS_RAM
+    builds with ``always_ram=True``.
+    """
+    always_ram = tuning.always_ram is not False
+    if tuning.quantization == "scalar":
+        return models.ScalarQuantization(
+            scalar=models.ScalarQuantizationConfig(
+                type=models.ScalarType.INT8,
+                quantile=QDRANT_SCALAR_QUANTILE,
+                always_ram=always_ram,
+            )
+        )
+    if tuning.quantization == "binary":
+        return models.BinaryQuantization(
+            binary=models.BinaryQuantizationConfig(always_ram=always_ram)
+        )
+    return None
+
+
+def _build_search_params(tuning: _QdrantTuning) -> Optional[models.SearchParams]:
+    """``SearchParams`` passed to every ``query_points`` call.
+
+    ``None`` when no QDRANT_SEARCH_* variable is set, so the call keeps its
+    exact current shape. ``rescore`` defaults to ``True`` when only
+    ``QDRANT_SEARCH_OVERSAMPLING`` is set: oversampling only pays off when the
+    extra candidates are then rescored with the original vectors.
+    """
+    if (
+        tuning.search_hnsw_ef is None
+        and tuning.search_rescore is None
+        and tuning.search_oversampling is None
+    ):
+        return None
+    quantization_params = None
+    if tuning.search_rescore is not None or tuning.search_oversampling is not None:
+        quantization_params = models.QuantizationSearchParams(
+            rescore=tuning.search_rescore
+            if tuning.search_rescore is not None
+            else True,
+            oversampling=tuning.search_oversampling,
+        )
+    return models.SearchParams(
+        hnsw_ef=tuning.search_hnsw_ef,
+        quantization=quantization_params,
+    )
+
+
+def _current_quantization_state(
+    quantization_config: Any,
+) -> tuple[str, Optional[bool]]:
+    """``(kind, always_ram)`` of a collection's ``quantization_config``.
+
+    ``other`` covers configurations these variables do not manage (product
+    quantization and friends); a set variable overrides them.
+    """
+    if quantization_config is None:
+        return "none", None
+    if isinstance(quantization_config, models.ScalarQuantization):
+        return "scalar", quantization_config.scalar.always_ram
+    if isinstance(quantization_config, models.BinaryQuantization):
+        return "binary", quantization_config.binary.always_ram
+    return "other", None
+
+
+def _reconcile_collection_tuning(
+    client: QdrantClient, collection_name: str, tuning: _QdrantTuning
+) -> None:
+    """Update an existing collection in place when a set variable differs.
+
+    Unset variables never touch the collection. Only what the variables manage
+    is compared: the quantization kind, ``always_ram`` and ``on_disk``. A
+    different scalar quantile alone is no reason to update, but any
+    quantization update writes the whole config, quantile included.
+    Single-unnamed-vector collections only: a named-vector layout is not ours
+    to reconfigure.
+    """
+    if tuning.quantization is None and tuning.vectors_on_disk is None:
+        return
+    info = client.get_collection(collection_name)
+    vectors = info.config.params.vectors
+    if not isinstance(vectors, models.VectorParams):
+        logger.warning(
+            f"Qdrant: collection '{collection_name}' does not use a single "
+            f"unnamed vector configuration; skipping QDRANT_* tuning "
+            f"reconciliation"
+        )
+        return
+    current_kind, current_always_ram = _current_quantization_state(
+        info.config.quantization_config
+    )
+
+    vectors_diff = None
+    if tuning.vectors_on_disk is not None and bool(vectors.on_disk) != (
+        tuning.vectors_on_disk
+    ):
+        # ``UpdateCollection.vectors`` takes a map keyed by vector name; the
+        # single unnamed vector our collections use is the empty-string key,
+        # and a bare ``VectorParamsDiff`` is rejected by every client in the
+        # pinned range.
+        vectors_diff = {"": models.VectorParamsDiff(on_disk=tuning.vectors_on_disk)}
+
+    quantization_diff = None
+    kind_differs = tuning.quantization not in (None, current_kind)
+    # An unset always_ram must not undo another server's setting, so it is
+    # compared only when set; a kind change still needs a value to write.
+    always_ram_differs = (
+        tuning.quantization in ("scalar", "binary")
+        and tuning.always_ram is not None
+        and bool(current_always_ram) != tuning.always_ram
+    )
+    if kind_differs or always_ram_differs:
+        quantization_diff = (
+            _build_quantization_config(tuning) or models.Disabled.DISABLED
+        )
+
+    if vectors_diff is None and quantization_diff is None:
+        return
+
+    result = client.update_collection(
+        collection_name,
+        vectors_config=vectors_diff,
+        quantization_config=quantization_diff,
+    )
+    if not result:
+        raise RuntimeError(
+            f"Qdrant: update_collection for collection '{collection_name}' "
+            f"returned false; the tuning change was not applied"
+        )
+
+    # WARNING, not INFO: the collection is shared by every workspace on the
+    # same embedding model, and the change starts a background re-quantization
+    # or segment rewrite. Two servers with different settings flip the
+    # collection on every restart -- this line is what makes that visible.
+    changes = []
+    if kind_differs:
+        changes.append(f"quantization {current_kind} -> {tuning.quantization}")
+    if always_ram_differs:
+        changes.append(f"always_ram {current_always_ram} -> {tuning.always_ram}")
+    if vectors_diff is not None:
+        changes.append(f"on_disk {bool(vectors.on_disk)} -> {tuning.vectors_on_disk}")
+    logger.warning(
+        f"Qdrant: updated collection '{collection_name}' tuning "
+        f"({', '.join(changes)}); Qdrant re-quantizes in the background and "
+        f"keeps serving -- watch the collection's optimizer_status, disk "
+        f"usage grows temporarily while it runs"
+    )
+
 
 config = configparser.ConfigParser()
 config.read("config.ini", "utf-8")
@@ -401,9 +703,26 @@ def _check_legacy_vector_dimension(
     return legacy_count
 
 
+# All-unset default for instances built without ``__post_init__`` (test
+# helpers bypassing initialization): ``initialize()`` then behaves as untuned
+# instead of crashing on ``None``. Frozen, so sharing it as a class default
+# is safe; ``ClassVar`` keeps the dataclass from turning these into fields.
+_UNTUNED = _QdrantTuning(
+    quantization=None,
+    always_ram=None,
+    vectors_on_disk=None,
+    search_hnsw_ef=None,
+    search_rescore=None,
+    search_oversampling=None,
+)
+
+
 @final
 @dataclass
 class QdrantVectorDBStorage(BaseVectorStorage):
+    _tuning: ClassVar[_QdrantTuning] = _UNTUNED
+    _search_params: ClassVar[Optional[models.SearchParams]] = None
+
     def __init__(
         self, namespace, global_config, embedding_func, workspace=None, meta_fields=None
     ):
@@ -425,6 +744,9 @@ class QdrantVectorDBStorage(BaseVectorStorage):
         vectors_config: models.VectorParams,
         hnsw_config: models.HnswConfigDiff,
         model_suffix: str,
+        quantization_config: Optional[
+            models.ScalarQuantization | models.BinaryQuantization
+        ] = None,
     ):
         """
         Setup Qdrant collection with migration support from legacy collections.
@@ -441,7 +763,11 @@ class QdrantVectorDBStorage(BaseVectorStorage):
             namespace: Base namespace (e.g., "chunks", "entities")
             workspace: Workspace identifier for data isolation
             vectors_config: Vector configuration parameters for the collection
+                (may carry ``on_disk`` from QDRANT_VECTORS_ON_DISK)
             hnsw_config: HNSW index configuration diff for the collection
+            model_suffix: Model suffix of the new collection name
+            quantization_config: Quantization configuration from
+                QDRANT_QUANTIZATION (``None`` = no quantization)
         """
         if not namespace or not workspace:
             raise ValueError("namespace and workspace must be provided")
@@ -494,6 +820,7 @@ class QdrantVectorDBStorage(BaseVectorStorage):
                     collection_name,
                     vectors_config=vectors_config,
                     hnsw_config=hnsw_config,
+                    quantization_config=quantization_config,
                 )
             except Exception as exc:
                 if not _is_collection_already_exists_error(
@@ -787,6 +1114,10 @@ class QdrantVectorDBStorage(BaseVectorStorage):
             logger.warning(
                 f"QDRANT_DELETE_MAX_POINTS_PER_BATCH={self._max_delete_points_per_batch} is non-positive, disable delete point-count splitting"
             )
+
+        self._tuning = _load_qdrant_tuning()
+        self._search_params = _build_search_params(self._tuning)
+        _log_tuning_notices_once(self._tuning)
         self._initialized = False
 
         # Deferred-embedding buffers and the per-namespace flush lock.
@@ -930,12 +1261,20 @@ class QdrantVectorDBStorage(BaseVectorStorage):
                     vectors_config=models.VectorParams(
                         size=self.embedding_func.embedding_dim,
                         distance=models.Distance.COSINE,
+                        on_disk=self._tuning.vectors_on_disk,
                     ),
                     hnsw_config=models.HnswConfigDiff(
                         payload_m=16,
                         m=0,
                     ),
                     model_suffix=self.model_suffix,
+                    quantization_config=_build_quantization_config(self._tuning),
+                )
+
+                # Enforce set QDRANT_* tuning variables on a pre-existing
+                # collection; freshly created ones already match.
+                _reconcile_collection_tuning(
+                    self._client, self.final_namespace, self._tuning
                 )
 
                 # Removed duplicate max batch size initialization
@@ -1027,6 +1366,12 @@ class QdrantVectorDBStorage(BaseVectorStorage):
             )  # higher priority for query
             embedding = embedding_result[0]
 
+        # Only added when a QDRANT_SEARCH_* variable is set, so the default
+        # call shape (and its exact-kwarg test assertions) is unchanged.
+        extra_kwargs: dict[str, Any] = {}
+        if self._search_params is not None:
+            extra_kwargs["search_params"] = self._search_params
+
         response = await run_in_qdrant_executor(
             self._client.query_points,
             collection_name=self.final_namespace,
@@ -1035,6 +1380,7 @@ class QdrantVectorDBStorage(BaseVectorStorage):
             with_payload=True,
             score_threshold=self.cosine_better_than_threshold,
             query_filter=models.Filter(must=conditions),
+            **extra_kwargs,
         )
         results = response.points
 
