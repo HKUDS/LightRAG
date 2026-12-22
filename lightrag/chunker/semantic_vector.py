@@ -521,8 +521,9 @@ def _semantic_groups_with_spans(
         return [g for i in range(2) if (g := _group(i, i)) is not None]
 
     sentences = single_sentences_list
-    if splitter.number_of_chunks == 1:
-        # The threshold is the maximum distance, so no distance can exceed it.
+    if splitter.number_of_chunks is not None and splitter.number_of_chunks <= 1:
+        # ``threshold_from_chunk_count`` clamps the target to 1 and returns the
+        # maximum distance, which no distance exceeds: one group, no embedding.
         group = _group(0, len(sentences) - 1)
         return [group] if group else []
 
@@ -601,7 +602,9 @@ async def chunking_by_semantic_vector(
             Default extends the upstream English-only pattern with
             Chinese sentence terminators ``。？！`` so mixed-language and
             pure-Chinese inputs split correctly.
-        number_of_chunks: Optional target chunk count.
+        number_of_chunks: Optional target chunk count. ``<= 1`` asks for one
+            semantic group, which needs no sentence embedding (so none is
+            requested); ``chunk_token_size`` still splits an oversized one.
         min_chunk_size: Optional minimum character size for semantic groups.
         embedding_batch_num: Items per sentence-embedding provider request.
             ``None`` uses :data:`DEFAULT_EMBEDDING_BATCH_NUM`; ``<= 0``

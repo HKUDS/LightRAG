@@ -155,7 +155,7 @@ def test_v_chunker_empty_input_returns_empty_list():
 
 
 @pytest.mark.offline
-@pytest.mark.parametrize("count", [1, 2])
+@pytest.mark.parametrize("count", [0, 1, 2])
 def test_v_chunker_spans_repeated_sentences_and_number_of_chunks(count):
     body = (
         "Repeat sentence.\n"
@@ -179,7 +179,7 @@ def test_v_chunker_spans_repeated_sentences_and_number_of_chunks(count):
 
     chunks = asyncio.run(_run())
 
-    if count == 1:
+    if count <= 1:
         embed.assert_not_called()
         assert [chunk["content"] for chunk in chunks] == [body]
     else:
