@@ -73,6 +73,11 @@ async def fetch_data(url, headers, data, timeout=None):
                     headers=response.headers,
                 )
             response_json = await response.json()
+            if not isinstance(response_json, dict):
+                raise ValueError(
+                    "Jina API returned a non-object response body: "
+                    f"{type(response_json).__name__}"
+                )
             # For the embedding token counter check; a no-op unless one is running.
             usage = response_json.get("usage")
             if isinstance(usage, dict):
@@ -80,6 +85,19 @@ async def fetch_data(url, headers, data, timeout=None):
                     usage.get("prompt_tokens") or usage.get("total_tokens")
                 )
             data_list = response_json.get("data", [])
+            if not data_list:
+                # A gateway or custom endpoint can answer 200 with an error
+                # body and no data; name that error instead of reporting an
+                # unexplained empty result.
+                error = response_json.get("error")
+                if error:
+                    raise ValueError(f"Jina API returned no embedding data: {error}")
+                return []
+            if not isinstance(data_list, list):
+                raise ValueError(
+                    "Jina API returned embedding data that is not a list: "
+                    f"{type(data_list).__name__}"
+                )
             return data_list
 
 
@@ -218,6 +236,19 @@ async def jina_embed(
             raise ValueError(
                 f"Jina API returned {len(data_list)} embeddings for {len(texts)} texts"
             )
+
+        # Rows from a gateway or custom endpoint are not guaranteed to carry
+        # the documented shape; reject them by name instead of crashing on
+        # string indices or a missing key below.
+        for position, row in enumerate(data_list):
+            if not isinstance(row, dict) or not isinstance(
+                row.get("embedding"), (list, str)
+            ):
+                raise ValueError(
+                    f"Jina API returned a malformed embedding row at "
+                    f"position {position}: expected an object with an "
+                    f"'embedding' list or base64 string"
+                )
 
         # Vector stores consume rows positionally, not by the provider's index.
         if any("index" in row for row in data_list):
