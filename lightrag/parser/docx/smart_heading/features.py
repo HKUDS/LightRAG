@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from lightrag.parser.docx.content_controls import is_hidden_inline_control
-from lightrag.parser.docx.fields import nested_field_results
+from lightrag.parser.docx.fields import hidden_content
 from lightrag.parser.docx.ooxml import (
     MC_ALTERNATE_CONTENT,
     is_on,
@@ -559,7 +559,7 @@ def _visible_first_line(para_element) -> tuple[bool, str]:
     parts: list[str] = []
     nontext_leads = False
     line_done = False
-    hidden = nested_field_results(para_element)
+    hidden = hidden_content(para_element)
 
     def visit(node) -> None:
         nonlocal nontext_leads, line_done
@@ -785,10 +785,10 @@ def extract_paragraph_physical_features(
     has_leading_page_break_run = False
     has_nonleading_page_break_run = False
     text_seen = False
-    # A nested field's result inside another field's code is not shown, so it
-    # is pruned like the subtrees above. The set holds the elements themselves,
-    # which keeps their proxies alive, so membership is stable.
-    hidden_runs = nested_field_results(para_element)
+    # Hidden text and a nested field's result in a field's code are not shown,
+    # so they are pruned like the subtrees above. The set holds the elements
+    # themselves, which keeps their proxies alive, so membership is stable.
+    hidden_runs = hidden_content(para_element)
 
     # Depth-first walk in document order, pruning opaque subtrees (drawings /
     # pictures / objects / textboxes) so their inner runs, field codes and

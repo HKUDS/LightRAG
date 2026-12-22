@@ -184,6 +184,20 @@ def _word_run(text: str) -> str:
             "x+1=2",
             id="hidden-nested-field-result-skipped",
         ),
+        # Hidden text, as a Word or a math run, also in a function's name.
+        pytest.param(
+            _math_run("x")
+            + "<w:r><w:rPr><w:vanish/></w:rPr><w:t>+9</w:t></w:r>"
+            + "<m:r><w:rPr><w:vanish/></w:rPr><m:t>+8</m:t></m:r>"
+            + "<m:func><m:fName>"
+            + "<m:r><w:rPr><w:vanish/></w:rPr><m:t>SECRET</m:t></m:r>"
+            + _math_run("sin")
+            + "</m:fName><m:e>"
+            + _math_run("y")
+            + "</m:e></m:func>",
+            r"x\sin_{}^{}{y}",
+            id="hidden-text-skipped",
+        ),
     ],
 )
 def test_word_level_content_inside_equation(inner: str, expected: str) -> None:

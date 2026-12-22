@@ -275,7 +275,7 @@ def test_table_cell_keeps_character_run_elements(run_xml: str, expected: str) ->
 # A complex field is begin, code, separate, result, end, each piece in its own
 # run, so _CHARACTER_RUN_ELEMENTS (one run per row) cannot hold these. A field
 # nested in another field's code shows nothing of its own; only the outer
-# result is shown. Both walkers share fields.nested_field_results, so the table
+# result is shown. Both walkers share fields.hidden_content, so the table
 # walker takes only the rows that reach its own branches (run, m:oMath,
 # m:oMathPara); the matching rules are pinned through the paragraph walker.
 
@@ -335,6 +335,26 @@ _FIELD_WALKER_ROWS = [
         ),
         "one",
         id="field-nested-display-equation-in-code",
+    ),
+    # Hidden text (w:vanish) is not shown either, also in an equation or as
+    # a field's result; a w:vanish switched off is.
+    pytest.param(
+        "<w:r><w:t>Price: </w:t></w:r>"
+        "<w:r><w:rPr><w:vanish/></w:rPr><w:t>120</w:t></w:r>"
+        '<w:r><w:rPr><w:vanish w:val="false"/></w:rPr><w:t>90 USD</w:t></w:r>',
+        "Price: 90 USD",
+        id="hidden-text",
+    ),
+    pytest.param(
+        _M_OPEN
+        + "<m:r><m:t>x</m:t></m:r><m:r><w:rPr><w:vanish/></w:rPr><m:t>y</m:t></m:r>"
+        "</m:oMath>"
+        + _field(
+            "<w:r><w:instrText> PAGE </w:instrText></w:r>",
+            "<w:r><w:rPr><w:vanish/></w:rPr><w:t>7</w:t></w:r>",
+        ),
+        "<equation>x</equation>",
+        id="hidden-text-in-equation-and-field-result",
     ),
 ]
 
