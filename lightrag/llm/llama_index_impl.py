@@ -99,12 +99,12 @@ async def llama_index_complete_if_cache(
     (for example ``OpenAI(max_retries=...)``); an extra retry layer here would
     multiply the provider's own attempts.
 
-    Token-limit truncation is detected only when ``response.raw`` carries an
-    OpenAI-style ``choices[0].finish_reason`` (LlamaIndex's OpenAI models and
-    their subclasses). A truncated completion is returned as
-    ``TruncatedResponse`` so the LLM cache does not store it; an empty or blank
-    one raises ``EmptyTruncatedResponseError``. Other backends report
-    truncation differently, and their responses are returned unmarked.
+    A truncated completion is returned as ``TruncatedResponse`` so the LLM
+    cache does not store it. An empty or blank one raises
+    ``EmptyTruncatedResponseError``. Detection uses ``response.raw`` and covers
+    OpenAI's first choice with ``finish_reason="length"`` and Anthropic's
+    response dictionary with ``stop_reason`` set to ``max_tokens`` or
+    ``model_context_window_exceeded``. Other responses are returned unmarked.
     """
     if enable_cot:
         logger.debug(
@@ -131,15 +131,22 @@ async def llama_index_complete_if_cache(
         )
 
         content = response.message.content
-        # LlamaIndex keeps the OpenAI chat completion on raw. Its first
-        # choice supplied the message, and only that choice signals truncation.
-        choices = getattr(getattr(response, "raw", None), "choices", None)
+        # LlamaIndex keeps the OpenAI completion object but converts the
+        # Anthropic message to a dictionary.
+        raw = getattr(response, "raw", None)
+        choices = getattr(raw, "choices", None)
+        stop_reason = raw.get("stop_reason") if isinstance(raw, dict) else None
         if (
             isinstance(choices, list)
             and choices
             and getattr(choices[0], "finish_reason", None) == "length"
-        ):
+        ) or stop_reason in ("max_tokens", "model_context_window_exceeded"):
             if not content or not content.strip():
+                if stop_reason == "model_context_window_exceeded":
+                    raise EmptyTruncatedResponseError(
+                        "The context window is full. Please shorten the input "
+                        "or use a model with a larger context window."
+                    )
                 raise EmptyTruncatedResponseError(
                     empty_length_truncated_hint("consider raising max_tokens")
                 )

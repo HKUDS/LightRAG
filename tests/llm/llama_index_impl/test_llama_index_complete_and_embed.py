@@ -37,15 +37,15 @@ class _FakeChatResponse:
         self.message = _FakeMessage(content)
 
 
+def _openai_raw(finish_reason: str) -> SimpleNamespace:
+    return SimpleNamespace(choices=[SimpleNamespace(finish_reason=finish_reason)])
+
+
 class _FakeLLM:
-    def __init__(
-        self, content: str = "answer", *, finish_reason: str | None = None
-    ) -> None:
+    def __init__(self, content: str = "answer", *, raw: object = None) -> None:
         self.response = _FakeChatResponse(content)
-        if finish_reason is not None:
-            self.response.raw = SimpleNamespace(
-                choices=[SimpleNamespace(finish_reason=finish_reason)]
-            )
+        if raw is not None:
+            self.response.raw = raw
         self.received_kwargs = None
         self.received_messages = None
 
@@ -124,26 +124,53 @@ async def test_llama_index_complete_forwards_chat_kwargs():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("finish_reason", ["stop", "length"])
-async def test_llama_index_complete_folds_max_tokens_into_chat_kwargs(finish_reason):
+@pytest.mark.parametrize(
+    "raw, truncated",
+    [
+        pytest.param(_openai_raw("stop"), False, id="openai-stop"),
+        pytest.param(_openai_raw("length"), True, id="openai-length"),
+        pytest.param({"stop_reason": "end_turn"}, False, id="anthropic-end-turn"),
+        pytest.param({"stop_reason": "max_tokens"}, True, id="anthropic-max-tokens"),
+        pytest.param(
+            {"stop_reason": "model_context_window_exceeded"},
+            True,
+            id="anthropic-context-limit",
+        ),
+    ],
+)
+async def test_llama_index_complete_folds_max_tokens_into_chat_kwargs(raw, truncated):
     """max_tokens is injected by use_llm_func_with_cache when configured.
     llama_index_complete_if_cache has no top-level parameter for it, but
     forwards chat_kwargs straight into achat() -- so it must be folded in
     there instead of silently discarded."""
-    llm = _FakeLLM(content="some text", finish_reason=finish_reason)
+    llm = _FakeLLM(content="some text", raw=raw)
 
     result = await llama_index_complete("hi", llm_instance=llm, max_tokens=256)
 
     assert llm.received_kwargs == {"max_tokens": 256}
     assert result == "some text"
-    assert is_truncated_response(result) is (finish_reason == "length")
+    assert is_truncated_response(result) is truncated
 
 
 @pytest.mark.asyncio
-async def test_llama_index_complete_rejects_empty_truncated_response():
-    llm = _FakeLLM(content="   ", finish_reason="length")
+@pytest.mark.parametrize(
+    "raw, hint",
+    [
+        pytest.param(_openai_raw("length"), "token limit", id="openai-length"),
+        pytest.param(
+            {"stop_reason": "max_tokens"}, "max_tokens", id="anthropic-max-tokens"
+        ),
+        pytest.param(
+            {"stop_reason": "model_context_window_exceeded"},
+            "shorten the input",
+            id="anthropic-context-limit",
+        ),
+    ],
+)
+async def test_llama_index_complete_rejects_empty_truncated_response(raw, hint):
+    llm = _FakeLLM(content="   ", raw=raw)
 
-    with pytest.raises(EmptyTruncatedResponseError, match="token limit"):
+    with pytest.raises(EmptyTruncatedResponseError, match=hint):
         await llama_index_complete("hi", llm_instance=llm)
 
 
