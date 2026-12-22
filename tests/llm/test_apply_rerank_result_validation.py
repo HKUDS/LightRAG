@@ -13,9 +13,9 @@ pytestmark = pytest.mark.offline
     [
         [{"index": True, "relevance_score": 0.9}],
         [{}, {"relevance_score": 0.99}],
-        [{"content": "second", "rerank_score": None}],
+        [{"content": "second", "rerank_score": "high"}],
     ],
-    ids=["boolean-index", "no-usable-records", "null-legacy-score"],
+    ids=["boolean-index", "no-usable-records", "non-numeric-legacy-score"],
 )
 @pytest.mark.asyncio
 async def test_malformed_results_fall_back_to_the_original_documents(rerank_results):
@@ -75,6 +75,8 @@ async def test_valid_results_survive_malformed_items(malformed):
         [
             {"index": 0, "relevance_score": 0.3},
             {"index": 1, "relevance_score": 0.78},
+            # A document row after an indexed one must not end the indexed format.
+            {"content": "second"},
             {"index": 0, "relevance_score": 0.99},
             {"index": 0, "relevance_score": 0.85},
         ],
@@ -142,7 +144,7 @@ _MALFORMED_INDEXED_ROW = {
 @pytest.mark.parametrize(
     ("leading", "metadata_at", "trailing"),
     [
-        ({}, 1, {"relevance_score": 0.99}),
+        ({}, 1, {"index": 0, "relevance_score": 0.99}),
         ({}, 0, {"relevance_score": 0.99}),
         (_MALFORMED_INDEXED_ROW, 1, {"relevance_score": 0.99}),
         ({}, 1, _MALFORMED_INDEXED_ROW),
@@ -180,7 +182,8 @@ async def test_legacy_documents_keep_their_order_with_index_metadata(
         # A field the provider supplies wins over the recovered chunk's.
         {"content": "ranked first", "content_headings": "Provider"},
         {"content": "ranked second"},
-        {"content": "rewritten text"},
+        # A null score means unscored: the row keeps its rank.
+        {"content": "rewritten text", "rerank_score": None},
         # Either identifier disagreeing with the chunk keeps the row as sent.
         {"content": "attributed", "file_path": "provider.md"},
         {"content": "relabelled", "chunk_id": "chunk-provider", "file_path": "same.md"},
@@ -199,7 +202,12 @@ async def test_legacy_documents_keep_their_order_with_index_metadata(
     )
 
     # Only the first row has an unambiguous, consistent original source.
-    assert result == [{**unique, **legacy_results[0]}, *legacy_results[1:]]
+    assert result == [
+        {**unique, **legacy_results[0]},
+        legacy_results[1],
+        {"content": "rewritten text"},
+        *legacy_results[3:],
+    ]
 
 
 @pytest.mark.parametrize(

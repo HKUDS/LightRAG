@@ -8449,8 +8449,11 @@ async def _rerank_documents(
     ``file_path``, ...), with the reranker's own fields winning. A text shared
     by several chunks, a rewritten text, or a ``chunk_id`` / ``file_path`` that
     disagrees with the chunk leaves the document as the reranker returned it.
-    An optional legacy ``rerank_score`` follows the same finite-number rules as
-    an indexed score. Discard invalid rows before choosing the format or top_n.
+    A legacy ``rerank_score`` is optional because the row order is the ranking:
+    a missing or null score means unscored, and the document is kept without one.
+    Any other score follows the same finite-number rules as an indexed score.
+    Rows with an invalid score are discarded before the format is chosen and
+    before ``top_n`` is applied.
     """
     if not enable_rerank or not retrieved_docs:
         return retrieved_docs, False
@@ -8535,12 +8538,14 @@ async def _rerank_documents(
                         for key in ("chunk_id", "file_path")
                     ):
                         result = {**source, **result}
-                    if "rerank_score" in result:
-                        score, _ = _normalize_rerank_score(result["rerank_score"])
+                    raw_score = result.get("rerank_score")
+                    doc = {k: v for k, v in result.items() if k != "rerank_score"}
+                    if raw_score is not None:
+                        score, _ = _normalize_rerank_score(raw_score)
                         if score is None:
                             continue
-                        result = {**result, "rerank_score": score}
-                    reranked_docs.append(result)
+                        doc["rerank_score"] = score
+                    reranked_docs.append(doc)
 
             if best_by_index:
                 reranked_docs = list(best_by_index.values())
