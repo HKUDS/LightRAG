@@ -56,22 +56,6 @@ def _walk_live_view(view, method: str):
         yield item
 
 
-def _graph_edge_id(source: str, target: str) -> str:
-    r"""Edge id for a ``get_knowledge_graph`` result: ``source-target``.
-
-    A ``-`` or ``\`` inside an entity name is escaped with ``\``, so one id
-    names exactly one endpoint pair. Joined without escaping, ``("A", "B-C")``
-    and ``("A-B", "C")`` both gave ``A-B-C``, and the duplicate check below
-    dropped the second edge from the result. Names without either character
-    keep their plain ``A-B`` id.
-    """
-
-    def escape(name: str) -> str:
-        return name.replace("\\", "\\\\").replace("-", "\\-")
-
-    return f"{escape(source)}-{escape(target)}"
-
-
 @final
 @dataclass
 class NetworkXStorage(BaseGraphStorage):
@@ -1393,11 +1377,14 @@ class NetworkXStorage(BaseGraphStorage):
         # Add edges to result
         for edge in subgraph.edges():
             source, target = edge
-            # Esure unique edge_id for undirect graph
+            # One orientation per undirected edge
             if str(source) > str(target):
                 source, target = target, source
-            edge_id = _graph_edge_id(str(source), str(target))
-            if edge_id in seen_edges:
+            # The id is for display: names may contain "-", so distinct pairs can
+            # share one. Only the endpoint pair identifies an edge.
+            edge_id = f"{source}-{target}"
+            edge_key = (str(source), str(target))
+            if edge_key in seen_edges:
                 continue
 
             edge_data = dict(subgraph.edges[edge])
@@ -1412,7 +1399,7 @@ class NetworkXStorage(BaseGraphStorage):
                     properties=edge_data,
                 )
             )
-            seen_edges.add(edge_id)
+            seen_edges.add(edge_key)
 
         logger.info(
             f"[{self.workspace}] Subgraph query successful | Node count: {len(result.nodes)} | Edge count: {len(result.edges)}"

@@ -86,4 +86,43 @@ describe('useLightragGraph', () => {
       queryGraphs.mockRestore()
     }
   })
+
+  // NetworkX, MongoDB and PGTable build edge.id as "source-target", so these two
+  // edges share the id "A-B-C".
+  test('expanding and editing keep edges that share an id apart', async () => {
+    const node = (id: string) => ({ id, labels: [id], properties: {} })
+    const edge = (source: string, target: string, keywords: string) => ({
+      id: `${source}-${target}`, source, target, type: 'DIRECTED', properties: { keywords }
+    })
+    const queryGraphs = spyOn(api, 'queryGraphs')
+      .mockResolvedValueOnce({ nodes: ['A', 'A-B', 'C'].map(node), edges: [] })
+      .mockResolvedValueOnce({
+        nodes: ['A', 'A-B', 'C', 'B-C'].map(node),
+        edges: [edge('A', 'B-C', 'first'), edge('A-B', 'C', 'second')]
+      })
+    const rawEdges = () => (useGraphStore.getState().rawGraph?.edges ?? [])
+      .map((e) => [e.source, e.target, e.properties.keywords])
+    try {
+      act(() => {
+        useSettingsStore.getState().setQueryLabel('A')
+        useGraphStore.getState().setGraphDataFetchAttempted(false)
+      })
+      renderWithProviders(<GraphProbe />)
+      await waitFor(() => expect(useGraphStore.getState().sigmaGraph?.order).toBe(3))
+
+      act(() => useGraphStore.getState().triggerNodeExpand('A'))
+      await waitFor(() => expect(rawEdges()).toEqual([
+        ['A', 'B-C', 'first'], ['A-B', 'C', 'second']
+      ]))
+      const { sigmaGraph, rawGraph, updateEdgeAndSelect } = useGraphStore.getState()
+      expect(sigmaGraph?.size).toBe(2)
+
+      const { dynamicId } = rawGraph!.edges[0]
+      await act(() => updateEdgeAndSelect(dynamicId, 'A', 'B-C', 'keywords', 'edited'))
+      expect(rawEdges()).toEqual([['A', 'B-C', 'edited'], ['A-B', 'C', 'second']])
+      expect(sigmaGraph?.getEdgeAttribute(dynamicId, 'label')).toBe('edited')
+    } finally {
+      queryGraphs.mockRestore()
+    }
+  })
 })

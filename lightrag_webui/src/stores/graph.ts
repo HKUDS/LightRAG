@@ -57,9 +57,9 @@ export class RawGraph {
   edges: RawEdgeType[] = []
   // nodeIDMap: map node id to index in nodes array (SigmaGraph has nodeId as key)
   nodeIdMap: Record<string, number> = {}
-  // edgeIDMap: map edge id to index in edges array (SigmaGraph not use id as key)
-  edgeIdMap: Record<string, number> = {}
   // edgeDynamicIdMap: map edge dynamic id to index in edges array (SigmaGraph has DynamicId as key)
+  // There is no map by edge.id: some storages build it as "source-target", so
+  // two edges can share one. Never use edge.id as a key.
   edgeDynamicIdMap: Record<string, number> = {}
 
   getNode = (nodeId: string) => {
@@ -70,8 +70,8 @@ export class RawGraph {
     return undefined
   }
 
-  getEdge = (edgeId: string, dynamicId: boolean = true) => {
-    const edgeIndex = dynamicId ? this.edgeDynamicIdMap[edgeId] : this.edgeIdMap[edgeId]
+  getEdge = (dynamicId: string) => {
+    const edgeIndex = this.edgeDynamicIdMap[dynamicId]
     if (edgeIndex !== undefined) {
       return this.edges[edgeIndex]
     }
@@ -186,7 +186,7 @@ interface GraphState {
 
   // Methods for updating graph elements and UI state together
   updateNodeAndSelect: (nodeId: string, entityId: string, propertyName: string, newValue: string) => Promise<void>
-  updateEdgeAndSelect: (edgeId: string, dynamicId: string, sourceId: string, targetId: string, propertyName: string, newValue: string) => Promise<void>
+  updateEdgeAndSelect: (dynamicId: string, sourceId: string, targetId: string, propertyName: string, newValue: string) => Promise<void>
 }
 
 const useGraphStoreBase = create<GraphState>()((set, get) => ({
@@ -438,7 +438,7 @@ const useGraphStoreBase = create<GraphState>()((set, get) => ({
     }
   },
 
-  updateEdgeAndSelect: async (edgeId: string, dynamicId: string, sourceId: string, targetId: string, propertyName: string, newValue: string) => {
+  updateEdgeAndSelect: async (dynamicId: string, sourceId: string, targetId: string, propertyName: string, newValue: string) => {
     // Get current state
     const state = get()
     const { sigmaGraph, rawGraph } = state
@@ -449,10 +449,10 @@ const useGraphStoreBase = create<GraphState>()((set, get) => ({
     }
 
     try {
-      const edgeIndex = rawGraph.edgeIdMap[String(edgeId)]
+      const edgeIndex = rawGraph.edgeDynamicIdMap[dynamicId]
       if (edgeIndex !== undefined && rawGraph.edges[edgeIndex]) {
         rawGraph.edges[edgeIndex].properties[propertyName] = newValue
-        if(dynamicId !== undefined && propertyName === 'keywords') {
+        if (propertyName === 'keywords') {
           sigmaGraph.setEdgeAttribute(dynamicId, 'label', newValue)
         }
       }
