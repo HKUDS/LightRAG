@@ -1184,6 +1184,41 @@ async def _verify_mirrored_id_mapping(client: AsyncOpenSearch, index_name: str) 
         )
 
 
+async def _disable_date_detection(
+    client: AsyncOpenSearch,
+    index_name: str,
+    workspace: str,
+    *,
+    mapping: dict[str, Any] | None = None,
+) -> None:
+    """Turn date detection off on an index created by an older release.
+
+    ``date_detection`` is updatable in place and the update keeps ``_meta``,
+    so this protects every dynamic field the index has not mapped yet while
+    leaving explicitly mapped ``date`` fields (such as ``created_at`` /
+    ``updated_at`` on doc status) unchanged. A field already typed ``date``
+    keeps its type and must be reindexed through an index created by this
+    release. A failed update only logs a warning.
+    """
+    if mapping is None:
+        try:
+            mapping = await client.indices.get_mapping(index=index_name)
+        except OpenSearchException:
+            return
+    mappings = mapping.get(index_name, {}).get("mappings", {})
+    if mappings.get("date_detection") is False:
+        return
+    try:
+        await client.indices.put_mapping(
+            index=index_name, body={"date_detection": False}
+        )
+        logger.info(f"[{workspace}] Disabled date detection on {index_name}")
+    except OpenSearchException as e:
+        logger.warning(
+            f"[{workspace}] Failed to disable date detection on {index_name}: {e}"
+        )
+
+
 @final
 @dataclass
 class OpenSearchKVStorage(BaseKVStorage):
@@ -1339,34 +1374,8 @@ class OpenSearchKVStorage(BaseKVStorage):
         )
 
     async def _disable_date_detection(self) -> None:
-        """Turn date detection off on a KV index created by an older release.
-
-        ``date_detection`` is updatable in place and the update keeps
-        ``_meta``, so this protects every field the index has not mapped yet.
-        A field already typed ``date`` keeps its type: recover it by
-        reindexing the rows through an index created by this release, never by
-        clearing the namespace (in ``full_entities`` / ``full_relations`` that
-        drops the purge anchors). A failed update only logs a warning.
-        """
-        try:
-            mapping = await self.client.indices.get_mapping(index=self._index_name)
-        except OpenSearchException:
-            return
-        mappings = mapping.get(self._index_name, {}).get("mappings", {})
-        if mappings.get("date_detection") is False:
-            return
-        try:
-            await self.client.indices.put_mapping(
-                index=self._index_name, body={"date_detection": False}
-            )
-            logger.info(
-                f"[{self.workspace}] Disabled date detection on {self._index_name}"
-            )
-        except OpenSearchException as e:
-            logger.warning(
-                f"[{self.workspace}] Failed to disable date detection on "
-                f"{self._index_name}: {e}"
-            )
+        """Turn date detection off on a KV index created by an older release."""
+        await _disable_date_detection(self.client, self._index_name, self.workspace)
 
     async def finalize(self):
         """Flush pending writes and release the OpenSearch client connection.
@@ -2506,6 +2515,7 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
                 body = {
                     "mappings": {
                         "dynamic": True,
+                        "date_detection": False,
                         "_meta": _workspace_index_meta(
                             self.workspace, self.final_namespace
                         ),
@@ -2543,6 +2553,9 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
                 )
                 await self._ensure_content_hash_mapping()
                 await self._ensure_scheduling_fields_mapping()
+                await _disable_date_detection(
+                    self.client, self._index_name, self.workspace
+                )
                 # Unconditional for every pre-existing index. Gating this on
                 # "we just added the mapping" was wrong: the mapping present
                 # does NOT imply the values are present. A snapshot restore, a
@@ -4321,11 +4334,14 @@ class OpenSearchGraphStorage(BaseGraphStorage):
             )
 
     async def _create_indices_if_not_exist(self):
+        created_nodes = False
+        created_edges = False
         try:
             if not await self.client.indices.exists(index=self._nodes_index):
                 body = {
                     "mappings": {
                         "dynamic": True,
+                        "date_detection": False,
                         "_meta": _workspace_index_meta(
                             self.workspace, self.final_namespace
                         ),
@@ -4347,6 +4363,7 @@ class OpenSearchGraphStorage(BaseGraphStorage):
                     },
                 }
                 await self.client.indices.create(index=self._nodes_index, body=body)
+                created_nodes = True
                 logger.info(
                     f"[{self.workspace}] Created nodes index: {self._nodes_index}"
                 )
@@ -4359,6 +4376,7 @@ class OpenSearchGraphStorage(BaseGraphStorage):
                 body = {
                     "mappings": {
                         "dynamic": True,
+                        "date_detection": False,
                         # The readiness flag is stamped at creation: the
                         # index is empty and built from the current mapping,
                         # so every edge it will ever hold carries `endpoints`
@@ -4391,6 +4409,7 @@ class OpenSearchGraphStorage(BaseGraphStorage):
                     },
                 }
                 await self.client.indices.create(index=self._edges_index, body=body)
+                created_edges = True
                 self._edge_endpoints_mapped = True
                 self._edge_endpoints_ready = True
                 logger.info(
@@ -4403,10 +4422,15 @@ class OpenSearchGraphStorage(BaseGraphStorage):
         # Runs before _migrate_edges_to_canonical_id_if_needed (see
         # initialize) so a colliding deployment never reindexes another
         # workspace's edges.
-        for index_name in (self._nodes_index, self._edges_index):
+        for index_name, created in (
+            (self._nodes_index, created_nodes),
+            (self._edges_index, created_edges),
+        ):
             await _claim_index_for_workspace(
                 self.client, index_name, self.workspace, self.final_namespace
             )
+            if not created:
+                await _disable_date_detection(self.client, index_name, self.workspace)
 
     async def _migrate_edges_to_canonical_id_if_needed(self) -> None:
         """One-time reindex of edge docs onto canonical (sorted-pair) ``_id``s.
@@ -7426,6 +7450,9 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
                 mapping = await self.client.indices.get_mapping(index=self._index_name)
                 self._assert_index_is_usable(mapping)
                 await self._ensure_doc_filter_mapping(mapping)
+                await _disable_date_detection(
+                    self.client, self._index_name, self.workspace, mapping=mapping
+                )
                 return
 
             ef_construction = int(
@@ -7474,6 +7501,7 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
                         ),
                     },
                     "dynamic": True,
+                    "date_detection": False,
                     # Ownership identity plus the embedding-space provenance.
                     # The index name carries no model on this backend, so the
                     # marker is the ONLY record of which model wrote these
@@ -7527,6 +7555,9 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
             # call the field stays unmapped (doc_ids refused) until the first
             # chunk write maps it dynamically as text, never as keyword.
             await self._ensure_doc_filter_mapping(mapping)
+            await _disable_date_detection(
+                self.client, self._index_name, self.workspace, mapping=mapping
+            )
 
     async def _ensure_doc_filter_mapping(self, mapping: dict) -> None:
         """Map ``full_doc_id`` as ``keyword`` on an existing chunk index that

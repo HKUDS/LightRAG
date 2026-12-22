@@ -2075,6 +2075,60 @@ class TestDocStatusStorage:
         )
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "existing_mapping, expect_put",
+        [
+            pytest.param(None, False, id="created"),
+            pytest.param({}, True, id="legacy_index_updated"),
+            pytest.param({"date_detection": False}, False, id="already_off"),
+        ],
+    )
+    async def test_initialize_turns_date_detection_off(
+        self, global_config, embed_func, mock_client, existing_mapping, expect_put
+    ):
+        """Dynamic fields (such as content_summary) must not be typed as dates,
+        while explicitly mapped created_at/updated_at remain date fields."""
+        s = self._make(global_config, embed_func)
+        if existing_mapping is not None:
+            mock_client.indices.exists = AsyncMock(return_value=True)
+            mock_client.indices.get_mapping = AsyncMock(
+                return_value={
+                    s._index_name: {
+                        "mappings": {
+                            **existing_mapping,
+                            "_meta": _workspace_index_meta(
+                                s.workspace, s.final_namespace
+                            ),
+                            "properties": {
+                                "content_hash": {"type": "keyword"},
+                                "__mirrored_id": {"type": "keyword"},
+                                "created_at": {"type": "date"},
+                                "updated_at": {"type": "date"},
+                            },
+                        }
+                    }
+                }
+            )
+            mock_client.count = AsyncMock(return_value={"count": 0})
+        mock_client.indices.put_mapping = AsyncMock()
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            await s.initialize()
+        if existing_mapping is None:
+            mappings = mock_client.indices.create.call_args.kwargs["body"]["mappings"]
+            assert (mappings["dynamic"], mappings["date_detection"]) == (True, False)
+            assert mappings["properties"]["created_at"] == {"type": "date"}
+            assert mappings["properties"]["updated_at"] == {"type": "date"}
+        else:
+            mock_client.indices.create.assert_not_awaited()
+        puts = [
+            c.kwargs
+            for c in mock_client.indices.put_mapping.await_args_list
+            if "date_detection" in c.kwargs["body"]
+        ]
+        expected = [{"index": s._index_name, "body": {"date_detection": False}}]
+        assert puts == (expected if expect_put else [])
+
+    @pytest.mark.asyncio
     async def test_get_by_id(self, global_config, embed_func, mock_client):
         mock_client.mget = AsyncMock(
             return_value={
@@ -2740,6 +2794,69 @@ class TestGraphStorage:
             embedding_func=embed_func,
             workspace=workspace,
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "existing_mapping, expect_put",
+        [
+            pytest.param(None, False, id="created"),
+            pytest.param({}, True, id="legacy_index_updated"),
+            pytest.param({"date_detection": False}, False, id="already_off"),
+        ],
+    )
+    async def test_initialize_turns_date_detection_off(
+        self, global_config, embed_func, mock_client, existing_mapping, expect_put
+    ):
+        """Both node and edge graph indexes disable date_detection on creation
+        and in place on pre-existing indexes."""
+        s = self._make(global_config, embed_func)
+        if existing_mapping is not None:
+            mock_client.indices.exists = AsyncMock(return_value=True)
+
+            async def _get_mapping(index):
+                meta = _workspace_index_meta(s.workspace, s.final_namespace)
+                if index == s._edges_index:
+                    meta = {
+                        **meta,
+                        "lightrag_edge_endpoints_ready": True,
+                        "lightrag_canonical_edge_id": True,
+                    }
+                return {
+                    index: {
+                        "mappings": {
+                            **existing_mapping,
+                            "_meta": meta,
+                            "properties": {
+                                "endpoints": {"type": "keyword"},
+                            },
+                        }
+                    }
+                }
+
+            mock_client.indices.get_mapping = AsyncMock(side_effect=_get_mapping)
+        mock_client.indices.put_mapping = AsyncMock()
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            await s.initialize()
+        if existing_mapping is None:
+            assert mock_client.indices.create.await_count == 2
+            for call in mock_client.indices.create.await_args_list:
+                mappings = call.kwargs["body"]["mappings"]
+                assert (mappings["dynamic"], mappings["date_detection"]) == (
+                    True,
+                    False,
+                )
+        else:
+            mock_client.indices.create.assert_not_awaited()
+        puts = [
+            c.kwargs
+            for c in mock_client.indices.put_mapping.await_args_list
+            if "date_detection" in c.kwargs["body"]
+        ]
+        expected = [
+            {"index": s._nodes_index, "body": {"date_detection": False}},
+            {"index": s._edges_index, "body": {"date_detection": False}},
+        ]
+        assert puts == (expected if expect_put else [])
 
     @pytest.mark.asyncio
     async def test_has_edge(self, global_config, embed_func, mock_client):
@@ -4405,6 +4522,58 @@ class TestVectorStorage:
             workspace=workspace,
             meta_fields={"content", "entity_name", "src_id", "tgt_id"},
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "existing_mapping, expect_put",
+        [
+            pytest.param(None, False, id="created"),
+            pytest.param({}, True, id="legacy_index_updated"),
+            pytest.param({"date_detection": False}, False, id="already_off"),
+        ],
+    )
+    async def test_initialize_turns_date_detection_off(
+        self, global_config, embed_func, mock_client, existing_mapping, expect_put
+    ):
+        """Vector indexes disable date_detection on creation and in place on
+        pre-existing indexes so dynamic metadata fields (such as source_id) are
+        never coerced to dates."""
+        s = self._make(global_config, embed_func)
+        if existing_mapping is not None:
+            mock_client.indices.exists = AsyncMock(return_value=True)
+            mock_client.indices.get_mapping = AsyncMock(
+                return_value={
+                    s._index_name: {
+                        "mappings": {
+                            **existing_mapping,
+                            "_meta": _workspace_index_meta(
+                                s.workspace, s.final_namespace
+                            ),
+                            "properties": {
+                                "vector": {
+                                    "type": "knn_vector",
+                                    "dimension": embed_func.embedding_dim,
+                                },
+                            },
+                        }
+                    }
+                }
+            )
+        mock_client.indices.put_mapping = AsyncMock()
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            await s.initialize()
+        if existing_mapping is None:
+            mappings = mock_client.indices.create.call_args.kwargs["body"]["mappings"]
+            assert (mappings["dynamic"], mappings["date_detection"]) == (True, False)
+        else:
+            mock_client.indices.create.assert_not_awaited()
+        puts = [
+            c.kwargs
+            for c in mock_client.indices.put_mapping.await_args_list
+            if "date_detection" in c.kwargs["body"]
+        ]
+        expected = [{"index": s._index_name, "body": {"date_detection": False}}]
+        assert puts == (expected if expect_put else [])
 
     @pytest.mark.asyncio
     async def test_cosine_threshold_required(self, embed_func):
