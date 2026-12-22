@@ -432,6 +432,11 @@ const useGraphStoreBase = create<GraphState>()((set, get) => ({
         // Trigger a re-render by incrementing the version counter
         set((state) => ({ graphDataVersion: state.graphDataVersion + 1 }))
       }
+
+      // The search index still holds the old name; drop it so it is rebuilt
+      if (propertyName === 'entity_id') {
+        get().resetSearchEngine()
+      }
     } catch (error) {
       console.error('Error updating node in graph:', error)
       throw createErrorWithCause('Failed to update node in graph', error)
