@@ -519,6 +519,27 @@ def test_control_word_is_separated_from_a_following_letter(body, expected):
 
 
 @pytest.mark.parametrize(
+    "empty_run",
+    [
+        "<m:r><m:t/></m:r>",
+        "<m:t/>",
+    ],
+    ids=["in-run", "text-child"],
+)
+@pytest.mark.offline
+def test_empty_math_run_does_not_discard_the_equation(empty_run: str) -> None:
+    math = ET.fromstring(
+        f"<m:oMath {MATH_NS}>"
+        "<m:r><m:t>x</m:t></m:r>"
+        f"{empty_run}"
+        "<m:r><m:t>+1</m:t></m:r>"
+        "</m:oMath>"
+    )
+
+    assert convert_omml_to_latex(math) == "x +1"
+
+
+@pytest.mark.parametrize(
     ("chr_val", "operator"),
     [
         # Word's large-operator gallery writes these as m:chr; each one used

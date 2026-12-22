@@ -348,7 +348,7 @@ class OMMLParser:
             "≤": "\\leq ",
             "≥": "\\geq ",
         }
-        text = root.text.split()
+        text = (root.text or "").split()
         if not text:
             return " "
         for i, t in enumerate(text):
