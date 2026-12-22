@@ -41,6 +41,7 @@ from lightrag.constants import (
     FILE_EXTRACTION_SUMMARY_PREFIX,
     FULL_DOCS_FORMAT_CUSTOM_CHUNKS,
     FULL_DOCS_FORMAT_LIGHTRAG,
+    GRAPH_FIELD_SEP,
     KG_PURGE_METADATA_KEY,
     KG_WRITE_STATE_METADATA_KEY,
     LIGHTRAG_DOC_CONTENT_PREFIX,
@@ -61,6 +62,7 @@ from lightrag.parser.routing import (
     default_chunker_config,
 )
 from lightrag.utils import (
+    compute_args_hash,
     compute_mdhash_id,
     get_content_summary,
     LLM_TRUNCATION_METADATA_KEY,
@@ -202,6 +204,10 @@ def build_chunks_dict_from_chunking_result(
             chunk_key = f"{doc_id}-chunk-{order:03d}"
         else:
             chunk_key = compute_mdhash_id(f"{doc_id}:{chunk_content}", prefix="chunk-")
+
+        # Graph source IDs are split on GRAPH_FIELD_SEP and stripped on read.
+        if GRAPH_FIELD_SEP in chunk_key or chunk_key != chunk_key.strip():
+            chunk_key = compute_args_hash(doc_id, chunk_key)
 
         # Collision guard: two entries of one document must never share a
         # key, or the later one silently overwrites the earlier.
