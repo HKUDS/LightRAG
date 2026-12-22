@@ -15,7 +15,7 @@ import codecs
 import json
 import re
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack
 from dataclasses import dataclass
 from html import unescape
@@ -338,9 +338,9 @@ def _docx_table_grid_rows(tbl, budget) -> Iterator[list[str]]:
 
 
 # The shapes of a slide or group whose text the PPTX extractor reads: shapes
-# with a text body, groups, and the frames of tables and charts. python-pptx
-# also builds pictures and connectors, which hold no text, and fails on ink
-# (p:contentPart) at the top of a slide.
+# with a text body, groups, and the frames of tables, charts and SmartArt.
+# python-pptx also builds pictures and connectors, which hold no text, and
+# fails on ink (p:contentPart) at the top of a slide.
 _PPTX_TEXT_SHAPE_TAGS = frozenset(
     "{http://schemas.openxmlformats.org/presentationml/2006/main}" + tag
     for tag in ("sp", "grpSp", "graphicFrame")
@@ -373,8 +373,99 @@ def _unwrap_pptx_alternate_content(shape_tree) -> None:
         shape_tree.remove(alternate)
 
 
+_DGM = "{http://schemas.openxmlformats.org/drawingml/2006/diagram}"
+
+
+def _pptx_diagram_part(shape):
+    """The part holding the text of a SmartArt frame, or ``None``.
+
+    ``None`` for any other shape, and for a frame whose ``relIds`` does not
+    resolve to a diagram data part. That element is matched in any namespace:
+    some older files have ``a:relIds`` instead of ``dgm:relIds``.
+    """
+    from pptx.opc.constants import RELATIONSHIP_TYPE as RT
+    from pptx.oxml.ns import qn
+
+    rel_ids = next(shape.element.iter("{*}relIds"), None)
+    if rel_ids is None:
+        return None
+    try:
+        rel = shape.part.rels[rel_ids.get(qn("r:dm"))]
+    except KeyError:
+        return None
+    if rel.is_external or rel.reltype != RT.DIAGRAM_DATA:
+        return None
+    return rel.target_part
+
+
+def _pptx_diagram_text(part) -> str:
+    """Text of a SmartArt data part, one line per paragraph that has text.
+
+    The part may list its points in any order. The order on the slide is the
+    tree of the ``parOf`` connections, siblings by ``srcOrd``: a parent comes
+    before its children. A connection has two points of its own
+    (``parTransId``, ``sibTransId``), whose text some layouts show on an arrow
+    or next to the child; it is read around the child's text.
+
+    A part that cannot be parsed gives no text, like a frame that does not
+    resolve, and a paragraph with an invalid run is left out: neither may fail
+    the deck.
+    """
+    from lxml.etree import XMLSyntaxError
+    from pptx.exc import InvalidXmlError
+    from pptx.oxml import parse_xml
+
+    children: dict[str, list] = {}
+    try:
+        model = parse_xml(part.blob)
+        for connection in model.iter(_DGM + "cxn"):
+            if connection.get("type", "parOf") == "parOf":
+                children.setdefault(connection.get("srcId"), []).append(connection)
+        for siblings in children.values():
+            siblings.sort(key=lambda c: int(c.get("srcOrd", "0")))
+            # Last child first: the walk below takes connections off the end.
+            siblings.reverse()
+    except (XMLSyntaxError, ValueError):
+        return ""
+    points = {point.get("modelId"): point for point in model.iter(_DGM + "pt")}
+
+    lines: list[str] = []
+    pending = [
+        connection
+        for model_id, point in points.items()
+        if point.get("type") == "doc"
+        for connection in children.get(model_id, [])
+    ]
+    while pending:
+        connection = pending.pop()
+        child = connection.get("destId")
+        if child not in points:
+            continue
+        for model_id in (
+            connection.get("parTransId"),
+            child,
+            connection.get("sibTransId"),
+        ):
+            # Each point is read once, so that a loop of connections ends and
+            # the text cannot outgrow the part.
+            point = points.pop(model_id, None)
+            if point is None:
+                continue
+            for paragraph in point.iterfind(
+                f"{_DGM}t/{{http://schemas.openxmlformats.org/drawingml/2006/main}}p"
+            ):
+                try:
+                    text = "".join(item.text for item in paragraph.content_children)
+                except InvalidXmlError:
+                    continue
+                if text.strip():
+                    lines.append(text.replace("\v", "\n") + "\n")
+        pending.extend(children.get(child, []))
+    return "".join(lines)
+
+
 def _extract_pptx(file_bytes: bytes) -> str:
-    """Extract slide text and speaker notes, including tables and chart titles.
+    """Extract slide text and speaker notes, with tables, chart titles and SmartArt.
 
     A table yields one line per row that has text, its cells joined by tabs
     and escaped by :func:`_escape_table_cell`. A merged cell keeps its text in
@@ -385,11 +476,13 @@ def _extract_pptx(file_bytes: bytes) -> str:
     row count rather than with the XML, and no budget bounds it here.
 
     Read a chart title from its rich text or cached cell value. Do not open
-    the source workbook or infer a title from the series data. Repeated
-    references to one chart count toward a document-wide title expansion limit.
-    A chart frame that does not resolve to a chart part (no relationship, an
-    external or non-chart target) contributes no text, as before charts were
-    read: PowerPoint repairs such a frame rather than refusing the deck.
+    the source workbook or infer a title from the series data. SmartArt text is
+    read in the order of its hierarchy (see :func:`_pptx_diagram_text`).
+    Repeated references to one chart or diagram count toward a document-wide
+    text expansion limit. A frame that does not resolve to a chart or diagram
+    part (no relationship, an external target or one of another kind)
+    contributes no text: PowerPoint repairs such a frame rather than refusing
+    the deck.
 
     A shape inside ``mc:AlternateContent``, where PowerPoint saves one whose
     text holds an equation, is read from the branch a reader shows (see
@@ -401,28 +494,32 @@ def _extract_pptx(file_bytes: bytes) -> str:
     """
     from pptx import Presentation  # type: ignore
     from pptx.exc import InvalidXmlError
+    from pptx.opc.package import Part
     from pptx.parts.chart import ChartPart
     from pptx.shapes.group import GroupShape
     from pptx.shapes.shapetree import GroupShapes, SlideShapes
 
-    from lightrag.constants import PPTX_MAX_REPEATED_CHART_TITLE_CHARS
+    from lightrag.constants import PPTX_MAX_REPEATED_PART_TEXT_CHARS
 
     pptx_file = BytesIO(file_bytes)
     prs = Presentation(pptx_file)
-    title_lines: dict[ChartPart, str] = {}
-    remaining = PPTX_MAX_REPEATED_CHART_TITLE_CHARS
+    part_texts: dict[Part, str] = {}
+    remaining = PPTX_MAX_REPEATED_PART_TEXT_CHARS
 
-    def chart_title_line(part: ChartPart) -> str:
+    def part_text(part: Part, read: Callable[[Part], str]) -> str:
         nonlocal remaining
-        if part in title_lines:
-            line = title_lines[part]
-            remaining -= len(line)
+        if part in part_texts:
+            text = part_texts[part]
+            remaining -= len(text)
             if remaining < 0:
                 raise LegacyExtractionError(
-                    "PPTX repeated chart titles exceed the text limit"
+                    "PPTX repeated chart titles and diagrams exceed the text limit"
                 )
-            return line
+            return text
+        text = part_texts[part] = read(part)
+        return text
 
+    def chart_title_line(part: ChartPart) -> str:
         text = ""
         if part.chart.has_title:
             title = part.chart.chart_title
@@ -430,9 +527,7 @@ def _extract_pptx(file_bytes: bytes) -> str:
                 text = title.text_frame.text
             else:
                 text = title.element.xpath("string(c:tx/c:strRef/c:strCache/c:pt/c:v)")
-        line = text.replace("\v", "\n") + "\n" if text else ""
-        title_lines[part] = line
-        return line
+        return text.replace("\v", "\n") + "\n" if text else ""
 
     def iter_text(shapes: SlideShapes | GroupShapes) -> Iterator[str]:
         _unwrap_pptx_alternate_content(shapes.element)
@@ -457,11 +552,13 @@ def _extract_pptx(file_bytes: bytes) -> str:
                 except (KeyError, ValueError, InvalidXmlError):
                     continue
                 if isinstance(part, ChartPart):
-                    yield chart_title_line(part)
+                    yield part_text(part, chart_title_line)
             elif hasattr(shape, "text"):
                 # python-pptx reads a soft break (Shift+Enter) as "\v", which
                 # the pipeline's sanitizer deletes, gluing the words together.
                 yield shape.text.replace("\v", "\n") + "\n"
+            elif (diagram := _pptx_diagram_part(shape)) is not None:
+                yield part_text(diagram, _pptx_diagram_text)
 
     def slide_text(slide) -> Iterator[str]:
         yield from iter_text(slide.shapes)

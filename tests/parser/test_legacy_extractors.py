@@ -13,12 +13,16 @@ from docx import Document
 from docx.oxml import parse_xml
 from docx.oxml.shared import OxmlElement
 from docx.oxml.ns import qn
+from lxml import etree
 from openpyxl import Workbook
 from pptx import Presentation
 from pptx.chart.data import CategoryChartData
 from pptx.enum.chart import XL_CHART_TYPE
 from pptx.enum.shapes import MSO_CONNECTOR
+from pptx.opc.constants import CONTENT_TYPE as CT
 from pptx.opc.constants import RELATIONSHIP_TYPE as RT
+from pptx.opc.package import Part
+from pptx.opc.packuri import PackURI
 from pptx.util import Inches
 
 from lightrag.parser.legacy.extractors import LegacyExtractionError, extract_text
@@ -543,8 +547,49 @@ def test_extract_text_pptx_preserves_grouped_text_and_order(group_depth):
     )
 
 
+def _add_diagram(slide, points: str, connections: str) -> Part:
+    """Add a SmartArt frame to ``slide`` and return its data part."""
+    namespaces = (
+        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" '
+        'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006'
+        '/relationships"'
+    )
+    package = slide.part.package
+    part = Part(
+        PackURI(f"/ppt/diagrams/data{len(slide.part.rels)}.xml"),
+        CT.DML_DIAGRAM_DATA,
+        package,
+        f"<dgm:dataModel {namespaces}><dgm:ptLst>{points}</dgm:ptLst>"
+        f"<dgm:cxnLst>{connections}</dgm:cxnLst></dgm:dataModel>".encode(),
+    )
+    slide.shapes._spTree.append(
+        parse_xml(
+            f"<p:graphicFrame {namespaces}><p:nvGraphicFramePr>"
+            '<p:cNvPr id="99" name="Diagram"/><p:cNvGraphicFramePr/><p:nvPr/>'
+            "</p:nvGraphicFramePr><p:xfrm/><a:graphic><a:graphicData "
+            'uri="http://schemas.openxmlformats.org/drawingml/2006/diagram">'
+            f'<dgm:relIds r:dm="{slide.part.relate_to(part, RT.DIAGRAM_DATA)}"/>'
+            "</a:graphicData></a:graphic></p:graphicFrame>"
+        )
+    )
+    return part
+
+
+def _diagram_point(model_id: str, *paragraphs: str, kind: str = "node") -> str:
+    """A ``dgm:pt``; each vertical tab in a paragraph becomes a soft break."""
+    body = "".join(
+        "<a:p>"
+        + "<a:br/>".join(f"<a:r><a:t>{run}</a:t></a:r>" for run in text.split("\v"))
+        + "</a:p>"
+        for text in paragraphs
+    )
+    return f'<dgm:pt modelId="{model_id}" type="{kind}"><dgm:t>{body}</dgm:t></dgm:pt>'
+
+
 @pytest.mark.offline
-def test_extract_text_pptx_reads_tables_and_chart_titles_in_shape_order():
+def test_extract_text_pptx_reads_tables_charts_and_diagrams_in_shape_order():
     presentation = Presentation()
     slide = presentation.slides.add_slide(presentation.slide_layouts[6])
     slide.shapes.add_textbox(0, 0, Inches(2), Inches(1)).text = "Heading"
@@ -613,6 +658,78 @@ def test_extract_text_pptx_reads_tables_and_chart_titles_in_shape_order():
                 qn("r:id"),
                 slide.part.relate_to(slide.slide_layout.part, RT.SLIDE_LAYOUT),
             )
+
+    # An organization chart whose points and connections are not listed in the
+    # order it shows. ``srcOrd`` is a number ("10" comes after "9") and equal
+    # ones keep the file's order, an assistant is a child like any other, a
+    # connection's own points hold text, and layout points and connections are
+    # not part of the hierarchy.
+    _add_diagram(
+        slide,
+        _diagram_point("root", kind="doc")
+        + _diagram_point("sales", "Head of sales")
+        + _diagram_point("title", "Chief executive", kind="sibTrans")
+        + _diagram_point("clerk", "Clerk")
+        + _diagram_point("intern", "Intern")
+        + _diagram_point("empty", "")
+        + _diagram_point("link", "reports to", kind="parTrans")
+        + _diagram_point("ceo", "Ada Smith", "Founder\vsince 1999")
+        + _diagram_point("aide", "Assistant", kind="asst")
+        + _diagram_point("layout", "Layout text", kind="pres"),
+        '<dgm:cxn srcId="ceo" destId="sales" srcOrd="10" sibTransId="link"/>'
+        '<dgm:cxn srcId="ceo" destId="aide" srcOrd="9" parTransId="link"/>'
+        '<dgm:cxn srcId="sales" destId="clerk" srcOrd="0"/>'
+        '<dgm:cxn srcId="sales" destId="intern" srcOrd="0"/>'
+        '<dgm:cxn srcId="sales" destId="empty" srcOrd="1"/>'
+        '<dgm:cxn srcId="ceo" destId="layout" srcOrd="0" type="presOf"/>'
+        '<dgm:cxn srcId="root" destId="ceo" srcOrd="0" sibTransId="title"/>'
+        # A loop must not hang the reader, nor a shared "link" repeat its text.
+        '<dgm:cxn srcId="clerk" destId="ceo" srcOrd="0"/>',
+    )
+    # Some older files have the frame's relIds in the main DrawingML namespace.
+    _add_diagram(
+        slide,
+        _diagram_point("root", kind="doc") + _diagram_point("a", "Older file"),
+        '<dgm:cxn srcId="root" destId="a" srcOrd="0"/>',
+    )
+    frame = slide.shapes[-1]._element
+    frame.getparent().replace(
+        frame,
+        parse_xml(etree.tostring(frame).replace(b"dgm:relIds", b"a:relIds")),
+    )
+    # Diagrams that do not resolve or parse contribute nothing, like charts.
+    for broken in (
+        "dangling",
+        "external",
+        "not-diagram",
+        "not-xml",
+        "bad-order",
+        "bad-run",
+    ):
+        order = "first" if broken == "bad-order" else "0"
+        part = _add_diagram(
+            slide,
+            _diagram_point("root", kind="doc")
+            + _diagram_point("a", f"Unread {broken}"),
+            f'<dgm:cxn srcId="root" destId="a" srcOrd="{order}"/>',
+        )
+        ref = next(
+            slide.shapes[-1]._element.iter(
+                "{http://schemas.openxmlformats.org/drawingml/2006/diagram}relIds"
+            )
+        )
+        if broken == "dangling":
+            ref.set(qn("r:dm"), "rId999")
+        elif broken == "external":
+            ref.set(
+                qn("r:dm"), slide.part.relate_to("http://x/d", RT.DIAGRAM_DATA, True)
+            )
+        elif broken == "not-diagram":
+            ref.set(qn("r:dm"), slide.part.relate_to(part, RT.DIAGRAM_LAYOUT))
+        elif broken == "not-xml":
+            part._blob = b"<dgm:dataModel"
+        elif broken == "bad-run":
+            part._blob = part.blob.replace(b"</a:p>", b"<a:r/></a:p>")
     slide.shapes.add_textbox(0, Inches(4), Inches(2), Inches(1)).text = "Footer"
     file_bytes = BytesIO()
     presentation.save(file_bytes)
@@ -622,39 +739,55 @@ def test_extract_text_pptx_reads_tables_and_chart_titles_in_shape_order():
         "Metric\t\tNotes\n"
         "Latency\t12&emsp;&emsp;ms\tp95<br>p99<br>tail\\\\ref\n"
         "Wrapped table\n"
-        "Units sold\nQuarterly\nProjected units\nFooter\n"
+        "Units sold\nQuarterly\nProjected units\n"
+        "Ada Smith\nFounder\nsince 1999\nChief executive\n"
+        "reports to\nAssistant\nHead of sales\nClerk\nIntern\n"
+        "Older file\n"
+        "Footer\n"
     )
 
 
 @pytest.mark.offline
-def test_extract_text_pptx_counts_repeated_chart_titles_across_slides(monkeypatch):
+@pytest.mark.parametrize("kind", ["chart", "diagram"])
+def test_extract_text_pptx_counts_repeated_part_text_across_slides(monkeypatch, kind):
     def deck_bytes(references: int) -> bytes:
         deck = Presentation()
         first = deck.slides.add_slide(deck.slide_layouts[6])
-        data = CategoryChartData()
-        data.categories = ["May"]
-        data.add_series("Orders", [12])
-        frame = first.shapes.add_chart(
-            XL_CHART_TYPE.COLUMN_CLUSTERED, 0, 0, Inches(2), Inches(1), data
-        )
-        frame.chart.chart_title.text_frame.text = "Sales"
-        # Further frames on a second slide display the same chart part.
+        if kind == "chart":
+            data = CategoryChartData()
+            data.categories = ["May"]
+            data.add_series("Orders", [12])
+            frame = first.shapes.add_chart(
+                XL_CHART_TYPE.COLUMN_CLUSTERED, 0, 0, Inches(2), Inches(1), data
+            )
+            frame.chart.chart_title.text_frame.text = "Sales"
+            part, reltype, attribute = frame.chart_part, RT.CHART, qn("r:id")
+        else:
+            part = _add_diagram(
+                first,
+                _diagram_point("root", kind="doc") + _diagram_point("a", "Sales"),
+                '<dgm:cxn srcId="root" destId="a" srcOrd="0"/>',
+            )
+            reltype, attribute = RT.DIAGRAM_DATA, qn("r:dm")
+        # Further frames on a second slide display the same part.
         second = deck.slides.add_slide(deck.slide_layouts[6])
-        rid = second.part.relate_to(frame.chart_part, RT.CHART)
+        rid = second.part.relate_to(part, reltype)
         for _ in range(references - 1):
-            copy = deepcopy(frame._element)
-            copy.xpath(".//c:chart")[0].set(qn("r:id"), rid)
+            copy = deepcopy(first.shapes[0]._element)
+            next(e for e in copy.iter() if attribute in e.attrib).set(attribute, rid)
             second.shapes._spTree.append(copy)
         stream = BytesIO()
         deck.save(stream)
         return stream.getvalue()
 
-    # The first title is paid for by its XML; only the repeats count.
+    # The first text is paid for by its XML; only the repeats count.
     monkeypatch.setattr(
-        "lightrag.constants.PPTX_MAX_REPEATED_CHART_TITLE_CHARS", len("Sales\n")
+        "lightrag.constants.PPTX_MAX_REPEATED_PART_TEXT_CHARS", len("Sales\n")
     )
     assert extract_text(deck_bytes(2), "pptx") == "Sales\nSales\n"
-    with pytest.raises(LegacyExtractionError, match="repeated chart titles"):
+    with pytest.raises(
+        LegacyExtractionError, match="repeated chart titles and diagrams"
+    ):
         extract_text(deck_bytes(3), "pptx")
 
 
