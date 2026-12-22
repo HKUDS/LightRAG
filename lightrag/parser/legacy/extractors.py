@@ -409,24 +409,30 @@ def _pptx_diagram_text(part) -> str:
 
     A part that cannot be parsed gives no text, like a frame that does not
     resolve, and a paragraph with an invalid run is left out: neither may fail
-    the deck.
+    the deck. A ``srcOrd`` that is not an integer counts as 0.
     """
     from lxml.etree import XMLSyntaxError
     from pptx.exc import InvalidXmlError
     from pptx.oxml import parse_xml
 
-    children: dict[str, list] = {}
+    def order(connection) -> int:
+        try:
+            return int(connection.get("srcOrd", "0"))
+        except ValueError:
+            return 0
+
     try:
         model = parse_xml(part.blob)
-        for connection in model.iter(_DGM + "cxn"):
-            if connection.get("type", "parOf") == "parOf":
-                children.setdefault(connection.get("srcId"), []).append(connection)
-        for siblings in children.values():
-            siblings.sort(key=lambda c: int(c.get("srcOrd", "0")))
-            # Last child first: the walk below takes connections off the end.
-            siblings.reverse()
-    except (XMLSyntaxError, ValueError):
+    except XMLSyntaxError:
         return ""
+    children: dict[str, list] = {}
+    for connection in model.iter(_DGM + "cxn"):
+        if connection.get("type", "parOf") == "parOf":
+            children.setdefault(connection.get("srcId"), []).append(connection)
+    for siblings in children.values():
+        siblings.sort(key=order)
+        # Last child first: the walk below takes connections off the end.
+        siblings.reverse()
     points = {point.get("modelId"): point for point in model.iter(_DGM + "pt")}
 
     lines: list[str] = []

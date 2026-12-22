@@ -660,10 +660,10 @@ def test_extract_text_pptx_reads_tables_charts_and_diagrams_in_shape_order():
             )
 
     # An organization chart whose points and connections are not listed in the
-    # order it shows. ``srcOrd`` is a number ("10" comes after "9") and equal
-    # ones keep the file's order, an assistant is a child like any other, a
-    # connection's own points hold text, and layout points and connections are
-    # not part of the hierarchy.
+    # order it shows. ``srcOrd`` is an integer ("10" comes after "9"), anything
+    # else counts as 0 and equal ones keep the file's order, an assistant is a
+    # child like any other, a connection's own points hold text, and layout
+    # points and connections are not part of the hierarchy.
     _add_diagram(
         slide,
         _diagram_point("root", kind="doc")
@@ -678,7 +678,7 @@ def test_extract_text_pptx_reads_tables_charts_and_diagrams_in_shape_order():
         + _diagram_point("layout", "Layout text", kind="pres"),
         '<dgm:cxn srcId="ceo" destId="sales" srcOrd="10" sibTransId="link"/>'
         '<dgm:cxn srcId="ceo" destId="aide" srcOrd="9" parTransId="link"/>'
-        '<dgm:cxn srcId="sales" destId="clerk" srcOrd="0"/>'
+        '<dgm:cxn srcId="sales" destId="clerk" srcOrd="first"/>'
         '<dgm:cxn srcId="sales" destId="intern" srcOrd="0"/>'
         '<dgm:cxn srcId="sales" destId="empty" srcOrd="1"/>'
         '<dgm:cxn srcId="ceo" destId="layout" srcOrd="0" type="presOf"/>'
@@ -698,20 +698,12 @@ def test_extract_text_pptx_reads_tables_charts_and_diagrams_in_shape_order():
         parse_xml(etree.tostring(frame).replace(b"dgm:relIds", b"a:relIds")),
     )
     # Diagrams that do not resolve or parse contribute nothing, like charts.
-    for broken in (
-        "dangling",
-        "external",
-        "not-diagram",
-        "not-xml",
-        "bad-order",
-        "bad-run",
-    ):
-        order = "first" if broken == "bad-order" else "0"
+    for broken in ("dangling", "external", "not-diagram", "not-xml", "bad-run"):
         part = _add_diagram(
             slide,
             _diagram_point("root", kind="doc")
             + _diagram_point("a", f"Unread {broken}"),
-            f'<dgm:cxn srcId="root" destId="a" srcOrd="{order}"/>',
+            '<dgm:cxn srcId="root" destId="a" srcOrd="0"/>',
         )
         ref = next(
             slide.shapes[-1]._element.iter(
