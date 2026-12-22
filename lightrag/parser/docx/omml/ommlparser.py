@@ -380,7 +380,31 @@ class OMMLParser:
             8406: "\\overleftarrow",
             8407: "\\overrightarrow",
             8411: "\\dddot",
+            8412: "\\ddddot",
             8417: "\\overset\\leftrightarrow",
+            # U+0304 COMBINING MACRON and U+030A COMBINING RING ABOVE.
+            772: "\\bar",
+            778: "\\mathring",
+            # U+0330 COMBINING TILDE BELOW: pandoc writes it for \utilde.
+            816: "\\utilde",
+            # Spacing forms of the same accents, which other editors write in
+            # m:chr: pandoc writes U+203E for \bar, and LibreOffice Math writes
+            # its accents as ` ´ ^ ~ ¯ ˘ ˇ ˙ ¨ ˚ (MS_GRAVE ... MS_CIRCLE in
+            # starmath/inc/types.hxx).
+            96: "\\grave",
+            180: "\\acute",
+            94: "\\hat",
+            710: "\\hat",
+            126: "\\tilde",
+            732: "\\tilde",
+            175: "\\bar",
+            713: "\\bar",
+            8254: "\\bar",
+            728: "\\breve",
+            729: "\\dot",
+            168: "\\ddot",
+            711: "\\check",
+            730: "\\mathring",
         }
         text = ""
         accent = 770
@@ -397,7 +421,20 @@ class OMMLParser:
 
         accent_cmd = character_map.get(accent)
         if accent_cmd is None:
-            accent_cmd = character_map.get(770, "\\hat")
+            # An accent without a command keeps its own glyph over the base:
+            # falling back to \hat turned a mean x̄ into an estimate x̂.
+            glyph = chr(accent)
+            if 0x0300 <= accent <= 0x036F or unicodedata.category(glyph) in (
+                "Cc",
+                "Co",
+                "Zl",
+                "Zp",
+            ):
+                # KaTeX joins a combining diacritic onto the token before it
+                # (here the brace) and rejects private-use, control and line
+                # separator characters, so the formula would not render.
+                glyph = f'\\char"{accent:04X}'
+            accent_cmd = f"\\overset{{{_NARY_GLYPH_ESCAPES.get(glyph, glyph)}}}"
         text += accent_cmd + "{"
         for child in root:
             if child.tag == qn("m:e"):
