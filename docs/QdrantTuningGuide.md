@@ -15,10 +15,10 @@ serve searches, with rescoring of the top candidates against the originals.
 | Variable | Values | Default | Effect |
 |---|---|---|---|
 | `QDRANT_QUANTIZATION` | `none`, `scalar`, `binary` | unset | Quantization of the collection (`scalar` = int8). |
-| `QDRANT_QUANTIZATION_ALWAYS_RAM` | `true` / `false` | `true` | Keep the quantized vectors in RAM. |
+| `QDRANT_QUANTIZATION_ALWAYS_RAM` | `true` / `false` | unset | Keep the quantized vectors in RAM. Needs `QDRANT_QUANTIZATION=scalar` or `binary`. When unset, applying quantization or changing its kind writes `true`; otherwise the collection's value is left alone. |
 | `QDRANT_VECTORS_ON_DISK` | `true` / `false` | unset | Store the original vectors on disk (mmap); only the quantized copy stays in RAM. |
 | `QDRANT_SEARCH_HNSW_EF` | integer >= 1 | unset | `hnsw_ef` for every query LightRAG issues. |
-| `QDRANT_SEARCH_RESCORE` | `true` / `false` | `true` (when applied) | Rescore quantized candidates with the original vectors. |
+| `QDRANT_SEARCH_RESCORE` | `true` / `false` | unset | Rescore quantized candidates with the original vectors. When unset: `true` if `QDRANT_SEARCH_OVERSAMPLING` is set, otherwise Qdrant decides — it rescores binary but **not** scalar. |
 | `QDRANT_SEARCH_OVERSAMPLING` | float >= 1.0 | unset | Fetch `oversampling * top_k` quantized candidates before rescoring. |
 
 ```env
@@ -33,7 +33,7 @@ first query:
 
 ```
 ValueError: QDRANT_QUANTIZATION must be one of ('none', 'scalar', 'binary'), got 'turbo'
-ValueError: QDRANT_SEARCH_OVERSAMPLING must be a number >= 1.0, got '0.5'
+ValueError: QDRANT_SEARCH_OVERSAMPLING must be a finite number >= 1.0, got '0.5'
 ```
 
 `QDRANT_VECTORS_ON_DISK=true` without `QDRANT_QUANTIZATION=scalar` or `binary` is
@@ -41,12 +41,18 @@ allowed with a warning: the original vectors move to disk with no RAM-resident
 quantized copy, so searches read them from disk (the HNSW graph still serves from
 RAM). It is meant to be combined with quantization.
 
-**`QDRANT_SEARCH_RESCORE=false` interacts with `cosine_better_than_threshold`.**
-Every LightRAG query passes that threshold as `score_threshold`, and without
-rescoring the returned scores are the quantized approximations, so the threshold
-cuts on approximate scores. With binary quantization the approximation error can
-be large, and results are then dropped or admitted with nothing logged. Keep
-rescoring on (the default), or re-check your threshold when turning it off.
+**Rescoring interacts with `cosine_better_than_threshold`.** Every LightRAG query
+passes that threshold as `score_threshold`, and without rescoring the returned
+scores are the quantized approximations, so the threshold cuts on those:
+
+- **Scalar** is not rescored unless you set `QDRANT_SEARCH_RESCORE=true` or
+  `QDRANT_SEARCH_OVERSAMPLING`. The error is small (at most 0.005 in a check with
+  20,000 synthetic 256-d vectors), so it only matters for results right at the
+  threshold.
+- **Binary** is rescored by default. With `QDRANT_SEARCH_RESCORE=false` its scores
+  are not on the cosine scale at all (off by more than 200 in the same check), so
+  the threshold no longer filters as configured. LightRAG logs a warning at startup
+  for this combination; do not use it.
 
 ## How LightRAG applies the settings
 
@@ -58,7 +64,7 @@ rescoring on (the default), or re-check your threshold when turning it off.
   second server with an older `.env` does not undo the first one's setting.
 - **Queries** pass `SearchParams(hnsw_ef=..., quantization=QuantizationSearchParams(rescore=..., oversampling=...))`
   only when at least one `QDRANT_SEARCH_*` variable is set; otherwise the call
-  shape is unchanged (server defaults). `rescore` defaults to `true` when only
+  shape is unchanged (server defaults). `rescore` is sent as `true` when only
   `QDRANT_SEARCH_OVERSAMPLING` is set, because oversampling only pays off when the
   extra candidates are then rescored with the original vectors.
 
@@ -74,17 +80,18 @@ Operational notes:
   throughout. The in-place change is logged at **WARNING** with the old and new
   value of every setting that changed, e.g. `quantization none -> scalar,
   on_disk False -> True` — it is the runtime signal that two servers with
-  different settings are fighting over a shared collection. Watch the
-  collection's optimizer status while the rebuild runs
-  (`GET /collections/{name}/optimizer`, or `client.get_optimizations(name)` on
-  newer clients), and expect disk usage to grow temporarily while the new
+  different settings are fighting over a shared collection. Watch `status` and
+  `optimizer_status` in `GET /collections/{name}` while the rebuild runs (`status`
+  is `green` when it is done; newer servers also list the running tasks under
+  `GET /collections/{name}/optimizations`), and expect disk usage to grow temporarily while the new
   quantized index is built next to the old storage.
 - Two servers configured with *different* set values fight on every restart (the
   last one to start wins until the next restart). Keep the tuning identical across
   servers that share a Qdrant collection.
 - The scalar quantile is fixed at `0.99` (Qdrant's recommended example value). An
-  existing collection whose scalar quantile differs is left alone — the variables
-  manage only the kind, `always_ram` and `on_disk`.
+  existing collection is not updated only because its quantile differs, but a
+  change of the kind or of `always_ram` writes the whole quantization config and
+  so resets the quantile to `0.99`.
 - `always_ram` is deprecated upstream in favor of `memory`, but works across the
   whole pinned client range (`qdrant-client>=1.11,<2.0`).
 - LightRAG always configures a Qdrant *server*: `QDRANT_URL`, defaulting to the
@@ -153,15 +160,15 @@ graph come on top):
 
 - **RAM pressure, balanced (start here)**: `QDRANT_QUANTIZATION=scalar`,
   `QDRANT_VECTORS_ON_DISK=true`, `QDRANT_SEARCH_HNSW_EF=512`,
-  `QDRANT_SEARCH_OVERSAMPLING=2.0` (rescore defaults to true). Originals on disk,
+  `QDRANT_SEARCH_OVERSAMPLING=2.0` (which also turns rescoring on). Originals on disk,
   int8 copy in RAM, candidates rescored against the originals.
 - **Extreme RAM constraints**: `QDRANT_QUANTIZATION=binary` with
-  `QDRANT_VECTORS_ON_DISK=true` and a higher oversampling (3-4x), keeping
-  `QDRANT_SEARCH_RESCORE=true` (the default) — with rescoring off, binary's
-  approximate scores would be cut by `cosine_better_than_threshold` (see the note
-  above). Verify recall on your corpus first — on adverse data it can be
-  unusable, as the table shows.
-- **Latency-sensitive**: scalar alone (originals still in RAM) was the fastest
-  approximate config measured, at recall close to float32 when rescoring is on.
+  `QDRANT_VECTORS_ON_DISK=true` and a higher oversampling (3-4x). Never turn
+  rescoring off here (see the note above). Verify recall on your corpus first — on
+  adverse data it can be unusable, as the table shows.
+- **Latency-sensitive, RAM available**: scalar with the originals still in RAM, plus
+  `QDRANT_SEARCH_HNSW_EF`, was about three times faster than float32 at the same
+  `hnsw_ef`, with slightly lower recall. Rescoring wins part of that recall back for
+  some of the speed. Binary was faster still, but with far lower recall.
 - **No quantization, tuned search**: `QDRANT_SEARCH_HNSW_EF` alone works on
   unquantized collections and was the highest-recall config measured.

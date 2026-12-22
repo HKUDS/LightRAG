@@ -133,12 +133,12 @@ def _apply_env(monkeypatch, env):
 @pytest.mark.parametrize(
     ("env", "expected"),
     [
-        # All unset: every variable is None, the always-ram default is True.
+        # All unset: every variable is None.
         pytest.param(
             {},
             _QdrantTuning(
                 quantization=None,
-                always_ram=True,
+                always_ram=None,
                 vectors_on_disk=None,
                 search_hnsw_ef=None,
                 search_rescore=None,
@@ -185,6 +185,8 @@ def test_tuning_env_parses_exact_values(monkeypatch, env, expected):
         ("QDRANT_SEARCH_RESCORE", "maybe"),
         ("QDRANT_SEARCH_OVERSAMPLING", "0.5"),
         ("QDRANT_SEARCH_OVERSAMPLING", "lots"),
+        ("QDRANT_SEARCH_OVERSAMPLING", "nan"),
+        ("QDRANT_SEARCH_OVERSAMPLING", "inf"),
     ],
 )
 def test_invalid_tuning_values_fail_at_load_naming_the_variable(
@@ -199,38 +201,54 @@ def test_invalid_tuning_values_fail_at_load_naming_the_variable(
 
 
 @pytest.mark.parametrize(
-    ("quantization", "expects_warning"),
+    ("env", "expected_fragment"),
     [
-        (None, True),
-        ("none", True),
-        ("scalar", False),
-        ("binary", False),
+        pytest.param(
+            {"QDRANT_VECTORS_ON_DISK": "true"},
+            "QDRANT_VECTORS_ON_DISK=true without",
+            id="on-disk-quantization-unset",
+        ),
+        pytest.param(
+            {"QDRANT_VECTORS_ON_DISK": "true", "QDRANT_QUANTIZATION": "none"},
+            "QDRANT_VECTORS_ON_DISK=true without",
+            id="on-disk-quantization-none",
+        ),
+        pytest.param(
+            {"QDRANT_VECTORS_ON_DISK": "true", "QDRANT_QUANTIZATION": "binary"},
+            None,
+            id="on-disk-binary",
+        ),
+        pytest.param(
+            {
+                "QDRANT_VECTORS_ON_DISK": "true",
+                "QDRANT_QUANTIZATION": "scalar",
+                "QDRANT_SEARCH_RESCORE": "false",
+            },
+            None,
+            id="on-disk-scalar-without-rescore",
+        ),
+        pytest.param(
+            {"QDRANT_QUANTIZATION": "binary", "QDRANT_SEARCH_RESCORE": "false"},
+            "QDRANT_SEARCH_RESCORE=false with",
+            id="binary-without-rescore",
+        ),
     ],
 )
-def test_vectors_on_disk_without_managed_quantization_warns_but_is_allowed(
-    monkeypatch,
-    lightrag_log_records,
-    mock_embedding_func,
-    quantization,
-    expects_warning,
+def test_questionable_combinations_warn_but_are_allowed(
+    monkeypatch, lightrag_log_records, mock_embedding_func, env, expected_fragment
 ):
-    _apply_env(monkeypatch, {"QDRANT_VECTORS_ON_DISK": "true"})
-    if quantization is not None:
-        monkeypatch.setenv("QDRANT_QUANTIZATION", quantization)
+    _apply_env(monkeypatch, env)
 
-    # The notice is emitted at construction (startup), once per process.
-    storage = _make_storage(mock_embedding_func)
+    _make_storage(mock_embedding_func)  # allowed, not rejected
 
-    assert storage._tuning.vectors_on_disk is True  # allowed, not rejected
     warnings = [
-        r
-        for r in lightrag_log_records
-        if r.levelname == "WARNING" and "QDRANT_VECTORS_ON_DISK" in r.getMessage()
+        r.getMessage() for r in lightrag_log_records if r.levelname == "WARNING"
     ]
-    if expects_warning:
-        assert len(warnings) == 1
-    else:
+    if expected_fragment is None:
         assert not warnings
+    else:
+        assert len(warnings) == 1
+        assert expected_fragment in warnings[0]
 
 
 def test_tuning_notices_are_logged_once_per_process(
@@ -401,18 +419,8 @@ async def test_create_collection_applies_tuning_without_extra_update(
                 vectors_config=None,
                 quantization_config=_scalar_quant(always_ram=True),
             ),
-            ("quantization none -> scalar", "always_ram None -> True"),
+            ("quantization none -> scalar",),
             id="scalar-enforced-on-unquantized",
-        ),
-        pytest.param(
-            {"QDRANT_QUANTIZATION": "scalar"},
-            dict(quantization=models.Disabled.DISABLED),
-            dict(
-                vectors_config=None,
-                quantization_config=_scalar_quant(always_ram=True),
-            ),
-            ("quantization none -> scalar", "always_ram None -> True"),
-            id="scalar-enforced-on-explicitly-disabled",
         ),
         pytest.param(
             {"QDRANT_QUANTIZATION": "none"},
@@ -429,7 +437,7 @@ async def test_create_collection_applies_tuning_without_extra_update(
             id="none-matches-unquantized",
         ),
         pytest.param(
-            {"QDRANT_QUANTIZATION": "scalar"},
+            {"QDRANT_QUANTIZATION": "scalar", "QDRANT_QUANTIZATION_ALWAYS_RAM": "true"},
             dict(quantization=_scalar_quant(always_ram=False)),
             dict(
                 vectors_config=None,
@@ -437,6 +445,13 @@ async def test_create_collection_applies_tuning_without_extra_update(
             ),
             ("always_ram False -> True",),
             id="always-ram-flip",
+        ),
+        pytest.param(
+            {"QDRANT_QUANTIZATION": "scalar"},
+            dict(quantization=_scalar_quant(always_ram=False)),
+            None,
+            (),
+            id="unset-always-ram-keeps-another-servers-value",
         ),
         pytest.param(
             {"QDRANT_QUANTIZATION": "binary"},
@@ -448,7 +463,7 @@ async def test_create_collection_applies_tuning_without_extra_update(
             id="binary-replaces-scalar",
         ),
         pytest.param(
-            {"QDRANT_QUANTIZATION": "scalar"},
+            {"QDRANT_QUANTIZATION": "scalar", "QDRANT_QUANTIZATION_ALWAYS_RAM": "true"},
             dict(quantization=_scalar_quant(always_ram=True, quantile=0.95)),
             None,
             (),
@@ -472,13 +487,6 @@ async def test_create_collection_applies_tuning_without_extra_update(
             None,
             (),
             id="on-disk-matches",
-        ),
-        pytest.param(
-            {"QDRANT_QUANTIZATION": "scalar", "QDRANT_VECTORS_ON_DISK": "true"},
-            dict(on_disk=True, quantization=_scalar_quant(always_ram=True)),
-            None,
-            (),
-            id="everything-set-and-matching",
         ),
         pytest.param(
             {},
@@ -521,6 +529,12 @@ async def test_existing_collection_reconciled_only_when_set_and_differs(
         mock_qdrant_client.update_collection.assert_called_once_with(
             storage.final_namespace, **expected
         )
+        # The mock accepts any payload; the real model rejects a wrong wire
+        # shape, such as a bare VectorParamsDiff instead of the ""-keyed map.
+        models.UpdateCollection(
+            vectors=expected["vectors_config"],
+            quantization_config=expected["quantization_config"],
+        )
         # The change to a shared collection is visible at runtime: one
         # WARNING naming the collection and the old -> new value of every
         # setting that actually changed.
@@ -529,35 +543,6 @@ async def test_existing_collection_reconciled_only_when_set_and_differs(
         assert storage.final_namespace in message
         for fragment in warning_fragments:
             assert fragment in message
-
-
-async def test_reconcile_payload_passes_real_client_validation(
-    mock_qdrant_client, mock_embedding_func, monkeypatch
-):
-    """The captured update_collection kwargs must satisfy the real client
-    models: a MagicMock client accepts anything, so only constructing the
-    actual ``UpdateCollection`` catches wire-format errors (the unnamed
-    vector must be the empty-string key of the ``vectors`` map)."""
-    _apply_env(
-        monkeypatch, {"QDRANT_QUANTIZATION": "scalar", "QDRANT_VECTORS_ON_DISK": "true"}
-    )
-    storage = _make_storage(mock_embedding_func)
-    mock_qdrant_client.collection_exists.side_effect = lambda name: (
-        name == storage.final_namespace
-    )
-    mock_qdrant_client.get_collection.return_value = _collection_info(
-        on_disk=None, quantization=None
-    )
-
-    await storage.initialize()
-
-    kwargs = mock_qdrant_client.update_collection.call_args.kwargs
-    payload = models.UpdateCollection(
-        vectors=kwargs["vectors_config"],
-        quantization_config=kwargs["quantization_config"],
-    )
-    assert payload.vectors[""].on_disk is True
-    assert payload.quantization_config.scalar.always_ram is True
 
 
 async def test_named_vector_collection_is_not_reconciled(

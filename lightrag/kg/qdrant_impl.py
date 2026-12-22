@@ -2,6 +2,7 @@ import asyncio
 import configparser
 import hashlib
 import json
+import math
 import os
 import re
 import threading
@@ -172,10 +173,10 @@ QDRANT_QUANTIZATION_MODES = ("none", "scalar", "binary")
 QDRANT_SCALAR_QUANTILE = 0.99
 
 
-def _parse_env_bool_strict(name: str, default: Optional[bool]) -> Optional[bool]:
+def _parse_env_bool_strict(name: str) -> Optional[bool]:
     raw = os.environ.get(name)
     if raw is None or not raw.strip():
-        return default
+        return None
     value = raw.strip().lower()
     if value in ("1", "true", "yes", "on"):
         return True
@@ -206,9 +207,10 @@ def _parse_env_float_strict(name: str, minimum: float) -> Optional[float]:
     try:
         value = float(raw.strip())
     except ValueError:
-        raise ValueError(f"{name} must be a number >= {minimum}, got {raw!r}") from None
-    if value < minimum:
-        raise ValueError(f"{name} must be a number >= {minimum}, got {raw!r}")
+        value = math.nan
+    # ``float`` accepts "nan" and "inf"; neither is a usable setting.
+    if not math.isfinite(value) or value < minimum:
+        raise ValueError(f"{name} must be a finite number >= {minimum}, got {raw!r}")
     return value
 
 
@@ -217,7 +219,7 @@ class _QdrantTuning:
     """Parsed QDRANT_* tuning variables; ``None`` means the variable is unset."""
 
     quantization: Optional[str]
-    always_ram: bool
+    always_ram: Optional[bool]
     vectors_on_disk: Optional[bool]
     search_hnsw_ef: Optional[int]
     search_rescore: Optional[bool]
@@ -242,10 +244,10 @@ def _load_qdrant_tuning() -> _QdrantTuning:
 
     return _QdrantTuning(
         quantization=quantization,
-        always_ram=_parse_env_bool_strict("QDRANT_QUANTIZATION_ALWAYS_RAM", True),
-        vectors_on_disk=_parse_env_bool_strict("QDRANT_VECTORS_ON_DISK", None),
+        always_ram=_parse_env_bool_strict("QDRANT_QUANTIZATION_ALWAYS_RAM"),
+        vectors_on_disk=_parse_env_bool_strict("QDRANT_VECTORS_ON_DISK"),
         search_hnsw_ef=_parse_env_int_strict("QDRANT_SEARCH_HNSW_EF", 1),
-        search_rescore=_parse_env_bool_strict("QDRANT_SEARCH_RESCORE", None),
+        search_rescore=_parse_env_bool_strict("QDRANT_SEARCH_RESCORE"),
         search_oversampling=_parse_env_float_strict("QDRANT_SEARCH_OVERSAMPLING", 1.0),
     )
 
@@ -269,6 +271,13 @@ def _log_tuning_notices_once(tuning: _QdrantTuning) -> None:
             "disk with no RAM-resident quantized copy, so every search reads "
             "them from disk. Set QDRANT_QUANTIZATION=scalar or binary to keep "
             "a quantized copy in RAM."
+        )
+    if tuning.quantization == "binary" and tuning.search_rescore is False:
+        logger.warning(
+            "Qdrant: QDRANT_SEARCH_RESCORE=false with QDRANT_QUANTIZATION=binary: "
+            "scores are binary approximations that are not on the cosine scale, "
+            "so cosine_better_than_threshold does not filter as configured. "
+            "Leave QDRANT_SEARCH_RESCORE unset or set it to true."
         )
     if (
         tuning.quantization is not None
@@ -298,19 +307,21 @@ def _build_quantization_config(
     quantization. Disabling quantization on an existing collection needs
     ``models.Disabled.DISABLED`` instead -- a ``None`` sent to
     ``update_collection`` leaves the collection unchanged -- and is handled by
-    ``_reconcile_collection_tuning``.
+    ``_reconcile_collection_tuning``. An unset QDRANT_QUANTIZATION_ALWAYS_RAM
+    builds with ``always_ram=True``.
     """
+    always_ram = tuning.always_ram is not False
     if tuning.quantization == "scalar":
         return models.ScalarQuantization(
             scalar=models.ScalarQuantizationConfig(
                 type=models.ScalarType.INT8,
                 quantile=QDRANT_SCALAR_QUANTILE,
-                always_ram=tuning.always_ram,
+                always_ram=always_ram,
             )
         )
     if tuning.quantization == "binary":
         return models.BinaryQuantization(
-            binary=models.BinaryQuantizationConfig(always_ram=tuning.always_ram)
+            binary=models.BinaryQuantizationConfig(always_ram=always_ram)
         )
     return None
 
@@ -351,7 +362,7 @@ def _current_quantization_state(
     ``other`` covers configurations these variables do not manage (product
     quantization and friends); a set variable overrides them.
     """
-    if quantization_config is None or isinstance(quantization_config, models.Disabled):
+    if quantization_config is None:
         return "none", None
     if isinstance(quantization_config, models.ScalarQuantization):
         return "scalar", quantization_config.scalar.always_ram
@@ -366,9 +377,11 @@ def _reconcile_collection_tuning(
     """Update an existing collection in place when a set variable differs.
 
     Unset variables never touch the collection. Only what the variables manage
-    is compared: the quantization kind and ``always_ram`` (the quantile of an
-    existing scalar config is left alone) and ``on_disk``. Single-unnamed-
-    vector collections only: a named-vector layout is not ours to reconfigure.
+    is compared: the quantization kind, ``always_ram`` and ``on_disk``. A
+    different scalar quantile alone is no reason to update, but any
+    quantization update writes the whole config, quantile included.
+    Single-unnamed-vector collections only: a named-vector layout is not ours
+    to reconfigure.
     """
     if tuning.quantization is None and tuning.vectors_on_disk is None:
         return
@@ -396,20 +409,20 @@ def _reconcile_collection_tuning(
         vectors_diff = {"": models.VectorParamsDiff(on_disk=tuning.vectors_on_disk)}
 
     quantization_diff = None
-    quantization_differs = False
-    if tuning.quantization is not None:
-        always_ram_differs = (
-            tuning.quantization in ("scalar", "binary")
-            and bool(current_always_ram) != tuning.always_ram
+    kind_differs = tuning.quantization not in (None, current_kind)
+    # An unset always_ram must not undo another server's setting, so it is
+    # compared only when set; a kind change still needs a value to write.
+    always_ram_differs = (
+        tuning.quantization in ("scalar", "binary")
+        and tuning.always_ram is not None
+        and bool(current_always_ram) != tuning.always_ram
+    )
+    if kind_differs or always_ram_differs:
+        quantization_diff = (
+            _build_quantization_config(tuning) or models.Disabled.DISABLED
         )
-        if tuning.quantization != current_kind or always_ram_differs:
-            quantization_differs = True
-            if tuning.quantization == "none":
-                quantization_diff = models.Disabled.DISABLED
-            else:
-                quantization_diff = _build_quantization_config(tuning)
 
-    if vectors_diff is None and not quantization_differs:
+    if vectors_diff is None and quantization_diff is None:
         return
 
     result = client.update_collection(
@@ -428,16 +441,16 @@ def _reconcile_collection_tuning(
     # or segment rewrite. Two servers with different settings flip the
     # collection on every restart -- this line is what makes that visible.
     changes = []
-    if quantization_differs:
+    if kind_differs:
         changes.append(f"quantization {current_kind} -> {tuning.quantization}")
-        if always_ram_differs:
-            changes.append(f"always_ram {current_always_ram} -> {tuning.always_ram}")
+    if always_ram_differs:
+        changes.append(f"always_ram {current_always_ram} -> {tuning.always_ram}")
     if vectors_diff is not None:
         changes.append(f"on_disk {bool(vectors.on_disk)} -> {tuning.vectors_on_disk}")
     logger.warning(
         f"Qdrant: updated collection '{collection_name}' tuning "
         f"({', '.join(changes)}); Qdrant re-quantizes in the background and "
-        f"keeps serving -- watch the collection's optimizer status, disk "
+        f"keeps serving -- watch the collection's optimizer_status, disk "
         f"usage grows temporarily while it runs"
     )
 
@@ -696,7 +709,7 @@ def _check_legacy_vector_dimension(
 # is safe; ``ClassVar`` keeps the dataclass from turning these into fields.
 _UNTUNED = _QdrantTuning(
     quantization=None,
-    always_ram=True,
+    always_ram=None,
     vectors_on_disk=None,
     search_hnsw_ef=None,
     search_rescore=None,
