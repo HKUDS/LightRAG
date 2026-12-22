@@ -193,22 +193,20 @@ def _normalize_qdrant_point_id(point_id: Any) -> str:
 
 
 def _is_collection_already_exists_error(exc: Exception) -> bool:
-    """Return True only when Qdrant rejected create_collection because another
-    worker/instance concurrently created the same collection.
+    """Return True only when Qdrant rejected create_collection because the
+    collection already exists: another server instance created it between our
+    ``collection_exists`` check and the create (workers of one gunicorn server
+    are serialized by the data-init lock, separate instances are not).
 
     Matches HTTP 409 Conflict whose response body reports "already exists".
     Other 409 conflicts (e.g. a collection being deleted) and all other status
-    codes return False so they propagate.
+    codes return False so they propagate. The caller must still confirm the
+    collection exists before reusing it.
     """
     if not isinstance(exc, UnexpectedResponse) or exc.status_code != 409:
         return False
-    raw = exc.content
-    text = (
-        raw.decode("utf-8", errors="ignore")
-        if isinstance(raw, (bytes, bytearray))
-        else str(raw or exc)
-    )
-    return "already exists" in text.lower()
+    body = (exc.content or b"").decode("utf-8", errors="ignore")
+    return "already exists" in body.lower()
 
 
 def _ensure_payload_indexes(
@@ -503,7 +501,7 @@ class QdrantVectorDBStorage(BaseVectorStorage):
                 ) or not client.collection_exists(collection_name):
                     raise
                 logger.info(
-                    f"Qdrant: Collection '{collection_name}' was created concurrently by another process; reusing it"
+                    f"Qdrant: Collection '{collection_name}' was created concurrently by another server instance; reusing it"
                 )
             else:
                 logger.info(

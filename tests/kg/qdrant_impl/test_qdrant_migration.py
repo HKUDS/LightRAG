@@ -587,7 +587,7 @@ async def test_case1_nonempty_legacy_warning(mock_qdrant_client, mock_embedding_
 async def test_concurrent_create_collection_409_already_exists_recovers(
     mock_qdrant_client, mock_embedding_func
 ):
-    """Concurrent cold start across workers/workspaces: a 409 Already Exists from
+    """Concurrent cold start of two server instances: a 409 Already Exists from
     create_collection recovers after verifying the collection now exists.
 
     New test function because existing tests in this module exercise legacy
@@ -645,9 +645,10 @@ async def test_concurrent_create_collection_409_already_exists_recovers(
             b'{"status":{"error":"Wrong input: Collection `x` already exists!"}}',
             False,
         ),
+        # The body matches, so only the status check can reject it.
         (
             500,
-            b'{"status":{"error":"Internal server error"}}',
+            b'{"status":{"error":"Wrong input: Collection `x` already exists!"}}',
             True,
         ),
     ],
