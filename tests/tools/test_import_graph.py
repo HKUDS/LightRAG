@@ -130,8 +130,8 @@ def _edge(source, target, **props):
 class RecordingGraph:
     """Empty-or-not fake that records every write and commit."""
 
-    def __init__(self, labels=(), edges=()):
-        self.workspace = "fake"
+    def __init__(self, labels=(), edges=(), workspace="fake"):
+        self.workspace = workspace
         self._labels = list(labels)
         self._edges = [{"source": s, "target": t} for s, t in edges]
         self.writes = []
@@ -152,6 +152,9 @@ class RecordingGraph:
 
     async def index_done_callback(self):
         self.writes.append(("commit", None))
+
+    async def finalize(self):
+        pass
 
 
 def _bad_body(records, message, id):
@@ -349,21 +352,38 @@ async def test_dry_run_and_a_non_empty_target_write_nothing(
     assert "next_step" not in report.as_dict()
 
 
+def _cli_args(path, workspace=None, graph_storage=None):
+    return argparse.Namespace(
+        input=path,
+        workspace=workspace,
+        graph_storage=graph_storage,
+        resume=False,
+        skip_dangling_edges=False,
+        batch_size=ig.DEFAULT_BATCH_SIZE,
+        dry_run=False,
+    )
+
+
+def _overridden_storage(monkeypatch):
+    """A storage every build resolves to prod, and the workspaces requested."""
+    monkeypatch.setenv("NEO4J_WORKSPACE", "prod")
+    storage, requested = RecordingGraph(workspace="prod"), []
+
+    async def _build(backend, workspace):
+        requested.append(workspace)
+        return storage
+
+    monkeypatch.setattr(ig, "_build_graph_storage", _build)
+    return storage, requested
+
+
 async def test_cli_imports_into_the_configured_networkx_workspace(
     tmp_path, monkeypatch, capsys
 ):
     path = await _exported(tmp_path)
     monkeypatch.setenv("WORKING_DIR", str(tmp_path / "rag"))
     monkeypatch.setenv("LIGHTRAG_GRAPH_STORAGE", "NetworkXStorage")
-    args = argparse.Namespace(
-        input=path,
-        workspace="cli",
-        graph_storage=None,
-        resume=False,
-        skip_dangling_edges=False,
-        batch_size=ig.DEFAULT_BATCH_SIZE,
-        dry_run=False,
-    )
+    args = _cli_args(path, workspace="cli")
 
     first_code = await ig._async_main(args)
     first = json.loads(capsys.readouterr().out)
@@ -383,3 +403,49 @@ async def test_cli_imports_into_the_configured_networkx_workspace(
         2,
     )
     assert resumed["target_was_empty"] is False
+
+
+@pytest.mark.parametrize(
+    "backend, built",
+    [
+        # No precheck knows this backend's override: the resolved workspace
+        # is compared once the storage is up.
+        pytest.param("MongoGraphStorage", ["staging"], id="after-initialization"),
+        # Initializing would already touch prod, so nothing is constructed.
+        pytest.param("Neo4JStorage", [], id="before-connecting"),
+    ],
+)
+async def test_cli_refuses_an_override_of_the_named_workspace(
+    tmp_path, monkeypatch, capsys, backend, built
+):
+    """The import must not write prod when --workspace says staging."""
+    path = _write(tmp_path, _node("a"))
+    storage, requested = _overridden_storage(monkeypatch)
+
+    code = await ig._async_main(
+        _cli_args(path, workspace="staging", graph_storage=backend)
+    )
+    out = json.loads(capsys.readouterr().out)
+
+    assert (code, requested, storage.writes) == (2, built, [])
+    assert list(out) == ["error"]
+    assert "'staging'" in out["error"] and "'prod'" in out["error"]
+
+
+async def test_cli_follows_an_override_of_the_workspace_env_default(
+    tmp_path, monkeypatch, capsys
+):
+    """WORKSPACE=space1 with NEO4J_WORKSPACE=prod is how such a server runs:
+    its graph is in prod and its vectors in space1, so the import writes prod
+    and the rebuild hint names space1."""
+    path = _write(tmp_path, _node("a"))
+    storage, requested = _overridden_storage(monkeypatch)
+    monkeypatch.setenv("WORKSPACE", "space1")
+
+    code = await ig._async_main(_cli_args(path, graph_storage="Neo4JStorage"))
+    out = json.loads(capsys.readouterr().out)
+
+    assert (code, requested) == (0, ["space1"])
+    assert storage.writes == [("nodes", [("a", {"entity_id": "a"})]), ("commit", None)]
+    assert out["workspace"] == "space1"
+    assert "lightrag-rebuild-vdb --workspace space1 " in out["next_step"]
