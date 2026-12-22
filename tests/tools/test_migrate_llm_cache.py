@@ -1,11 +1,15 @@
 """Regression tests for the LLM cache migration tool."""
 
 import builtins
+import json
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
 
 import pytest
 
 from lightrag.tools.clean_llm_query_cache import CleanupTool
 from lightrag.tools.migrate_llm_cache import MigrationTool
+from tests.kg.redis_impl.fake_redis import FakeRedis
 
 pytestmark = pytest.mark.offline
 
@@ -101,3 +105,47 @@ async def test_setup_storage_opens_the_servers_workspace(
     )
     assert (await setup)[0] is None
     assert opened == [("PGKVStorage", expected_workspace)]
+
+
+@pytest.mark.asyncio
+async def test_unreadable_redis_row_is_reported_as_lost(capsys):
+    """The readable rows still migrate, but the report must not claim success."""
+    redis = FakeRedis()
+    redis.store = {
+        "ws_cache:default:extract:good": json.dumps({"return": "extract"}),
+        "ws_cache:default:extract:truncated": '{"return": "extr',
+        "ws_cache:default:summary:good": json.dumps({"return": "summary"}),
+    }
+
+    @asynccontextmanager
+    async def _connection():
+        yield redis
+
+    source = SimpleNamespace(
+        final_namespace="ws_cache", _get_redis_connection=_connection
+    )
+    migrated = {}
+
+    async def _upsert(batch):
+        migrated.update(batch)
+
+    async def _index_done_callback():
+        pass
+
+    target = SimpleNamespace(upsert=_upsert, index_done_callback=_index_done_callback)
+
+    tool = MigrationTool()
+    stats = await tool.migrate_caches_streaming(
+        source, "RedisKVStorage", target, "JsonKVStorage", total_records=3
+    )
+    tool.print_migration_report(stats)
+    report = capsys.readouterr().out
+
+    assert migrated == {
+        "default:extract:good": {"return": "extract"},
+        "default:summary:good": {"return": "summary"},
+    }
+    assert (stats.successful_records, stats.failed_records) == (2, 1)
+    assert "default:extract:truncated: Unterminated string" in report
+    assert "Migration completed with errors" in report
+    assert "SUCCESS" not in report

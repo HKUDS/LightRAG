@@ -136,6 +136,19 @@ class MigrationStats:
         self.failed_batches += 1
         self.failed_records += batch_size
 
+    def add_unreadable_record(self, key: str, error: Exception):
+        """Record a source row that could not be read, so no batch carried it"""
+        self.errors.append(
+            {
+                "batch": "n/a (source read)",
+                "error_type": type(error).__name__,
+                "error_msg": f"{key}: {error}",
+                "records_lost": 1,
+                "timestamp": time.time(),
+            }
+        )
+        self.failed_records += 1
+
 
 class MigrationTool:
     """LLM Cache Migration Tool"""
@@ -146,6 +159,9 @@ class MigrationTool:
         self.source_workspace = ""
         self.target_workspace = ""
         self.batch_size = DEFAULT_BATCH_SIZE
+        # Source rows the streaming read had to skip, keyed by cache key: SCAN
+        # may return the same key twice.
+        self.unreadable_records: Dict[str, Exception] = {}
 
     def get_workspace_for_storage(self, storage_name: str) -> str:
         """Get workspace for a specific storage type
@@ -753,7 +769,8 @@ class MigrationTool:
             batch_size: Size of each batch to yield
 
         Yields:
-            Dictionary batches of cache entries
+            Dictionary batches of cache entries. A row that cannot be read is
+            left out and recorded in ``self.unreadable_records``.
         """
         import json
 
@@ -793,21 +810,22 @@ class MigrationTool:
                             # Fall back to individual gets
                             batch = {}
                             for key in keys:
+                                key_str = (
+                                    key.decode() if isinstance(key, bytes) else key
+                                )
+                                original_key = key_str.replace(
+                                    f"{storage.final_namespace}:", "", 1
+                                )
                                 try:
                                     value = await redis.get(key)
                                     if value:
-                                        key_str = (
-                                            key.decode()
-                                            if isinstance(key, bytes)
-                                            else key
-                                        )
-                                        original_key = key_str.replace(
-                                            f"{storage.final_namespace}:", "", 1
-                                        )
                                         batch[original_key] = json.loads(value)
                                 except Exception as individual_error:
                                     print(
                                         f"⚠️  Failed to get individual key {key}: {individual_error}"
+                                    )
+                                    self.unreadable_records[original_key] = (
+                                        individual_error
                                     )
                                     continue
 
@@ -1310,6 +1328,7 @@ class MigrationTool:
         )
 
         batch_idx = 0
+        self.unreadable_records.clear()
 
         # Stream batches from source and write to target immediately
         async for batch in self.stream_default_caches(
@@ -1354,6 +1373,9 @@ class MigrationTool:
                     f"Batch {batch_idx}/{stats.total_batches}: ✗ FAILED - "
                     f"{type(e).__name__}: {str(e)}"
                 )
+
+        for key, error in self.unreadable_records.items():
+            stats.add_unreadable_record(key, error)
 
         # Final persist
         print("\nPersisting data to disk...")
