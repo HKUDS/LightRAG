@@ -454,11 +454,23 @@ class _SemanticSplitter:
         Linear interpolation from (1 chunk, 100th percentile) to
         (``len(distances)`` chunks, 0th percentile).
         """
-        x1, y1 = len(distances), 0.0
+        return float(
+            np.percentile(distances, self.chunk_count_percentile(len(distances)))
+        )
+
+    def chunk_count_percentile(self, distance_count: int) -> float:
+        """The percentile ``threshold_from_chunk_count`` takes, in [0, 100].
+
+        It depends on the number of distances only, so a caller can tell
+        before embedding anything whether the threshold is the maximum (100).
+        A target of one group does not always give 100: the interpolation
+        rounds to just under it for some counts.
+        """
+        x1, y1 = distance_count, 0.0
         x2, y2 = 1.0, 100.0
         x = max(min(self.number_of_chunks, x1), x2)
         y = y2 if x2 == x1 else y1 + ((y2 - y1) / (x2 - x1)) * (x - x1)
-        return float(np.percentile(distances, min(max(y, 0), 100)))
+        return min(max(y, 0), 100)
 
 
 def _sentence_spans(text: str, sentences: list[str]) -> list[tuple[int, int]]:
@@ -521,6 +533,15 @@ def _semantic_groups_with_spans(
         return [g for i in range(2) if (g := _group(i, i)) is not None]
 
     sentences = single_sentences_list
+    if (
+        splitter.number_of_chunks is not None
+        and splitter.chunk_count_percentile(len(sentences) - 1) >= 100
+    ):
+        # The threshold is the maximum distance, which no distance exceeds:
+        # one group whatever the embeddings are, so none is requested.
+        group = _group(0, len(sentences) - 1)
+        return [group] if group else []
+
     distances = splitter.sentence_distances(sentences)
     if splitter.number_of_chunks is not None:
         breakpoint_distance_threshold = splitter.threshold_from_chunk_count(distances)
@@ -596,7 +617,10 @@ async def chunking_by_semantic_vector(
             Default extends the upstream English-only pattern with
             Chinese sentence terminators ``。？！`` so mixed-language and
             pure-Chinese inputs split correctly.
-        number_of_chunks: Optional target chunk count.
+        number_of_chunks: Optional target chunk count. With a target of one
+            or less, sentence embeddings are skipped whenever they cannot
+            move a boundary (most sentence counts); ``chunk_token_size``
+            still splits an oversized group.
         min_chunk_size: Optional minimum character size for semantic groups.
         embedding_batch_num: Items per sentence-embedding provider request.
             ``None`` uses :data:`DEFAULT_EMBEDDING_BATCH_NUM`; ``<= 0``
