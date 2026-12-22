@@ -19,6 +19,7 @@
 ```
 lightrag/evaluation/
 ├── eval_rag_quality.py      # Main evaluation script
+├── compare_eval_runs.py     # Paired comparison of exported result files
 ├── sample_dataset.json        # 3 test questions about LightRAG
 ├── sample_documents/          # Matching markdown files for testing
 │   ├── 01_lightrag_overview.md
@@ -29,8 +30,8 @@ lightrag/evaluation/
 │   └── README.md
 ├── __init__.py              # Package init
 ├── results/                 # Output directory
-│   ├── results_YYYYMMDD_HHMMSS.json    # Raw metrics in JSON
-│   └── results_YYYYMMDD_HHMMSS.csv     # Metrics in CSV format
+│   ├── results_YYYYMMDD_HHMMSS_<id>.json    # Raw metrics in JSON
+│   └── results_YYYYMMDD_HHMMSS_<id>.csv     # Metrics in CSV format
 └── README.md                # This file
 ```
 
@@ -42,18 +43,18 @@ lightrag/evaluation/
 
 ### 1. Install Dependencies
 
-Use the project's `evaluation` extra (recommended; it carries the version caps
+Use the project's `evaluation` extra (recommended; it carries the version floor
 RAGAS needs):
 
 ```bash
-pip install -e ".[evaluation]"
+pip install -e ./lightrag-cli -e ".[evaluation]"
 ```
 
-Or install the packages by hand, keeping the same cap on `langchain-community`
+Or install the packages by hand, keeping the same floor on `ragas`
 (see *Troubleshooting* below for why):
 
 ```bash
-pip install ragas datasets "langchain-community<0.4.2" langfuse
+pip install "ragas>=0.4.4" datasets langfuse
 ```
 
 ### 2. Run Evaluation
@@ -68,9 +69,122 @@ expected sample documents before running LightRAG, embeddings, LLM calls, or
 RAGAS.
 
 To check your own corpus instead, pass `--dataset`, `--oracle` and `--docs-dir`
-(a folder of Markdown files), shaped like the bundled samples. English words and
-CJK text are both tokenized; CJK runs are indexed as overlapping character
-bigrams, after NFKC normalization (so full-width `ＲＡＧ` matches `RAG`).
+(a folder of Markdown files), shaped like the bundled samples. The ranker
+normalizes text with NFKC (so full-width `ＲＡＧ` matches `RAG`) and indexes CJK
+runs as overlapping character bigrams. Words in other scripts, such as `café`,
+`поиск` or `हिन्दी`, are kept whole with their combining marks; single
+characters outside CJK and common English stopwords are skipped. Thai, Lao,
+Khmer and Myanmar text is not segmented: each run between spaces is one term.
+
+The oracle JSON object contains an `oracle` array. Each entry requires a non-blank
+`question` string and a non-empty `expected_documents` array of non-blank document
+names. List all relevant documents for the same question in one entry. Questions
+must be unique after trimming leading and trailing whitespace. Invalid or duplicate
+entries are reported with their one-based position. The dataset JSON object
+contains a `test_cases` array of objects. A malformed oracle or dataset exits with
+code `2` before the check prints retrieval scores.
+
+**Where did labeled passages drop out?**
+
+For a frozen index, `--diagnostics` compares reviewed chunk IDs with saved
+[`/query/data` diagnostics](../../docs/LightRAG-API-Server.md#retrieval-stage-diagnostics)
+and prints an ID-only JSON report: for each labeled chunk, the first stage that
+dropped it. It reads two files and never ranks samples, queries LightRAG or
+calls a model.
+
+1. Label the questions in `labels.json`. `snapshot_id` names the index the
+   chunk IDs come from; the report ignores other fields such as `question`.
+
+   ```json
+   {"snapshot_id":"v1","test_cases":[
+     {"question_id":"q7","question":"How do I reset the device?","expected_chunk_ids":["a","b","c"]}
+   ]}
+   ```
+
+   To label without copying IDs, select reviewed passages from a text-chunk
+   export of the same index (here a JSON KV export loaded as `chunks`;
+   unpacking fails unless exactly one chunk matches):
+
+   ```python
+   (key,) = [
+       key
+       for key, row in chunks.items()
+       if row["file_path"] == "manual.md" and row["chunk_order_index"] == 2
+   ]
+   ```
+
+2. Save one run as `responses.json`: each full `/query/data` response with
+   `include_retrieval_diagnostics: true`, plus its `question_id`. Keep failure
+   responses too. For example, against a running server:
+
+   ```python
+   import json, httpx
+
+   labels = json.load(open("labels.json"))
+   responses = []
+   for case in labels["test_cases"]:
+       r = httpx.post(
+           "http://localhost:9621/query/data",
+           json={
+               "query": case["question"],
+               "mode": "mix",
+               "include_retrieval_diagnostics": True,
+           },
+           timeout=300,
+       )  # add headers={"X-API-Key": ...} if the server needs a key
+       r.raise_for_status()
+       responses.append({"question_id": case["question_id"], **r.json()})
+   json.dump(
+       {"snapshot_id": labels["snapshot_id"], "responses": responses},
+       open("responses.json", "w"),
+   )
+   ```
+
+   The report reads only `metadata.retrieval_diagnostics`, for example:
+
+   ```json
+   {"snapshot_id":"v1","responses":[
+     {"question_id":"q7","metadata":{"retrieval_diagnostics":{
+       "retrieved":[{"chunk_id":"a"},{"chunk_id":"b"},{"chunk_id":"c"}],
+       "stages":{"merged":["a","b","c"],"after_rerank_top_n":["c","b"],
+                 "after_rerank":["c"],"after_top_k":["c"],
+                 "after_token_truncation":["c"],"final_context":["c"]}
+     }}}
+   ]}
+   ```
+
+3. Run the report:
+
+   ```bash
+   python lightrag/evaluation/offline_retrieval_check.py --dataset labels.json --diagnostics responses.json
+   ```
+
+   Here `a` misses the reranker's top-n (1 lost of 3 entering), `b` misses the
+   score cutoff (1 of 2) and `c` is `retained`. Lowering the score cutoff could
+   recover `b`, but not `a`.
+
+Reading the report:
+
+- Each question/chunk pair counts once, at its first loss. Only
+  `final_context` confirms `retained`. `not_retrieved` means the chunk is
+  absent from the recorded candidates: in `naive` mode vector search keeps
+  `chunk_top_k` hits; in the graph modes the candidates also depend on which
+  entities and relations fit `max_entity_tokens` / `max_relation_tokens`.
+- `unknown` means the trace cannot say: no response, no trace (including a
+  query that stopped before search), an invalid trace, a trace that ends before
+  `final_context`, or a prompt that alone exhausted the token budget before
+  graph chunks were selected. A capture without `retrieved` attributes only
+  losses after its first stage.
+- An absent stage was skipped; an empty list means it ran and kept nothing.
+- `loss_rate` is first losses over chunks entering the stage. A stage's
+  `coverage` is the share of labeled questions whose trace has that stage;
+  the top-level `coverage` is the share of all questions with labels and no
+  `unknown` outcome. Zero denominators give `null`. Questions without
+  `expected_chunk_ids` are `missing_labels`; an empty list is `empty_labels`.
+  Document-level `expected_sources` is never used as a chunk label.
+- The two files must carry the same non-blank `snapshot_id`. Duplicate
+  question IDs and responses for unknown questions are rejected. IDs are
+  compared as exact strings, so relabel after reindexing.
 
 **Basic usage (uses defaults):**
 ```bash
@@ -104,15 +218,63 @@ Results are saved automatically in `lightrag/evaluation/results/`:
 
 ```
 results/
-├── results_20241023_143022.json     ← Raw metrics in JSON format
-└── results_20241023_143022.csv      ← Metrics in CSV format (for spreadsheets)
+├── results_20241023_143022_9f1c2a7b.json     ← Raw metrics in JSON format
+└── results_20241023_143022_9f1c2a7b.csv      ← Metrics in CSV format (for spreadsheets)
 ```
+
+The two files of one run share a name. Its 8-character suffix is unique per run, so runs that finish in the same second do not overwrite each other.
 
 **Results include:**
 - ✅ Overall RAGAS score
 - 📊 Per-metric averages (Faithfulness, Answer Relevance, Context Recall, Context Precision)
 - 📋 Individual test case results
 - 📈 Performance breakdown by question
+
+A metric that RAGAS could not score for a test case shows as `N/A` in the
+summary table, `null` in the JSON file and `nan` in the CSV file. It is left
+out of that metric's average.
+
+### Compare Two Exported Runs
+
+`compare_eval_runs.py` compares two result JSON files without calling an LLM:
+
+```bash
+python -m lightrag.evaluation.compare_eval_runs baseline.json candidate.json
+```
+
+Cases are matched by `case_id` when every result in both runs carries one.
+Otherwise, runs with unique questions can be matched by exact question, even
+when only one run has IDs. The summary omits answers, ground truth, and retrieved
+content, but when matching by question, question text appears as the case key.
+The summary reports per-case and per-metric paired deltas, the paired
+denominator, unscored `null` metrics, excluded baseline-only and candidate-only
+cases, and success/failure transitions. Mismatched case sets are rejected unless
+`--allow-case-mismatch` is passed.
+
+To fail CI on a regression, configure the allowed drop explicitly:
+
+```bash
+python -m lightrag.evaluation.compare_eval_runs baseline.json candidate.json \
+  --max-decline context_recall=0.05 --max-decline faithfulness=0.05 \
+  --max-new-failures 0 --output comparison.json
+```
+
+The command exits `0` when the comparison passes, `1` when a configured
+threshold is violated, and `2` for file errors or ambiguous inputs. The JSON
+printed to stdout (and written by `--output`) is the machine-readable summary.
+Use a separate file for `--output`. Passing either input file or a link to one
+as the output returns `2` and preserves both inputs.
+
+The metric decline is rounded to six decimal places before comparing it to
+the threshold; a decline equal to the threshold passes. `--max-new-failures`
+limits the net increase in failures among paired cases, so a recovered case
+offsets a newly failed case.
+
+If the dataset uses `case_id`, every test case must have a unique, non-blank
+string ID. A missing or `null` ID counts as absent. The evaluator validates IDs
+when loading the dataset and includes them in successful and failed JSON
+results. Keep the same ID for the same logical case across runs, since the
+comparator does not cross-check the question when matching by ID.
 
 
 
@@ -173,7 +335,8 @@ The evaluation framework supports customization through environment variables:
 | Variable | Default | Description |
 | -------- | ------- | ----------- |
 | **LLM Configuration** | | |
-| `EVAL_LLM_MODEL` | `gpt-4o-mini` | LLM model used for RAGAS evaluation |
+| `EVAL_LLM_MODEL` | `gpt-6-luna` | LLM model used for RAGAS evaluation |
+| `EVAL_LLM_REASONING_EFFORT` | `none` for `gpt-6-luna`, not sent otherwise | `reasoning_effort` sent to the evaluation LLM (see the note below) |
 | `EVAL_LLM_BINDING_API_KEY` | falls back to `OPENAI_API_KEY` | API key for LLM evaluation |
 | `EVAL_LLM_BINDING_HOST` | (optional) | Custom OpenAI-compatible endpoint URL for LLM |
 | **Embedding Configuration** | | |
@@ -181,10 +344,16 @@ The evaluation framework supports customization through environment variables:
 | `EVAL_EMBEDDING_BINDING_API_KEY` | falls back to `EVAL_LLM_BINDING_API_KEY` → `OPENAI_API_KEY` | API key for embeddings |
 | `EVAL_EMBEDDING_BINDING_HOST` | falls back to `EVAL_LLM_BINDING_HOST` | Custom OpenAI-compatible endpoint URL for embeddings |
 | **Performance Tuning** | | |
-| `EVAL_MAX_CONCURRENT` | 2 | Number of concurrent test case evaluations (1=serial) |
+| `EVAL_MAX_CONCURRENT` | 2 | Number of concurrent test case evaluations (1=serial; must be at least 1, the run refuses to start otherwise) |
 | `EVAL_QUERY_TOP_K` | 10 | Number of documents to retrieve per query |
 | `EVAL_LLM_MAX_RETRIES` | 5 | Maximum LLM request retries |
 | `EVAL_LLM_TIMEOUT` | 180 | LLM request timeout in seconds |
+
+RAGAS sets the judge's temperature to 0.01. OpenAI reasoning models such as `gpt-6-luna` and `gpt-6-sol` reject any temperature other than 1 unless reasoning is disabled, so the default model is sent with `reasoning_effort="none"`. If you pick another reasoning model with `EVAL_LLM_MODEL`, set `EVAL_LLM_REASONING_EFFORT=none` as well. Leave it unset for a model or an OpenAI-compatible server that does not accept `reasoning_effort`.
+
+The default judge used to be `gpt-4o-mini`, which OpenAI shuts down on January 14, 2027. A different judge model produces different scores, so do not compare results from runs that used different judges.
+
+A numeric setting left blank (`KEY=` in `.env` or Compose) uses its default; a value that is not an integer logs a warning and uses the default.
 
 ### Usage Examples
 
@@ -198,7 +367,8 @@ Both LLM and embeddings use OpenAI's official API with default models.
 **Example 2: Custom Models on OpenAI**
 ```bash
 export OPENAI_API_KEY=sk-xxx
-export EVAL_LLM_MODEL=gpt-4o-mini
+export EVAL_LLM_MODEL=gpt-6-sol
+export EVAL_LLM_REASONING_EFFORT=none
 export EVAL_EMBEDDING_MODEL=text-embedding-3-large
 python lightrag/evaluation/eval_rag_quality.py
 ```
@@ -218,7 +388,7 @@ Embeddings automatically inherit LLM endpoint configuration.
 ```bash
 # Use OpenAI for LLM (high quality)
 export EVAL_LLM_BINDING_API_KEY=sk-openai-key
-export EVAL_LLM_MODEL=gpt-4o-mini
+export EVAL_LLM_MODEL=gpt-6-luna
 # No EVAL_LLM_BINDING_HOST means use OpenAI official API
 
 # Use local vLLM for embeddings (cost-effective)
@@ -271,8 +441,8 @@ The evaluation framework includes built-in concurrency control to prevent API ra
 
 **Default Configuration (Conservative):**
 ```bash
-EVAL_MAX_CONCURRENT=2    # Serial evaluation (one test at a time)
-EVAL_QUERY_TOP_K=10      # OP_K query parameter of LightRAG
+EVAL_MAX_CONCURRENT=2    # Two test cases at a time (1 = serial)
+EVAL_QUERY_TOP_K=10      # top_k query parameter of LightRAG
 EVAL_LLM_MAX_RETRIES=5   # Retry failed requests 5 times
 EVAL_LLM_TIMEOUT=180     # 3-minute timeout per request
 ```
@@ -292,6 +462,10 @@ EVAL_LLM_TIMEOUT=180     # 3-minute timeout per request
 
 `sample_dataset.json` contains 3 generic questions about LightRAG. Replace with questions matching YOUR indexed documents.
 
+Each test case needs a non-blank string for both `question` and `ground_truth`.
+The evaluator checks the whole dataset before sending any queries and identifies
+the invalid case by its position in the list.
+
 **Custom Test Cases:**
 
 ```json
@@ -305,6 +479,52 @@ EVAL_LLM_TIMEOUT=180     # 3-minute timeout per request
   ]
 }
 ```
+
+**Optional source-document coverage:**
+
+When a question has known supporting documents, add `expected_sources` with
+the reference file paths used by the API (`references[].file_path`). The
+evaluator keeps the existing flattened `contexts` for RAGAS and also reports
+per-document coverage from the grouped references:
+
+```json
+{
+  "test_cases": [
+    {
+      "question": "Which two components are required?",
+      "ground_truth": "The two components are ...",
+      "expected_sources": ["A.md", "B.md"],
+      "source_judgments_exhaustive": true
+    }
+  ]
+}
+```
+
+- `document_recall` is the fraction of distinct expected documents that were
+  retrieved. Repeated chunks or references from the same document count once.
+- `all_required_documents_hit` is true only when every expected document was
+  retrieved.
+- `document_precision` is reported only when `source_judgments_exhaustive` is
+  true, because it is meaningful only when the expected list names every
+  relevant document. If no document was retrieved, precision is `null` and
+  excluded from the average.
+- A missing `expected_sources` field means no judgment: the case keeps its
+  legacy output and contributes nothing to coverage averages. An explicitly
+  empty list means no document is required; recall is `null` (undefined) and
+  `all_required_documents_hit` is true.
+- Use the exact case-sensitive `file_path` returned by the API (usually a
+  basename). Backslashes and forward slashes are treated as equivalent
+  separators; no other path components change. References without a
+  `file_path` are ignored. The check does not infer relevance from filenames
+  or ask an LLM to label documents.
+- When present, `expected_sources` must be a list of non-empty strings and
+  `source_judgments_exhaustive` must be `true` or `false`; anything else is
+  rejected when the dataset is loaded. `source_judgments_exhaustive` has no
+  effect on a case without `expected_sources`.
+- A case whose RAGAS evaluation fails has no coverage block.
+
+Coverage fields are written to the JSON results; the CSV gets the three
+coverage columns only when at least one result has coverage.
 
 ---
 
@@ -362,17 +582,17 @@ EVAL_LLM_TIMEOUT=180     # 3-minute timeout per request
 ### "ModuleNotFoundError: No module named 'ragas'"
 
 ```bash
-pip install -e ".[evaluation]"
+pip install -e ./lightrag-cli -e ".[evaluation]"
 ```
 
 ### "No module named 'langchain_community.chat_models.vertexai'"
 
 RAGAS is installed but cannot be imported. ragas (up to 0.4.3) imports
 `langchain_community.chat_models.vertexai`, which `langchain-community` 0.4.2
-deleted. Downgrade it:
+deleted; ragas 0.4.4 made that import optional. Upgrade ragas:
 
 ```bash
-pip install "langchain-community<0.4.2"
+pip install "ragas>=0.4.4"
 ```
 
 The evaluator reports the underlying import error in its `ImportError`

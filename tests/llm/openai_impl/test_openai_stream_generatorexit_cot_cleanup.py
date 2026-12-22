@@ -42,17 +42,17 @@ class _FakeOpenAIStream:
         return self._chunks.pop(0)
 
 
-def _make_chunk(content=None, reasoning_content=""):
-    return SimpleNamespace(
-        choices=[
-            SimpleNamespace(
-                delta=SimpleNamespace(
-                    content=content, reasoning_content=reasoning_content
-                )
-            )
-        ],
-        usage=None,
-    )
+def _make_chunk(
+    content=None, reasoning_content="", finish_reason=None, with_delta=True
+):
+    """A streaming chunk; ``with_delta=False`` models a terminal chunk that
+    carries only ``finish_reason``."""
+    choice = SimpleNamespace(finish_reason=finish_reason)
+    if with_delta:
+        choice.delta = SimpleNamespace(
+            content=content, reasoning_content=reasoning_content
+        )
+    return SimpleNamespace(choices=[choice], usage=None)
 
 
 def _make_stream_client(stream: _FakeOpenAIStream) -> SimpleNamespace:
@@ -99,12 +99,27 @@ async def test_stream_closed_on_early_close_while_cot_open():
 
 @pytest.mark.offline
 @pytest.mark.asyncio
-async def test_stream_closed_after_full_consumption_with_cot():
+@pytest.mark.parametrize(
+    "first_answer_chunk",
+    [
+        pytest.param({"content": "answer"}, id="answer_only"),
+        # Gateways batch the last reasoning fragment and the first answer
+        # fragment into one chunk. The open block must still be closed, or
+        # the client receives "<think>" with no "</think>" and treats the
+        # whole answer as unfinished reasoning. The fragment itself is
+        # dropped: reasoning that arrives together with content is ignored.
+        pytest.param(
+            {"content": "answer", "reasoning_content": " tail"},
+            id="answer_with_reasoning_tail",
+        ),
+    ],
+)
+async def test_stream_closed_after_full_consumption_with_cot(first_answer_chunk):
     """Draining a COT stream to completion still closes stream and client."""
     stream = _FakeOpenAIStream(
         [
             _make_chunk(reasoning_content="thinking"),
-            _make_chunk(content="answer"),
+            _make_chunk(**first_answer_chunk),
         ]
     )
     fake_client = _make_stream_client(stream)

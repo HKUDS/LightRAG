@@ -378,6 +378,113 @@ type RefreshRequest =
  */
 const DOCUMENT_REFRESH_FAILURE_TOAST_ID = 'document-refresh-failed'
 
+// --- URL query sync -------------------------------------------------------
+// The app uses HashRouter, so the panel's query lives INSIDE the fragment:
+// '#/?page=2&status=failed&sort=created_at&order=asc'. Only non-default
+// values are written, keeping a default-state panel's URL untouched. Parsing
+// happens here, at the boundary: anything invalid reads as null and falls
+// back to the panel default.
+//
+// The URL is a deep link, not a navigation log: every panel write REPLACES
+// the current history entry, so paging, filtering and sorting never add
+// entries the user has to step back through (the panel stays mounted behind
+// the other tabs, where such entries would make Back look dead). A hash that
+// changes from outside the panel (hand edit, Back to an entry another route
+// pushed) still reaches the panel through the hashchange listener.
+
+const URL_STATUS_FILTERS: readonly StatusFilter[] = [
+  'all', 'completed', 'parse', 'analyze', 'process', 'deleting', 'failed'
+]
+const URL_SORT_FIELDS: readonly SortField[] = ['created_at', 'updated_at', 'id', 'file_path']
+
+type DocumentUrlState = {
+  page: number | null
+  statusFilter: StatusFilter | null
+  sortField: SortField | null
+  sortDirection: SortDirection | null
+}
+
+const readDocumentUrlState = (): DocumentUrlState => {
+  const hash = window.location.hash
+  const queryIndex = hash.indexOf('?')
+  const params = new URLSearchParams(queryIndex >= 0 ? hash.slice(queryIndex + 1) : '')
+
+  const pageParam = Number(params.get('page'))
+  const statusParam = params.get('status')
+  const sortParam = params.get('sort')
+  const orderParam = params.get('order')
+
+  return {
+    page: Number.isInteger(pageParam) && pageParam >= 1 ? pageParam : null,
+    statusFilter: URL_STATUS_FILTERS.find((value) => value === statusParam) ?? null,
+    sortField: URL_SORT_FIELDS.find((value) => value === sortParam) ?? null,
+    sortDirection: orderParam === 'asc' || orderParam === 'desc' ? orderParam : null
+  }
+}
+
+// The first column sorts by id or file_path depending on showFileName, the
+// same mapping handleSort applies to a header click. Every URL read goes
+// through it, so the field that reaches state is the one the column displays
+// (and therefore the one aria-sort and the arrow are computed against).
+const normalizeSortField = (field: SortField, showFileName: boolean): SortField => {
+  if (field === 'file_path' && !showFileName) return 'id'
+  if (field === 'id' && showFileName) return 'file_path'
+  return field
+}
+
+const writeDocumentUrlState = (state: {
+  page: number
+  statusFilter: StatusFilter
+  sortField: SortField
+  sortDirection: SortDirection
+}): void => {
+  const hash = window.location.hash
+
+  // URLSearchParams.toString() re-encodes foreign params (space -> '+'),
+  // so a rebuild can differ byte-wise with no panel change at all. When
+  // the owned params already name this state, leave the hash untouched.
+  const current = readDocumentUrlState()
+  if (
+    (current.page ?? 1) === state.page &&
+    (current.statusFilter ?? 'all') === state.statusFilter &&
+    (current.sortField ?? 'updated_at') === state.sortField &&
+    (current.sortDirection ?? 'desc') === state.sortDirection
+  ) {
+    return
+  }
+
+  const queryIndex = hash.indexOf('?')
+  const path = queryIndex >= 0 ? hash.slice(0, queryIndex) : hash
+  const existing = new URLSearchParams(queryIndex >= 0 ? hash.slice(queryIndex + 1) : '')
+
+  // Rebuilt in a fixed order so the URL does not churn with the order of
+  // user actions; params owned by anything else are appended untouched.
+  const params = new URLSearchParams()
+  if (state.page > 1) params.set('page', String(state.page))
+  if (state.statusFilter !== 'all') params.set('status', state.statusFilter)
+  if (state.sortField !== 'updated_at' || state.sortDirection !== 'desc') {
+    params.set('sort', state.sortField)
+    params.set('order', state.sortDirection)
+  }
+  for (const [key, value] of existing) {
+    if (key !== 'page' && key !== 'status' && key !== 'sort' && key !== 'order') {
+      params.append(key, value)
+    }
+  }
+
+  const query = params.toString()
+  const nextHash = query ? `${path || '#/'}?${query}` : (path || '#/')
+  // Keep the entry's state object: HashRouter stores its own index/key there,
+  // and replacing it with null would detach this entry from the router.
+  window.history.replaceState(window.history.state, '', nextHash)
+}
+
+// Shared look of the three sortable header buttons: a real <button> inside
+// the <th> so sorting is keyboard-operable; the negative margin stretches it
+// over the cell padding so the hover target stays the whole header cell.
+const SORT_HEADER_BUTTON_CLASS =
+  '-mx-2 flex h-10 cursor-pointer items-center px-2 font-medium hover:bg-gray-200 focus-visible:ring-ring focus-visible:ring-2 focus-visible:ring-inset focus-visible:outline-none dark:hover:bg-gray-800'
+
 export default function DocumentManager() {
   // Track component mount status
   const isMountedRef = useRef(true);
@@ -411,16 +518,22 @@ export default function DocumentManager() {
   const documentsPageSize = useSettingsStore.use.documentsPageSize()
   const setDocumentsPageSize = useSettingsStore.use.setDocumentsPageSize()
 
+  // Deep-link support: on mount the URL wins over the defaults below. Read
+  // once through a lazy initializer so every piece of state agrees on the
+  // same snapshot. Hash parsing (not useSearchParams) because this panel is
+  // also rendered outside any Router context.
+  const [initialUrlState] = useState(readDocumentUrlState)
+
   // New pagination state
   const [currentPageDocs, setCurrentPageDocs] = useState<DocStatusResponse[]>([])
-  const [pagination, setPagination] = useState<PaginationInfo>({
-    page: 1,
+  const [pagination, setPagination] = useState<PaginationInfo>(() => ({
+    page: initialUrlState.page ?? 1,
     page_size: documentsPageSize,
     total_count: 0,
     total_pages: 0,
     has_next: false,
     has_prev: false
-  })
+  }))
   const [statusCounts, setStatusCounts] = useState<Record<string, number>>({ all: 0 })
   // Mirror statusCounts in a ref so async callbacks (e.g. activity probe ticks)
   // can read the latest value without being tied to the closure captured at
@@ -434,14 +547,18 @@ export default function DocumentManager() {
   const [initialLoadError, setInitialLoadError] = useState<string | null>(null)
   const hasLoadedDocumentsRef = useRef(false)
 
-  // Sort state
-  const [sortField, setSortField] = useState<SortField>('updated_at')
-  const [sortDirection, setSortDirection] = useState<SortDirection>('desc')
+  // Sort state, seeded from the URL through normalizeSortField.
+  const [sortField, setSortField] = useState<SortField>(() =>
+    normalizeSortField(initialUrlState.sortField ?? 'updated_at', showFileName)
+  )
+  const [sortDirection, setSortDirection] = useState<SortDirection>(initialUrlState.sortDirection ?? 'desc')
 
   // State for document status filter
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>(initialUrlState.statusFilter ?? 'all');
 
-  // State to store page number for each status filter
+  // State to store page number for each status filter. The current filter's
+  // slot is written when the filter is left (handleStatusFilterChange), so a
+  // deep-linked or hashchange-applied page needs no seeding here.
   const [pageByStatus, setPageByStatus] = useState<Record<StatusFilter, number>>({
     all: 1,
     completed: 1,
@@ -527,6 +644,9 @@ export default function DocumentManager() {
       failed: 1,
     });
   };
+
+  const ariaSortFor = (field: SortField): 'ascending' | 'descending' | 'none' =>
+    sortField === field ? (sortDirection === 'asc' ? 'ascending' : 'descending') : 'none'
 
   // Define a new type that includes status information
   type DocStatusWithStatus = DocStatusResponse & { status: DocStatus };
@@ -1276,6 +1396,38 @@ export default function DocumentManager() {
     latestRefreshRequestVersionRef.current += 1
   }, [pagination.page, pagination.page_size, statusFilter, sortField, sortDirection])
 
+  // Reflect the panel state into the URL so the view is deep-linkable. Runs
+  // after boundary corrections too, so the URL always names the page actually
+  // on screen. Always a replace: see the URL query sync notes above.
+  useEffect(() => {
+    writeDocumentUrlState({
+      page: pagination.page,
+      statusFilter,
+      sortField,
+      sortDirection
+    })
+  }, [pagination.page, statusFilter, sortField, sortDirection])
+
+  // A hash changed from outside the panel (hand edit, or Back/Forward onto an
+  // entry another route pushed) lands here; replaceState never fires
+  // hashchange, so the panel's own writes do not. Absent keys mean the
+  // defaults, so a bare '#/' resets the panel.
+  useEffect(() => {
+    const applyUrlState = () => {
+      const urlState = readDocumentUrlState()
+      const nextPage = urlState.page ?? 1
+      const nextStatus = urlState.statusFilter ?? 'all'
+      const nextSortField = normalizeSortField(urlState.sortField ?? 'updated_at', showFileName)
+      const nextSortDirection = urlState.sortDirection ?? 'desc'
+      setPagination(prev => (prev.page === nextPage ? prev : { ...prev, page: nextPage }))
+      setStatusFilter(nextStatus)
+      setSortField(nextSortField)
+      setSortDirection(nextSortDirection)
+    }
+    window.addEventListener('hashchange', applyUrlState)
+    return () => window.removeEventListener('hashchange', applyUrlState)
+  }, [showFileName])
+
   // Monitor pipelineActive changes and trigger an immediate refresh. The
   // polling interval is reconciled by the main polling useEffect below
   // (which also depends on pipelineActive), so there's no need to re-call
@@ -1736,10 +1888,14 @@ export default function DocumentManager() {
                       <TableHeader className="sticky top-0 bg-background z-10 shadow-sm">
                         <TableRow className="border-b bg-card/95 backdrop-blur supports-[backdrop-filter]:bg-card/75 shadow-[inset_0_-1px_0_rgba(0,0,0,0.1)]">
                           <TableHead
-                            onClick={() => handleSort('id')}
-                            className="cursor-pointer hover:bg-gray-200 dark:hover:bg-gray-800 select-none"
+                            aria-sort={ariaSortFor(showFileName ? 'file_path' : 'id')}
+                            className="select-none"
                           >
-                            <div className="flex items-center">
+                            <button
+                              type="button"
+                              onClick={() => handleSort('id')}
+                              className={SORT_HEADER_BUTTON_CLASS}
+                            >
                               {showFileName
                                 ? t('documentPanel.documentManager.columns.fileName')
                                 : t('documentPanel.documentManager.columns.id')
@@ -1749,37 +1905,45 @@ export default function DocumentManager() {
                                   {sortDirection === 'asc' ? <ArrowUpIcon size={14} /> : <ArrowDownIcon size={14} />}
                                 </span>
                               )}
-                            </div>
+                            </button>
                           </TableHead>
                           <TableHead>{t('documentPanel.documentManager.columns.summary')}</TableHead>
                           <TableHead>{t('documentPanel.documentManager.columns.status')}</TableHead>
                           <TableHead>{t('documentPanel.documentManager.columns.length')}</TableHead>
                           <TableHead>{t('documentPanel.documentManager.columns.chunks')}</TableHead>
                           <TableHead
-                            onClick={() => handleSort('created_at')}
-                            className="cursor-pointer hover:bg-gray-200 dark:hover:bg-gray-800 select-none"
+                            aria-sort={ariaSortFor('created_at')}
+                            className="select-none"
                           >
-                            <div className="flex items-center">
+                            <button
+                              type="button"
+                              onClick={() => handleSort('created_at')}
+                              className={SORT_HEADER_BUTTON_CLASS}
+                            >
                               {t('documentPanel.documentManager.columns.created')}
                               {sortField === 'created_at' && (
                                 <span className="ml-1">
                                   {sortDirection === 'asc' ? <ArrowUpIcon size={14} /> : <ArrowDownIcon size={14} />}
                                 </span>
                               )}
-                            </div>
+                            </button>
                           </TableHead>
                           <TableHead
-                            onClick={() => handleSort('updated_at')}
-                            className="cursor-pointer hover:bg-gray-200 dark:hover:bg-gray-800 select-none"
+                            aria-sort={ariaSortFor('updated_at')}
+                            className="select-none"
                           >
-                            <div className="flex items-center">
+                            <button
+                              type="button"
+                              onClick={() => handleSort('updated_at')}
+                              className={SORT_HEADER_BUTTON_CLASS}
+                            >
                               {t('documentPanel.documentManager.columns.updated')}
                               {sortField === 'updated_at' && (
                                 <span className="ml-1">
                                   {sortDirection === 'asc' ? <ArrowUpIcon size={14} /> : <ArrowDownIcon size={14} />}
                                 </span>
                               )}
-                            </div>
+                            </button>
                           </TableHead>
                           <TableHead className="w-16 text-center">
                             {t('documentPanel.documentManager.columns.select')}
@@ -1855,6 +2019,9 @@ export default function DocumentManager() {
                               <Checkbox
                                 checked={selectedDocIds.includes(doc.id)}
                                 onCheckedChange={(checked) => handleDocumentSelect(doc.id, checked === true)}
+                                aria-label={t('documentPanel.documentManager.selectDocument', {
+                                  name: showFileName ? (doc.file_path || doc.id) : doc.id
+                                })}
                                 // disabled={doc.status !== 'processed'}
                                 className="mx-auto"
                               />

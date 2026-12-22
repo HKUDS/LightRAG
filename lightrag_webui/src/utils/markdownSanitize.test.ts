@@ -3,7 +3,7 @@ import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import remarkMath from 'remark-math'
+import remarkMath from 'remark-math-extended'
 import rehypeRaw from 'rehype-raw'
 import rehypeSanitize from 'rehype-sanitize'
 import rehypeKatex from 'rehype-katex'
@@ -87,6 +87,12 @@ describe('chat markdown sanitize — preserves legitimate rendering', () => {
     const out = render('claim[^1]')
     expect(out).toContain('#footnote-1')
     expect(out).toContain('footnote-ref')
+
+    // A ref right after an inline node (emphasis, code, link) is a whole
+    // text node on its own, so it yields a single replacement.
+    const whole = render('**claim**[^1]')
+    expect(whole).toContain('href="#footnote-1"')
+    expect(whole).not.toContain('[^1]')
   })
 
   test('GFM footnote ref/target ids stay consistent (no clobber double-prefix)', () => {

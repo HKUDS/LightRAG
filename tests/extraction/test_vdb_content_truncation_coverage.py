@@ -723,11 +723,16 @@ async def test_edit_relation_truncates_content():
         relationships_vdb,
         "A",
         "B",
-        {"description": LONG_DESCRIPTION},
+        {"description": LONG_DESCRIPTION, "file_path": "edited.txt"},
     )
     rel_id = operate.compute_mdhash_id("A" + "B", prefix="rel-")
     record = relationships_vdb.records[rel_id]
     assert len(cfg["tokenizer"].encode(record["content"])) <= 20
+    # The re-written record keeps the file_path metadata every writer stores.
+    assert record["file_path"] == "edited.txt"
+    # Re-embedded from the same layout ingestion writes, so an edit does not
+    # move the relation's vector just by reordering its text.
+    assert f"k\tA\nB\n{LONG_DESCRIPTION}".startswith(record["content"])
 
 
 async def test_edit_relation_truncation_failure_leaves_edge_and_vdb_untouched():
@@ -813,7 +818,27 @@ async def test_edit_relation_vdb_delete_failure_still_leaves_graph_updated():
 async def test_edit_entity_rename_truncates_content():
     graph = _MemGraph()
     await graph.upsert_node(
-        "ALICE", {"entity_id": "ALICE", "description": "short", "source_id": "c1"}
+        "ALICE",
+        {
+            "entity_id": "ALICE",
+            "description": "short",
+            "source_id": "c1",
+            "file_path": "alice.txt",
+        },
+    )
+    await graph.upsert_node(
+        "BOB", {"entity_id": "BOB", "description": "bob", "source_id": "c1"}
+    )
+    await graph.upsert_edge(
+        "ALICE",
+        "BOB",
+        {
+            "description": "met",
+            "keywords": "k",
+            "weight": 1.0,
+            "source_id": "c1",
+            "file_path": "met.txt",
+        },
     )
     cfg = _cfg(_tok(), embedding_token_limit=20)
     entities_vdb = _MemVDB(cfg)
@@ -828,6 +853,14 @@ async def test_edit_entity_rename_truncates_content():
     )
     record = entities_vdb.records[operate.compute_mdhash_id("ALICIA", prefix="ent-")]
     assert len(cfg["tokenizer"].encode(record["content"])) <= 20
+    # The cascade re-embeds the moved relation from the ingestion layout.
+    relation = relationships_vdb.records[
+        operate.compute_mdhash_id("ALICIA" + "BOB", prefix="rel-")
+    ]
+    assert relation["content"] == "k\tALICIA\nBOB\nmet"
+    # Both re-written records keep their file_path metadata.
+    assert record["file_path"] == "alice.txt"
+    assert relation["file_path"] == "met.txt"
 
 
 async def test_edit_entity_rename_truncation_failure_raises_consistency_error():

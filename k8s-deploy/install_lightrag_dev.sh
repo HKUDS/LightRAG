@@ -58,18 +58,25 @@ helm upgrade --install lightrag-dev $SCRIPT_DIR/lightrag \
   --set-string env.LIGHTRAG_GRAPH_STORAGE=NetworkXStorage \
   --set-string env.LIGHTRAG_DOC_STATUS_STORAGE=JsonDocStatusStorage \
   --set-string env.LLM_BINDING=openai \
-  --set-string env.LLM_MODEL=gpt-4o-mini \
+  --set-string env.LLM_MODEL=gpt-6-luna \
+  --set-string env.OPENAI_LLM_REASONING_EFFORT=low \
   --set-string env.LLM_BINDING_HOST=$OPENAI_API_BASE \
   --set-string env.LLM_BINDING_API_KEY=$OPENAI_API_KEY \
   --set-string env.EMBEDDING_BINDING=openai \
   --set-string env.EMBEDDING_MODEL=text-embedding-ada-002 \
   --set-string env.EMBEDDING_DIM=1536 \
-  --set-string env.EMBEDDING_BINDING_API_KEY=$OPENAI_API_KEY
+  --set-string env.EMBEDDING_BINDING_API_KEY=$OPENAI_API_KEY || exit $?
 
-# Wait for LightRAG pod to be ready
+# Wait for the workload rollout so an old Ready pod cannot satisfy the check.
+# The chart renders a Deployment or, with workload.kind StatefulSet, a StatefulSet.
+MANIFEST=$(helm get manifest lightrag-dev --namespace "$NAMESPACE") || exit $?
+WORKLOAD=deployment
+if grep -q '^kind: StatefulSet$' <<< "$MANIFEST"; then
+  WORKLOAD=statefulset
+fi
 echo ""
-echo "Waiting for lightrag-dev pod to be ready..."
-kubectl wait --for=condition=ready pod -l app.kubernetes.io/instance=lightrag-dev --timeout=300s -n rag
+echo "Waiting for lightrag-dev $WORKLOAD rollout..."
+kubectl rollout status "$WORKLOAD/lightrag-dev" --timeout=300s -n "$NAMESPACE" || exit $?
 echo "lightrag-dev pod is ready"
 echo ""
 echo "Running Port-Forward:"

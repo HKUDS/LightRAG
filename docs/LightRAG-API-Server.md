@@ -1,6 +1,6 @@
 # LightRAG Server and WebUI
 
-The LightRAG Server is designed to provide a Web UI and API support. The Web UI facilitates document indexing, knowledge graph exploration, and a simple RAG query interface. LightRAG Server also provides an Ollama-compatible interface, aiming to emulate LightRAG as an Ollama chat model. This allows AI chat bots, such as Open WebUI, to access LightRAG easily.
+The LightRAG Server is designed to provide a Web UI and API support. The Web UI facilitates document indexing, knowledge graph exploration, and a simple RAG query interface. LightRAG Server also provides an Ollama-compatible interface, aiming to emulate LightRAG as an Ollama chat model. This allows AI chat bots, such as Open WebUI, to access LightRAG easily. For scripting, CI, and shell-capable agents, see the [LightRAG REST Client & CLI (`lightrag`)](ClientCLI.md).
 
 ![image-20250323122538997](./LightRAG-API-Server.assets/image-20250323122538997.png)
 
@@ -99,7 +99,7 @@ source .venv/bin/activate  # Activate the virtual environment (Linux/macOS)
 # Or using pip with virtual environment
 # python -m venv .venv
 # source .venv/bin/activate  # Windows: .venv\Scripts\activate
-# pip install -e ".[test,offline]"
+# pip install -e ./lightrag-cli -e ".[test,offline]"
 
 # Build front-end artifacts
 cd lightrag_webui
@@ -145,7 +145,7 @@ Here are some examples of common settings for LLM and Embedding models:
 
 ```
 LLM_BINDING=openai
-LLM_MODEL=gpt-4o
+LLM_MODEL=gpt-6-luna
 LLM_BINDING_HOST=https://api.openai.com/v1
 LLM_BINDING_API_KEY=your_api_key
 
@@ -175,17 +175,108 @@ EMBEDDING_DIM=1024
 # EMBEDDING_BINDING_API_KEY=your_api_key
 ```
 
+* OpenAI LLM + VoyageAI Embedding:
+
+```
+LLM_BINDING=openai
+LLM_MODEL=gpt-6-luna
+LLM_BINDING_HOST=https://api.openai.com/v1
+LLM_BINDING_API_KEY=your_api_key
+
+EMBEDDING_BINDING=voyageai
+EMBEDDING_BINDING_HOST=DEFAULT_VOYAGEAI_ENDPOINT
+EMBEDDING_MODEL=voyage-3
+EMBEDDING_DIM=1024
+EMBEDDING_BINDING_API_KEY=your_voyage_api_key
+```
+
+> `DEFAULT_VOYAGEAI_ENDPOINT` (or leaving `EMBEDDING_BINDING_HOST` unset or empty) lets the VoyageAI SDK pick the endpoint from the key type: MongoDB Atlas keys (`al-...`) go to `https://ai.mongodb.com/v1`, other keys to `https://api.voyageai.com/v1`. `LLM_BINDING_HOST` is never used for VoyageAI. Set a URL only to route requests through a gateway or proxy, and do not leave another provider's URL here: requests would be sent to it.
+
 > **Important Note**: The embedding model and asymmetric embedding configuration must be determined before document indexing, and the same settings must be used during the query phase. For certain storage solutions (e.g., PostgreSQL), the vector dimension must be defined upon initial table creation. When changing the embedding model, embedding dimension, `EMBEDDING_ASYMMETRIC`, query/document prefixes, or provider task behavior, clear the existing LightRAG workspace/vector data and re-index the source files.
 
 #### Asymmetric Embedding Configuration
 
 LightRAG uses symmetric embeddings by default. Query/document asymmetric embeddings are enabled only when `EMBEDDING_ASYMMETRIC=true` is explicitly set.
 
-- Provider task bindings such as `jina`, `gemini`, and `voyageai` use provider parameters (`task` / `task_type` / `input_type`) and should not use query/document prefixes.
+- Provider task bindings such as `jina`, `gemini`, `voyageai`, and `bedrock` (Cohere Embed models only) use provider parameters (`task` / `task_type` / `input_type`) and should not use query/document prefixes.
 - Prefix-based bindings such as `openai`, `azure_openai`, and `ollama` require both `EMBEDDING_QUERY_PREFIX` and `EMBEDDING_DOCUMENT_PREFIX`. Use `NO_PREFIX` for a side that should intentionally have no prefix.
 - Any valid change to asymmetric embedding settings requires clearing existing data and re-indexing files.
 
 For the full validation rules and examples, see [Asymmetric Embedding Configuration](./AsymmetricEmbedding.md).
+
+#### Embedding Tokenizer
+
+`EMBEDDING_TOKEN_LIMIT` is enforced locally: LightRAG counts each text before sending it and splits a text that is over the limit. Unless configured, the counter is the tiktoken encoding of an OpenAI `EMBEDDING_MODEL`, and `cl100k_base` for every other model. For many non-OpenAI models that undercounts. On Latin text, the tokenizer of `BAAI/bge-m3`, `multilingual-e5` or `jina-embeddings-v3` produces about 1.3 times as many tokens as `cl100k_base` (up to 1.5 times), so a text that LightRAG considers within the limit can still be truncated or rejected by the provider.
+
+Set `EMBEDDING_TOKENIZER` when the embedding model is not an OpenAI model and texts come close to the limit, or when the server log reports a provider/local token ratio above 1 or warns that texts are at risk (see the usage check in [Custom Embedding Functions](./ProgramingWithCore.md#custom-embedding-functions)). The `--embedding-tokenizer` flag overrides it.
+
+| Value | Counter |
+| --- | --- |
+| `hf:<name>`, e.g. `hf:BAAI/bge-m3` | The model's `tokenizer.json` at `$TOKENIZER_DIR/hf/<name>/tokenizer.json`. `<name>` may also name the file itself. |
+| `hf:/absolute/path` | A `tokenizer.json`, or a directory holding one, used as is. |
+| `tiktoken:<encoding>` | A tiktoken encoding, e.g. `tiktoken:cl100k_base`. |
+| `tiktoken-model:<model>` | The encoding tiktoken assigns to an OpenAI model name, e.g. for an Azure deployment or a proxy alias whose name tiktoken does not recognize. |
+
+`hf:` needs the `hf-tokenizer` extra (`pip install "lightrag-hku[hf-tokenizer]"`), which the `offline` extra, `make dev` and both Docker images include. Only `tokenizer.json` is needed: no model weights, `transformers` or `torch`. The server never downloads a tokenizer at runtime.
+
+**`BAAI/bge-m3` is bundled.** Both Docker images ship its `tokenizer.json` (pinned revision, SHA-256 verified at build time), so `EMBEDDING_TOKENIZER=hf:BAAI/bge-m3` works in a container with no further setup. The XLM-R family (`multilingual-e5`, `jina-embeddings-v3`, `snowflake-arctic-embed-l-v2.0`, ...) counts within one token of it. For a source run, fetch the pinned file into `TOKENIZER_DIR` once:
+
+```bash
+lightrag-download-cache --hf-tokenizers      # -> ./tokenizers/hf/BAAI/bge-m3/tokenizer.json
+```
+
+Run it from the server's directory: it reads `TOKENIZER_DIR` from the environment or `.env` like the server (`--tokenizer-dir` overrides), and `HF_ENDPOINT` selects a mirror. **Any other model:** download its `tokenizer.json` yourself, from the revision your endpoint serves:
+
+```bash
+mkdir -p tokenizers/hf/mixedbread-ai/mxbai-embed-large-v1
+hf download mixedbread-ai/mxbai-embed-large-v1 tokenizer.json \
+  --local-dir tokenizers/hf/mixedbread-ai/mxbai-embed-large-v1
+# or, without huggingface_hub:
+curl -L -o tokenizers/hf/mixedbread-ai/mxbai-embed-large-v1/tokenizer.json \
+  https://huggingface.co/mixedbread-ai/mxbai-embed-large-v1/resolve/main/tokenizer.json
+```
+
+Then set `EMBEDDING_TOKENIZER=hf:mixedbread-ai/mxbai-embed-large-v1`.
+
+- A relative name is resolved under `TOKENIZER_DIR` (default `./tokenizers`), never under the working directory. Each tokenizer kind has its own subdirectory (`hf/` today).
+- The file is loaded once at startup. A missing or unreadable file stops the server, and the error names the spec and the path it tried. The startup log names the counter in use: `Tokenizers: content=...; embedding limit counter=... (selected by: ...)`.
+- Unlike the embedding model, the tokenizer can be set, changed or removed at any time. It only decides how texts are measured and split against the limit, so stored vectors stay valid and nothing needs rebuilding. Chunk sizes, the stored chunk `tokens` and LLM context budgets keep using the content tokenizer.
+- Docker, including mounting a tokenizer the images do not ship: see [Embedding tokenizer files](./DockerDeployment.md#embedding-tokenizer-files).
+
+#### Embedding Rate Limits
+
+Vectors are embedded when a document is committed, not while it is extracted: one commit embeds the document's chunks, entities and relations together, plus whatever other in-flight documents (`MAX_PARALLEL_INSERT`) have merged by then. If that commit hits the provider's rate limit, LightRAG keeps the batches that succeeded and waits:
+
+- the `openai`, `azure_openai`, `jina`, `zhipu`, `gemini`, `voyageai`, `bedrock` and `ollama` bindings wait out each throttled (429) request for up to `EMBEDDING_TIMEOUT` seconds, honoring `Retry-After` where the provider sends one (on `gemini`, the `RetryInfo` delay; `bedrock` and `ollama` send none and back off 4, 8, 16, 32, then 60 s). A request whose `Retry-After` asks for more than the time it has left fails at once instead;
+- the pipeline then re-runs a commit that is still throttled after 15 s, 30 s and 60 s, embedding only what is missing.
+
+So one commit has a window **W** to get its embeddings through:
+
+- **W ≈ 4 × `EMBEDDING_TIMEOUT` + 105 seconds** on those bindings, provided `EMBEDDING_TIMEOUT` is at least the longest `Retry-After` the provider sends. A per-minute quota can ask for up to 60 s, so set `EMBEDDING_TIMEOUT` to 60 or more there.
+- **W ≈ 2 minutes** otherwise: on other bindings, which retry a 429 only briefly, and on those bindings when `Retry-After` exceeds `EMBEDDING_TIMEOUT` (the default of 30 included). Only the pipeline's re-runs are left.
+
+A commit that needs more quota than the provider grants in W fails every document in the batch, and retrying the documents starts that commit over. Size the quota for your **largest document**:
+
+```
+vectors ≈ 44 × chunks of the largest document
+minimum inputs per minute ≈ vectors / (W / 60)
+minimum tokens per minute ≈ 3,000 × chunks / (W / 60)
+```
+
+The two ratios were measured on a mixed English/Chinese corpus with the default `CHUNK_SIZE` (1200): about 17 entities and 26 relations per chunk, and about 2,600 tokens per chunk (`cl100k_base`) including the entity and relation texts, rounded up to 3,000 above. They depend on the content and the extraction LLM, so check them against your own data (the document list shows each document's chunk count). Multiply by `MAX_PARALLEL_INSERT` when several large documents may finish together.
+
+Minimum inputs per minute for one document:
+
+| Largest document | W ≈ 2 min | `EMBEDDING_TIMEOUT=60` | `EMBEDDING_TIMEOUT=300` | `EMBEDDING_TIMEOUT=600` |
+|---|---|---|---|---|
+| 10 chunks (~440 vectors) | 220 | 77 | 21 | 11 |
+| 30 chunks (~1,300 vectors) | 660 | 230 | 61 | 32 |
+| 100 chunks (~4,400 vectors) | 2,200 | 766 | 203 | 106 |
+
+- **Every single request must also fit the quota**, whatever the window: `EMBEDDING_BATCH_NUM` must not exceed the inputs-per-minute quota, and `EMBEDDING_BATCH_NUM` times the largest input must not exceed the tokens-per-minute quota. A chunk is about `CHUNK_SIZE` tokens, but a merged entity or relation description can grow longer, up to `EMBEDDING_TOKEN_LIMIT`, so `EMBEDDING_BATCH_NUM × EMBEDDING_TOKEN_LIMIT` is the bound that always holds. Otherwise lower `EMBEDDING_BATCH_NUM`, or the request is throttled on every attempt.
+- If the quota is below the table, **raise `EMBEDDING_TIMEOUT`** until `4 × EMBEDDING_TIMEOUT + 105` covers `60 × vectors / quota` seconds. It also lets a throttled query embedding wait that long before failing.
+- Apart from that per-request bound, lowering `EMBEDDING_FUNC_MAX_ASYNC` or `EMBEDDING_BATCH_NUM` does **not** add capacity: it only spreads the same requests out, so fewer of them are throttled at once.
+- A provider that limits requests rather than inputs needs `vectors / EMBEDDING_BATCH_NUM` requests per commit instead, on bindings that send a batch in one request. Bedrock Titan models take one text per request, so they need `vectors` requests per commit.
 
 ### Create .env File With Setup Tool
 
@@ -222,7 +313,7 @@ During startup, configurations in the `.env` file can be overridden by command-l
 
 - `--host`: Server listening address (default: 0.0.0.0)
 - `--port`: Server listening port (default: 9621)
-- `--timeout`: LLM request timeout (default: 150 seconds)
+- `--timeout`: Base of the Gunicorn worker timeout, in seconds; the worker timeout is this value + 30 (default: 150). Ignored by `lightrag-server`; LLM requests use `LLM_TIMEOUT`
 - `--log-level`: Log level (default: INFO)
 - `--working-dir`: Database persistence directory (default: ./rag_storage)
 - `--input-dir`: Directory for uploaded files (default: ./inputs)
@@ -262,7 +353,7 @@ Using Docker Compose is the most convenient way to deploy and run the LightRAG S
 
 - Create a project directory.
 - Copy the `docker-compose.yml` file from the LightRAG repository into your project directory.
-- Prepare the `.env` file: Duplicate the sample file [`env.example`](https://ai.znipower.com:5013/c/env.example)to create a customized `.env` file, and configure the LLM and embedding parameters according to your specific requirements.
+- Prepare the `.env` file: Duplicate the sample file [`env.example`](../env.example) to create a customized `.env` file, and configure the LLM and embedding parameters according to your specific requirements.
 - Start the LightRAG Server with the following command:
 
 ```shell
@@ -310,10 +401,10 @@ VLM_PROCESS_ENABLE=false
 LLM_BINDING=openai
 LLM_BINDING_HOST=https://api.openai.com/v1
 LLM_BINDING_API_KEY=your_api_key
-LLM_MODEL=gpt-5-mini
+LLM_MODEL=gpt-6.1-terra
 
-KEYWORD_LLM_MODEL=gpt-5-nano
-QUERY_LLM_MODEL=gpt-5
+KEYWORD_LLM_MODEL=gpt-6-luna
+QUERY_LLM_MODEL=gpt-6.1-sol
 
 #######################################################################################
 ### Embedding Configuration (do not change after the first file is processed)
@@ -381,7 +472,7 @@ Use this after the basic document flow works. The MinerU official API avoids run
 LIGHTRAG_PARSER=*:native-iteP,*:mineru-iteP,*:legacy-R
 
 VLM_PROCESS_ENABLE=true
-VLM_LLM_MODEL=gpt-5-mini
+VLM_LLM_MODEL=gpt-6.1-terra
 
 MINERU_API_MODE=official
 MINERU_API_TOKEN=your_mineru_api_token
@@ -438,7 +529,7 @@ Before exposing this deployment, configure authentication, API keys, and SSL in 
 Important rules before processing production data:
 
 - Choose the embedding model, embedding dimension, and asymmetric embedding settings before the first upload. Changing them later requires clearing the affected workspace/vector data and re-indexing documents.
-- Choose storage backends before the first upload. Direct migration between storage implementations is not supported, with one exception: an already-extracted graph can be moved from `PGGraphStorage` to `PGTableGraphStorage` without re-indexing — see *Graph Migration From Apache AGE To PostgreSQL Tables* below.
+- Choose storage backends before the first upload. Direct migration between storage implementations is not supported, with one exception: an already-extracted graph can be moved from `PGGraphStorage` to `PGTableGraphStorage`, or between `NetworkXStorage` and `Neo4JStorage`, without re-indexing — see *Graph Migration Between Graph Storage Backends* below.
 - Changing `LIGHTRAG_PARSER` affects only newly uploaded files. Delete and upload an existing document again if you want it processed by a different parser route.
 
 ### Nginx Reverse Proxy Configuration
@@ -519,7 +610,12 @@ server {
    - **Non-empty query**: every path refuses a query that is empty or only whitespace after trimming — `bypass`, Open WebUI metadata tasks and `/api/generate` included. Exemption from the RAG minimum below is not exemption from having to carry a prompt.
    - **RAG query minimum**: retrieval modes require an English-equivalent query length of at least 3 after trimming outer whitespace. Each Chinese, Japanese or Korean character counts as 2 and every other Unicode character counts as 1. This applies to the core query APIs, `/query*`, and the RAG branches of `/api/chat`; `bypass`, Open WebUI metadata tasks forwarded directly to the LLM, and `/api/generate` are exempt from the minimum only. `/query` and `/query/stream` answer **422**, `/query/data` **400**, and `/api/*` **400**.
    - `MAX_TEXTS_PER_REQUEST` bounds how many texts one `/documents/texts` request may carry, answering **413** before any per-text storage lookup. It bounds the fan-out of a single request, so — unlike the capacity limit below — it is not a "retry later" condition: an oversized batch never fits and must be split.
+   - `MAX_DOCUMENT_TEXT_BYTES` (default 5 MiB, `0` disables) bounds the parsed text of one document in UTF-8 bytes. A document is processed as one unit, so this bounds the memory one document can take. `/documents/text` and `/documents/texts` answer **413** for an over-limit text; on every other path (upload, scan, `ainsert`) the document is marked `FAILED` before chunking with the size in its error message. It counts text, not file size: a large PDF of images parses into little text.
    - `MAX_PENDING_DOCUMENTS` bounds how many documents may be active (`PENDING`/`PARSING`/`ANALYZING`/`PROCESSING`) or reserved by an in-flight request. Over capacity the server answers **429** with a `Retry-After` header and a detail naming the current count, the requested count and the capacity — refused *before* the body is transferred. `/documents/scan` and manual retries exceed the cap on purpose; the documents they create make ordinary uploads wait.
+
+7. **Client IP behind a proxy**: uvicorn, also inside `lightrag-gunicorn` workers, takes the client IP from `X-Forwarded-For` only when the request comes from an address in `FORWARDED_ALLOW_IPS` (default `127.0.0.1,::1`), so the configuration above works as is when Nginx and LightRAG run directly on the same host. When the proxy runs on another host, or LightRAG runs in a container, set `FORWARDED_ALLOW_IPS` in `.env` to the proxy's address as LightRAG sees it. The value is a comma-separated list of addresses and CIDR ranges; it replaces the default, so keep `127.0.0.1,::1` in it if you still need them, and note that an entry that is not a valid address or range is ignored without an error. Otherwise every request appears to come from the proxy, and the `/login` limiter, which counts failed attempts per client IP and username, puts every client in one bucket per username.
+   - Never set it to `*` while the port can be reached without the proxy: uvicorn then takes the leftmost `X-Forwarded-For` entry, which the client writes, so every client chooses its own IP.
+   - `docker-compose.yml` publishes the port on `${HOST:-0.0.0.0}`. When a proxy on the same machine fronts the container, set `HOST=127.0.0.1` in `.env` so the port is reachable only through the proxy; the container itself keeps listening on `0.0.0.0`. The proxy's connections then reach the container from the gateway of the compose network, not from `127.0.0.1`, so also set `FORWARDED_ALLOW_IPS` to that network's subnet, which `docker network inspect <project>_default` shows.
 
 ### Offline Deployment
 
@@ -656,9 +752,34 @@ When using LightRAG for content queries, avoid combining the search process with
 /mix[Use mermaid format for diagrams] Please draw a character relationship diagram for Scrooge
 ```
 
+## OpenAI-Compatible Chat API
+
+The server also exposes an OpenAI-compatible surface under `/v1` for clients that speak the OpenAI Chat Completions protocol instead of Ollama's:
+
+- `GET /v1/models` lists the simulated LightRAG model (`lightrag:latest` by default).
+- `POST /v1/chat/completions` runs the last user message through LightRAG and returns a `chat.completion` object, or Server-Sent Events (`chat.completion.chunk` deltas followed by `data: [DONE]`) when `stream: true`. `stream_options.include_usage` adds a final usage chunk with estimated token counts (the prompt count covers the messages sent, not the retrieved context).
+
+Query modes use the same message prefixes as the Ollama endpoints, and can also be selected with an optional `mode` field (for example via the OpenAI SDK's `extra_body`). System and developer messages become the query's `user_prompt` in RAG modes and the LLM's `system_prompt` in `/bypass` mode. As on the Ollama endpoints, Open WebUI's title and tag generation requests go to the LLM directly, without retrieval. Message content may be a string or a list of `text` parts; image parts are refused with 400.
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:9621/v1", api_key="<LIGHTRAG_API_KEY or anything>")
+r = client.chat.completions.create(
+    model="lightrag:latest",
+    messages=[{"role": "user", "content": "What are the top themes?"}],
+    extra_body={"mode": "hybrid"},
+)
+print(r.choices[0].message.content)
+```
+
+Like the Ollama routes, the `/v1` routes accept the API key as `Authorization: Bearer <key>` or `X-API-Key`. Unlike `/api/*`, `/v1/*` is not in the default `WHITELIST_PATHS`, so it follows the server's normal authentication settings (including account JWT bearer tokens). On a server with no API key and no `AUTH_ACCOUNTS`, any bearer value is accepted, so the SDK's placeholder key works. With `AUTH_ACCOUNTS` set, configure `LIGHTRAG_API_KEY` for OpenAI clients: a login JWT used as their key stops working when it expires.
+
 ## API Key and Authentication
 
 By default, the LightRAG Server can be accessed without any authentication. We can configure the server with an API Key or account credentials to secure it.
+
+> **Binding to loopback is not authentication.** `HOST=127.0.0.1` keeps other hosts out, but not a web page opened in a browser on the same machine. Browser access across origins is closed by default: an unset `CORS_ORIGINS` allows same-origin requests only, so another site cannot read the API's responses or send it a preflighted request (`DELETE`, JSON bodies). Two paths stay open on a server without authentication, and the server does not try to close them: a page can send requests that need no preflight (a multipart upload to `/documents/upload`, a body-less `POST` such as `/documents/scan` or `/documents/cancel_pipeline`) without reading the reply, and a DNS-rebinding page is same-origin to the browser, so CORS does not apply to it and the server, which does not check the `Host` header, answers it. Configure an API key or accounts whenever a browser on the machine visits untrusted sites. Setting `CORS_ORIGINS=*` reopens cross-origin reads for every site; list the origins that need access instead.
 
 * API Key:
 
@@ -698,6 +819,8 @@ lightrag-hash-password --username admin
 ```
 
 The command prompts for the password and prints an `admin:{bcrypt}...` entry ready to paste into `.env`. bcrypt only uses the first 72 bytes of a password, so the command refuses a longer one (UTF-8 bytes, not characters); choose a shorter password instead.
+
+`AUTH_ACCOUNTS` is read at startup, so account changes take effect on restart. A token is accepted only while the account it was issued to still exists with the same password entry: after the restart, removing an account or changing its password rejects every token issued to it before, including tokens renewed through `TOKEN_AUTO_RENEW`. Changing `TOKEN_SECRET` rejects every issued token at once. Tokens issued by a version without this check are rejected once after upgrading, so users sign in again.
 
 > Currently, only the configuration of an administrator account and password is supported. A comprehensive account system is yet to be developed and implemented.
 
@@ -817,6 +940,22 @@ AWS_REGION=us-west-2
 # or set AWS_BEARER_TOKEN_BEDROCK before starting the server.
 ```
 
+Bedrock embedding supports Amazon Titan and Cohere Embed v4. Cohere Embed v3 (`cohere.embed-english-v3`, `cohere.embed-multilingual-v3`) is not supported and the server refuses to start with it: Bedrock rejects any text over 2,048 characters for these models, which is shorter than LightRAG's chunks. With a Cohere model, keep `EMBEDDING_BATCH_NUM` at 96 or less, the number of texts Bedrock accepts per request.
+
+For Bedrock embeddings through an [application inference profile](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-use.html), set `EMBEDDING_MODEL` to the profile ARN. When the ARN ends in an opaque identifier, set `BEDROCK_EMBEDDING_BASE_MODEL` to the model the profile serves. LightRAG uses the base model ID to build the embedding payload and sends the profile ARN to Bedrock as `modelId`.
+
+This example uses a profile for Titan Text Embeddings V2. Replace the example ARN and set `AWS_REGION` to the Region in the profile ARN: an application inference profile can be invoked only in that Region.
+
+```env
+EMBEDDING_BINDING=bedrock
+EMBEDDING_BINDING_HOST=DEFAULT_BEDROCK_ENDPOINT
+EMBEDDING_MODEL=arn:aws:bedrock:us-west-2:111122223333:application-inference-profile/abc123
+BEDROCK_EMBEDDING_BASE_MODEL=amazon.titan-embed-text-v2:0
+EMBEDDING_DIM=512
+EMBEDDING_SEND_DIM=true
+AWS_REGION=us-west-2
+```
+
 Asymmetric embedding is explicit opt-in. Set `EMBEDDING_ASYMMETRIC=true` only when the selected embedding backend supports either provider task parameters or task prefixes. See [Asymmetric Embedding Configuration](./AsymmetricEmbedding.md) before changing these settings, because existing data must be cleared and files re-indexed after any change.
 
 For LLM and embedding configuration examples, please refer to the `env.example` file in the project's root directory. To view the complete list of configurable options for OpenAI and Ollama-compatible LLM interfaces, use the following commands:
@@ -861,14 +1000,14 @@ If a role is not configured, it inherits the base `LLM_*` settings. Minimal same
 
 ```bash
 LLM_BINDING=openai
-LLM_MODEL=gpt-5-mini
+LLM_MODEL=gpt-6.1-terra
 LLM_BINDING_HOST=https://api.openai.com/v1
 LLM_BINDING_API_KEY=your_api_key
 
-EXTRACT_LLM_MODEL=gpt-5-mini
-KEYWORD_LLM_MODEL=gpt-5-nano
-QUERY_LLM_MODEL=gpt-5
-VLM_LLM_MODEL=gpt-5-mini
+EXTRACT_LLM_MODEL=gpt-6.1-terra
+KEYWORD_LLM_MODEL=gpt-6-luna
+QUERY_LLM_MODEL=gpt-6.1-sol
+VLM_LLM_MODEL=gpt-6.1-terra
 ```
 
 **Recommended models by role:**
@@ -894,7 +1033,7 @@ Current vision-capable providers are `openai`, `openai_responses`, `azure_openai
 ```bash
 VLM_PROCESS_ENABLE=true
 VLM_LLM_BINDING=openai
-VLM_LLM_MODEL=gpt-4o
+VLM_LLM_MODEL=gpt-6-luna
 VLM_LLM_BINDING_HOST=https://api.openai.com/v1
 VLM_LLM_BINDING_API_KEY=your_vlm_api_key
 VLM_MAX_IMAGE_BYTES=5242880
@@ -957,9 +1096,11 @@ Each storage type offers multiple implementations. By default, LightRAG Server u
 | GRAPH_STORAGE | `NetworkXStorage`, `Neo4JStorage`, `PGTableGraphStorage`, `PGGraphStorage`, `MongoGraphStorage`, `MemgraphStorage`, `OpenSearchGraphStorage` |
 | DOC_STATUS_STORAGE | `JsonDocStatusStorage`, `RedisDocStatusStorage`, `PGDocStatusStorage`, `MongoDocStatusStorage`, `OpenSearchDocStatusStorage` |
 
-> **Deprecated:** `RedisKVStorage`, `RedisDocStatusStorage` and `PGGraphStorage` are deprecated and will be removed in a future release. They still work, but startup logs a warning and the server splash screen marks them. Migrate to `PGKVStorage` / `PGDocStatusStorage` / `PGTableGraphStorage` (PostgreSQL). For the graph, see *Graph Migration From Apache AGE To PostgreSQL Tables* below.
+> **Deprecated:** `RedisKVStorage`, `RedisDocStatusStorage` and `PGGraphStorage` are deprecated and will be removed in a future release. They still work, but startup logs a warning and the server splash screen marks them. Migrate to `PGKVStorage` / `PGDocStatusStorage` / `PGTableGraphStorage` (PostgreSQL). For the graph, see *Graph Migration Between Graph Storage Backends* below.
 
-For production deployments, PostgreSQL (recommended), MongoDB, or OpenSearch can provide all four storage types through a single backend. You can also select a specialized database for each storage type, such as Milvus or Qdrant for vector storage and Neo4j or Memgraph for graph storage.
+> **Deprecated — OpenSearch storages will be removed in LightRAG 2.0:** `OpenSearchKVStorage`, `OpenSearchVectorDBStorage`, `OpenSearchGraphStorage` and `OpenSearchDocStatusStorage` are deprecated and are planned to be removed in LightRAG 2.0. Do not choose them for a new deployment. OpenSearch is not a strongly consistent database: writes become visible to searches only after an index refresh, so LightRAG needs backend-specific machinery to keep its pipeline and admin flows correct on it (refresh bookkeeping, per-process write buffers for chunk tracking, and a workspace-wide gate around every admin graph write), and that machinery is costly to maintain. Existing OpenSearch deployments keep working on 1.x releases, but must move to PostgreSQL before upgrading to 2.0; see *Migrating Off OpenSearch Storage* below.
+
+For production deployments, PostgreSQL (recommended) or MongoDB can provide all four storage types through a single backend (OpenSearch can too, but it is deprecated and will be removed in 2.0, see above). You can also select a specialized database for each storage type, such as Milvus or Qdrant for vector storage and Neo4j or Memgraph for graph storage.
 
 **Configuration Storage — a fifth category, selected separately.** Besides the four storage types above, the server keeps a small **configuration storage**: one namespace holding each workspace's embedding baselines, the record that lets a start refuse a changed embedding model *before* it writes vectors the existing ones cannot be compared with. It is chosen with `LIGHTRAG_CONFIG_STORAGE` and admits four implementations:
 
@@ -984,7 +1125,7 @@ For production deployments, PostgreSQL (recommended), MongoDB, or OpenSearch can
 * **No extension to install.** `PGGraphStorage` requires the Apache AGE extension, which most managed PostgreSQL services (Amazon RDS, Cloud SQL, Supabase, Neon) do not offer — so the graph layer frequently could not run on the same database as the other three storage types. `PGTableGraphStorage` runs on any stock PostgreSQL 14+ and creates the tables it needs during `initialize()`. For a Docker deployment this means the official `pgvector/pgvector:pg18` image is sufficient; the AGE-bundled `gzdaniel/postgres-for-rag:pg18-age-pgvector` image is only needed by `PGGraphStorage`.
 * **Substantially faster.** Queries are plain indexed SQL rather than Cypher over `agtype`, and `get_knowledge_graph` uses a frontier-capped BFS bounded by `max_nodes`. From the measurements published with [PR #3103](https://github.com/HKUDS/LightRAG/pull/3103) (PostgreSQL 18, an 8k-node / ~40k-edge graph, both backends `VACUUM ANALYZE`d before measuring): `get_knowledge_graph` p50 **39 ms vs 1,099 ms (~28×)**, bulk graph load **3.0 s vs 434 s**, mixed-workload throughput **1,431 vs 73 RPS**.
 
-Both implementations read the same `POSTGRES_*` environment variables, but they store the graph in different places — `PGTableGraphStorage` in its own `lightrag_graph_nodes` / `lightrag_graph_edges` tables, `PGGraphStorage` inside an AGE graph. Switching an existing deployment is therefore not an in-place change: after switching, the previously extracted graph is simply not visible to the new backend. Either re-index the documents, or move the existing graph across with the offline migration tool described in *Graph Migration From Apache AGE To PostgreSQL Tables* below (the LLM cache can be carried over separately — see *LLM Cache Migration Between Storage Types*). `PGGraphStorage` remains supported for deployments already running on AGE.
+Both implementations read the same `POSTGRES_*` environment variables, but they store the graph in different places — `PGTableGraphStorage` in its own `lightrag_graph_nodes` / `lightrag_graph_edges` tables, `PGGraphStorage` inside an AGE graph. Switching an existing deployment is therefore not an in-place change: after switching, the previously extracted graph is simply not visible to the new backend. Either re-index the documents, or move the existing graph across with the offline migration tool described in *Graph Migration Between Graph Storage Backends* below (the LLM cache can be carried over separately — see *LLM Cache Migration Between Storage Types*). `PGGraphStorage` remains supported for deployments already running on AGE.
 
 The environment variables required at startup for each storage implementation are listed below. Implementations not listed require no additional configuration and rely only on file persistence under WORKING_DIR.
 
@@ -998,6 +1139,8 @@ The environment variables required at startup for each storage implementation ar
 | `QdrantVectorDBStorage` | `QDRANT_URL` (`QDRANT_API_KEY` is optional) |
 | `MemgraphStorage` | `MEMGRAPH_URI` |
 | `OpenSearchKVStorage` / `OpenSearchVectorDBStorage` / `OpenSearchGraphStorage` / `OpenSearchDocStatusStorage` | `OPENSEARCH_HOSTS` |
+
+By default the PostgreSQL storages create and migrate their tables at startup, so the configured role needs DDL privileges. For a schema provisioned by an administrator and a runtime role limited to `SELECT`, `INSERT`, `UPDATE` and `DELETE`, set `POSTGRES_AUTO_MIGRATE=false` (not supported by `PGGraphStorage`); provisioning, upgrades and startup refusals are described in [PostgreSQLNoDDL.md](./PostgreSQLNoDDL.md).
 
 The `WORKSPACE` environment variable isolates data for multiple LightRAG instances on the same backend (valid characters are `a-z`, `A-Z`, `0-9`, and `_`). Each storage backend also provides a backend-specific override such as `POSTGRES_WORKSPACE` or `NEO4J_WORKSPACE`. These overrides are retained only for compatibility with legacy configurations; under normal circumstances, use `WORKSPACE` consistently.
 
@@ -1018,8 +1161,9 @@ LIGHTRAG_DOC_STATUS_STORAGE=PGDocStatusStorage
 ```
 
 You cannot change storage implementation selection after adding documents to LightRAG. Data migration from one storage implementation to another is not supported yet, except for:
-- the graph moving from `PGGraphStorage` to `PGTableGraphStorage` (see *Graph Migration From Apache AGE To PostgreSQL Tables* below);
+- the graph moving from `PGGraphStorage` to `PGTableGraphStorage`, or between `NetworkXStorage` and `Neo4JStorage` (see *Graph Migration Between Graph Storage Backends* below);
 - the LLM cache (see *LLM Cache Migration Between Storage Types* below);
+- the KV and doc-status data of one workspace from `JsonKVStorage` / `JsonDocStatusStorage` to `PGKVStorage` / `PGDocStatusStorage` (see [README_MIGRATE_KV_STORAGE.md](../lightrag/tools/README_MIGRATE_KV_STORAGE.md));
 - the configuration storage (see *Configuration Storage Migration Between Backend Types* below). For further information, please read the sample `env.example` file.
 
 > The [dev-lancedb](https://github.com/HKUDS/LightRAG/tree/dev-lancedb) development branch provides community-contributed LanceDB storage implementations for all four storage types: key-value (KV), vector, graph, and document status. The [dev-nebula-graph](https://github.com/HKUDS/LightRAG/tree/dev-nebula-graph) development branch provides a community-contributed Nebula graph storage implementation. Developers who need these storage options are welcome to try them and help improve them.
@@ -1048,7 +1192,7 @@ How it works:
 
 A same-type move (PostgreSQL to another PostgreSQL, and so on) is done with the backend's own dump/restore: the identity travels with the data. See [README_MIGRATE_CONFIG.md](../lightrag/tools/README_MIGRATE_CONFIG.md).
 
-### Graph Migration From Apache AGE To PostgreSQL Tables
+### Graph Migration Between Graph Storage Backends
 
 Deployments already running `PGGraphStorage` can move their extracted graph to `PGTableGraphStorage` without re-processing the source documents. An offline tool copies the graph through the public storage API:
 
@@ -1058,7 +1202,25 @@ python -m lightrag.tools.migrate_graph_storage
 python -m lightrag.tools.migrate_graph_storage --apply
 ```
 
-Only the graph moves; vector and KV data are untouched and stay valid, because the migrated graph keeps the same entity and relation identities. The tool requires an empty target graph slice and refuses, before writing anything, on every construct it can see that would not survive the move — a node without a usable identity, a duplicate node id, a reciprocal edge pair, or a value PostgreSQL `jsonb` cannot store. If a write fails it removes exactly what that run wrote. One limit worth knowing: Apache AGE enumerates edges with `SELECT DISTINCT`, so two byte-identical relationships between the same pair arrive as one row and the tool cannot see that the graph's degree will change. Re-indexing remains the general guidance for changing storage backends — this is an advanced path for one specific pair. For preconditions, the report format, and the failure handling, refer to [README_MIGRATE_GRAPH_STORAGE.md](../lightrag/tools/README_MIGRATE_GRAPH_STORAGE.md)
+Only the graph moves; vector and KV data are untouched and stay valid, because the migrated graph keeps the same entity and relation identities. The tool requires an empty target graph slice and refuses, before writing anything, on every construct it can see that would not survive the move — a node without a usable identity, a duplicate node id, a reciprocal edge pair, or a value PostgreSQL `jsonb` cannot store. If a write fails it removes exactly what that run wrote. One limit worth knowing: Apache AGE enumerates edges with `SELECT DISTINCT`, so two byte-identical relationships between the same pair arrive as one row and the tool cannot see that the graph's degree will change. Re-indexing remains the general guidance for changing storage backends — this is an advanced path for the supported pairs. For preconditions, the report format, and the failure handling, refer to [README_MIGRATE_GRAPH_STORAGE.md](../lightrag/tools/README_MIGRATE_GRAPH_STORAGE.md)
+
+In a Docker Compose deployment, run the tool in a one-off container of the `lightrag` service and follow [Migrate from PGGraphStorage to PGTableGraphStorage](DockerDeployment.md#migrate-from-pggraphstorage-to-pgtablegraphstorage), which also removes the AGE graph before the PostgreSQL image is switched.
+
+The same tool also moves a graph between `NetworkXStorage` and `Neo4JStorage`, in either direction, with the same checks and the same dry-run default. Name the pair, for example `--source-backend NetworkXStorage --target-backend Neo4JStorage`, and run it with the server's `NEO4J_*` variables and `WORKING_DIR`.
+
+### Migrating Off OpenSearch Storage
+
+The OpenSearch storages are deprecated and are planned to be removed in LightRAG 2.0 (see the note under *Storage Types Supported* above). New deployments should start on PostgreSQL. Existing deployments must move before upgrading to 2.0, which will no longer read OpenSearch data.
+
+There is no tool that copies the documents, chunks, vectors and graph out of OpenSearch, so the move means re-indexing the documents into the new backend. Two tools keep it cheap and keep the server's records intact:
+
+1. **Stop every server, SDK process and maintenance tool** that uses the OpenSearch data and this `WORKING_DIR`, and keep the original files (or `INPUT_DIR`) at hand for re-uploading.
+2. **Carry the LLM cache over** to `PGKVStorage` with the LLM cache migration tool (see *LLM Cache Migration Between Storage Types* above). Re-indexing then reuses the cached extraction, summary and analysis results instead of calling the LLM again for unchanged chunks.
+3. **Move the configuration storage** when it is on OpenSearch (it is when `LIGHTRAG_CONFIG_STORAGE` is unset and `LIGHTRAG_KV_STORAGE=OpenSearchKVStorage`): run `lightrag-migrate-config --target-backend PGKVStorage` (see *Configuration Storage Migration Between Backend Types* above), then set `LIGHTRAG_CONFIG_STORAGE=PGKVStorage` or leave it unset once the KV storage is PostgreSQL too. Without this step the next start is refused, because the deployment is bound to the OpenSearch configuration container.
+4. **Switch the four storages** to `PGKVStorage`, `PGVectorStorage`, `PGTableGraphStorage` and `PGDocStatusStorage`, keep the same embedding model, start the server and upload the documents again.
+5. **Check the result** (document counts, a few queries) before you retire the OpenSearch indices.
+
+If you deployed with the setup wizard, run `make env-storage` again and choose PostgreSQL for the four storages; the wizard then writes the PostgreSQL settings into `.env` and generates the PostgreSQL service.
 
 ### LightRAG API Server Command Line Options
 
@@ -1068,7 +1230,7 @@ Only the graph moves; vector and KV data are untouched and stay valid, because t
 | `--port` | `9621` | Server port |
 | `--working-dir` | `./rag_storage` | Working directory for RAG storage |
 | `--input-dir` | `./inputs` | Directory containing uploaded/input documents |
-| `--timeout` | `150` | Gunicorn worker timeout and fallback request timeout |
+| `--timeout` | `150` | Base of the Gunicorn worker timeout in seconds (worker timeout = value + 30); not an LLM request timeout |
 | `--max-async` | `4` | Base maximum LLM concurrency; also the per-document chunk-extraction task limit (each entity/relation merge phase uses twice this task limit) |
 | `--log-level` | `INFO` | Logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`) |
 | `--verbose` | `False` | Verbose debug output, effective with debug logging |
@@ -1190,6 +1352,105 @@ The `include_chunk_content` parameter (default: `false`) controls whether the ac
 - This parameter only works when `include_references=true`. Setting `include_chunk_content=true` without including references has no effect.
 - **Breaking Change**: Prior versions returned `content` as a single concatenated string. Now it returns an array of strings to preserve individual chunk boundaries. If you need a single string, join the array elements with your preferred separator (e.g., `"\n\n".join(content)`).
 
+### Retrieval Stage Diagnostics
+
+`POST /query/data` accepts an optional `include_retrieval_diagnostics` flag (default: `false`). When it is `true`, `metadata.retrieval_diagnostics` lists the chunk IDs that survive each retrieval stage of that same query. It is meant for finding where a needed chunk was lost. It adds no retrieval and no LLM call, and the query result is unchanged.
+
+```json
+{
+  "query": "your question",
+  "mode": "mix",
+  "include_retrieval_diagnostics": true
+}
+```
+
+```json
+{
+  "metadata": {
+    "retrieval_diagnostics": {
+      "retrieved": [{"chunk_id": "chunk-1", "source": "C", "order": 1}],
+      "stages": {
+        "merged": ["chunk-1", "chunk-2", "chunk-3"],
+        "after_rerank_top_n": ["chunk-1", "chunk-2"],
+        "after_rerank": ["chunk-1", "chunk-2"],
+        "after_top_k": ["chunk-1", "chunk-2"],
+        "after_token_truncation": ["chunk-1"],
+        "final_context": ["chunk-1"]
+      }
+    }
+  }
+}
+```
+
+**Notes**:
+- `retrieved` holds the chunks found by vector search (`C`), entity lookup (`E`) or relation lookup (`R`), with their source tag and order, before merging. Chunks are keyed by ID, so a chunk found by more than one source keeps the `source` and `order` of the last one written (`C`, then `E`, then `R`).
+- A missing stage was skipped. An empty list means the stage ran and kept nothing.
+- If retrieval ran but no evidence survived, the usual `failure` response includes `metadata.retrieval_diagnostics`. An empty search has `retrieved: []` and `stages: {}`. If the reranker returned IDs in `after_rerank_top_n` but `after_rerank` is empty, the score filter removed all of them. An empty `final_context` means no chunk reached the prompt. If an earlier stage is already empty (for example `after_rerank`), that stage removed the chunks. If every other stage still has IDs, or `final_context` is the only stage, the token budget is the cause: the rendered prompt had no room for the remaining chunks, or the prompt template, the query and any graph context alone used up `max_total_tokens`.
+- A query that stops before search, for example because no keywords could be extracted, has no `retrieval_diagnostics`.
+- `after_rerank_top_n` is recorded only when a reranker ran and its order was used. The reranker is called with `top_n=chunk_top_k`, and its result is cut to that many chunks even when it returns more, so the `chunk_top_k` cut happens at this stage. `after_rerank` is the list after the `min_rerank_score` filter, or the merged list when no reranker ran.
+- With a reranker: a chunk in `merged` but not in `after_rerank_top_n` was cut by `chunk_top_k`; a chunk in `after_rerank_top_n` but not in `after_rerank` was removed by `min_rerank_score`.
+- Without a reranker: a chunk in `after_rerank` but not in `after_top_k` was cut by `chunk_top_k`.
+- Only `/query/data` returns the diagnostics. `/query` and `/query/stream` accept the field but do not return them.
+- In `naive` mode and for the vector part of `mix`, vector search itself returns at most `chunk_top_k` chunks, so chunks ranked below that limit never appear in any stage.
+
+### Restricting a Query to Documents
+
+`/query`, `/query/stream` and `/query/data` accept an optional `doc_ids` list (at most 1000 ids), in every mode except `bypass`. Every chunk and reference in the answer comes from those documents.
+
+- With `"mode": "naive"`, the vector search reads only the chunks of those documents and returns the selection's own `chunk_top_k` nearest chunks.
+- With `local`, `global`, `hybrid` or `mix`, the query starts from the selected documents' chunks and shows only the entities and relations those chunks name, each with only the selected documents' chunks and file paths. Entity and relation **descriptions are not filtered**: each is a summary across every document that mentions the object.
+- Documents indexed before the `chunk_kg_refs` forward index existed add no entities or relations in the graph modes until [`lightrag-rebuild-chunk-kg-refs`](../lightrag/tools/README_REBUILD_CHUNK_KG_REFS.md) has run; the server logs a warning when a query meets such chunks.
+
+```json
+{
+  "query": "your question",
+  "mode": "mix",
+  "doc_ids": ["doc-1f2e...", "doc-9a0b..."]
+}
+```
+
+The request is refused with **400** before any retrieval when `doc_ids` is empty, when the mode is `bypass`, when an id names no document or a document that is not `processed`, or when the configured chunk vector storage cannot filter by document or by this selection (see [the storage table](ProgramingWithCore.md#restricting-a-query-to-documents-doc_ids): a MongoDB index created before `doc_ids` support until `lightrag-migrate-mongo-doc-filter` has run or `/documents/clear` has rebuilt it, or an OpenSearch selection its index cannot filter). `/query/data` returns the usual `failure` body with the reason; `/query` and `/query/stream` return it as `detail`, except that a stream with `include_progress=true` has already started and reports it as an `{"error": ...}` line.
+
+`doc_ids` narrows relevance; it is not access control. Omit it to search every document. Storage support and details: [Restricting a query to documents](ProgramingWithCore.md#restricting-a-query-to-documents-doc_ids).
+
+### Inspecting What a Document Contributed to the Graph
+
+`GET /graph/document?doc_id=<id>` lists, by name, the entities and relations that one document contributed, and says which of them deleting the document would remove. It is read-only.
+
+```bash
+curl -H "X-API-Key: <key>" "http://localhost:9621/graph/document?doc_id=doc-1f2e..."
+```
+
+```json
+{
+  "doc_id": "doc-1f2e...",
+  "file_path": "a.md",
+  "status": "processed",
+  "anchors_found": true,
+  "exclusive_entities": ["Bar"],
+  "shared_entities": ["Foo"],
+  "exclusive_relations": [["Bar", "Foo"]],
+  "shared_relations": [],
+  "removed_with_endpoint_relations": [["Bar", "Qux"]],
+  "missing_entities": [],
+  "missing_relations": []
+}
+```
+
+**Notes**:
+- Every entity and relation in the document's `full_entities` / `full_relations` rows (relation endpoints included) is in exactly one of three groups:
+  - `exclusive_*`: deleting the document removes it.
+  - `shared_*`: deleting the document keeps it.
+  - `missing_*`: the document recorded the name at extraction, but it is no longer in the graph, for example after a merge or a rename.
+- The sources of an object are classified with the rule deletion uses: the `entity_chunks` / `relation_chunks` row when it lists any chunk, otherwise the object's `source_id`.
+- `removed_with_endpoint_relations` lists the relations the rows do not name (for example a relation created by hand) that deleting the document also removes, because they touch an entity in `exclusive_entities`. Each pair is sorted by name.
+- `exclusive_*`, `shared_*` and `removed_with_endpoint_relations` are `null` when the document has no chunk list. `anchors_found` is `false` when the document has no `full_entities` / `full_relations` rows: it is not processed yet, or it was inserted without a knowledge graph.
+- The response is not truncated. When the rows name more than 100,000 entities and relations together, the request is refused with **413** before any graph read; `detail` reports `entity_count`, `relation_count` and `limit`. The relations in `removed_with_endpoint_relations` count toward the same limit (in `relation_count`), checked once they are read.
+- The result is a point-in-time snapshot: the reads are not locked against a running pipeline, so a document that is being processed or deleted can change right after.
+- An incident relation that still cites a stored chunk outside the document keeps the entity in `shared_entities`. A placeholder alone cannot save an endpoint. An anchored relation that loses either endpoint belongs to `exclusive_relations`, even if it has other sources.
+- Known difference from deletion: the preview omits chunks staged by an in-flight custom-chunk patch, which deletion also removes.
+- An unknown `doc_id` returns **404**. From Python, use `await rag.aget_document_graph(doc_id)`, which returns `None` for an unknown document and raises `DocumentGraphTooLargeError` over the bound.
+
 ### .env Examples
 
 The examples below are reference snippets for tuning existing deployments. For a first run, follow [Progressive Setup Recipes](#progressive-setup-recipes) instead of copying the entire `env.example` file by hand.
@@ -1218,15 +1479,15 @@ TIMEOUT=150
 MAX_ASYNC_LLM=4
 
 LLM_BINDING=openai
-LLM_MODEL=gpt-4o-mini
+LLM_MODEL=gpt-6-luna
 LLM_BINDING_HOST=https://api.openai.com/v1
 LLM_BINDING_API_KEY=your-api-key
-KEYWORD_LLM_MODEL=gpt-4o-mini
-QUERY_LLM_MODEL=gpt-4o
+KEYWORD_LLM_MODEL=gpt-6-luna
+QUERY_LLM_MODEL=gpt-6-sol
 
 ### Optional VLM configuration for documents using i/t/e process options
 VLM_PROCESS_ENABLE=false
-# VLM_LLM_MODEL=gpt-4o
+# VLM_LLM_MODEL=gpt-6-luna
 # VLM_MAX_IMAGE_BYTES=5242880
 # SURROUNDING_LEADING_MAX_TOKENS=2000
 # SURROUNDING_TRAILING_MAX_TOKENS=2000
@@ -1283,7 +1544,7 @@ Full multimodal setup with the MinerU official API and a VLM:
 ```bash
 LIGHTRAG_PARSER=*:native-iteP,*:mineru-iteP,*:legacy-R
 VLM_PROCESS_ENABLE=true
-VLM_LLM_MODEL=gpt-4o
+VLM_LLM_MODEL=gpt-6-luna
 MINERU_API_MODE=official
 MINERU_API_TOKEN=your_mineru_api_token
 MINERU_OFFICIAL_ENDPOINT=https://mineru.net
@@ -1318,7 +1579,7 @@ memo.[native-R!].docx
 notes.[-R].md
 ```
 
-The `/documents/upload` and `/documents/scan` paths honor filename hints and `LIGHTRAG_PARSER`. The `/documents/text` and `/documents/texts` endpoints insert already-provided text and currently use fixed chunking on the server path.
+The `/documents/upload` and `/documents/scan` paths honor filename hints and `LIGHTRAG_PARSER`. The `/documents/text` and `/documents/texts` endpoints insert text supplied by the caller. They use fixed-token chunking by default. To choose a strategy or set its parameters, pass `chunking` in the request body. See the request schemas in the server's Swagger UI (`/docs`).
 
 ### Processing Options
 
@@ -1359,6 +1620,8 @@ All supported backends (`lollms`, `ollama`, `openai` / OpenAI-compatible, `opena
 
 Set `ENABLE_API_DOCS=false` to disable the interactive documentation entirely — `/docs`, `/redoc`, `/openapi.json` and the bundled Swagger UI assets all return 404 (recommended for hardened production deployments). `/health` reports the state as `api_docs_available`, and the WebUI hides its API-docs entry point accordingly.
 
+Set `ENABLE_METRICS=true` to expose server-wide gauges and counters (documents per status, pipeline flags, LLM / embedding / rerank queue stats) at `GET /metrics` in the Prometheus text format. See [PrometheusMetrics.md](PrometheusMetrics.md).
+
 You can test the API endpoints using the provided curl commands or through the Swagger UI interface. Make sure to:
 
 1. Start the appropriate backend service or confirm the hosted provider credentials
@@ -1387,3 +1650,45 @@ This endpoint provides comprehensive status information including:
 * Content summary and metadata
 * Error messages if processing failed
 * Timestamps for creation and updates
+
+## Detecting Changed Source Files
+
+A same-name upload is always refused with 409, so keeping a workspace in step with a folder of edited files means finding the changed files, deleting their documents and uploading them again. The server supports the first step.
+
+**Recorded digest.** Every file uploaded or picked up by `/documents/scan` records the SHA-256 and byte size of the exact bytes it was enqueued from, in `doc_status.metadata.source_sha256` and `metadata.source_size` (shown in the document's metadata in `/documents/paginated` and `/documents/track_status`). The upload hashes the stream as it is written; the scan reads the file once. The digest is kept through every status change and a failed-document retry. Documents inserted as text (`/documents/text`, `/documents/texts`) have no source file and no digest. It is not `content_hash`, which hashes the parsed text and is used to detect the same content under another name.
+
+**`POST /documents/source_check`.** Read-only and allowed in every pipeline state. Send file names with their SHA-256 (and optionally their size), at most 1000 per request; no file bytes are sent:
+
+```bash
+curl -X POST http://localhost:9621/documents/source_check \
+  -H "X-API-Key: <key>" -H "Content-Type: application/json" \
+  -d '{"files": [{"name": "handbook.pdf", "sha256": "9f2c…", "size": 182733}]}'
+```
+
+The answer has one entry per request entry, in order, with `name`, `canonical_name` (the name the server stores: parser hint stripped, in Unicode NFC so every spelling of one name gets one key), `state`, and for an existing document `doc_id`, `doc_status`, `track_id`:
+
+| `state` | Meaning | What a sync does |
+| --- | --- | --- |
+| `new` | No document holds the name and no same-name file waits in the input directory: an upload would be accepted | upload |
+| `unchanged` | A processed document holds the name and its source bytes are the ones sent | nothing |
+| `changed` | A processed document holds the name and its source bytes differ, or cannot be determined | delete, then upload |
+| `failed` | A failed document holds the name | delete, then upload |
+| `in_progress` | A document holds the name and is queued, being processed or being deleted | skip, retry later |
+| `pending_file` | No document, but a same-name file waits in the input directory for a scan | skip; scan or remove the file |
+| `source_conflict` | Several primary documents share the name (`conflict_doc_ids` lists a sample); no single document can be named for replacement | skip; repair through `/documents/source_conflicts` first |
+
+`new` is answered exactly when `/documents/upload` would not refuse the name with a same-name 409 at that moment. Names are matched like uploads: `report.[mineru].pdf` and `report.pdf` are one document, and so are the NFC and NFD spellings of a name. Several request entries with one `canonical_name` are each answered; only one of those local files can ever be uploaded, so a client should report them as a conflict.
+
+For `unchanged` and `changed`, `basis` says what the local digest was compared with: `recorded` (the recorded digest), `stored_file` (a document processed before digests were recorded: its archived source in `__parsed__` is hashed for this answer, and nothing is written back), or `none` (no source could be identified, reported as `changed`). A needless replace costs a reparse and new embeddings; the LLM cache answers every unchanged chunk.
+
+**Comparing a document processed before digests were recorded.** A processed source is moved to `__parsed__` under its own name, or, when that name is taken, under `<stem>_001<suffix>` (up to `_999`, then `<stem>_<unix seconds><suffix>`). Copies are also written without any processing: a scan archives a same-name file of an already processed document without reindexing it, a duplicate upload is archived, and deleting a document without `delete_file` leaves its copy. The newest copy is therefore not necessarily the processed one, and `source_check` hashes an archive only when it is provably that document's:
+
+- The record names its source file (`metadata.source_file`). A record without it, such as a text insert that reuses the name of a deleted upload, is answered `changed` with `basis: "none"`.
+- The archive under that name is the **only** file in `__parsed__` that may be an archive of it: no `_NNN` or timestamp copy sits next to it. Otherwise the answer is `changed`, with a `warning` listing the files. A document of its own named like a copy (`report_001.pdf` next to `report.pdf`) counts as a possible copy too; the cost is one needless replace.
+- The source file is not still in the input directory. If it is, archiving it failed and the archive under its name is an earlier document's: `changed`, with a `warning`. Warnings are also logged on the server.
+
+Most documents are archived once, so they are compared without being replaced. **Accepted residue**, under the premise that `__parsed__` and the input directory are not edited by hand: if archiving a processed source failed and the file was then removed from the input directory by hand, an earlier document's lone archive is hashed, and a local file equal to it reads `unchanged`, so the sync does not update that document. Nothing is lost: delete the document and upload the file to bring it up to date. Every document ingested since digests were recorded is compared through its recorded digest instead.
+
+**Replacing a changed file.** Delete the `changed` and `failed` documents in one `DELETE /documents/delete_document` with `delete_file=true` and `delete_llm_cache=false`, wait until the pipeline is idle, call `source_check` again, and upload only the files that now read `new`. A changed file is absent from retrieval between the deletion and the processing of its upload. Running the whole sequence again repairs an interruption: a deleted file reads `new` and is uploaded. A file that reads `pending_file` after the deletion had its old source kept in the input directory (it is still referenced by another record, or could not be removed); the old document's graph contributions are gone, and the next scan would ingest the old bytes: remove or replace that file before syncing again.
+
+**Accepted residue.** A document still waiting to be parsed is read from its source file in the input directory when the parser runs. If that file is replaced in place under the same name before then (outside the upload API), the record keeps the digest of the bytes it was enqueued from, which are not the bytes processed. Replace files through delete-then-upload, not by overwriting them in the input directory.

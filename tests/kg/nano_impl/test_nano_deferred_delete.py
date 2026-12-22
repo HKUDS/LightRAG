@@ -181,6 +181,20 @@ async def test_query_reads_the_materialized_index_only(tmp_path):
 
 @pytest.mark.offline
 @pytest.mark.asyncio
+@pytest.mark.parametrize("top_k", [0, -1])
+async def test_query_refuses_a_non_positive_top_k(tmp_path, top_k):
+    """nano-vectordb slices with ``[-top_k:]``: 0 would return both rows and -1
+    the worse one, so the storage refuses instead of answering."""
+    storage = _make_storage(tmp_path)
+    await storage.initialize()
+    await _seed(storage, {"id1": "alpha", "id2": "beta"})
+
+    with pytest.raises(ValueError, match=rf"top_k must be a positive.*{top_k}"):
+        await storage.query("alpha", top_k=top_k)
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
 async def test_upsert_supersedes_a_queued_delete_for_the_same_id(tmp_path):
     storage = _make_storage(tmp_path)
     await storage.initialize()

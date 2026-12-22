@@ -85,6 +85,13 @@ Three states therefore need this tool:
 - documents ingested with `skip_kg` (`process_options` `'!'`) **before** the
   `kg_write_state` marker existed — see below.
 
+A document that v1.4.6 to v1.5.4 ingested with entities but no relations has
+a populated `full_entities` row and no `full_relations` row: those versions
+wrote an anchor row only when it was non-empty. The audit lists such a
+document in `missing_relation_anchors` with an empty list (and, the other way
+round, a missing empty entity row in `missing_entity_anchors`). Run `--apply`
+to create the empty row, then retry deletion.
+
 ### Documents that legitimately own nothing
 
 `skip_kg` skips extraction and the merge entirely, so no anchor rows are ever

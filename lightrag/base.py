@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from enum import Enum
 import os
 from dotenv import load_dotenv
@@ -21,6 +23,8 @@ from typing import (
 from .utils import EmbeddingFunc, get_env_value, logger
 from .types import KnowledgeGraph
 from .exceptions import (
+    PendingEmbeddingError,
+    QueryDocFilterError,
     StorageCapabilityError,
     StorageRecordNotFoundError,
 )
@@ -85,6 +89,7 @@ class TextChunkSchema(TypedDict):
 
 
 T = TypeVar("T")
+_PendingT = TypeVar("_PendingT")
 
 
 @dataclass
@@ -107,17 +112,19 @@ class QueryParam:
     """If True, only returns the generated prompt without producing a response."""
 
     response_type: str = "Multiple Paragraphs"
-    """Defines the response format. Examples: 'Multiple Paragraphs', 'Single Paragraph', 'Bullet Points'."""
+    """Defines the response format. Examples: 'Multiple Paragraphs', 'Single Paragraph', 'Bullet Points'.
+    A blank value (None, empty or whitespace-only) falls back to 'Multiple Paragraphs'; the REST API rejects whitespace-only text instead."""
 
     stream: bool = False
     """If True, enables streaming output for real-time responses."""
 
     top_k: int = get_env_value("TOP_K", DEFAULT_TOP_K, int)
-    """Number of top items to retrieve. Represents entities in 'local' mode and relationships in 'global' mode."""
+    """Number of top items to retrieve. Represents entities in 'local' mode and relationships in 'global' mode.
+    Must be at least 1; a query with a smaller value raises ``QueryTopKError`` (a ``ValueError``)."""
 
     chunk_top_k: int = get_env_value("CHUNK_TOP_K", DEFAULT_CHUNK_TOP_K, int)
     """Number of text chunks to retrieve initially from vector search and keep after reranking.
-    If None, defaults to top_k value.
+    If None, defaults to top_k value. Otherwise must be at least 1, like ``top_k``.
     """
 
     max_entity_tokens: int = get_env_value(
@@ -136,10 +143,17 @@ class QueryParam:
     """Maximum total tokens budget for the entire query context (entities + relations + chunks + system prompt)."""
 
     hl_keywords: list[str] = field(default_factory=list)
-    """List of high-level keywords to prioritize in retrieval."""
+    """List of high-level keywords to prioritize in retrieval.
+
+    Each keyword is trimmed and blank ones are ignored; when neither list
+    holds a usable keyword, both are extracted from the query by the LLM.
+    """
 
     ll_keywords: list[str] = field(default_factory=list)
-    """List of low-level keywords to refine retrieval focus."""
+    """List of low-level keywords to refine retrieval focus.
+
+    Trimmed and filtered like ``hl_keywords``.
+    """
 
     # History messages are only sent to LLM for context, not used for retrieval
     conversation_history: list[dict[str, str]] = field(default_factory=list)
@@ -164,7 +178,7 @@ class QueryParam:
     ``{user_prompt}`` placeholder silently drops it.
     """
 
-    enable_rerank: bool = os.getenv("RERANK_BY_DEFAULT", "true").lower() == "true"
+    enable_rerank: bool = get_env_value("RERANK_BY_DEFAULT", True, bool)
     """Enable reranking for retrieved text chunks. If True but no rerank model is configured, a warning will be issued.
     Default is True to enable reranking when rerank model is available.
     """
@@ -187,6 +201,40 @@ class QueryParam:
     can never read or replace it. Default ``False``, i.e. the prefix applies --
     including when ``user_prompt`` is empty, where the prefix alone becomes the
     instructions. Set this to True to take full control of the final text.
+    """
+
+    include_retrieval_diagnostics: bool = False
+    """Record the chunk IDs that survive each retrieval stage of this query.
+
+    When True, ``raw_data["metadata"]["retrieval_diagnostics"]`` lists chunk IDs
+    after retrieval, merge, rerank, ``chunk_top_k`` and token truncation, and in
+    the final context. The IDs come from the query being answered, with no extra
+    retrieval or LLM call. Of the HTTP endpoints, only ``/query/data`` returns
+    them. If retrieval runs but leaves no evidence, ``aquery_data`` includes
+    the stages reached in the failure metadata. Default False.
+    """
+
+    # Declared last for the same reason as ``disable_user_prompt_prefix``.
+    doc_ids: list[str] | None = None
+    """Answer from these documents only. ``None`` (default) searches all.
+
+    Supported in every retrieval mode; ``bypass`` refuses it. Every chunk
+    sent to the LLM, and every reference, comes from the listed documents. In
+    ``naive`` mode the chunk vector storage filters its own search. The graph
+    modes start from the selected documents' chunks and show only the
+    entities and relations those chunks name, each with only their chunks
+    and file paths; entity and relation descriptions are not filtered, since
+    each summarizes every document that mentions the object. Data indexed
+    before the ``chunk_kg_refs`` forward index existed adds no entities or
+    relations until ``lightrag-rebuild-chunk-kg-refs`` has run. See
+    docs/design/DocIdsGraphQueries.md.
+
+    The query fails with ``QueryDocFilterError`` before any retrieval when an
+    id does not name a PROCESSED document, or when the chunk vector storage
+    cannot filter by document (``BaseVectorStorage.doc_filter_unavailable``).
+
+    A relevance filter, not access control: it limits which chunks are
+    retrieved, and workspaces remain the isolation mechanism.
     """
 
 
@@ -363,6 +411,96 @@ class BaseVectorStorage(StorageNameSpace, ABC):
                 "Please provide a valid EmbeddingFunc instance."
             )
 
+    async def _embed_pending_batches(
+        self,
+        items: Sequence[_PendingT],
+        contents: Sequence[str],
+        store_batch: Callable[[Sequence[_PendingT], Any], None],
+    ) -> None:
+        """Embed a flush's pending ``contents`` and hand each batch to ``store_batch``.
+
+        For the deferred-embedding flush of a vector backend. ``contents[i]``
+        is ``items[i]``'s text; the batches are ``embedding_batch_num`` long
+        (``self._max_batch_size``) and run concurrently. ``store_batch``
+        receives a batch's items with their vectors, one row each, and caches
+        them on the pending docs.
+
+        Rules for the caller:
+
+        * A batch that succeeds is stored even when another one fails, so the
+          next flush of the same buffer embeds only what is still missing.
+          Then ``PendingEmbeddingError`` is raised from the first failure (a
+          ``BaseException`` such as cancellation is raised as is): the flush
+          still fails, nothing is written to the store, and the buffer stays
+          intact, so the flush may be re-run. A cached vector is valid for its pending
+          doc's content only; ``upsert`` replacing the doc drops it.
+        * A batch whose vector count does not match its texts is a failure
+          (``RuntimeError``) and is not stored.
+        * Store nothing but the vectors: the store write comes after this
+          returns, and only if it returns.
+        * ``store_batch`` is synchronous: it only converts and caches. This
+          helper yields to the event loop after every stored batch, so a
+          large flush stays cooperative without a counter in each backend.
+
+        See *Deferred-embedding protocol* in
+        ``docs/design/FileBackedSnapshotContract.md``.
+        """
+        batch_size = self._max_batch_size
+        batches = [
+            (items[i : i + batch_size], contents[i : i + batch_size])
+            for i in range(0, len(contents), batch_size)
+        ]
+        logger.info(
+            f"[{self.workspace}] {self.namespace} flush: embedding "
+            f"{len(contents)} vectors in {len(batches)} batch(es) "
+            f"(batch_num={batch_size})"
+        )
+        # return_exceptions: wait for every batch, so a failed one neither
+        # discards the vectors the others bought nor leaves them running
+        # detached after the flush has failed.
+        results = await asyncio.gather(
+            *[
+                self.embedding_func(batch_contents, context="document")
+                for _, batch_contents in batches
+            ],
+            return_exceptions=True,
+        )
+        failures: list[BaseException] = []
+        stored = 0
+        for (batch_items, batch_contents), result in zip(batches, results):
+            if isinstance(result, BaseException):
+                failures.append(result)
+                continue
+            if len(result) != len(batch_contents):
+                failures.append(
+                    RuntimeError(
+                        f"[{self.workspace}] Embedding count mismatch: expected "
+                        f"{len(batch_contents)}, got {len(result)}"
+                    )
+                )
+                continue
+            store_batch(batch_items, result)
+            stored += len(batch_items)
+            # The only yield of the conversion: one per batch, so a large
+            # flush never holds the event loop for more than one batch.
+            await asyncio.sleep(0)
+        if not failures:
+            return
+        logger.error(
+            f"[{self.workspace}] Error embedding pending vector ops "
+            f"(upserts={len(contents)}, {stored} embedded and kept for the "
+            f"next flush): {failures[0]}"
+        )
+        # A cancellation or interpreter exit outranks a provider error.
+        for failure in failures:
+            if not isinstance(failure, Exception):
+                raise failure
+        raise PendingEmbeddingError(
+            f"[{self.workspace}] {self.namespace}: {len(failures)} of "
+            f"{len(batches)} embedding batch(es) failed: {failures[0]}",
+            tuple(failures),
+        ) from failures[0]
+
     @staticmethod
     def _collection_suffix_for(model_name: Any, embedding_dim: Any) -> str | None:
         """Fold a model name and dimension into a container-name suffix.
@@ -471,7 +609,12 @@ class BaseVectorStorage(StorageNameSpace, ABC):
 
     @abstractmethod
     async def query(
-        self, query: str, top_k: int, query_embedding: list[float] = None
+        self,
+        query: str,
+        top_k: int,
+        query_embedding: list[float] = None,
+        *,
+        doc_ids: Collection[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Query the vector storage and retrieve top_k results.
 
@@ -480,7 +623,57 @@ class BaseVectorStorage(StorageNameSpace, ABC):
             top_k: Number of top results to return
             query_embedding: Optional pre-computed embedding for the query.
                            If provided, skips embedding computation for better performance.
+            doc_ids: Return only rows whose ``full_doc_id`` is one of these
+                (the top ``top_k`` among them, not a filtered global top
+                ``top_k``), each row carrying its ``full_doc_id``. ``None``
+                searches every row; an empty collection returns ``[]``.
+
+        Rules for ``doc_ids``:
+
+        * Pass it only when :meth:`doc_filter_unavailable` returns ``None``.
+          An implementation that cannot honour it must raise
+          ``QueryDocFilterError`` (see :meth:`_doc_filter_ids`), never answer
+          unfiltered: callers rely on the filter for which documents an
+          answer may draw from.
+        * Callers still check each row's ``full_doc_id`` (a guard against a
+          backend that ignores the filter).
         """
+
+    def doc_filter_unavailable(self) -> str | None:
+        """Why ``query(doc_ids=...)`` cannot run now, or ``None`` when it can.
+
+        The default refuses: a storage opts in by overriding this and
+        honouring ``doc_ids`` in :meth:`query`. Built-in storages that support
+        it do so on the chunk namespace only (the one whose rows carry
+        ``full_doc_id``); callers must not assume the answer never changes.
+        """
+        return f"{type(self).__name__} cannot filter a vector search by document"
+
+    def _doc_filter_ids(self, doc_ids: Collection[str] | None) -> list[str] | None:
+        """``doc_ids`` as a sorted list, or ``None`` when unset.
+
+        Raises ``QueryDocFilterError`` with :meth:`doc_filter_unavailable`'s
+        reason when this storage cannot filter now. Implementations call it
+        first in :meth:`query`.
+        """
+        if doc_ids is None:
+            return None
+        if isinstance(doc_ids, str):
+            raise TypeError("doc_ids must be a collection of document ids")
+        reason = self.doc_filter_unavailable()
+        if reason is not None:
+            raise QueryDocFilterError(reason)
+        return sorted(set(doc_ids))
+
+    def _chunk_doc_filter_unavailable(self) -> str | None:
+        """The built-in storages' namespace rule: only rows that carry
+        ``full_doc_id`` (the chunk namespace) can be filtered by document."""
+        if "full_doc_id" in self.meta_fields:
+            return None
+        return (
+            f"{type(self).__name__} ({self.namespace}) stores no full_doc_id; "
+            f"only the chunk vector storage can filter by document"
+        )
 
     @abstractmethod
     async def upsert(self, data: dict[str, dict[str, Any]]) -> None:
@@ -625,7 +818,10 @@ class BaseVectorStorage(StorageNameSpace, ABC):
 
         Returns:
             Dictionary mapping IDs to their vector embeddings
-            Format: {id: [vector_values], ...}
+            Format: {id: [vector_values], ...}. Each list belongs to the
+            caller: editing it must not change what the storage holds or
+            will write, so an implementation returning a buffered vector
+            returns a copy.
         """
         pass
 
@@ -910,6 +1106,36 @@ class BaseKVStorage(StorageNameSpace, ABC):
             None
         """
 
+    async def delete_by_cache_types(self, cache_types: set[str]) -> int:
+        """Delete every LLM-cache row of the named types; return how many.
+
+        Only meaningful on the ``llm_response_cache`` namespace. A row matches
+        exactly when ``cache_key_has_type(key, cache_types)`` holds: its key
+        parses as ``{mode}:{cache_type}:{hash}`` with a named type, whatever
+        its mode; a key that does not parse is kept, and an empty set deletes
+        nothing. Rows still buffered in this process count as rows.
+
+        Rules for callers:
+
+        * Never pass a reference-carrying type (``extract``). Those rows are
+          reachable only through a chunk's ``llm_cache_list``, and only the
+          destructive clear may drop them. ``LightRAG.aclear_query_cache`` is
+          the supported entry point and enforces this.
+        * On a deferred backend (``JsonKVStorage``, ``OpenSearchKVStorage``)
+          the delete reaches memory or the buffer only. Commit it through the
+          ordered ``text_chunks`` -> ``llm_response_cache`` pair, never a bare
+          ``index_done_callback``: a cache commit publishes the whole
+          namespace, extract rows whose references are not on disk included.
+          Immediate-write backends (PG, Redis, Mongo) are durable on return.
+
+        The default raises ``StorageCapabilityError``. Why the commit must be
+        ordered: *LLM extraction cache reachability* in
+        ``docs/design/PurgeRecoveryContract.md``.
+        """
+        raise StorageCapabilityError(
+            f"{type(self).__name__} does not support deleting cache rows by type"
+        )
+
     @abstractmethod
     async def is_empty(self) -> bool:
         """Check if the storage is empty
@@ -964,9 +1190,10 @@ class BaseGraphStorage(StorageNameSpace, ABC):
     # ``LightRAG._admin_write_gate`` keys off this: where it is ``True`` the
     # admin graph writers take the workspace admin lock and the pipeline
     # ``busy`` reservation; where it is ``False`` (every server-backed store,
-    # which has row/transaction-level concurrency of its own) they run
-    # unserialized, unless a chunk-tracking KV storage asks for the gate
-    # through ``BaseKVStorage.buffers_writes_per_process``.
+    # which has row/transaction-level concurrency of its own) only a rename, a
+    # merge or an entity deletion takes the admin lock, unless a chunk-tracking
+    # KV storage asks for the whole gate through
+    # ``BaseKVStorage.buffers_writes_per_process``.
     #
     # ``ClassVar`` on purpose: the storage bases are dataclasses, so a bare
     # annotated attribute would become an ``__init__`` field and change the
@@ -1110,6 +1337,11 @@ class BaseGraphStorage(StorageNameSpace, ABC):
             A list of (source_id, target_id) tuples representing edges,
             or None if the node doesn't exist
 
+        **The queried node is not guaranteed to come first.** NetworkX, Neo4j
+        and PostgreSQL list it first; MongoDB, Memgraph and OpenSearch return
+        each edge in its stored direction. Relations are undirected, so a
+        caller must match the queried node on either side of the tuple.
+
         Three outcomes, three answers — implementations must not merge them:
 
         * ``[]``   — the node exists and has no relations.
@@ -1238,6 +1470,30 @@ class BaseGraphStorage(StorageNameSpace, ABC):
             edges = await self.get_node_edges(node_id)
             result[node_id] = edges if edges is not None else []
         return result
+
+    async def get_ranked_edges_batch(
+        self, node_ids: list[str], limit: int | None
+    ) -> tuple[list[tuple[str, str, int]], int]:
+        """Top edges touching ``node_ids`` and the distinct edge count before the cut.
+
+        Each edge is ``(src, tgt, rank)`` with the pair sorted, ordered by rank
+        descending, at most ``limit`` of them (``None`` keeps all). Within one
+        rank the order, and so which edges the cut keeps, is up to the backend;
+        this default sorts by pair. ``rank`` must equal ``edge_degrees_batch``
+        for the pair. Override this to cut inside the storage.
+        """
+        edges_by_node = await self.get_nodes_edges_batch(node_ids)
+        pairs = {
+            tuple(sorted(edge))
+            for node_id in node_ids
+            for edge in edges_by_node.get(node_id) or []
+        }
+        ranks = await self.edge_degrees_batch(list(pairs)) if pairs else {}
+        ranked = sorted(
+            ((src, tgt, ranks.get((src, tgt), 0)) for src, tgt in pairs),
+            key=lambda e: (-e[2], e[0], e[1]),
+        )
+        return (ranked if limit is None else ranked[:limit]), len(ranked)
 
     @abstractmethod
     async def upsert_node(self, node_id: str, node_data: dict[str, str]) -> None:
@@ -1493,14 +1749,14 @@ class BaseGraphStorage(StorageNameSpace, ABC):
         its graph view at the same cutoff. Every other backend orders its ``*``
         ranking on the label; do not copy the deviation into a new one.
 
-        **Known approximation -- OpenSearchGraphStorage** applies the rule, but
-        only to the candidates its degree aggregations surfaced, and that set is
-        approximate: the two endpoint aggregations are each capped at
-        ``max_nodes``, so an entity whose in- and out-degree both fall outside
-        their respective top-N never reaches the ranking however high its
-        undirected degree is, and terms aggregations are count-approximate
-        across shards. Not addressed; it needs a storage-shape change,
-        not an ordering one.
+        **OpenSearchGraphStorage** ranks from one terms aggregation over an
+        ``endpoints`` field holding both ids of each edge document, so the
+        candidate set is the global top by undirected degree. An index whose
+        ``endpoints`` backfill has not completed keeps the older union of two
+        per-field aggregations, which omits an entity whose in- and out-degree
+        both fall outside their respective top-N; and on a multi-shard index
+        the bucket counts keep the usual terms-aggregation error. See
+        docs/design/OpenSearchDegreeRanking.md.
 
         This constrains WHICH nodes survive truncation, not the order of
         :class:`KnowledgeGraph.nodes` in the response — implementations
@@ -1650,7 +1906,11 @@ class DocProcessingStatus:
     """Additional metadata"""
     multimodal_processed: bool | None = field(default=None, repr=False)
     content_hash: str | None = None
-    """MD5 hash of the underlying document content (raw text or source file).
+    """Content fingerprint: MD5 of the normalized text, or SHA-256 when the
+    document's sidecar drawings are hashed with it.
+
+    ``incomplete:<doc_id>`` marks a parse that dropped an embedded image; it
+    matches no other document, so content dedup is skipped.
 
     Used together with file_path basename for duplicate detection. Empty for
     pending_parse records whose content has not been extracted yet.
@@ -1984,38 +2244,13 @@ class DocStatusStorage(BaseKVStorage, ABC):
 
         Args:
             content_hash: The content hash value to search for.
-            exclude_doc_id: When set, TWO kinds of row are not a match and the
-                lookup returns the earliest remaining holder (or None):
-
-                1. the row with this id — which lets the duplicate check
-                   exclude the very row being processed (whose own content_hash
-                   is already persisted) in a single bounded/indexed query,
-                   instead of a full-store scan fallback;
-                2. a row that merely POINTS at it: ``metadata.is_duplicate``
-                   true with ``metadata.original_doc_id == exclude_doc_id``.
-                   Such a row is not an independent holder of the content — it
-                   is a record that this content belongs to ``exclude_doc_id``
-                   — so returning it makes the asking document a duplicate of a
-                   record of ITSELF. Both rows then carry
-                   ``is_duplicate=true`` naming each other and the canonical
-                   source they share is left with no primary at all, which the
-                   repair endpoint cannot settle (it only accepts a current
-                   primary candidate) and which a re-upload cannot undo (the
-                   doc id is derived from the file name, so it asks about the
-                   very id the pointer names). Reachable with no race through
-                   a source-conflict repair: it demotes losing candidates with
-                   ``original_doc_id=<the kept primary>``, and a kept primary
-                   that was not parsed yet reaches its post-parse duplicate
-                   check afterwards with the hash the demoted row still holds.
-
-                Skipping such a row must not stop the search: the point is the
-                EARLIEST holder that is not one of these two, so an
-                implementation that filtered one result after the fact would
-                hide a genuine third holder behind a pointer row and re-admit
-                the duplicate it was asked about. Every backend MUST honour
-                both exclusions where it selects (in-query, or inside the
-                implementation over a bounded ordered window) so the exclusion
-                never widens the scan and never truncates the search.
+            exclude_doc_id: Skip this id, content-hash duplicate markers, and
+                duplicate rows pointing back to this id. A source-conflict
+                repair retains the demoted document's content, so it remains
+                a holder for other callers. Apply these exclusions before
+                selecting the earliest match. With no id, include all rows.
+                The reason for each exclusion and the per-backend mechanism
+                are in ``docs/design/ContentHashHolderSelection.md``.
 
                 This keyword was added to an already-abstract method, so a
                 subclass carrying the older ``(self, content_hash)`` signature
@@ -2031,19 +2266,22 @@ class DocStatusStorage(BaseKVStorage, ABC):
         """
 
     @staticmethod
-    def _row_points_at_as_duplicate(row: Any, doc_id: str | None) -> bool:
-        """Is ``row`` merely a record that its content belongs to ``doc_id``?
+    def _skip_hash_marker(row: dict[str, Any], exclude_doc_id: str | None) -> bool:
+        """Whether this duplicate record must be skipped by the dedup lookup.
 
-        The second half of ``get_doc_by_content_hash``'s ``exclude_doc_id``
-        predicate (see its contract), shared so the backends that filter rows in
-        Python read the same ``metadata`` the ones that filter in-query do.
+        A source-conflict repair writes no ``duplicate_kind``, so the rows it
+        demotes stay holders for every caller but the primary they point at.
         """
-        if not doc_id or not isinstance(row, dict):
-            return False
         metadata = row.get("metadata")
-        if not isinstance(metadata, dict) or not metadata.get("is_duplicate"):
-            return False
-        return metadata.get("original_doc_id") == doc_id
+        return (
+            exclude_doc_id is not None
+            and isinstance(metadata, dict)
+            and bool(metadata.get("is_duplicate"))
+            and (
+                metadata.get("duplicate_kind") == "content_hash"
+                or metadata.get("original_doc_id") == exclude_doc_id
+            )
+        )
 
     # ------------------------------------------------------------------
     # Memory-bounding scheduling API (Phase 1). The paging / batch / source

@@ -36,6 +36,7 @@
       <a href="README.md"><img src="https://img.shields.io/badge/🇺🇸English-1a1a2e?style=for-the-badge"></a>
       <a href="README-ja.md"><img src="https://img.shields.io/badge/🇯🇵日本語版-1a1a2e?style=for-the-badge"></a>
       <a href="README-id.md"><img src="https://img.shields.io/badge/🇮🇩Bahasa%20Indonesia-1a1a2e?style=for-the-badge"></a>
+      <a href="README-ar.md"><img src="https://img.shields.io/badge/%D8%A7%D9%84%D8%B9%D8%B1%D8%A8%D9%8A%D8%A9-1a1a2e?style=for-the-badge"></a>
     </p>
     <p>
       <a href="https://pepy.tech/projects/lightrag-hku"><img src="https://static.pepy.tech/personalized-badge/lightrag-hku?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=GREEN&left_text=downloads"></a>
@@ -46,9 +47,12 @@
 
 </div>
 
-<div align="center" style="margin: 30px 0;">
-  <img src="https://user-images.githubusercontent.com/74038190/212284100-561aa473-3905-4a80-b561-0d28506553ee.gif" width="800">
-</div>
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="assets/stargazers/stargazer-affiliations.png">
+    <img src="assets/stargazers/stargazer-affiliations.gif" width="900" alt="LightRAG の GitHub Star アカウントが自己申告した所属。掲載機関は 2026 年 11 月 23 日時点で確認された 304 機関から選んだものです。Star は個人によるものです。">
+  </picture>
+</p>
 
 <div align="center" style="margin: 30px 0;">
     <img src="./README.assets/b2aaf634151b4706892693ffb43d9093.png" width="800" alt="LightRAG Diagram">
@@ -131,7 +135,7 @@ lightrag-server
 | ツール | 用途 | インストール方法 |
 |---|---|---|
 | git | リポジトリのクローン | システムのパッケージマネージャー |
-| [uv](https://docs.astral.sh/uv/) | 仮想環境と Python 依存関係。適切な Python（3.11+）がなければ自動でダウンロード | 上記の uv の説明を参照 |
+| [uv](https://docs.astral.sh/uv/) | 仮想環境と Python 依存関係。適切な Python（3.11–3.14）がなければ自動でダウンロード | 上記の uv の説明を参照 |
 | [bun](https://bun.sh/docs/installation) | WebUI のビルド | `curl -fsSL https://bun.sh/install \| bash`（Windows：`powershell -c "irm bun.sh/install.ps1 \| iex"`）。Linux 用スクリプトは `unzip` が必要で、最小構成の Debian / Ubuntu イメージには含まれていません：`sudo apt-get install -y unzip` |
 | make | 任意：`make dev` ショートカットと `make env-*` セットアップウィザード | システムのパッケージマネージャー |
 
@@ -155,7 +159,7 @@ uv sync --extra api
 uv sync --extra test --extra offline
 ```
 
-`uv sync` は `.venv/` に仮想環境を作成します。`source .venv/bin/activate`（Windows：`.venv\Scripts\activate`）で有効化してください。uv の代わりに pip を使う場合：`python -m venv .venv` で作成して有効化し、`pip install -e ".[api]"`（または `pip install -e ".[test,offline]"`）を実行します。
+`uv sync` は `.python-version` で固定された Python 3.12（CI と Docker イメージが使うバージョン）で `.venv/` に仮想環境を作成します。見つからない場合は uv がダウンロードし、`--python 3.13` または `UV_PYTHON` で別のバージョン（3.11 から 3.14。CI は 3.11、3.12、3.14 をテストしており、それより新しいバージョンは未検証です。spaCy 3.8 は 3.15 ではモデルを読み込めません）を選べます。`source .venv/bin/activate`（Windows：`.venv\Scripts\activate`）で有効化してください。uv の代わりに pip を使う場合：`python -m venv .venv` で作成して有効化し、`pip install -e ./lightrag-cli -e ".[api]"`（または `pip install -e ./lightrag-cli -e ".[test,offline]"`）を実行します。`./lightrag-cli` はチェックアウトから `lightrag` コマンドをインストールします。省略すると pip は固定バージョンの `lightrag-cli` を PyPI から探します。
 
 **ステップ 3 — WebUI のビルド**
 
@@ -308,6 +312,25 @@ LightRAG サーバーは、LightRAG の機能を探索するための Web ベー
 
 ![iShot_2025-03-23_12.40.08](./README.assets/iShot_2025-03-23_12.40.08.png)
 
+### LightRAG クライアント CLI
+
+`lightrag` コマンドは、稼働中の LightRAG サーバー向けの REST クライアントです。クエリ、ドキュメントのアップロードと追跡、ナレッジグラフの探索ができ、コマンドごとに 1 つの JSON ドキュメントを出力するため、`jq`、スクリプト、CI ジョブ、コーディングエージェントと組み合わせられます。`lightrag-hku` と一緒にインストールされるほか、`lightrag-cli` として単独でも公開されており、こちらは `aiohttp` のみに依存し、サーバーの依存関係なしでインストールできます。
+
+```bash
+# CLI のみ（サーバーを動かさないマシン向け）
+pip install lightrag-cli
+
+# サーバーを指定します。サーバー側で LIGHTRAG_API_KEY の設定が必要です
+export LIGHTRAG_URL="http://127.0.0.1:9621"
+export LIGHTRAG_API_KEY="your-api-key"
+
+lightrag status
+lightrag query "How does LightRAG build the knowledge graph?" --mode mix
+lightrag documents upload ./docs/paper.pdf
+```
+
+すべてのコマンド、終了コード、Python クライアント（`lightrag_cli`）については [ClientCLI.md](./docs/ClientCLI.md) を参照してください。
+
 ## 主要な設定ガイド
 
 ### LLM モデルの選択
@@ -390,7 +413,7 @@ LightRAG は4種類のバックエンドストレージを必要とします:
 
 **4種類のデフォルトストレージはすべてインメモリデータベースです**（`JsonKVStorage`、`NanoVectorDBStorage`、`NetworkXStorage`、`JsonDocStatusStorage`）：データ全体がサーバープロセスのメモリ上に常駐し、`WORKING_DIR` 配下のローカルファイルは永続化のためだけに使われるため、容量は利用可能な RAM に制限されます。したがってデフォルトストレージは**小規模データでのテスト・評価・開発デバッグ専用であり、本番環境には適していません**。
 
-本番環境では **PostgreSQL を推奨します** — 単独で4種類すべてのストレージを担えます。MongoDB と OpenSearch も単一バックエンドの選択肢です。あるいは、ベクトルストレージに Milvus や Qdrant、グラフストレージに Neo4j や Memgraph を使用するなど、ベクトルやグラフのストレージに専用データベースを選択することもできます。
+本番環境では **PostgreSQL を推奨します** — 単独で4種類すべてのストレージを担えます。MongoDB も単一バックエンドの選択肢です。OpenSearch ストレージは**推奨しません**：すでに非推奨（deprecated）で、LightRAG 2.0 で削除される予定です。既存の OpenSearch 環境は 2.0 へのアップグレード前に [PostgreSQL への移行](docs/LightRAG-API-Server.md#migrating-off-opensearch-storage)を計画してください。あるいは、ベクトルストレージに Milvus や Qdrant、グラフストレージに Neo4j や Memgraph を使用するなど、ベクトルやグラフのストレージに専用データベースを選択することもできます。
 
 ストレージ種別ごとの実装一覧は [Storage Types Supported](./docs/LightRAG-API-Server.md#storage-types-supported) を参照してください。
 
@@ -458,7 +481,7 @@ uv sync
 source .venv/bin/activate  # 仮想環境の有効化（Linux/macOS）
 # Windows の場合: .venv\Scripts\activate
 
-# または: pip install -e .
+# または: pip install -e ./lightrag-cli -e .
 ```
 
 * PyPI からのインストール
@@ -547,6 +570,8 @@ LightRAG は、農業、コンピュータサイエンス、法律、混合ド�
 |---|---|
 | [LightRAG-API-Server.md](./docs/LightRAG-API-Server.md) [🇨🇳](./docs/LightRAG-API-Server-zh.md) | サーバー完全ガイド：起動、設定、認証、REST エンドポイント、WebUI の使い方 |
 | [UserDefinedUI.md](./docs/UserDefinedUI.md) [🇨🇳](./docs/UserDefinedUI-zh.md) | ウェルカムページ、ログイン画面のテキスト、利用規約、クエリの空状態、著作権表示、ブランドロゴを言語ごとに置き換える（`UI_TEMPLATES_DIR`） |
+| [ClientCLI.md](./docs/ClientCLI.md) | 稼働中のサーバー向けの `lightrag` コマンドと `lightrag_cli` REST クライアント：インストール、コマンド、JSON 出力、終了コード |
+| [MCPServer.md](./docs/MCPServer.md) | シェルを持たない MCP ホスト向けのオプションの stdio アダプター `lightrag-mcp`（`lightrag-cli[mcp]`）：インストール、ツール、明示的に有効化する書き込みツール、設定 |
 
 **ドキュメント処理**
 
@@ -599,6 +624,14 @@ LightRAG は、農業、コンピュータサイエンス、法律、混合ド�
 **`migrate_llm_cache.py`** — `lightrag-migrate-llm-cache` — [README_MIGRATE_LLM_CACHE.md](./lightrag/tools/README_MIGRATE_LLM_CACHE.md)
 
 default モードのキャッシュ（抽出・要約・マルチモーダル解析・スマート見出し判定）を KV ストレージバックエンド間で移行し、workspace の分離を保ちます。
+
+**`migrate_mongo_doc_filter.py`** — `lightrag-migrate-mongo-doc-filter [--recreate]` — [README_MIGRATE_MONGO_DOC_FILTER.md](./lightrag/tools/README_MIGRATE_MONGO_DOC_FILTER.md)
+
+`doc_ids` 対応以前に作成された MongoDB の chunk ベクトルインデックスに `full_doc_id` をフィルタフィールドとして追加し（Atlas が許す場合はインプレースで更新）、再起動なしで `doc_ids` クエリを使えるようにします。
+
+**`rebuild_chunk_kg_refs.py`** — `lightrag-rebuild-chunk-kg-refs [--apply]` — [README_REBUILD_CHUNK_KG_REFS.md](./lightrag/tools/README_REBUILD_CHUNK_KG_REFS.md)
+
+chunk tracking をもとに、このインデックス導入以前にインデックス化されたデータへ `chunk_kg_refs` 前方インデックスの行（各 chunk のエンティティとリレーション）を書き込みます。既定はドライランで、何も削除しません。サーバーの停止が必要です。
 
 **`kg_integrity_repair.py`** — `python -m lightrag.tools.kg_integrity_repair [--apply]` — [README_KG_INTEGRITY_REPAIR.md](./lightrag/tools/README_KG_INTEGRITY_REPAIR.md)
 

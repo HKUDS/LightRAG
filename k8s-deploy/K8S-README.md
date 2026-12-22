@@ -31,6 +31,8 @@ This deployment option uses built-in lightweight storage components that are per
 
 You can deploy LightRAG using either the provided convenience script or direct Helm commands. Both methods configure the same environment variables defined in the `lightrag/values.yaml` file.
 
+Both convenience scripts wait for the rollout of the LightRAG workload - the Deployment, or the StatefulSet under `workload.kind: StatefulSet` (which needs the default `RollingUpdate` strategy, as `kubectl rollout status` cannot follow `OnDelete`) - before displaying the URL and starting port forwarding. If Helm or the rollout fails, the script returns the failing command's exit status. For the rollout check, the Kubernetes identity running the script needs `get`, `list`, and `watch` access to Deployments and StatefulSets in the release namespace.
+
 ### Using the convenience script (recommended):
 
 ```bash
@@ -50,7 +52,8 @@ helm upgrade --install lightrag ./lightrag \
   --set-string env.LIGHTRAG_GRAPH_STORAGE=NetworkXStorage \
   --set-string env.LIGHTRAG_DOC_STATUS_STORAGE=JsonDocStatusStorage \
   --set-string env.LLM_BINDING=openai \
-  --set-string env.LLM_MODEL=gpt-4o-mini \
+  --set-string env.LLM_MODEL=gpt-6-luna \
+  --set-string env.OPENAI_LLM_REASONING_EFFORT=low \
   --set-string env.LLM_BINDING_HOST=$OPENAI_API_BASE \
   --set-string env.LLM_BINDING_API_KEY=$OPENAI_API_KEY \
   --set-string env.EMBEDDING_BINDING=openai \
@@ -216,7 +219,9 @@ env:
 
   # LLM Configuration
   LLM_BINDING: openai            # LLM service provider
-  LLM_MODEL: gpt-4o-mini         # LLM model
+  LLM_MODEL: gpt-6-luna          # LLM model
+  # GPT-6 defaults to medium; uncomment only when the selected server supports it.
+  # OPENAI_LLM_REASONING_EFFORT: low
   LLM_BINDING_HOST:              # API base URL (optional)
   LLM_BINDING_API_KEY:           # API key
 

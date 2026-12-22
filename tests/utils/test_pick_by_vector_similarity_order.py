@@ -7,7 +7,7 @@ evidence handed to the LLM vary between processes for the same query.
 """
 
 from copy import deepcopy
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, call
 
 import numpy as np
 import pytest
@@ -20,10 +20,10 @@ pytestmark = pytest.mark.offline
 class VectorStore:
     def __init__(self, vectors):
         self.vectors = vectors
-        self.requested_ids = None
+        self.requests = []
 
     async def get_vectors_by_ids(self, ids):
-        self.requested_ids = list(ids)
+        self.requests.append(list(ids))
         # The returned mapping's order must not control tie-breaking either.
         return {key: self.vectors[key] for key in reversed(ids) if key in self.vectors}
 
@@ -53,7 +53,7 @@ async def test_similarity_ties_preserve_candidate_order(order):
     vectors = {key: np.array([1.0, 0.0]) for key in order}
     result, store = await _select([{"sorted_chunks": list(order)}], vectors, 2)
     assert result == list(order[:2])
-    assert store.requested_ids == list(order)
+    assert store.requests == [list(order)]
 
 
 async def test_duplicate_chunks_keep_their_first_position():
@@ -65,19 +65,18 @@ async def test_duplicate_chunks_keep_their_first_position():
     vectors = {key: np.array([1.0, 0.0]) for key in ["chunk-a", "chunk-b", "chunk-c"]}
     result, store = await _select(entities, vectors, 10)
     assert result == ["chunk-c", "chunk-a", "chunk-b"]
-    assert store.requested_ids == result
+    assert store.requests == [result]
     assert entities == before
 
 
 async def test_similarity_still_takes_precedence_over_candidate_order():
     vectors = {
         "low": np.array([-1.0, 0.0]),
+        "wrong-dimension": np.array([1.0]),
         "high": np.array([1.0, 0.0]),
         "middle": np.array([0.0, 1.0]),
     }
-    result, _ = await _select(
-        [{"sorted_chunks": ["low", "high", "middle"]}], vectors, 2
-    )
+    result, _ = await _select([{"sorted_chunks": list(vectors)}], vectors, 2)
     assert result == ["high", "middle"]
 
 
@@ -93,20 +92,28 @@ async def test_ties_only_affect_equal_scores():
 
 
 @pytest.mark.parametrize("order", _ORDERS)
-async def test_storage_error_fallback_preserves_candidate_order(order):
-    class FailingStore:
-        async def get_vectors_by_ids(self, ids):
-            raise RuntimeError("storage unavailable")
+async def test_storage_error_fallback_preserves_candidate_order(order, monkeypatch):
+    monkeypatch.setattr("lightrag.utils._CHUNK_VECTOR_BATCH_SIZE", 2)
+    store = AsyncMock()
+    store.get_vectors_by_ids.side_effect = [
+        # The provisional ranking is the reverse of the fallback.
+        {order[0]: [-1.0, 0.0], order[1]: [1.0, 0.0]},
+        RuntimeError("storage unavailable"),
+    ]
 
     result = await pick_by_vector_similarity(
         "evidence",
         None,
-        FailingStore(),
+        store,
         2,
         [{"sorted_chunks": list(order)}],
         None,
         query_embedding=np.array([1.0, 0.0]),
     )
+    assert store.get_vectors_by_ids.await_args_list == [
+        call(list(order[:2])),
+        call([order[2]]),
+    ]
     assert result == list(order[:2])
 
 
@@ -117,20 +124,32 @@ async def test_storage_error_fallback_preserves_candidate_order(order):
 async def test_empty_selection_does_not_read_vectors(entities, count):
     result, store = await _select(entities, {}, count)
     assert result == []
-    assert store.requested_ids is None
+    assert store.requests == []
 
 
-async def test_embedding_computation_path_uses_same_ordering():
+async def test_embedding_computation_path_uses_same_ordering(monkeypatch):
+    monkeypatch.setattr("lightrag.utils._CHUNK_VECTOR_BATCH_SIZE", 2)
     embedding = AsyncMock(return_value=np.array([[1.0, 0.0]]))
-    vectors = {key: np.array([1.0, 0.0]) for key in ["chunk-c", "chunk-a", "chunk-b"]}
-    store = VectorStore(vectors)
+    store = VectorStore(
+        {
+            "tie-b": [0.0, 1.0],
+            "low": [-1.0, 0.0],
+            "tie-a": [0.0, -1.0],
+            "best": [1.0, 0.0],
+        }
+    )
     result = await pick_by_vector_similarity(
         "evidence",
         None,
         store,
         2,
-        [{"sorted_chunks": list(vectors)}],
+        [
+            {"sorted_chunks": ["tie-b", "low"]},
+            {"sorted_chunks": ["low", "tie-a", "best"]},
+        ],
         embedding,
     )
     embedding.assert_awaited_once_with(["evidence"], context="query")
-    assert result == ["chunk-c", "chunk-a"]
+    assert store.requests == [["tie-b", "low"], ["tie-a", "best"]]
+    # The final candidate displaces the later tie at the cutoff.
+    assert result == ["best", "tie-b"]

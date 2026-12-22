@@ -16,23 +16,15 @@ from llama_index.core.llms import (
     ChatResponse,
 )
 from typing import Any, List, Optional
-from lightrag.utils import logger
+from lightrag.exceptions import EmptyTruncatedResponseError
 
 from llama_index.core.embeddings import BaseEmbedding
 from llama_index.core.settings import Settings as LlamaIndexSettings
-from tenacity import (
-    retry,
-    stop_after_attempt,
-    wait_exponential,
-    retry_if_exception_type,
-)
 from lightrag.utils import (
+    TruncatedResponse,
+    empty_length_truncated_hint,
+    logger,
     wrap_embedding_func_with_attrs,
-)
-from lightrag.exceptions import (
-    APIConnectionError,
-    RateLimitError,
-    APITimeoutError,
 )
 import numpy as np
 
@@ -92,13 +84,6 @@ def format_chat_messages(messages):
     return formatted_messages
 
 
-@retry(
-    stop=stop_after_attempt(3),
-    wait=wait_exponential(multiplier=1, min=4, max=60),
-    retry=retry_if_exception_type(
-        (RateLimitError, APIConnectionError, APITimeoutError)
-    ),
-)
 async def llama_index_complete_if_cache(
     model: str,
     prompt: str,
@@ -107,7 +92,20 @@ async def llama_index_complete_if_cache(
     enable_cot: bool = False,
     chat_kwargs={},
 ) -> str:
-    """Complete the prompt using LlamaIndex."""
+    """Complete the prompt using LlamaIndex.
+
+    Retries belong to the llama_index model: this function adds none and
+    lets the provider's exception propagate unchanged. Tune them on the model
+    (for example ``OpenAI(max_retries=...)``); an extra retry layer here would
+    multiply the provider's own attempts.
+
+    Token-limit truncation is detected only when ``response.raw`` carries an
+    OpenAI-style ``choices[0].finish_reason`` (LlamaIndex's OpenAI models and
+    their subclasses). A truncated completion is returned as
+    ``TruncatedResponse`` so the LLM cache does not store it; an empty or blank
+    one raises ``EmptyTruncatedResponseError``. Other backends report
+    truncation differently, and their responses are returned unmarked.
+    """
     if enable_cot:
         logger.debug(
             "enable_cot=True is not supported for LlamaIndex implementation and will be ignored."
@@ -123,15 +121,7 @@ async def llama_index_complete_if_cache(
             )
 
         # Add history messages
-        for msg in history_messages:
-            formatted_messages.append(
-                ChatMessage(
-                    role=MessageRole.USER
-                    if msg["role"] == "user"
-                    else MessageRole.ASSISTANT,
-                    content=msg["content"],
-                )
-            )
+        formatted_messages.extend(format_chat_messages(history_messages))
 
         # Add current prompt
         formatted_messages.append(ChatMessage(role=MessageRole.USER, content=prompt))
@@ -140,8 +130,20 @@ async def llama_index_complete_if_cache(
             messages=formatted_messages, **chat_kwargs
         )
 
-        # In newer versions, the response is in message.content
         content = response.message.content
+        # LlamaIndex keeps the OpenAI chat completion on raw. Its first
+        # choice supplied the message, and only that choice signals truncation.
+        choices = getattr(getattr(response, "raw", None), "choices", None)
+        if (
+            isinstance(choices, list)
+            and choices
+            and getattr(choices[0], "finish_reason", None) == "length"
+        ):
+            if not content or not content.strip():
+                raise EmptyTruncatedResponseError(
+                    empty_length_truncated_hint("consider raising max_tokens")
+                )
+            return TruncatedResponse(content)
         return content
 
     except Exception as e:
@@ -233,13 +235,6 @@ async def llama_index_complete(
 
 
 @wrap_embedding_func_with_attrs(embedding_dim=1536, max_token_size=8192)
-@retry(
-    stop=stop_after_attempt(3),
-    wait=wait_exponential(multiplier=1, min=4, max=60),
-    retry=retry_if_exception_type(
-        (RateLimitError, APIConnectionError, APITimeoutError)
-    ),
-)
 async def llama_index_embed(
     texts: list[str],
     embed_model: BaseEmbedding = None,
@@ -254,6 +249,11 @@ async def llama_index_embed(
     concurrent requests. Set ``embed_batch_size >= embedding_batch_num`` to
     keep one request per call. See "Embedding batch sizes" in
     docs/ProgramingWithCore.md.
+
+    Retries belong to the llama_index model: this function adds none and
+    lets the provider's exception propagate unchanged. Tune them on the model
+    (for example ``OpenAIEmbedding(max_retries=...)``); an extra retry layer
+    here would multiply the provider's own attempts.
 
     Args:
         texts: List of texts to embed

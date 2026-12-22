@@ -65,10 +65,28 @@ def _raw_function_xml(fname: str | None) -> str:
     [
         # A name wrapped in any structure the parser knows is read through it.
         ("<m:box><m:e><m:r><m:t>cos</m:t></m:r></m:e></m:box>", r"\cos_{}^{}{x}"),
+        (
+            "<m:limUpp><m:e><m:r><m:t>min</m:t></m:r></m:e></m:limUpp>",
+            r"{\min\limits^{}}^{}_{}{x}",
+        ),
         # A name that yields no text is never replaced by an invented "sin".
         ("<m:r><m:t/></m:r>", r"{}^{}_{}{x}"),
-        ("<m:limUpp><m:e><m:r><m:t>lim</m:t></m:r></m:e></m:limUpp>", r"{}^{}_{}{x}"),
         (None, r"{}^{}_{}{x}"),
+        # A structured element in the limit is parsed through its own parser,
+        # not flattened to its children (which dropped the ^{+}).
+        (
+            "<m:limLow><m:e><m:r><m:t>lim</m:t></m:r></m:e>"
+            "<m:lim><m:r><m:t>x→</m:t></m:r><m:sSup><m:e><m:r><m:t>0</m:t></m:r></m:e>"
+            "<m:sup><m:r><m:t>+</m:t></m:r></m:sup></m:sSup></m:lim></m:limLow>",
+            r"\lim\limits_{x→{0}^{+}}^{}{x}",
+        ),
+        # A bare m:e reaches parse_e through generic dispatch; its structured
+        # child keeps its wrapper (the ^{2} was dropped).
+        (
+            "<m:e><m:sSup><m:e><m:r><m:t>f</m:t></m:r></m:e>"
+            "<m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup></m:e>",
+            r"{{f}^{2}}^{}_{}{x}",
+        ),
     ],
 )
 def test_function_name_is_read_not_invented(fname, expected):
@@ -88,3 +106,37 @@ def test_split_function_name_survives_docx_extraction(tmp_path, parts):
 
     assert len(blocks) == 1
     assert r"Before <equation>\cos_{}^{}{x}</equation> after" in blocks[0]["content"]
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        # Word's limit template outside m:func: the name and its label were
+        # both dropped, leaving only the expression after them. With the "min"
+        # case above, this names each operator that takes \limits.
+        (
+            "<m:limLow><m:e><m:r><m:t>lim</m:t></m:r></m:e>"
+            "<m:lim><m:r><m:t>n→∞</m:t></m:r></m:lim></m:limLow>"
+            "<m:limUpp><m:e><m:r><m:t>max</m:t></m:r></m:e>"
+            "<m:lim><m:r><m:t>k</m:t></m:r></m:lim></m:limUpp>"
+            "<m:r><m:t>a</m:t></m:r>",
+            r"\lim\limits_{n→\infty }\max\limits^{k}a",
+        ),
+        # A label under or over any other base.
+        (
+            "<m:limLow><m:e><m:groupChr><m:e><m:r><m:t>a+b</m:t></m:r></m:e>"
+            "</m:groupChr></m:e><m:lim><m:r><m:t>k</m:t></m:r></m:lim></m:limLow>",
+            r"\underset{k}{\underbrace{a+b}}",
+        ),
+        (
+            "<m:limUpp><m:e><m:r><m:t>x</m:t></m:r></m:e>"
+            "<m:lim><m:r><m:t>n</m:t></m:r></m:lim></m:limUpp>",
+            r"\overset{n}{x}",
+        ),
+    ],
+)
+def test_limit_outside_a_function_keeps_base_and_label(body, expected):
+    assert (
+        convert_omml_to_latex(ET.fromstring(f"<m:oMath {MATH_NS}>{body}</m:oMath>"))
+        == expected
+    )

@@ -1,4 +1,5 @@
 import codecs
+import json
 import sys
 import warnings
 
@@ -31,6 +32,50 @@ from lightrag.utils import (
 )
 
 
+class InvalidResponseError(RuntimeError):
+    """Raised when lollms answers ``/lollms_generate`` with HTTP 200 but no completion."""
+
+
+def _raise_if_error_envelope(text: str) -> None:
+    """Raise :class:`InvalidResponseError` if a JSON body is a lollms failure.
+
+    The server sends ``{"status": false, "error": ...}`` when generation
+    raised and ``null`` when no model binding is loaded, both as HTTP 200.
+    Any other JSON is left to the caller unchanged.
+    """
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        return
+    if payload is None:
+        raise InvalidResponseError(
+            "LoLLMs server returned no completion (null body: no model binding "
+            "is loaded)"
+        )
+    if isinstance(payload, dict) and payload.get("status") is False:
+        error = payload.get("error")
+        detail = str(error).strip() if error is not None else ""
+        message = (
+            f"LoLLMs server returned an error: {detail}"
+            if detail
+            else "LoLLMs server returned an error (status=false)"
+        )
+        raise InvalidResponseError(message)
+
+
+async def _read_completion(response) -> str:
+    """Read a whole ``/lollms_generate`` body, raising on the server's failures.
+
+    Completions are ``text/plain``; only an ``application/json`` body is
+    checked, so a completion whose text looks like the error envelope is
+    returned unchanged.
+    """
+    text = await response.text()
+    if getattr(response, "content_type", None) == "application/json":
+        _raise_if_error_envelope(text)
+    return text
+
+
 @retry(
     stop=stop_after_attempt(3),
     wait=wait_exponential(multiplier=1, min=4, max=10),
@@ -50,6 +95,8 @@ async def lollms_model_if_cache(
     **kwargs,
 ) -> Union[str, AsyncIterator[str]]:
     """Client implementation for lollms generation.
+
+    The server ``base_url`` may include a path prefix with or without a trailing slash.
 
     Structured output note:
     - This adapter does not support OpenAI-style ``response_format`` JSON mode.
@@ -77,6 +124,14 @@ async def lollms_model_if_cache(
       other error fails on the first attempt.
     - A streaming request is not retried: its connection is opened only when
       the caller starts iterating, after this function has returned.
+
+    Server error note:
+    - lollms reports its own generation failures with HTTP 200 and a JSON
+      body (``{"status": false, "error": ...}``, or ``null`` when no model
+      binding is loaded). Both paths raise :class:`InvalidResponseError` for
+      them, a stream before yielding anything, and the error is not retried.
+      Only ``application/json`` bodies are checked: completions are
+      ``text/plain`` and are returned unchanged whatever their text.
     """
     if image_inputs:
         raise NotImplementedError(
@@ -154,13 +209,19 @@ async def lollms_model_if_cache(
     if timeout is not None:
         session_kwargs["timeout"] = aiohttp.ClientTimeout(total=timeout)
 
+    generate_url = f"{str(base_url).rstrip('/')}/lollms_generate"
     if stream:
 
         async def inner():
             async with aiohttp.ClientSession(**session_kwargs) as session:
-                async with session.post(
-                    f"{base_url}/lollms_generate", json=request_data
-                ) as response:
+                async with session.post(generate_url, json=request_data) as response:
+                    # A failure arrives as one small JSON body before any
+                    # chunk; check it before yielding anything.
+                    if getattr(response, "content_type", None) == "application/json":
+                        text = await _read_completion(response)
+                        if text:
+                            yield text
+                        return
                     decoder = codecs.getincrementaldecoder("utf-8")()
                     async for chunk in response.content.iter_any():
                         text = decoder.decode(chunk)
@@ -173,10 +234,8 @@ async def lollms_model_if_cache(
         return inner()
 
     async with aiohttp.ClientSession(**session_kwargs) as session:
-        async with session.post(
-            f"{base_url}/lollms_generate", json=request_data
-        ) as response:
-            return await response.text()
+        async with session.post(generate_url, json=request_data) as response:
+            return await _read_completion(response)
 
 
 async def lollms_model_complete(
@@ -221,7 +280,7 @@ async def lollms_embed(
     Args:
         texts: List of strings to embed
         embed_model: Model name (not used directly as lollms uses configured vectorizer)
-        base_url: URL of the lollms server
+        base_url: URL of the lollms server, with or without a trailing slash
         **kwargs: Additional arguments passed to the request. A ``timeout``
             (seconds) here is the session's total timeout; without one,
             LightRAG's ``default_embedding_timeout`` applies inside a LightRAG
@@ -232,6 +291,8 @@ async def lollms_embed(
         np.ndarray: Array of embeddings
     """
     api_key = kwargs.pop("api_key", None)
+    if api_key and not api_key.lower().startswith("bearer "):
+        api_key = f"Bearer {api_key}"
     headers = (
         {"Content-Type": "application/json", "Authorization": api_key}
         if api_key
@@ -242,15 +303,13 @@ async def lollms_embed(
     timeout = embedding_timeout(kwargs.pop("timeout", None))
     if timeout is not None:
         session_kwargs["timeout"] = aiohttp.ClientTimeout(total=timeout)
+    embed_url = f"{str(base_url).rstrip('/')}/lollms_embed"
     async with aiohttp.ClientSession(**session_kwargs) as session:
         embeddings = []
         for text in texts:
             request_data = {"text": text}
 
-            async with session.post(
-                f"{base_url}/lollms_embed",
-                json=request_data,
-            ) as response:
+            async with session.post(embed_url, json=request_data) as response:
                 result = await response.json()
                 embeddings.append(result["vector"])
 

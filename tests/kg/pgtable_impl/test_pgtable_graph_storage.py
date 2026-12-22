@@ -1423,3 +1423,27 @@ async def test_batch_limits_come_from_the_shared_pg_resolver(monkeypatch):
 
     assert make_storage()._batch_limits() == _resolve_pg_batch_limits()
     assert make_storage()._batch_limits() == (12345, 67, 89)
+
+
+@pytest.mark.asyncio
+async def test_get_ranked_edges_batch_returns_only_the_rows_the_query_kept():
+    storage = make_storage()
+    storage._fetch = AsyncMock(
+        return_value=[
+            {"src": "A", "tgt": "B", "edge_rank": 9, "total": 4321},
+            {"src": "A", "tgt": "C", "edge_rank": 7, "total": 4321},
+        ]
+    )
+
+    assert await storage.get_ranked_edges_batch(["A", "ghost"], 2) == (
+        [("A", "B", 9), ("A", "C", 7)],
+        4321,
+    )
+    sql, *params = storage._fetch.await_args.args
+    assert params == ["test", GRAPH_NAMESPACE, ["A", "ghost"], 2]
+    # The cut happens in SQL, so a hub's edges never reach the client.
+    assert "LIMIT $4" in sql and "COUNT(*) OVER ()" in sql
+
+    storage._fetch.reset_mock()
+    assert await storage.get_ranked_edges_batch([], 2) == ([], 0)
+    storage._fetch.assert_not_awaited()

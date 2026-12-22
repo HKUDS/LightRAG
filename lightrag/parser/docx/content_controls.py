@@ -22,12 +22,26 @@ A bibliography control (``w:bibliography``, or ``docPartGallery``
 can drop them whatever their heading says. A table is marked only when all
 its content lies in bibliography controls (:func:`is_bibliography_table`): a
 table that mixes a bibliography cell with other content stays body, keeping
-the bibliography text rather than dropping the rest.
+the bibliography text rather than dropping the rest. Content a TOC or
+placeholder control already hides from extraction does not count against
+that: it never reaches the table either way.
+
+A compatibility wrapper (``mc:AlternateContent``) holding blocks, rows or
+cells is read through the same way, by its selected branch only: the first
+``mc:Choice``, or the ``mc:Fallback`` without one (``ooxml.iter_selected_children``).
+Content in the other branches is neither extracted nor counted.
 """
 
 from docx.oxml.ns import qn
 
-from .ooxml import is_on
+from .ooxml import (
+    MC_ALTERNATE_CONTENT,
+    is_deleted_table_cell,
+    is_deleted_table_row,
+    is_on,
+    iter_selected_children,
+    select_alternate_content_branch,
+)
 
 # A content control keeps its content in w:sdtContent; custom XML markup
 # wraps it directly.
@@ -88,16 +102,37 @@ def in_bibliography(element) -> bool:
     return False
 
 
+def _in_hidden_content(element) -> bool:
+    """Whether a control or an unselected compatibility branch hides the element."""
+    while (parent := element.getparent()) is not None:
+        if parent.tag == _SDT and is_hidden_control(parent):
+            return True
+        if (
+            parent.tag == MC_ALTERNATE_CONTENT
+            and select_alternate_content_branch(parent) is not element
+        ):
+            return True
+        element = parent
+    return False
+
+
 def is_bibliography_table(tbl) -> bool:
     """True for a ``w:tbl`` whose every paragraph with content is bibliography.
 
     Any child other than paragraph properties and position markers counts as
     content (text, equations, drawings, even an empty run), so a doubtful
     table stays body: misjudging it keeps a bibliography, never drops a cell.
+    Ignore deleted rows and cells, hidden controls and unselected branches:
+    those paragraphs never reach the extracted table.
     """
     found = False
     for paragraph in tbl.iter(_P):
         if all(child.tag in _NON_CONTENT for child in paragraph):
+            continue
+        if _in_hidden_content(paragraph) or any(
+            is_deleted_table_row(node) or is_deleted_table_cell(node)
+            for node in paragraph.iterancestors(qn("w:tr"), qn("w:tc"))
+        ):
             continue
         if not in_bibliography(paragraph):
             return False
@@ -118,14 +153,16 @@ def is_hidden_inline_control(node) -> bool:
 def iter_blocks(container, tags: frozenset):
     """Yield the children of ``container`` whose tag is in ``tags``, in order.
 
-    Includes the ones inside wrappers, except inside a control
+    Includes wrapped blocks and the selected branch of an
+    ``mc:AlternateContent``, except deleted rows and the contents of controls
     :func:`is_hidden_control` names. Use it for body blocks, table rows and
     the paragraphs of a cell. Never for cells: a hidden cell still takes its
     grid columns, so use :func:`iter_cells`.
     """
-    for child in container:
+    for child in iter_selected_children(container):
         if child.tag in tags:
-            yield child
+            if not is_deleted_table_row(child):
+                yield child
         elif child.tag in WRAPPERS and not (
             child.tag == _SDT and is_hidden_control(child)
         ):
@@ -135,13 +172,13 @@ def iter_blocks(container, tags: frozenset):
 def iter_cells(tr, hidden: bool = False):
     """Yield ``(w:tc, hidden)`` for each cell of a ``w:tr``, including wrapped ones.
 
-    A cell inside a control :func:`is_hidden_control` names is still
-    yielded, with ``hidden`` set: it takes its grid columns, so the cells
+    A deleted cell or one inside a control :func:`is_hidden_control` names
+    is yielded with ``hidden`` set. It takes its grid columns so the cells
     after it keep theirs, and only its paraIds are read.
     """
-    for child in tr:
+    for child in iter_selected_children(tr):
         if child.tag == qn("w:tc"):
-            yield child, hidden
+            yield child, hidden or is_deleted_table_cell(child)
         elif child.tag in WRAPPERS:
             yield from iter_cells(
                 child,

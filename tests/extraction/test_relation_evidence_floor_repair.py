@@ -172,20 +172,6 @@ def _fragment(weight: float = 1.0) -> dict:
 
 @pytest.mark.offline
 @pytest.mark.asyncio
-async def test_rebuild_lifts_legacy_weight_when_no_fragment_cache_survives():
-    """Degraded rebuild: the extraction cache is gone, so the only weight input is
-    the legacy stored scalar (1.0) while three chunks survive as the edge's
-    evidence. The rebuilt row must be lifted to the evidence floor."""
-    graph = await _graph_with_edge(weight=1.0, source_id="c1")
-
-    edge = await _rebuild(graph, ["c1", "c2", "c3"], {})
-
-    assert edge["source_id"] == GRAPH_FIELD_SEP.join(["c1", "c2", "c3"])
-    assert edge["weight"] == 3.0
-
-
-@pytest.mark.offline
-@pytest.mark.asyncio
 async def test_rebuild_lifts_weight_when_fragment_cache_is_partial():
     """Partial cache: only one of three surviving chunks still has a cached
     fragment, so the summed fragment weight (1.0) under-counts the evidence the
@@ -241,9 +227,11 @@ async def test_cached_rebuild_rederives_weight_instead_of_keeping_the_boost():
 @pytest.mark.offline
 @pytest.mark.asyncio
 async def test_rebuild_floors_on_the_post_limit_chunk_list():
-    """The floor counts the chunks actually stored on the edge, not the full
-    surviving list: ``aedit_relation`` validates against the stored ``source_id``,
-    so a truncated row must not carry a weight above its visible evidence."""
+    """Degraded rebuild: no fragment cache survives, so the legacy stored scalar
+    (1.0) is the only weight input and the floor must lift it. The floor counts
+    the chunks actually stored on the edge, not the full surviving list:
+    ``aedit_relation`` validates against the stored ``source_id``, so a truncated
+    row must not carry a weight above its visible evidence either."""
     graph = await _graph_with_edge(weight=1.0, source_id="c1")
 
     edge = await _rebuild(

@@ -152,6 +152,7 @@ async def _merge(chunk_results, order: _OrderLog, **overrides):
         "full_relations": _MemKV(order, "full_relations"),
         "entity_chunks": _MemKV(order, "entity_chunks"),
         "relation_chunks": _MemKV(order, "relation_chunks"),
+        "chunk_kg_refs": _MemKV(order, "chunk_kg_refs"),
     }
     stores.update({k: v for k, v in overrides.items() if k in stores})
     graph = overrides.get("graph") or _MemGraph(order)
@@ -173,6 +174,10 @@ async def _merge(chunk_results, order: _OrderLog, **overrides):
         entity_chunks_storage=stores["entity_chunks"],
         relation_chunks_storage=stores["relation_chunks"],
         on_anchors_durable=overrides.get("on_anchors_durable"),
+        chunk_ids=overrides.get(
+            "chunk_ids", [f"c{i}" for i in range(1, len(chunk_results) + 1)]
+        ),
+        chunk_kg_refs_storage=stores["chunk_kg_refs"],
     )
     return graph, stores
 
@@ -206,9 +211,19 @@ async def test_anchors_written_and_flushed_before_first_graph_mutation():
 @pytest.mark.asyncio
 async def test_anchor_rows_contain_candidate_superset():
     """The prewritten entity anchor includes relation endpoints (BOB) that
-    edge processing may create, and the relation anchor the sorted pair."""
+    edge processing may create, and the relation anchor the sorted pair.
+    The forward index holds the same candidates per chunk; a chunk that
+    extracted nothing gets an empty row."""
     order = _OrderLog()
-    _, stores = await _merge(_chunk_results(), order)
+    _, stores = await _merge(_chunk_results() + [({}, {})], order)
+
+    assert stores["chunk_kg_refs"].data == {
+        "c1": {
+            "entity_names": ["ACME", "ALICE", "BOB"],
+            "relation_pairs": [["ALICE", "BOB"]],
+        },
+        "c2": {"entity_names": [], "relation_pairs": []},
+    }
 
     assert sorted(stores["full_entities"].data["d1"]["entity_names"]) == [
         "ACME",
@@ -220,11 +235,20 @@ async def test_anchor_rows_contain_candidate_superset():
 
 @pytest.mark.offline
 @pytest.mark.asyncio
-async def test_empty_extraction_still_writes_both_anchor_rows():
+@pytest.mark.parametrize(
+    "chunk_results", [[({}, {})], []], ids=["per_chunk_empty", "no_results"]
+)
+async def test_empty_extraction_still_writes_both_anchor_rows(chunk_results):
     """Zero candidates must still overwrite both rows (a reprocess yielding
-    nothing must not leave the previous attempt's stale anchors)."""
+    nothing must not leave the previous attempt's stale anchors). An
+    extraction that returned no results at all still gives each chunk an
+    empty forward row."""
     order = _OrderLog()
-    _, stores = await _merge([({}, {})], order)
+    _, stores = await _merge(chunk_results, order, chunk_ids=["c1"])
+
+    assert stores["chunk_kg_refs"].data == {
+        "c1": {"entity_names": [], "relation_pairs": []}
+    }
 
     assert stores["full_entities"].data["d1"] == {"entity_names": [], "count": 0}
     assert stores["full_relations"].data["d1"] == {"relation_pairs": [], "count": 0}
@@ -240,6 +264,16 @@ async def test_reprocess_with_fewer_candidates_overwrites_stale_anchor():
 
     _, stores = await _merge(_chunk_results(), order, full_entities=full_entities)
     assert "STALE" not in stores["full_entities"].data["d1"]["entity_names"]
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_chunk_id_count_mismatch_raises_before_any_write():
+    order = _OrderLog()
+    graph = _MemGraph(order)
+    with pytest.raises(ValueError, match="2 chunk ids for 1 chunk results"):
+        await _merge(_chunk_results(), order, chunk_ids=["c1", "c2"], graph=graph)
+    assert order.events == []
 
 
 @pytest.mark.offline

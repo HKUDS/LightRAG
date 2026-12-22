@@ -24,6 +24,8 @@ from lightrag.constants import (
 from lightrag.sidecar.writer import safe_asset_filename
 from lightrag.utils import get_env_value, logger, safe_log_value
 
+from .ooxml import select_alternate_content_branch
+
 try:
     from defusedxml import ElementTree as ET
 except ImportError:  # pragma: no cover
@@ -584,6 +586,59 @@ def extract_vml_image_placeholder_from_element(
                         attrs["format"] = rel.image_format
 
     return _build_placeholder(attrs)
+
+
+def extract_alternate_content_image_text(
+    alt_elem,
+    context: Optional[DrawingExtractionContext] = None,
+    include_extended_attrs: bool = True,
+) -> str:
+    """
+    Build placeholders for the images inside an ``mc:AlternateContent``.
+
+    Word wraps every shape, text box and group this way: the current
+    ``w:drawing`` lives in ``mc:Choice``, a legacy ``w:pict`` rendering in
+    ``mc:Fallback``. Two rules:
+
+    - Only the branch a reader shows is read: the first ``mc:Choice``, or
+      the ``mc:Fallback`` without one, the same precedence as
+      :func:`lightrag.parser.legacy.extractors._collect_docx_inline_text`.
+      Reading both would emit one picture twice.
+    - A child yields a placeholder only when it references an image (an
+      ``a:blip`` fill or picture, a ``v:imagedata``). A text box, a line or
+      a plain shape references none and yields nothing: almost every
+      wrapper in a real document is one of those, and an id/name-only
+      placeholder for each would be noise in the text and in the headings
+      such shapes are anchored to.
+
+    The text inside a text box or shape is deliberately not read, here or
+    anywhere else in the parser: see "Text boxes and shapes" in
+    docs/FileProcessingPipeline.md for the reason and the alternative.
+    """
+    branch = select_alternate_content_branch(alt_elem)
+    if branch is None:
+        return ""
+
+    text = ""
+    for child in branch:
+        tag = child.tag.split("}")[-1]
+        if tag == "drawing":
+            if _extract_blip_relationship(child) is None:
+                continue
+            text += extract_drawing_placeholder_from_element(
+                child,
+                context=context,
+                include_extended_attrs=include_extended_attrs,
+            )
+        elif tag in ("pict", "object"):
+            if _extract_imagedata_relationship(child) is None:
+                continue
+            text += extract_vml_image_placeholder_from_element(
+                child,
+                context=context,
+                include_extended_attrs=include_extended_attrs,
+            )
+    return text
 
 
 def parse_drawing_attributes(placeholder: str) -> Dict[str, str]:

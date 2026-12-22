@@ -1,0 +1,257 @@
+"""Provider content-moderation verdicts fail fast as ContentPolicyViolationError.
+
+Binding-level wiring only: each except branch and each finish_reason check
+point gets one case. Which codes count as a verdict is the classifier's table,
+pinned in tests/llm/test_error_utils_content_policy.py. Retrying a verdict
+re-buys the same rejection, and returning flagged partial text would index or
+serve it as a complete answer. Attempt counts call the DECORATED function so the retry
+predicate's exclusion of the new type is what the count proves.
+"""
+
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import httpx
+import pytest
+from openai import APIError, BadRequestError, PermissionDeniedError
+from tenacity import wait_none
+
+from lightrag.exceptions import ContentPolicyViolationError
+from lightrag.llm.openai import InvalidResponseError, openai_complete_if_cache
+from tests.llm.openai_impl.test_openai_length_finish_reason import (
+    _make_completion,
+    _make_fake_client,
+)
+from tests.llm.openai_impl.test_openai_stream_generatorexit_cot_cleanup import (
+    _FailingOpenAIStream,
+    _FakeOpenAIStream,
+    _make_chunk,
+)
+
+pytestmark = [pytest.mark.offline, pytest.mark.asyncio]
+
+
+@pytest.fixture(autouse=True)
+def _no_retry_wait(monkeypatch):
+    """Strip the exponential backoff so the retrying control cases stay fast."""
+    monkeypatch.setattr(openai_complete_if_cache.retry, "wait", wait_none())
+
+
+DASHSCOPE_BODY = {
+    "code": "data_inspection_failed",
+    "type": "data_inspection_failed",
+    "param": None,
+    "message": "Input data may contain inappropriate content.",
+}
+
+# Baidu Qianfan v2 answers some verdicts with HTTP 403, which the openai SDK
+# raises as PermissionDeniedError: a different except branch than the 400s.
+QIANFAN_403_BODY = {
+    "code": "system_unsafe",
+    "type": "unsafe_request",
+    "message": "system message contains unsafe content",
+}
+
+
+def _make_status_error(body: dict, status: int = 400):
+    request = httpx.Request(
+        "POST", "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+    )
+    response = httpx.Response(status_code=status, request=request)
+    error_cls = PermissionDeniedError if status == 403 else BadRequestError
+    return error_cls(f"Error code: {status} - {body}", response=response, body=body)
+
+
+def _make_client(payload) -> SimpleNamespace:
+    """test_openai_length_finish_reason's fake client; an Exception payload is
+    raised by create() instead of returned."""
+    if isinstance(payload, Exception):
+        client = _make_fake_client(None)
+        client.chat.completions.create.side_effect = payload
+        return client
+    return _make_fake_client(payload)
+
+
+# ---------------------------------------------------------------------------
+# HTTP 400 verdicts at create()
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "body, status, expected_type, reason_fragment",
+    [
+        pytest.param(
+            DASHSCOPE_BODY,
+            400,
+            ContentPolicyViolationError,
+            "inappropriate content",
+            id="dashscope-400",
+        ),
+        pytest.param(
+            QIANFAN_403_BODY,
+            403,
+            ContentPolicyViolationError,
+            "unsafe content",
+            id="qianfan-403",
+        ),
+    ],
+)
+async def test_policy_status_error_fails_after_one_attempt(
+    body, status, expected_type, reason_fragment
+):
+    fake_client = _make_client(_make_status_error(body, status))
+
+    with patch(
+        "lightrag.llm.openai.create_openai_async_client", return_value=fake_client
+    ):
+        with pytest.raises(expected_type) as excinfo:
+            await openai_complete_if_cache(model="qwen-plus", prompt="hello")
+
+    assert fake_client.chat.completions.create.await_count == 1, (
+        "a deterministic moderation verdict must not be retried"
+    )
+    # The provider's own reason survives into the error (and doc_status).
+    assert reason_fragment in str(excinfo.value)
+    fake_client.close.assert_awaited()
+
+
+# ---------------------------------------------------------------------------
+# finish_reason="content_filter" on the non-streaming path
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "finish_reason, expected_type, attempts",
+    [
+        pytest.param(
+            "content_filter",
+            ContentPolicyViolationError,
+            1,
+            id="policy-stop-one-attempt",
+        ),
+        # Zhipu / Hunyuan spell the same stop "sensitive" on their
+        # OpenAI-compatible endpoints.
+        pytest.param(
+            "sensitive", ContentPolicyViolationError, 1, id="sensitive-one-attempt"
+        ),
+        # Control: a genuinely empty response is a sampling artifact and keeps
+        # its three retryable attempts.
+        pytest.param("stop", InvalidResponseError, 3, id="empty-stop-retried"),
+    ],
+)
+async def test_empty_content_finish_reason_selects_retry_policy(
+    finish_reason, expected_type, attempts
+):
+    fake_client = _make_client(_make_completion("", finish_reason))
+
+    with patch(
+        "lightrag.llm.openai.create_openai_async_client", return_value=fake_client
+    ):
+        with pytest.raises(expected_type) as excinfo:
+            await openai_complete_if_cache(model="qwen-plus", prompt="hello")
+
+    assert fake_client.chat.completions.create.await_count == attempts
+    assert f"finish_reason={finish_reason}" in str(excinfo.value)
+    fake_client.close.assert_awaited()
+
+
+async def test_non_empty_content_filter_raises_instead_of_returning_flagged_text():
+    """A policy stop is not caller-budget truncation: the flagged tail must
+    never be returned (or cached) as a complete answer, and the error names
+    the stop without quoting the flagged content."""
+    content = "flagged partial answer"
+    fake_client = _make_client(_make_completion(content, "content_filter"))
+
+    with patch(
+        "lightrag.llm.openai.create_openai_async_client", return_value=fake_client
+    ):
+        with pytest.raises(ContentPolicyViolationError) as excinfo:
+            await openai_complete_if_cache(model="qwen-plus", prompt="hello")
+
+    assert fake_client.chat.completions.create.await_count == 1
+    message = str(excinfo.value)
+    assert "finish_reason=content_filter" in message
+    assert f"content_len={len(content)}" in message
+    assert content not in message, "flagged content must not be logged"
+    fake_client.close.assert_awaited()
+
+
+# ---------------------------------------------------------------------------
+# Streaming verdicts
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("finish_reason", ["content_filter", "sensitive"])
+async def test_streaming_policy_terminal_raises_after_partial_text(finish_reason):
+    """The terminal chunk carries finish_reason with NO delta, so the check
+    must run before the no-delta skip; text yielded before it is preserved,
+    nothing after it is yielded, and the trailing usage chunk is recorded."""
+    stream = _FakeOpenAIStream(
+        [
+            _make_chunk(content="par"),
+            _make_chunk(finish_reason=finish_reason, with_delta=False),
+            # Text after the verdict must not be yielded.
+            _make_chunk(content="after"),
+            # The usage-only chunk stream_options.include_usage sends last.
+            SimpleNamespace(
+                choices=[],
+                usage=SimpleNamespace(
+                    prompt_tokens=10, completion_tokens=2, total_tokens=12
+                ),
+            ),
+        ]
+    )
+    fake_client = _make_client(stream)
+    recorded: list[dict] = []
+
+    with patch(
+        "lightrag.llm.openai.create_openai_async_client", return_value=fake_client
+    ):
+        gen = await openai_complete_if_cache(
+            model="qwen-plus",
+            prompt="hello",
+            stream=True,
+            token_tracker=SimpleNamespace(add_usage=recorded.append),
+        )
+        chunks: list[str] = []
+        with pytest.raises(ContentPolicyViolationError) as excinfo:
+            async for chunk in gen:
+                chunks.append(chunk)
+
+    assert "".join(chunks) == "par"
+    assert f"finish_reason={finish_reason}" in str(excinfo.value)
+    # The trailing usage chunk is still read and the billed request counted.
+    assert [r["total_tokens"] for r in recorded] == [12]
+    assert fake_client.chat.completions.create.await_count == 1
+    stream.aclose.assert_awaited()
+    fake_client.close.assert_awaited()
+
+
+async def test_streaming_mid_stream_policy_apierror_raises():
+    """DashScope streaming moderation arrives as HTTP 200 + an SSE error chunk
+    AFTER partial content; the openai SDK raises APIError (not BadRequestError)
+    mid-iteration, so the streaming except branch must classify it too."""
+    request = httpx.Request(
+        "POST", "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+    )
+    error = APIError(
+        f"Error code: 400 - {DASHSCOPE_BODY}", request=request, body=DASHSCOPE_BODY
+    )
+    stream = _FailingOpenAIStream([_make_chunk(content="par")], error)
+    fake_client = _make_client(stream)
+
+    with patch(
+        "lightrag.llm.openai.create_openai_async_client", return_value=fake_client
+    ):
+        gen = await openai_complete_if_cache(
+            model="qwen-plus", prompt="hello", stream=True
+        )
+        chunks: list[str] = []
+        with pytest.raises(ContentPolicyViolationError) as excinfo:
+            async for chunk in gen:
+                chunks.append(chunk)
+
+    assert "".join(chunks) == "par"
+    assert "inappropriate content" in str(excinfo.value)
+    stream.aclose.assert_awaited()
+    fake_client.close.assert_awaited()

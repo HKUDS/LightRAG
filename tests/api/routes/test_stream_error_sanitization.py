@@ -179,8 +179,6 @@ class _OllamaRAG:
             LIGHTRAG_CREATED_AT="now",
             LIGHTRAG_DIGEST="sha",
         )
-        self.role_llm_kwargs = {"query": None}
-        self.llm_model_kwargs = {}
         self.role_llm_funcs = {"query": self._llm}
 
     async def _llm(self, *_args, **_kwargs):
@@ -214,9 +212,11 @@ def _assert_ollama_error_stream(response, records, content_of) -> None:
 
 
 def test_generate_stream_failure_is_sanitized(ollama_client, lightrag_log_records):
+    # `stream` is omitted on purpose: like real Ollama, /api/generate streams
+    # by default, so this request must take the streaming branch.
     response = ollama_client.post(
         "/api/generate",
-        json={"model": "lightrag:latest", "prompt": "hello", "stream": True},
+        json={"model": "lightrag:latest", "prompt": "hello"},
     )
     _assert_ollama_error_stream(
         response, lightrag_log_records, lambda line: line["response"]

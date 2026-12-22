@@ -1337,6 +1337,20 @@ generate_docker_compose() {
     lightrag_env_entries+=("UI_TEMPLATES_DIR=${COMPOSE_LIGHTRAG_UI_TEMPLATES_DIR:-/app/data/ui_templates}")
   fi
 
+  # Seed TOKENIZER_DIR with the container path, exactly like UI_TEMPLATES_DIR
+  # above: it outranks a host path in the mounted .env and survives edits. No
+  # tokenizer directory is mounted: the image ships the bundled hf: tokenizers
+  # there, and a mount would hide them (an operator who needs another file adds
+  # the mount by hand, see docs/DockerDeployment.md). An absolute hf: path is a
+  # host path the container cannot see.
+  if ! _lightrag_environment_has_key "$tmp_file" "TOKENIZER_DIR"; then
+    lightrag_env_entries+=("TOKENIZER_DIR=${COMPOSE_LIGHTRAG_TOKENIZER_DIR:-/app/data/tokenizers}")
+  fi
+  if [[ "${ENV_VALUES[EMBEDDING_TOKENIZER]:-}" == hf:/* ]]; then
+    log_warn "EMBEDDING_TOKENIZER=${ENV_VALUES[EMBEDDING_TOKENIZER]} is a host path the container cannot read."
+    echo "  Suggestion: use a tokenizer bundled in the image (hf:BAAI/bge-m3), or mount your file and name it relative to TOKENIZER_DIR."
+  fi
+
   append_lightrag_ssl_mount lightrag_mounts "${COMPOSE_ENV_OVERRIDES[SSL_CERTFILE]:-}" || return 1
   append_lightrag_ssl_mount lightrag_mounts "${COMPOSE_ENV_OVERRIDES[SSL_KEYFILE]:-}" || return 1
   if ((${#lightrag_mounts[@]} > 0)); then

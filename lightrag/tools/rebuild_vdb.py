@@ -65,12 +65,14 @@ vectors live in exactly the same embedding space.
 
 import argparse
 import asyncio
+import functools
 import os
 import sys
 import pickle
 import shutil
 import tempfile
 import time
+from dataclasses import replace
 from uuid import uuid4
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List
 
@@ -87,7 +89,10 @@ from lightrag.constants import (
     DEFAULT_WORKING_DIR,
 )
 from lightrag.config_store import (
+    CORPUS_VERSION_REMEDY,
     EMBEDDING_TARGETS,
+    UPDATED_BY_REBUILD,
+    advance_corpus_version,
     create_configuration_storage,
     describe_configuration_container,
     preflight_configuration_anchor,
@@ -121,11 +126,14 @@ from lightrag.kg.working_dir_lock import (
 from lightrag.namespace import NameSpace
 from lightrag.utils import (
     EmbeddingFunc,
+    WorkerTimeoutError,
+    bind_embedding_timeout,
     compute_mdhash_id,
     get_env_value,
     logger,
     make_relation_vdb_ids,
     normalize_server_workspace,
+    provider_timeout,
     safe_vdb_operation_with_exception,
     setup_logger,
     validate_workspace,
@@ -182,6 +190,39 @@ def _ensure_vector_rebuild_supported(vdb) -> None:
             "rebuild target. Configure a persistent vector storage before "
             "calling the rebuild library API."
         )
+
+
+def _limit_embedding_calls(func, max_async: int, timeout: Any):
+    """``func`` with the server's embedding limits: at most ``max_async``
+    calls in flight, each seeing ``timeout`` as its ``embedding_timeout()``
+    and cancelled with ``WorkerTimeoutError`` after ``2 * timeout`` seconds.
+
+    ``LightRAG.__post_init__`` applies all three (``EMBEDDING_FUNC_MAX_ASYNC``,
+    ``EMBEDDING_TIMEOUT`` and the worker execution cap that
+    ``priority_limit_async_func_call`` derives from it); this tool builds no
+    LightRAG, so without this a deferred-embedding flush sends every batch at
+    once, the binding's request timeout and 429 window fall back to their
+    defaults, and a call that ignores its timeout holds a slot forever. A
+    timeout <= 0 leaves the provider SDK's default in charge and sets no cap,
+    as on the server.
+    """
+    if max_async < 1:
+        raise ValueError(f"EMBEDDING_FUNC_MAX_ASYNC must be >= 1; got {max_async}")
+    gate = asyncio.Semaphore(max_async)
+    bound = bind_embedding_timeout(func, timeout)
+    cap = None if provider_timeout(timeout) is None else timeout * 2
+
+    @functools.wraps(bound)
+    async def limited(*args, **kwargs):
+        async with gate:
+            if cap is None:
+                return await bound(*args, **kwargs)
+            try:
+                return await asyncio.wait_for(bound(*args, **kwargs), cap)
+            except asyncio.TimeoutError:
+                raise WorkerTimeoutError(cap, "execution") from None
+
+    return limited
 
 
 async def _drop_vdb(vdb, label: str) -> None:
@@ -938,6 +979,7 @@ class RebuildTool:
         # recorded AFTER that target's rebuild is durable and verified, and
         # never before. See docs/design/ConfigurationStorageContract.md.
         self.configuration_storage = None
+        self._corpus_version_due = False
         # Whether this run holds the configuration-directory claim; see
         # ``setup_storages``.
         self._holds_working_dir = False
@@ -1016,6 +1058,18 @@ class RebuildTool:
             return None
 
         embedding_func = create_embedding_function_from_args(global_args)
+        # Resolve the limit counter once, as LightRAG does at construction:
+        # an unresolved spec is rebuilt on every count, and an hf: spec
+        # reloads its tokenizer file for each payload truncated.
+        embedding_func = replace(
+            embedding_func,
+            func=_limit_embedding_calls(
+                embedding_func.func,
+                global_args.embedding_func_max_async,
+                global_args.embedding_timeout,
+            ),
+            tokenizer=embedding_func.resolve_tokenizer(),
+        )
         print(
             f"- Embedding: binding={global_args.embedding_binding} "
             f"model={embedding_func.model_name} dim={embedding_func.embedding_dim}"
@@ -1413,6 +1467,28 @@ class RebuildTool:
             f"dim={baseline.dim})"
         )
         await self._drop_sibling_models(label, previous)
+
+    async def move_corpus_version(self) -> None:
+        """Move the workspace's corpus version once per rebuild that ran.
+
+        Re-embedding changes what retrieval returns, so answers cached before
+        the rebuild must not be served after it -- a rebuild that failed
+        part-way included, since its target was dropped first. A no-op when no
+        rebuild started since the last call (the consistency check never
+        sets the flag). A failed write is reported and changes nothing else.
+        """
+        if not self._corpus_version_due:
+            return
+        self._corpus_version_due = False
+        if self.configuration_storage is None:
+            return
+        if not await advance_corpus_version(
+            self.configuration_storage, self.workspace, source=UPDATED_BY_REBUILD
+        ):
+            print(
+                f"  ⚠️  The corpus version could not be updated (see the log). "
+                f"{CORPUS_VERSION_REMEDY}"
+            )
 
     async def _previous_baseline(self, label: str) -> Any:
         """``label``'s baseline as recorded BEFORE this rebuild replaces it.
@@ -1907,10 +1983,14 @@ class RebuildTool:
 
                 start = time.time()
                 all_stats: List[Dict[str, Any]] = []
+                # From here a vector target may be dropped and rewritten, so
+                # retrieval changes whatever the rebuild's outcome.
+                self._corpus_version_due = True
                 if include_graph:
                     all_stats.extend(await self.run_rebuild_entities_relations())
                 if include_chunks:
                     all_stats.extend(await self.run_rebuild_chunks())
+                await self.move_corpus_version()
                 # Sticky: once any rebuild reports errors the session is a
                 # failure, even if a later retry succeeds (a partial rebuild
                 # after a drop must surface a non-zero exit to automation).
@@ -1928,6 +2008,9 @@ class RebuildTool:
             traceback.print_exc()
             return False
         finally:
+            # A rebuild that raised or was interrupted after its first drop
+            # changed retrieval as well.
+            await self.move_corpus_version()
             for storage in self.all_storages():
                 if storage is not None:
                     try:

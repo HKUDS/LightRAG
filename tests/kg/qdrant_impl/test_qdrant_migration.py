@@ -1,5 +1,5 @@
 import pytest
-from unittest.mock import MagicMock, patch, AsyncMock
+from unittest.mock import MagicMock, patch, AsyncMock, call
 import numpy as np
 
 pytest.importorskip(
@@ -9,7 +9,7 @@ pytest.importorskip(
 
 from qdrant_client import models  # noqa: E402
 from lightrag.utils import EmbeddingFunc  # noqa: E402
-from lightrag.kg.qdrant_impl import QdrantVectorDBStorage  # noqa: E402
+from lightrag.kg.qdrant_impl import QdrantVectorDBStorage, _ensure_payload_indexes  # noqa: E402
 
 
 pytestmark = pytest.mark.offline
@@ -48,6 +48,39 @@ def mock_embedding_func():
 
     func = EmbeddingFunc(embedding_dim=768, func=embed_func, model_name="test-model")
     return func
+
+
+def _assert_chunk_payload_indexes(client, collection_name):
+    """A chunk collection gets the tenant index and the full_doc_id index
+    that doc_ids searches need, on every setup path."""
+    assert client.create_payload_index.call_args_list == [
+        call(
+            collection_name=collection_name,
+            field_name="workspace_id",
+            field_schema=models.KeywordIndexParams(
+                type=models.KeywordIndexType.KEYWORD,
+                is_tenant=True,
+            ),
+        ),
+        call(
+            collection_name=collection_name,
+            field_name="full_doc_id",
+            field_schema=models.KeywordIndexParams(
+                type=models.KeywordIndexType.KEYWORD
+            ),
+        ),
+    ]
+
+
+def test_only_chunk_collections_index_full_doc_id():
+    # Chunk collections are pinned through setup by _assert_chunk_payload_indexes.
+    client = MagicMock()
+
+    _ensure_payload_indexes(client, "coll", "entities")
+
+    assert [
+        c.kwargs["field_name"] for c in client.create_payload_index.call_args_list
+    ] == ["workspace_id"]
 
 
 async def test_qdrant_migration_trigger(mock_qdrant_client, mock_embedding_func):
@@ -169,15 +202,8 @@ async def test_qdrant_no_migration_needed(mock_qdrant_client, mock_embedding_fun
     # Initialize
     await storage.initialize()
 
-    # Should create payload index on the new collection (ensure index)
-    mock_qdrant_client.create_payload_index.assert_called_with(
-        collection_name=storage.final_namespace,
-        field_name="workspace_id",
-        field_schema=models.KeywordIndexParams(
-            type=models.KeywordIndexType.KEYWORD,
-            is_tenant=True,
-        ),
-    )
+    # An existing chunk collection gains the doc_ids index on upgrade.
+    _assert_chunk_payload_indexes(mock_qdrant_client, storage.final_namespace)
     # Should NOT migrate (no scroll calls since no legacy collection exists)
     mock_qdrant_client.scroll.assert_not_called()
 
@@ -235,6 +261,7 @@ async def test_scenario_1_new_workspace_creation(
 
     # Verify no migration was attempted
     mock_qdrant_client.scroll.assert_not_called()
+    _assert_chunk_payload_indexes(mock_qdrant_client, expected_collection)
 
     print(
         f"✅ Scenario 1: New workspace created with collection '{expected_collection}'"
@@ -555,3 +582,110 @@ async def test_case1_nonempty_legacy_warning(mock_qdrant_client, mock_embedding_
     print(
         f"✅ Case 1b: Legacy collection '{legacy_collection}' with data preserved (warning only)"
     )
+
+
+async def test_concurrent_create_collection_409_already_exists_recovers(
+    mock_qdrant_client, mock_embedding_func
+):
+    """Concurrent cold start of two server instances: a 409 Already Exists from
+    create_collection recovers after verifying the collection now exists.
+
+    New test function because existing tests in this module exercise legacy
+    collection migration rather than concurrent creation races.
+    """
+    from qdrant_client.http.exceptions import UnexpectedResponse
+
+    config = {
+        "embedding_batch_num": 10,
+        "vector_db_storage_cls_kwargs": {"cosine_better_than_threshold": 0.8},
+    }
+    storage = QdrantVectorDBStorage(
+        namespace="entities",
+        global_config=config,
+        embedding_func=mock_embedding_func,
+        workspace="ws_b",
+    )
+    target = storage.final_namespace
+
+    # First check sees collection absent; after concurrent 409, re-probe sees it present.
+    exists_calls = {"n": 0}
+
+    def _exists(name):
+        if name != target:
+            return False
+        exists_calls["n"] += 1
+        return exists_calls["n"] > 1
+
+    mock_qdrant_client.collection_exists.side_effect = _exists
+    mock_qdrant_client.create_collection.side_effect = UnexpectedResponse(
+        status_code=409,
+        reason_phrase="Conflict",
+        content=(
+            f'{{"status":{{"error":"Wrong input: Collection `{target}` already exists!"}}}}'
+        ).encode(),
+        headers={},
+    )
+
+    await storage.initialize()
+
+    assert exists_calls["n"] >= 2
+    mock_qdrant_client.create_payload_index.assert_called()
+
+
+@pytest.mark.parametrize(
+    "status_code,content,exists_after",
+    [
+        (
+            409,
+            b'{"status":{"error":"Conflict: collection is being deleted"}}',
+            True,
+        ),
+        (
+            409,
+            b'{"status":{"error":"Wrong input: Collection `x` already exists!"}}',
+            False,
+        ),
+        # The body matches, so only the status check can reject it.
+        (
+            500,
+            b'{"status":{"error":"Wrong input: Collection `x` already exists!"}}',
+            True,
+        ),
+    ],
+)
+async def test_concurrent_create_collection_non_race_errors_propagate(
+    mock_qdrant_client, mock_embedding_func, status_code, content, exists_after
+):
+    """Do not swallow non-already-exists 409s, 5xx errors, or unconfirmed 409s."""
+    from qdrant_client.http.exceptions import UnexpectedResponse
+
+    config = {
+        "embedding_batch_num": 10,
+        "vector_db_storage_cls_kwargs": {"cosine_better_than_threshold": 0.8},
+    }
+    storage = QdrantVectorDBStorage(
+        namespace="entities",
+        global_config=config,
+        embedding_func=mock_embedding_func,
+        workspace="ws_b",
+    )
+    target = storage.final_namespace
+
+    calls = {"n": 0}
+
+    def _exists(name):
+        if name != target:
+            return False
+        calls["n"] += 1
+        return exists_after if calls["n"] > 1 else False
+
+    mock_qdrant_client.collection_exists.side_effect = _exists
+    mock_qdrant_client.create_collection.side_effect = UnexpectedResponse(
+        status_code=status_code,
+        reason_phrase="Error",
+        content=content,
+        headers={},
+    )
+
+    with pytest.raises(UnexpectedResponse):
+        await storage.initialize()

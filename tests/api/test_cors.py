@@ -8,8 +8,10 @@ Fetch spec forbids pairing the wildcard origin "*" with credentialed responses
 "Access-Control-Allow-Credentials: true"). These tests pin the resulting
 behavior:
 
-- When CORS_ORIGINS is the wildcard "*" (the default), credentials are disabled
-  and the server responds with a clean "Access-Control-Allow-Origin: *" and no
+- When CORS_ORIGINS is unset (the default) or empty, no cross-origin access
+  is granted.
+- When CORS_ORIGINS is the wildcard "*", credentials are disabled and the
+  server responds with a clean "Access-Control-Allow-Origin: *" and no
   "Access-Control-Allow-Credentials" header.
 - When CORS_ORIGINS is an explicit allowlist, the matching origin is reflected
   and credentials are enabled.
@@ -75,10 +77,14 @@ def _isolate_env(monkeypatch):
 
 
 def _build_client(cors_origins, monkeypatch):
-    """Create a TestClient for an app configured with the given CORS_ORIGINS."""
+    """Create a TestClient for an app configured with the given CORS_ORIGINS.
+
+    ``None`` leaves CORS_ORIGINS unset (the autouse fixture cleared it).
+    """
     from lightrag.api.config import parse_args, initialize_config
 
-    monkeypatch.setenv("CORS_ORIGINS", cors_origins)
+    if cors_origins is not None:
+        monkeypatch.setenv("CORS_ORIGINS", cors_origins)
 
     original_argv = sys.argv.copy()
     try:
@@ -150,20 +156,22 @@ class TestWildcardCorsDisablesCredentials:
 
 
 class TestEmptyCorsFailsClosed:
-    """An explicitly empty CORS_ORIGINS disables cross-origin access (fail closed)."""
+    """An unset or empty CORS_ORIGINS disables cross-origin access (fail closed)."""
 
-    def test_empty_string_allows_no_origin(self, monkeypatch):
-        # CORS_ORIGINS= is an explicit "disable cross-origin" config and must not
-        # silently widen to "*".
-        client = _build_client("", monkeypatch)
-        resp = _preflight(client, "https://evil.example.com")
-
-        assert "access-control-allow-origin" not in resp.headers
-        assert "access-control-allow-credentials" not in resp.headers
-
-    def test_only_commas_allows_no_origin(self, monkeypatch):
-        # A value with no real origins (e.g. ",,") also fails closed.
-        client = _build_client(",,", monkeypatch)
+    @pytest.mark.parametrize(
+        "cors_origins",
+        [
+            # Unset is the default: a wildcard default would let any web page
+            # read an unauthenticated instance, even one bound to loopback.
+            pytest.param(None, id="unset"),
+            # CORS_ORIGINS= must not silently widen to "*".
+            pytest.param("", id="empty"),
+            # A value with no real origins also fails closed.
+            pytest.param(",,", id="only-commas"),
+        ],
+    )
+    def test_no_origin_allowed(self, cors_origins, monkeypatch):
+        client = _build_client(cors_origins, monkeypatch)
         resp = _preflight(client, "https://evil.example.com")
 
         assert "access-control-allow-origin" not in resp.headers

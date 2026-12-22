@@ -185,9 +185,7 @@ _LEGACY_SUFFIXES = frozenset(
         "pptx",
         "xlsx",
         "rtf",
-        "odt",
         "tex",
-        "epub",
         "html",
         "htm",
         "csv",
@@ -217,6 +215,7 @@ _LEGACY_SUFFIXES = frozenset(
         "css",
         "scss",
         "less",
+        "ipynb",
     }
 )
 # Formats a MinerU endpoint handles out of the box. Which of the remaining

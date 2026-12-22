@@ -435,10 +435,20 @@ def test_docling_adapter_inline_group_emits_inline_formula(
             label="formula",
             text="x_i",
             orig="x_i",
+            page_no=2,
+            bbox=(10.0, 80.0, 40.0, 60.0),
             self_ref="#/texts/2",
         ),
-        _text_item(label="text", text="omega", self_ref="#/texts/3"),
+        _text_item(
+            label="text",
+            text="omega",
+            self_ref="#/texts/3",
+            page_no=2,
+            bbox=(45.0, 80.0, 90.0, 60.0),
+        ),
     ]
+    # The first word has no location. The formula and the last word do.
+    texts[1]["prov"] = []
     groups = [
         {
             "self_ref": "#/groups/0",
@@ -464,6 +474,11 @@ def test_docling_adapter_inline_group_emits_inline_formula(
     assert "alpha {{EQI:eq1}} omega" in block.content_template
     assert [eq.is_block for eq in block.equations] == [False]
     assert block.equations[0].latex == "x_i"
+    assert [(p.anchor, p.range) for p in block.positions] == [
+        ("1", [10.0, 100.0, 200.0, 80.0]),
+        ("2", [10.0, 80.0, 40.0, 60.0]),
+        ("2", [45.0, 80.0, 90.0, 60.0]),
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -471,7 +486,8 @@ def test_docling_adapter_inline_group_emits_inline_formula(
 # ---------------------------------------------------------------------------
 
 
-def test_docling_adapter_table_grid_and_header(tmp_path: Path) -> None:
+@pytest.mark.parametrize("source", ["grid", "table_cells", "both"])
+def test_docling_adapter_table_grid_and_header(tmp_path: Path, source: str) -> None:
     tables = [
         {
             "self_ref": "#/tables/0",
@@ -495,28 +511,70 @@ def test_docling_adapter_table_grid_and_header(tmp_path: Path) -> None:
                             "start_row_offset_idx": 0,
                         },
                     ],
-                    [{"text": "a"}, {"text": "b"}],
+                    [
+                        {"text": "Station East", "ref": {"$ref": "#/groups/0"}},
+                        {"text": "Station West", "ref": {"$ref": "#/tables/2"}},
+                    ],
                 ],
             },
             "prov": [],
-        }
+        },
+        {"self_ref": "#/tables/1", "data": {"grid": [["Calibration", "500 hours"]]}},
+        {"self_ref": "#/tables/2", "data": {"grid": [["Inspection", "90 days"]]}},
     ]
+    data = tables[0]["data"]
+    if source in {"table_cells", "both"}:
+        data["table_cells"] = [
+            dict(cell, start_row_offset_idx=r, start_col_offset_idx=c)
+            for r, row in enumerate(data["grid"])
+            for c, cell in enumerate(row)
+        ]
+    if source == "table_cells":
+        del data["grid"]
+    elif source == "both":
+        # Docling serializes rich refs only on the flat cells.
+        for cell in data["grid"][1]:
+            del cell["ref"]
+        data["table_cells"][0]["text"] = "ignored"
+
     texts = [
         _text_item(label="caption", text="Table caption", self_ref="#/texts/0"),
         _text_item(label="footnote", text="Note: x", self_ref="#/texts/1"),
+        _text_item(label="text", text="Station East", self_ref="#/texts/2"),
     ]
+    pictures = [
+        {
+            "self_ref": "#/pictures/0",
+            "label": "picture",
+            "content_layer": "body",
+            "image": {"uri": "https://cdn.example.com/x.png", "mimetype": "image/png"},
+            "prov": [],
+        }
+    ]
+    group_children = ["#/texts/2", "#/tables/1", "#/pictures/0", "#/tables/1"]
     raw_dir = _write_doc(
         tmp_path,
         _doc(
-            body_children=["#/tables/0"],
+            # The cell's group is also reached from the body: expanding it for
+            # the cell must not mark its text as already emitted.
+            body_children=["#/tables/0", "#/groups/0"],
             texts=texts,
             tables=tables,
+            pictures=pictures,
+            groups=[{"label": "section", "children": group_children}],
         ),
     )
     ir = DoclingIRBuilder().normalize_from_workdir(raw_dir, document_name="demo.pdf")
     assert len(ir.blocks) == 1
-    table = ir.blocks[0].tables[0]
-    assert table.rows == [["h1", "h2"], ["a", "b"]]
+    block = ir.blocks[0]
+    table, calibration, inspection = block.tables
+    assert calibration.rows == [["Calibration", "500 hours"]]
+    assert inspection.rows == [["Inspection", "90 days"]]
+    assert [d.self_ref for d in block.drawings] == ["#/pictures/0"]
+    assert block.content_template == (
+        "{{TBL:tb1}}\n{{TBL:tb2}}\n{{IMG:im3}}\n{{TBL:tb4}}\nStation East"
+    )
+    assert table.rows == [["h1", "h2"], ["Station East", "Station West"]]
     assert table.num_rows == 2
     assert table.num_cols == 2
     assert table.caption == "Table caption"
@@ -526,7 +584,8 @@ def test_docling_adapter_table_grid_and_header(tmp_path: Path) -> None:
 
 
 def test_docling_adapter_empty_table_dropped(tmp_path: Path) -> None:
-    """Table items with no usable body MUST NOT enter the IR.
+    """Table items with no usable body MUST NOT enter the IR, but their
+    caption and footnote stay in the reading flow as ordinary text.
 
     Docling never populates ``IRTable.html``, so a body-less table would
     land in the sidecar as ``content=""`` and trip the analyze worker's
@@ -537,12 +596,15 @@ def test_docling_adapter_empty_table_dropped(tmp_path: Path) -> None:
     tables = [
         # 1) ``data`` missing entirely.
         {"self_ref": "#/tables/0", "label": "table", "content_layer": "body"},
-        # 2) Empty grid.
+        # 2) Empty grid, with a caption and a footnote of its own.
         {
             "self_ref": "#/tables/1",
             "label": "table",
             "content_layer": "body",
             "data": {"num_rows": 0, "num_cols": 0, "grid": []},
+            "children": [{"$ref": "#/texts/1"}, {"$ref": "#/texts/2"}],
+            "captions": [{"$ref": "#/texts/1"}],
+            "footnotes": [{"$ref": "#/texts/2"}],
         },
         # 3) Grid with only blank cell text.
         {
@@ -575,7 +637,11 @@ def test_docling_adapter_empty_table_dropped(tmp_path: Path) -> None:
             },
         },
     ]
-    texts = [_text_item(label="text", text="kept", self_ref="#/texts/0")]
+    texts = [
+        _text_item(label="text", text="kept", self_ref="#/texts/0"),
+        _text_item(label="caption", text="Table 3: Revenue", self_ref="#/texts/1"),
+        _text_item(label="footnote", text="Unaudited", self_ref="#/texts/2"),
+    ]
     raw_dir = _write_doc(
         tmp_path,
         _doc(
@@ -595,6 +661,7 @@ def test_docling_adapter_empty_table_dropped(tmp_path: Path) -> None:
     assert table_count == 0
     joined = "\n".join(b.content_template for b in ir.blocks)
     assert "TBL:" not in joined
+    assert "Table 3: Revenue\nUnaudited" in joined
     assert "kept" in joined
 
 
@@ -972,6 +1039,65 @@ def test_docling_adapter_furniture_skipped_by_content_layer(tmp_path: Path) -> N
             )
 
 
+@pytest.mark.parametrize("hidden_parent", ["heading", "group"])
+def test_docling_adapter_reads_body_children_of_hidden_parent(
+    tmp_path: Path, hidden_parent: str
+) -> None:
+    """Docling's Word backend puts a hidden heading in the ``invisible`` layer
+    and nests the visible paragraphs after it under it, as docling-serve
+    returns for a DOCX whose Heading 2 is formatted hidden. The hidden parent
+    (a heading, or a group on the same branch) stays out; its body children
+    are read where docling's own export puts them, and a hidden child stays
+    out by its own layer."""
+    texts = [
+        _text_item(
+            label="section_header", text="Chapter", level=1, self_ref="#/texts/0"
+        ),
+        _text_item(label="text", text="Intro.", self_ref="#/texts/1"),
+        _text_item(label="text", text="Visible after it.", self_ref="#/texts/2"),
+        _text_item(
+            label="text",
+            text="Hidden note.",
+            self_ref="#/texts/3",
+            content_layer="invisible",
+        ),
+    ]
+    hidden_children = [{"$ref": "#/texts/2"}, {"$ref": "#/texts/3"}]
+    groups: list[dict] = []
+    if hidden_parent == "heading":
+        texts.append(
+            _text_item(
+                label="section_header",
+                text="Hidden heading",
+                level=2,
+                self_ref="#/texts/4",
+                content_layer="invisible",
+            )
+        )
+        texts[4]["children"] = hidden_children
+        parent_ref = "#/texts/4"
+    else:
+        groups.append(
+            {
+                "self_ref": "#/groups/0",
+                "label": "section",
+                "content_layer": "invisible",
+                "children": hidden_children,
+            }
+        )
+        parent_ref = "#/groups/0"
+    texts[0]["children"] = [{"$ref": "#/texts/1"}, {"$ref": parent_ref}]
+    raw_dir = _write_doc(
+        tmp_path, _doc(body_children=["#/texts/0"], texts=texts, groups=groups)
+    )
+
+    ir = DoclingIRBuilder().normalize_from_workdir(raw_dir, document_name="demo.docx")
+
+    assert [(b.heading, b.content_template) for b in ir.blocks] == [
+        ("Chapter", "## Chapter\nIntro.\nVisible after it.")
+    ]
+
+
 # ---------------------------------------------------------------------------
 # 9. Picture inner children dropped from reading flow
 # ---------------------------------------------------------------------------
@@ -1025,22 +1151,45 @@ def test_docling_adapter_picture_children_dropped(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_docling_adapter_picture_missing_image_skipped(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("body_children", "picture_children", "expected_blocks"),
+    [
+        pytest.param(["#/pictures/0"], [], [], id="empty-picture"),
+        pytest.param(
+            ["#/texts/0", "#/pictures/0"],
+            ["#/texts/1"],
+            ["Intro\nLimit 35 kg"],
+            id="picture-only-ocr",
+        ),
+    ],
+)
+def test_docling_adapter_picture_missing_image_skipped(
+    tmp_path: Path,
+    body_children: list[str],
+    picture_children: list[str],
+    expected_blocks: list[str],
+) -> None:
+    texts = [
+        _text_item(label="text", text="Intro", self_ref="#/texts/0"),
+        _text_item(label="text", text="Limit 35 kg", self_ref="#/texts/1"),
+    ]
     pictures = [
         {
             "self_ref": "#/pictures/0",
             "label": "picture",
             "content_layer": "body",
             "image": None,
+            "children": [{"$ref": ref} for ref in picture_children],
             "prov": [],
         }
     ]
     raw_dir = _write_doc(
         tmp_path,
-        _doc(body_children=["#/pictures/0"], pictures=pictures),
+        _doc(body_children=body_children, texts=texts, pictures=pictures),
     )
     ir = DoclingIRBuilder().normalize_from_workdir(raw_dir, document_name="demo.pdf")
-    assert ir.blocks == []
+    assert [block.content_template for block in ir.blocks] == expected_blocks
+    assert all(not block.drawings for block in ir.blocks)
     assert ir.assets == []
 
 

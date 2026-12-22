@@ -210,6 +210,7 @@ def _make_rag(
     rag.full_relations = full_relations if full_relations is not None else _KV()
     rag.entity_chunks = entity_chunks if entity_chunks is not None else _KV()
     rag.relation_chunks = _KV()
+    rag.chunk_kg_refs = _KV()
     rag.chunks_vdb = _Vdb()
     rag.entities_vdb = _Vdb()
     rag.relationships_vdb = _Vdb()

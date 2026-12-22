@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from functools import partial
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -14,9 +15,14 @@ from llama_index.core.base.embeddings.base import BaseEmbedding
 from llama_index.core.storage.kvstore import SimpleKVStore
 from pydantic import Field
 
+from lightrag.exceptions import APIConnectionError, EmptyTruncatedResponseError
 from lightrag.llm import llama_index_impl
-from lightrag.llm.llama_index_impl import llama_index_complete, llama_index_embed
-from lightrag.utils import EmbeddingFunc
+from lightrag.llm.llama_index_impl import (
+    llama_index_complete,
+    llama_index_complete_if_cache,
+    llama_index_embed,
+)
+from lightrag.utils import EmbeddingFunc, is_truncated_response
 
 pytestmark = pytest.mark.offline
 
@@ -32,13 +38,21 @@ class _FakeChatResponse:
 
 
 class _FakeLLM:
-    def __init__(self, content: str = "answer") -> None:
-        self.content = content
+    def __init__(
+        self, content: str = "answer", *, finish_reason: str | None = None
+    ) -> None:
+        self.response = _FakeChatResponse(content)
+        if finish_reason is not None:
+            self.response.raw = SimpleNamespace(
+                choices=[SimpleNamespace(finish_reason=finish_reason)]
+            )
         self.received_kwargs = None
+        self.received_messages = None
 
     async def achat(self, messages, **kwargs):
+        self.received_messages = messages
         self.received_kwargs = kwargs
-        return _FakeChatResponse(self.content)
+        return self.response
 
 
 @pytest.mark.asyncio
@@ -49,12 +63,35 @@ async def test_llama_index_complete_accepts_llm_instance_kwarg():
     wrapper, not through llama_index_complete. Before the fix, kwargs.get()
     left it in kwargs here too, so it was forwarded a second time into
     llama_index_complete_if_cache, which has no such parameter -- always
-    raising TypeError."""
-    llm = _FakeLLM(content="hello back")
+    raising TypeError.
 
-    result = await llama_index_complete("hi", llm_instance=llm)
+    History messages keep their roles and order: a system message in the
+    history used to reach the model as an assistant message."""
+    llm = _FakeLLM(content="hello back")
+    history = [
+        {"role": "system", "content": "Conversation-specific instructions"},
+        {"role": "user", "content": "Earlier question"},
+        {"role": "assistant", "content": "Earlier answer"},
+    ]
+
+    result = await llama_index_complete(
+        "hi",
+        system_prompt="Base instructions",
+        history_messages=history,
+        llm_instance=llm,
+    )
 
     assert result == "hello back"
+    assert not is_truncated_response(result)
+    assert [
+        (message.role.value, message.content) for message in llm.received_messages
+    ] == [
+        ("system", "Base instructions"),
+        ("system", "Conversation-specific instructions"),
+        ("user", "Earlier question"),
+        ("assistant", "Earlier answer"),
+        ("user", "hi"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -87,16 +124,27 @@ async def test_llama_index_complete_forwards_chat_kwargs():
 
 
 @pytest.mark.asyncio
-async def test_llama_index_complete_folds_max_tokens_into_chat_kwargs():
+@pytest.mark.parametrize("finish_reason", ["stop", "length"])
+async def test_llama_index_complete_folds_max_tokens_into_chat_kwargs(finish_reason):
     """max_tokens is injected by use_llm_func_with_cache when configured.
     llama_index_complete_if_cache has no top-level parameter for it, but
     forwards chat_kwargs straight into achat() -- so it must be folded in
     there instead of silently discarded."""
-    llm = _FakeLLM()
+    llm = _FakeLLM(content="some text", finish_reason=finish_reason)
 
-    await llama_index_complete("hi", llm_instance=llm, max_tokens=256)
+    result = await llama_index_complete("hi", llm_instance=llm, max_tokens=256)
 
     assert llm.received_kwargs == {"max_tokens": 256}
+    assert result == "some text"
+    assert is_truncated_response(result) is (finish_reason == "length")
+
+
+@pytest.mark.asyncio
+async def test_llama_index_complete_rejects_empty_truncated_response():
+    llm = _FakeLLM(content="   ", finish_reason="length")
+
+    with pytest.raises(EmptyTruncatedResponseError, match="token limit"):
+        await llama_index_complete("hi", llm_instance=llm)
 
 
 @pytest.mark.asyncio
@@ -234,3 +282,47 @@ async def test_llama_index_embed_reuses_cache_and_preserves_order() -> None:
 async def test_llama_index_embed_requires_embed_model():
     with pytest.raises(ValueError, match="embed_model must be provided"):
         await llama_index_embed.func(["a"])
+
+
+class _FailingModel:
+    """Stands in for both a llama_index LLM and an embed model; every call
+    raises the same exception instance."""
+
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+        self.calls = 0
+
+    async def achat(self, messages, **kwargs):
+        self.calls += 1
+        raise self.error
+
+    async def aget_text_embedding_batch(self, texts):
+        self.calls += 1
+        raise self.error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "call",
+    [
+        pytest.param(lambda m: llama_index_complete_if_cache(m, "hi"), id="complete"),
+        pytest.param(
+            lambda m: llama_index_embed.func(["a"], embed_model=m), id="embed"
+        ),
+    ],
+)
+async def test_llama_index_adds_no_retry_layer(call):
+    """Retries belong to the llama_index model, which already retries its
+    provider's errors. The removed outer @retry matched only LightRAG's own
+    exception types, so it never fired on a real provider error and, when it
+    did, hid the error behind tenacity.RetryError. A LightRAG
+    APIConnectionError is the input it used to retry: it must now surface
+    unchanged after exactly one call."""
+    error = APIConnectionError(request=None)
+    model = _FailingModel(error)
+
+    with pytest.raises(APIConnectionError) as exc_info:
+        await call(model)
+
+    assert exc_info.value is error
+    assert model.calls == 1

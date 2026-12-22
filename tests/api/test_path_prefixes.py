@@ -297,20 +297,25 @@ class TestPathNormalization:
         finally:
             sys.argv = original_argv
 
-    def test_api_prefix_slash_only_treated_as_empty(self):
-        """`--api-prefix /` is degenerate; must collapse to no prefix."""
-        app = self._build("--api-prefix", "/")
-        assert not app.root_path
-
-    def test_api_prefix_trailing_slash_stripped(self):
-        """Trailing slash on api_prefix is stripped to keep OpenAPI servers
-        URL clean and avoid double-slash artifacts."""
-        app = self._build("--api-prefix", "/api/v1/")
-        assert app.root_path == "/api/v1"
-
-    def test_api_prefix_missing_leading_slash_added(self):
-        app = self._build("--api-prefix", "api/v1")
-        assert app.root_path == "/api/v1"
+    @pytest.mark.parametrize(
+        ("prefix", "expected"),
+        [
+            # `/` is degenerate and must collapse to no prefix.
+            ("/", ""),
+            # A trailing slash would leave double-slash artifacts in URLs.
+            ("/api/v1/", "/api/v1"),
+            ("api/v1", "/api/v1"),
+            # A repeated leading slash is not a path prefix: injected into the
+            # WebUI, `//site01` makes fetch/axios resolve API calls against
+            # host `site01` (protocol-relative URL) instead of this origin.
+            ("//site01", "/site01"),
+            ("///site01/", "/site01"),
+        ],
+        ids=["slash-only", "trailing", "no-leading", "double", "triple"],
+    )
+    def test_api_prefix_canonicalized(self, prefix, expected):
+        app = self._build("--api-prefix", prefix)
+        assert app.root_path == expected
 
 
 class TestRuntimeConfigInjection:
@@ -883,3 +888,7 @@ class TestWhitelistUnderApiPrefix:
             # GET, matching the real registration; GET /api/chat would be a 405
             # from the router without the dependency ever running.
             assert client.get(f"{prefix}/api/tags").status_code not in (401, 403)
+            # The OpenAI-compatible routes are mounted under the same prefix
+            # but stay outside the whitelist: without the key they answer 403
+            # (a missing mount would be a 404).
+            assert client.get(f"{prefix}/v1/models").status_code == 403

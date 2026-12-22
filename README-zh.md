@@ -36,6 +36,7 @@
       <a href="README.md"><img src="https://img.shields.io/badge/🇺🇸English-1a1a2e?style=for-the-badge"></a>
       <a href="README-ja.md"><img src="https://img.shields.io/badge/🇯🇵日本語版-1a1a2e?style=for-the-badge"></a>
       <a href="README-id.md"><img src="https://img.shields.io/badge/🇮🇩Bahasa%20Indonesia-1a1a2e?style=for-the-badge"></a>
+      <a href="README-ar.md"><img src="https://img.shields.io/badge/%D8%A7%D9%84%D8%B9%D8%B1%D8%A8%D9%8A%D8%A9-1a1a2e?style=for-the-badge"></a>
     </p>
     <p>
       <a href="https://pepy.tech/projects/lightrag-hku"><img src="https://static.pepy.tech/personalized-badge/lightrag-hku?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=GREEN&left_text=downloads"></a>
@@ -46,9 +47,12 @@
 
 </div>
 
-<div align="center" style="margin: 30px 0;">
-  <img src="https://user-images.githubusercontent.com/74038190/212284100-561aa473-3905-4a80-b561-0d28506553ee.gif" width="800">
-</div>
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="assets/stargazers/stargazer-affiliations.png">
+    <img src="assets/stargazers/stargazer-affiliations.gif" width="900" alt="LightRAG 的 GitHub Star 账号自报归属。图中机构选自 2026 年 11 月 23 日识别到的 304 家机构。Star 为个人行为。">
+  </picture>
+</p>
 
 <div align="center" style="margin: 30px 0;">
     <img src="./README.assets/b2aaf634151b4706892693ffb43d9093.png" width="800" alt="LightRAG Diagram">
@@ -131,7 +135,7 @@ lightrag-server
 | 工具 | 用途 | 安装方式 |
 |---|---|---|
 | git | 克隆仓库 | 系统包管理器 |
-| [uv](https://docs.astral.sh/uv/) | 创建虚拟环境、安装 Python 依赖；系统没有合适的 Python（3.11+）时会自动下载 | 见上方 uv 说明 |
+| [uv](https://docs.astral.sh/uv/) | 创建虚拟环境、安装 Python 依赖；系统没有合适的 Python（3.11–3.14）时会自动下载 | 见上方 uv 说明 |
 | [bun](https://bun.sh/docs/installation) | 构建 WebUI | `curl -fsSL https://bun.sh/install \| bash`（Windows：`powershell -c "irm bun.sh/install.ps1 \| iex"`）。Linux 安装脚本依赖 `unzip`，精简版 Debian / Ubuntu 镜像需先执行 `sudo apt-get install -y unzip` |
 | make | 可选：`make dev` 快捷命令和 `make env-*` 设置向导 | 系统包管理器 |
 
@@ -155,7 +159,7 @@ uv sync --extra api
 uv sync --extra test --extra offline
 ```
 
-`uv sync` 会在 `.venv/` 中创建虚拟环境，用 `source .venv/bin/activate` 激活（Windows：`.venv\Scripts\activate`）。使用 pip 而非 uv 时：`python -m venv .venv`，激活后执行 `pip install -e ".[api]"`（或 `pip install -e ".[test,offline]"`）。
+`uv sync` 会在 `.venv/` 中创建虚拟环境，使用 `.python-version` 固定的 Python 3.12（CI 和 Docker 镜像使用的版本），本机没有时 uv 会自动下载；用 `--python 3.13` 或 `UV_PYTHON` 可选用其他版本（3.11 至 3.14；CI 测试 3.11、3.12 和 3.14，更新的版本未经测试：spaCy 3.8 在 3.15 上无法加载模型）。用 `source .venv/bin/activate` 激活（Windows：`.venv\Scripts\activate`）。使用 pip 而非 uv 时：`python -m venv .venv`，激活后执行 `pip install -e ./lightrag-cli -e ".[api]"`（或 `pip install -e ./lightrag-cli -e ".[test,offline]"`）。`./lightrag-cli` 从当前检出安装 `lightrag` 命令；省略它时 pip 会到 PyPI 查找固定版本的 `lightrag-cli`。
 
 **第 3 步：构建 WebUI**
 
@@ -308,6 +312,25 @@ LightRAG 服务器不仅提供给了一个供出选择体验LightRAG功能的Web
 
 ![iShot_2025-03-23_12.40.08](./README.assets/iShot_2025-03-23_12.40.08.png)
 
+### LightRAG 客户端命令行
+
+`lightrag` 命令是面向运行中 LightRAG 服务器的 REST 客户端：可以查询、上传并跟踪文档、浏览知识图谱，每条命令输出一个 JSON 文档，便于与 `jq`、脚本、CI 任务和编程智能体组合使用。它随 `lightrag-hku` 一起安装，也以 `lightrag-cli` 单独发布，后者只依赖 `aiohttp`，无需安装服务器依赖。
+
+```bash
+# 仅安装命令行，适用于不运行服务器的机器
+pip install lightrag-cli
+
+# 指向服务器；服务器必须配置了 LIGHTRAG_API_KEY
+export LIGHTRAG_URL="http://127.0.0.1:9621"
+export LIGHTRAG_API_KEY="your-api-key"
+
+lightrag status
+lightrag query "How does LightRAG build the knowledge graph?" --mode mix
+lightrag documents upload ./docs/paper.pdf
+```
+
+全部命令、退出码以及 Python 客户端（`lightrag_cli`）的说明，请参阅 [ClientCLI.md](./docs/ClientCLI.md)。
+
 ## 关键配置说明
 
 ### LLM 模型的选择
@@ -390,7 +413,7 @@ LightRAG 需要使用到 4 种后台存储类型，分别是：
 
 **4 种默认存储全部都是内存数据库**（`JsonKVStorage`、`NanoVectorDBStorage`、`NetworkXStorage`、`JsonDocStatusStorage`）：全部数据常驻服务进程的内存中，`WORKING_DIR` 下的本地文件仅用于持久化，因此容量受可用内存限制。默认存储**仅适合小数据量的测试、效果评估与开发调试，不能用于生产环境部署**。
 
-生产环境**推荐使用 PostgreSQL** —— 它可以独自承担全部 4 种类型的后台存储；MongoDB 与 OpenSearch 是另外两个单一后端方案。也可以单独为向量存储或图存储选择专业化的数据库，例如使用 Milvus 或 Qdrant 作为向量存储，使用 Neo4j 或 Memgraph 作为图存储。
+生产环境**推荐使用 PostgreSQL** —— 它可以独自承担全部 4 种类型的后台存储；MongoDB 是另一个单一后端方案。**不推荐**使用 OpenSearch 存储：它已被标记为废弃，并将在 LightRAG 2.0 中移除，现有的 OpenSearch 部署请在升级到 2.0 之前规划[迁移到 PostgreSQL](docs/LightRAG-API-Server-zh.md#从-opensearch-存储迁出)。也可以单独为向量存储或图存储选择专业化的数据库，例如使用 Milvus 或 Qdrant 作为向量存储，使用 Neo4j 或 Memgraph 作为图存储。
 
 各存储类型的完整可选实现列表，请参考 [支持的存储类型](./docs/LightRAG-API-Server-zh.md#支持的存储类型)。
 
@@ -458,7 +481,7 @@ uv sync
 source .venv/bin/activate  # 激活虚拟环境 (Linux/macOS)
 # Windows 系统: .venv\Scripts\activate
 
-# 或: pip install -e .
+# 或: pip install -e ./lightrag-cli -e .
 ```
 
 * 从PyPI安装
@@ -547,6 +570,8 @@ LightRAG 在农业、计算机科学、法律和混合等领域均显著优于 N
 |---|---|
 | [LightRAG-API-Server-zh.md](./docs/LightRAG-API-Server-zh.md) | 服务器完整指南：启动、配置、认证、REST 接口与 WebUI 使用 |
 | [UserDefinedUI-zh.md](./docs/UserDefinedUI-zh.md) | 按语言替换欢迎页、登录页文字、用户协议、查询空状态、版权行和品牌 Logo（`UI_TEMPLATES_DIR`） |
+| [ClientCLI.md](./docs/ClientCLI.md) | 面向运行中服务器的 `lightrag` 命令和 `lightrag_cli` REST 客户端：安装、命令、JSON 输出与退出码 |
+| [MCPServer.md](./docs/MCPServer.md) | 面向没有 shell 的 MCP 宿主的可选 stdio 适配器 `lightrag-mcp`（`lightrag-cli[mcp]`）：安装、工具、需显式开启的写入工具与配置 |
 
 **文档处理**
 
@@ -599,6 +624,14 @@ LightRAG 在农业、计算机科学、法律和混合等领域均显著优于 N
 **`migrate_llm_cache.py`** — `lightrag-migrate-llm-cache` — [README_MIGRATE_LLM_CACHE.md](./lightrag/tools/README_MIGRATE_LLM_CACHE.md)
 
 在不同 KV 存储后端之间迁移 default 模式缓存（抽取、摘要、多模态分析、智能标题判定），并保持 workspace 隔离。
+
+**`migrate_mongo_doc_filter.py`** — `lightrag-migrate-mongo-doc-filter [--recreate]` — [README_MIGRATE_MONGO_DOC_FILTER.md](./lightrag/tools/README_MIGRATE_MONGO_DOC_FILTER.md)
+
+为在支持 `doc_ids` 之前创建的 MongoDB chunk 向量索引添加 `full_doc_id` 过滤字段（Atlas 允许时原地更新），使 `doc_ids` 查询无需重启即可使用。
+
+**`rebuild_chunk_kg_refs.py`** — `lightrag-rebuild-chunk-kg-refs [--apply]` — [README_REBUILD_CHUNK_KG_REFS.md](./lightrag/tools/README_REBUILD_CHUNK_KG_REFS.md)
+
+根据 chunk tracking，为该索引出现之前已索引的数据写入 `chunk_kg_refs` 前向索引行（每个 chunk 的实体与关系）。默认仅试运行，从不删除任何内容。需先停止服务器。
 
 **`kg_integrity_repair.py`** — `python -m lightrag.tools.kg_integrity_repair [--apply]` — [README_KG_INTEGRITY_REPAIR.md](./lightrag/tools/README_KG_INTEGRITY_REPAIR.md)
 

@@ -1,13 +1,12 @@
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field, ValidationError, model_validator
 from typing import List, Dict, Any, Optional, Type
-from lightrag.utils import logger
+from lightrag.utils import is_truncated_response, logger
 import threading
 import time
 import json
 import re
 from enum import Enum
-from fastapi.responses import StreamingResponse
 import asyncio
 from lightrag import LightRAG, QueryParam
 from lightrag.api.input_limits import count_conversation_input_chars
@@ -28,8 +27,12 @@ from lightrag.query_validation import (
 )
 from lightrag.utils import TiktokenTokenizer, acount_tokens
 from lightrag.api.utils_api import (
+    ManagedStreamingResponse,
+    UpstreamStreamCancelled,
     get_combined_auth_dependency,
     internal_server_error,
+    iter_async_stream,
+    make_once_stream_closer,
     stream_error_message,
 )
 from fastapi import Depends
@@ -80,6 +83,32 @@ def _validate_ollama_rag_query(query: str) -> str:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+_OPENWEBUI_METADATA_TASK = re.compile(r"\n<chat_history>\nUSER:")
+
+
+def is_openwebui_metadata_task(query: str) -> bool:
+    """Whether ``query`` is an Open WebUI title, tag or follow-up generation task.
+
+    Open WebUI renders the conversation into such prompts as a
+    ``<chat_history>`` block of ``USER:`` / ``ASSISTANT:`` lines. Those tasks go
+    to the LLM directly: a retrieval pass would cost a query and degrade the
+    generated title.
+    """
+    return _OPENWEBUI_METADATA_TASK.search(query) is not None
+
+
+def _is_direct_chat(cleaned_query: str, mode: SearchMode, stream: bool) -> bool:
+    """Whether a chat request goes straight to the LLM and forwards system.
+
+    The request budget and the prompt-token estimate must use the same branch
+    decision as the handler: only bypass and non-stream metadata requests send
+    the top-level ``system`` field to the model. RAG requests never forward it.
+    """
+    return mode == SearchMode.bypass or (
+        not stream and is_openwebui_metadata_task(cleaned_query)
+    )
+
+
 def _bound_input_chars(total: int) -> None:
     """Reject an already-measured normalized model-input budget."""
     if total > MAX_REQUEST_TEXT_CHARS:
@@ -93,6 +122,11 @@ class OllamaMessage(BaseModel):
     role: str = Field(max_length=MAX_ROLE_CHARS)
     content: str = Field(max_length=MAX_MESSAGE_CHARS)
     images: Optional[List[str]] = Field(default=None, max_length=MAX_IMAGES_PER_MESSAGE)
+
+
+def _model_input_text(*parts: str | None) -> str:
+    """Join the non-empty model-facing input segments for a token estimate."""
+    return "\n\n".join(part for part in parts if part)
 
 
 def _split_chat_messages(
@@ -121,9 +155,15 @@ class OllamaChatRequest(BaseModel):
     def _bound_aggregate_text(self) -> "OllamaChatRequest":
         # The final message becomes the query; preceding messages become the
         # history passed to the LLM. Count that exact normalized representation
-        # to match QueryRequest's aggregate budget.
+        # to match QueryRequest's aggregate budget. The top-level system field
+        # is forwarded only on the direct branch; a RAG request must not be
+        # refused for text the model never receives.
         query, history = _split_chat_messages(self.messages)
-        _bound_input_chars(count_conversation_input_chars(query, self.system, history))
+        cleaned_query, mode, _, _ = parse_query_mode(query)
+        instruction = (
+            self.system if _is_direct_chat(cleaned_query, mode, self.stream) else None
+        )
+        _bound_input_chars(count_conversation_input_chars(query, instruction, history))
         return self
 
 
@@ -138,7 +178,7 @@ class OllamaGenerateRequest(BaseModel):
     model: str = Field(max_length=MAX_MODEL_NAME_CHARS)
     prompt: str = Field(max_length=MAX_QUERY_CHARS)
     system: Optional[str] = Field(default=None, max_length=MAX_MESSAGE_CHARS)
-    stream: bool = False
+    stream: bool = True
     options: Optional[Dict[str, Any]] = None
 
     @model_validator(mode="after")
@@ -243,6 +283,9 @@ async def parse_request_body(
 
         # Create an instance of the model
         return model_class(**body)
+    except HTTPException:
+        # The body-limit 413 raised from inside the read; must not become a 400.
+        raise
     except json.JSONDecodeError:
         raise HTTPException(status_code=400, detail="Invalid JSON in request body")
     except ValidationError as e:
@@ -309,6 +352,10 @@ def estimate_tokens(text: str) -> int:
 async def aestimate_tokens(text: str) -> int:
     """Estimate tokens without occupying the event loop."""
     return await acount_tokens(_estimate_tokenizer(), text)
+
+
+def _done_reason(response: object) -> str:
+    return "length" if is_truncated_response(response) else "stop"
 
 
 def parse_query_mode(query: str) -> tuple[str, SearchMode, bool, Optional[str]]:
@@ -470,28 +517,35 @@ class OllamaAPI:
                 _require_nonempty_ollama_query(request.prompt)
                 query = request.prompt
                 start_time = time.time_ns()
-                prompt_tokens = await aestimate_tokens(query)
-
-                role_kwargs = (
-                    dict(self.rag.role_llm_kwargs["query"])
-                    if self.rag.role_llm_kwargs["query"] is not None
-                    else dict(self.rag.llm_model_kwargs)
+                prompt_tokens = await aestimate_tokens(
+                    _model_input_text(request.system, query)
                 )
+
+                # role_llm_funcs["query"] already binds the role's effective kwargs;
+                # pass only per-request overrides so they cannot shadow them.
+                call_kwargs: dict[str, Any] = {}
                 if request.system:
-                    role_kwargs["system_prompt"] = request.system
+                    call_kwargs["system_prompt"] = request.system
 
                 if request.stream:
                     response = await (self.rag.role_llm_funcs["query"])(
                         query,
                         stream=True,
                         _priority=DEFAULT_QUERY_PRIORITY,
-                        **role_kwargs,
+                        **call_kwargs,
+                    )
+
+                    close_upstream = (
+                        make_once_stream_closer(response)
+                        if not isinstance(response, str)
+                        else None
                     )
 
                     async def stream_generator():
                         first_chunk_time = None
                         last_chunk_time = time.time_ns()
                         total_response = ""
+                        done_reason = _done_reason(response)
 
                         # Ensure response is an async generator
                         if isinstance(response, str):
@@ -518,7 +572,7 @@ class OllamaAPI:
                                 "created_at": self.ollama_server_infos.LIGHTRAG_CREATED_AT,
                                 "response": "",
                                 "done": True,
-                                "done_reason": "stop",
+                                "done_reason": done_reason,
                                 "context": [],
                                 "total_duration": total_time,
                                 "load_duration": 0,
@@ -529,8 +583,15 @@ class OllamaAPI:
                             }
                             yield f"{json.dumps(data, ensure_ascii=False)}\n"
                         else:
+                            chunks = iter_async_stream(
+                                response,
+                                close_stream=close_upstream,
+                                wrap_upstream_cancel=True,
+                            )
                             try:
-                                async for chunk in response:
+                                async for chunk in chunks:
+                                    if is_truncated_response(chunk):
+                                        done_reason = "length"
                                     if chunk:
                                         if first_chunk_time is None:
                                             first_chunk_time = time.time_ns()
@@ -545,8 +606,11 @@ class OllamaAPI:
                                             "done": False,
                                         }
                                         yield f"{json.dumps(data, ensure_ascii=False)}\n"
-                            except (asyncio.CancelledError, Exception) as e:
-                                if isinstance(e, asyncio.CancelledError):
+                            except asyncio.CancelledError:
+                                logger.info("Generate stream was cancelled")
+                                raise
+                            except (UpstreamStreamCancelled, Exception) as e:
+                                if isinstance(e, UpstreamStreamCancelled):
                                     error_msg = "Stream was cancelled by server"
                                     logger.error(f"Stream error: {error_msg}")
                                 else:
@@ -573,6 +637,9 @@ class OllamaAPI:
                                 }
                                 yield f"{json.dumps(final_data, ensure_ascii=False)}\n"
                                 return
+                            finally:
+                                # Closes the producer task and the upstream.
+                                await chunks.aclose()
                             if first_chunk_time is None:
                                 first_chunk_time = start_time
                             completion_tokens = await aestimate_tokens(total_response)
@@ -585,7 +652,7 @@ class OllamaAPI:
                                 "created_at": self.ollama_server_infos.LIGHTRAG_CREATED_AT,
                                 "response": "",
                                 "done": True,
-                                "done_reason": "stop",
+                                "done_reason": done_reason,
                                 "context": [],
                                 "total_duration": total_time,
                                 "load_duration": 0,
@@ -597,8 +664,18 @@ class OllamaAPI:
                             yield f"{json.dumps(data, ensure_ascii=False)}\n"
                             return
 
-                    return StreamingResponse(
-                        stream_generator(),
+                    stream = stream_generator()
+                    close_stream = make_once_stream_closer(stream)
+
+                    async def _close_generate_stream():
+                        try:
+                            await close_stream()
+                        finally:
+                            if close_upstream is not None:
+                                await close_upstream()
+
+                    return ManagedStreamingResponse(
+                        stream,
                         media_type="application/x-ndjson",
                         headers={
                             "Cache-Control": "no-cache",
@@ -606,6 +683,7 @@ class OllamaAPI:
                             "Content-Type": "application/x-ndjson",
                             "X-Accel-Buffering": "no",  # Ensure proper handling of streaming responses in Nginx proxy
                         },
+                        on_close=_close_generate_stream,
                     )
                 else:
                     first_chunk_time = time.time_ns()
@@ -613,7 +691,7 @@ class OllamaAPI:
                         query,
                         stream=False,
                         _priority=DEFAULT_QUERY_PRIORITY,
-                        **role_kwargs,
+                        **call_kwargs,
                     )
                     last_chunk_time = time.time_ns()
 
@@ -630,7 +708,7 @@ class OllamaAPI:
                         "created_at": self.ollama_server_infos.LIGHTRAG_CREATED_AT,
                         "response": str(response_text),
                         "done": True,
-                        "done_reason": "stop",
+                        "done_reason": _done_reason(response_text),
                         "context": [],
                         "total_duration": total_time,
                         "load_duration": 0,
@@ -689,7 +767,22 @@ class OllamaAPI:
                 _require_nonempty_ollama_query(cleaned_query)
 
                 start_time = time.time_ns()
-                prompt_tokens = await aestimate_tokens(cleaned_query)
+                # Bypass, and Open WebUI's non-stream metadata tasks, go to the
+                # LLM directly with the top-level system prompt; everything else
+                # goes through RAG with the bracket prompt. The prompt count
+                # covers the instructions forwarded on that branch, the history
+                # and the query; retrieved context is not counted, as on /v1.
+                # Estimated before either branch, so tokenization stays in
+                # prompt_eval_duration rather than eval_duration.
+                is_direct = _is_direct_chat(cleaned_query, mode, request.stream)
+                history_texts = [turn["content"] for turn in conversation_history]
+                prompt_tokens = await aestimate_tokens(
+                    _model_input_text(
+                        request.system if is_direct else user_prompt,
+                        *history_texts,
+                        cleaned_query,
+                    )
+                )
 
                 param_dict = {
                     "mode": mode.value,
@@ -707,20 +800,18 @@ class OllamaAPI:
 
                 if request.stream:
                     # Determine if the request is prefix with "/bypass"
-                    if mode == SearchMode.bypass:
-                        role_kwargs = (
-                            dict(self.rag.role_llm_kwargs["query"])
-                            if self.rag.role_llm_kwargs["query"] is not None
-                            else dict(self.rag.llm_model_kwargs)
-                        )
+                    if is_direct:
+                        # role_llm_funcs["query"] already binds the role's effective kwargs;
+                        # pass only per-request overrides so they cannot shadow them.
+                        call_kwargs: dict[str, Any] = {}
                         if request.system:
-                            role_kwargs["system_prompt"] = request.system
+                            call_kwargs["system_prompt"] = request.system
                         response = await (self.rag.role_llm_funcs["query"])(
                             cleaned_query,
                             stream=True,
                             history_messages=conversation_history,
                             _priority=DEFAULT_QUERY_PRIORITY,
-                            **role_kwargs,
+                            **call_kwargs,
                         )
                     else:
                         cleaned_query = _validate_ollama_rag_query(cleaned_query)
@@ -728,10 +819,17 @@ class OllamaAPI:
                             cleaned_query, param=query_param
                         )
 
+                    close_upstream = (
+                        make_once_stream_closer(response)
+                        if not isinstance(response, str)
+                        else None
+                    )
+
                     async def stream_generator():
                         first_chunk_time = None
                         last_chunk_time = time.time_ns()
                         total_response = ""
+                        done_reason = _done_reason(response)
 
                         # Ensure response is an async generator
                         if isinstance(response, str):
@@ -765,7 +863,7 @@ class OllamaAPI:
                                     "content": "",
                                     "images": None,
                                 },
-                                "done_reason": "stop",
+                                "done_reason": done_reason,
                                 "done": True,
                                 "total_duration": total_time,
                                 "load_duration": 0,
@@ -776,8 +874,15 @@ class OllamaAPI:
                             }
                             yield f"{json.dumps(data, ensure_ascii=False)}\n"
                         else:
+                            chunks = iter_async_stream(
+                                response,
+                                close_stream=close_upstream,
+                                wrap_upstream_cancel=True,
+                            )
                             try:
-                                async for chunk in response:
+                                async for chunk in chunks:
+                                    if is_truncated_response(chunk):
+                                        done_reason = "length"
                                     if chunk:
                                         if first_chunk_time is None:
                                             first_chunk_time = time.time_ns()
@@ -796,8 +901,11 @@ class OllamaAPI:
                                             "done": False,
                                         }
                                         yield f"{json.dumps(data, ensure_ascii=False)}\n"
-                            except (asyncio.CancelledError, Exception) as e:
-                                if isinstance(e, asyncio.CancelledError):
+                            except asyncio.CancelledError:
+                                logger.info("Chat stream was cancelled")
+                                raise
+                            except (UpstreamStreamCancelled, Exception) as e:
+                                if isinstance(e, UpstreamStreamCancelled):
                                     error_msg = "Stream was cancelled by server"
                                     logger.error(f"Stream error: {error_msg}")
                                 else:
@@ -832,6 +940,9 @@ class OllamaAPI:
                                 }
                                 yield f"{json.dumps(final_data, ensure_ascii=False)}\n"
                                 return
+                            finally:
+                                # Closes the producer task and the upstream.
+                                await chunks.aclose()
 
                             if first_chunk_time is None:
                                 first_chunk_time = start_time
@@ -848,7 +959,7 @@ class OllamaAPI:
                                     "content": "",
                                     "images": None,
                                 },
-                                "done_reason": "stop",
+                                "done_reason": done_reason,
                                 "done": True,
                                 "total_duration": total_time,
                                 "load_duration": 0,
@@ -859,8 +970,18 @@ class OllamaAPI:
                             }
                             yield f"{json.dumps(data, ensure_ascii=False)}\n"
 
-                    return StreamingResponse(
-                        stream_generator(),
+                    stream = stream_generator()
+                    close_stream = make_once_stream_closer(stream)
+
+                    async def _close_chat_stream():
+                        try:
+                            await close_stream()
+                        finally:
+                            if close_upstream is not None:
+                                await close_upstream()
+
+                    return ManagedStreamingResponse(
+                        stream,
                         media_type="application/x-ndjson",
                         headers={
                             "Cache-Control": "no-cache",
@@ -868,29 +989,25 @@ class OllamaAPI:
                             "Content-Type": "application/x-ndjson",
                             "X-Accel-Buffering": "no",  # Ensure proper handling of streaming responses in Nginx proxy
                         },
+                        on_close=_close_chat_stream,
                     )
                 else:
                     first_chunk_time = time.time_ns()
 
                     # Determine if the request is prefix with "/bypass" or from Open WebUI's session title and session keyword generation task
-                    match_result = re.search(
-                        r"\n<chat_history>\nUSER:", cleaned_query, re.MULTILINE
-                    )
-                    if match_result or mode == SearchMode.bypass:
-                        role_kwargs = (
-                            dict(self.rag.role_llm_kwargs["query"])
-                            if self.rag.role_llm_kwargs["query"] is not None
-                            else dict(self.rag.llm_model_kwargs)
-                        )
+                    if is_direct:
+                        # role_llm_funcs["query"] already binds the role's effective kwargs;
+                        # pass only per-request overrides so they cannot shadow them.
+                        call_kwargs: dict[str, Any] = {}
                         if request.system:
-                            role_kwargs["system_prompt"] = request.system
+                            call_kwargs["system_prompt"] = request.system
 
                         response_text = await (self.rag.role_llm_funcs["query"])(
                             cleaned_query,
                             stream=False,
                             history_messages=conversation_history,
                             _priority=DEFAULT_QUERY_PRIORITY,
-                            **role_kwargs,
+                            **call_kwargs,
                         )
                     else:
                         cleaned_query = _validate_ollama_rag_query(cleaned_query)
@@ -916,7 +1033,7 @@ class OllamaAPI:
                             "content": str(response_text),
                             "images": None,
                         },
-                        "done_reason": "stop",
+                        "done_reason": _done_reason(response_text),
                         "done": True,
                         "total_duration": total_time,
                         "load_duration": 0,

@@ -15,8 +15,9 @@ from tenacity import (
 )
 
 import logging
-from ..utils import logger, validate_workspace
+from ..utils import logger, parse_bool_setting, validate_workspace
 from ..base import BaseGraphStorage
+from ..exceptions import GraphEntityIdNotUniqueError
 from ..types import KnowledgeGraph, KnowledgeGraphNode, KnowledgeGraphEdge
 from ..kg.shared_storage import get_data_init_lock
 import pipmaster as pm
@@ -253,10 +254,15 @@ class Neo4JStorage(BaseGraphStorage):
                     config.get("neo4j", "liveness_check_timeout", fallback=30.0),
                 ),
             )
-            KEEP_ALIVE = os.environ.get(
+            KEEP_ALIVE = parse_bool_setting(
                 "NEO4J_KEEP_ALIVE",
-                config.get("neo4j", "keep_alive", fallback="true"),
-            ).lower() in ("true", "1", "yes", "on")
+                os.environ.get(
+                    "NEO4J_KEEP_ALIVE",
+                    config.get("neo4j", "keep_alive", fallback="true"),
+                ),
+                True,
+                source="Neo4j setting",
+            )
             DATABASE = os.environ.get(
                 "NEO4J_DATABASE", re.sub(r"[^a-zA-Z0-9-]", "-", self.namespace)
             )
@@ -274,7 +280,13 @@ class Neo4JStorage(BaseGraphStorage):
                 keep_alive=KEEP_ALIVE,
             )
 
-            # Try to connect to the database and create it if it doesn't exist
+            # Connect to the configured database, creating it when it does not
+            # exist. The one fallback to the server's default database is a
+            # configured database that does not exist and that this server
+            # cannot create (Neo4j Community). Every other error is raised:
+            # falling back on it would put the graph in a database the user did
+            # not configure, and a later start that reaches the configured one
+            # would no longer see it.
             for database in (DATABASE, None):
                 self._DATABASE = database
                 connected = False
@@ -300,63 +312,150 @@ class Neo4JStorage(BaseGraphStorage):
                     )
                     raise e
                 except neo4jExceptions.ClientError as e:
-                    if e.code == "Neo.ClientError.Database.DatabaseNotFound":
-                        logger.info(
-                            f"[{self.workspace}] "
-                            + f"Database {database} at {URI} not found. Try to create specified database."
+                    if e.code != "Neo.ClientError.Database.DatabaseNotFound":
+                        logger.error(
+                            f"[{self.workspace}] Cannot use database {database} "
+                            f"at {URI}: {e.code}"
                         )
-                        try:
-                            async with self._driver.session() as session:
-                                result = await session.run(
-                                    f"CREATE DATABASE `{database}` IF NOT EXISTS"
-                                )
-                                await result.consume()  # Ensure result is consumed
-                                logger.info(
-                                    f"[{self.workspace}] "
-                                    + f"Database {database} at {URI} created"
-                                )
-                                connected = True
-                        except (
-                            neo4jExceptions.ClientError,
-                            neo4jExceptions.DatabaseError,
-                        ) as e:
-                            if (
-                                e.code
-                                == "Neo.ClientError.Statement.UnsupportedAdministrationCommand"
-                            ) or (
-                                e.code == "Neo.DatabaseError.Statement.ExecutionFailed"
-                            ):
-                                if database is not None:
-                                    logger.warning(
-                                        f"[{self.workspace}] This Neo4j instance does not support creating databases. Try to use Neo4j Desktop/Enterprise version or DozerDB instead. Fallback to use the default database."
-                                    )
-                            if database is None:
-                                logger.error(
-                                    f"[{self.workspace}] Failed to create {database} at {URI}"
-                                )
-                                raise e
+                        raise
+                    logger.info(
+                        f"[{self.workspace}] "
+                        + f"Database {database} at {URI} not found. Try to create specified database."
+                    )
+                    try:
+                        async with self._driver.session() as session:
+                            result = await session.run(
+                                f"CREATE DATABASE `{database}` IF NOT EXISTS"
+                            )
+                            await result.consume()  # Ensure result is consumed
+                            logger.info(
+                                f"[{self.workspace}] "
+                                + f"Database {database} at {URI} created"
+                            )
+                            connected = True
+                    except (
+                        neo4jExceptions.ClientError,
+                        neo4jExceptions.DatabaseError,
+                    ) as create_error:
+                        if database is None or create_error.code not in (
+                            "Neo.ClientError.Statement.UnsupportedAdministrationCommand",
+                            "Neo.DatabaseError.Statement.ExecutionFailed",
+                        ):
+                            logger.error(
+                                f"[{self.workspace}] Failed to create {database} "
+                                f"at {URI}: {create_error.code}"
+                            )
+                            raise
+                        logger.warning(
+                            f"[{self.workspace}] This Neo4j instance does not support creating databases. Try to use Neo4j Desktop/Enterprise version or DozerDB instead. Fallback to use the default database."
+                        )
+                        continue
 
                 if connected:
                     workspace_label = self._get_workspace_label()
-                    # Create B-Tree index for entity_id for faster lookups
-                    try:
-                        async with self._driver.session(database=database) as session:
-                            await session.run(
-                                f"CREATE INDEX IF NOT EXISTS FOR (n:`{workspace_label}`) ON (n.entity_id)"
-                            )
-                            logger.info(
-                                f"[{self.workspace}] Ensured B-Tree index on entity_id for {workspace_label} in {database}"
-                            )
-                    except Exception as e:
-                        logger.warning(
-                            f"[{self.workspace}] Failed to create B-Tree index: {str(e)}"
-                        )
+                    await self._ensure_entity_id_unique(database, workspace_label)
 
                     # Create full-text index for entity_id for faster text searches
                     await self._create_fulltext_index(
                         self._driver, self._DATABASE, workspace_label
                     )
                     break
+
+    async def _ensure_entity_id_unique(
+        self, database: str | None, workspace_label: str
+    ) -> None:
+        """Hold a uniqueness constraint on ``entity_id`` for this workspace.
+
+        The reads assume one vertex per ``entity_id``; the constraint is what
+        makes that true, also against a concurrent ``MERGE`` and writes from
+        outside LightRAG. Its backing index serves the lookups the plain index
+        served before.
+
+        - Raises ``GraphEntityIdNotUniqueError`` when the workspace already
+          holds duplicates, before anything is changed. Never catch it to
+          continue: the reads would answer wrongly.
+        - A workspace from an older version has a plain index on the same
+          property, which Neo4j requires to be dropped first. Another instance
+          starting at the same moment can recreate it, drop it first or
+          deadlock with this one on the schema lock, so a failed attempt
+          checks again and ends as soon as the constraint is there.
+        - A failure that persists is raised. A start without the constraint
+          is not a degraded start, it is an unguarded one.
+        """
+        find_indexes = """
+            SHOW INDEXES
+            YIELD name, type, entityType, labelsOrTypes, properties, owningConstraint
+            WHERE entityType = 'NODE' AND labelsOrTypes = [$label]
+              AND properties = ['entity_id'] AND type = 'RANGE'
+            RETURN name, owningConstraint
+        """
+        # Ordered before grouping, so the plain index feeds an ordered
+        # aggregation that holds one group at a time, and the first query
+        # stops at ten. Collecting the duplicated ids instead grew with them.
+        duplicated = f"""
+            MATCH (n:`{workspace_label}`)
+            WHERE n.entity_id IS NOT NULL
+            WITH n.entity_id AS entity_id ORDER BY entity_id
+            WITH entity_id, count(*) AS vertices
+            WHERE vertices > 1
+        """
+        sample_duplicates = duplicated + "RETURN entity_id LIMIT 10"
+        count_duplicates = duplicated + "RETURN count(*) AS total"
+        last_error: Exception | None = None
+        for _ in range(5):
+            async with self._driver.session(database=database) as session:
+                # The stored label is the raw one; workspace_label is escaped
+                # for interpolation and differs when the name has a backtick.
+                result = await session.run(
+                    find_indexes, label=self._get_raw_workspace_label()
+                )
+                indexes = await result.data()
+                await result.consume()
+                if any(row["owningConstraint"] for row in indexes):
+                    return
+
+                result = await session.run(sample_duplicates)
+                sample = [row["entity_id"] for row in await result.data()]
+                await result.consume()
+                if sample:
+                    result = await session.run(count_duplicates)
+                    total = (await result.data())[0]["total"]
+                    await result.consume()
+                    raise GraphEntityIdNotUniqueError(
+                        storage="Neo4JStorage",
+                        workspace_label=workspace_label,
+                        total=total,
+                        sample=sample,
+                    )
+
+                try:
+                    for row in indexes:
+                        # Only the range index competes with the constraint;
+                        # a text index on the property is left alone.
+                        index_name = row["name"].replace("`", "``")
+                        result = await session.run(
+                            f"DROP INDEX `{index_name}` IF EXISTS"
+                        )
+                        await result.consume()
+                    result = await session.run(
+                        f"CREATE CONSTRAINT IF NOT EXISTS FOR (n:`{workspace_label}`) "
+                        "REQUIRE n.entity_id IS UNIQUE"
+                    )
+                    await result.consume()
+                except neo4jExceptions.Neo4jError as e:
+                    # Usually a race with another instance doing the same: the
+                    # plain index came back or was already dropped, a duplicate
+                    # was written, or the two deadlocked on the schema lock.
+                    # Look again; a constraint that is there now ends it.
+                    last_error = e
+                    continue
+            logger.info(
+                f"[{self.workspace}] Ensured uniqueness constraint on entity_id "
+                f"for {workspace_label} in {database}"
+            )
+            return
+        assert last_error is not None
+        raise last_error
 
     async def _create_fulltext_index(
         self, driver: AsyncDriver, database: str, workspace_label: str
@@ -680,23 +779,27 @@ class Neo4JStorage(BaseGraphStorage):
             node_ids: List of node entity IDs to fetch.
 
         Returns:
-            A dictionary mapping each node_id to its node data (or None if not found).
+            A dictionary mapping each found node_id to its node data, with the
+            workspace label removed from ``labels``; a missing id is left out.
         """
         workspace_label = self._get_workspace_label()
         async with self._driver.session(
             database=self._DATABASE, default_access_mode="READ"
         ) as session:
+            # One record for the whole batch, as in get_edges_batch: the
+            # driver's per-record decoding, not the query, dominates a
+            # record-per-node read. properties(n) is what dict(n) gave.
             query = f"""
             UNWIND $node_ids AS id
             MATCH (n:`{workspace_label}` {{entity_id: id}})
-            RETURN n.entity_id AS entity_id, n
+            RETURN collect([n.entity_id, properties(n)]) AS rows
             """
             result = await session.run(query, node_ids=node_ids)
+            record = await result.single()
+            await result.consume()  # Make sure to consume the result fully
             nodes = {}
-            async for record in result:
-                entity_id = record["entity_id"]
-                node = record["n"]
-                node_dict = dict(node)
+            for entity_id, properties in record["rows"] if record else []:
+                node_dict = dict(properties)
                 # Remove the workspace label if present in a 'labels' property
                 if "labels" in node_dict:
                     node_dict["labels"] = [
@@ -705,7 +808,6 @@ class Neo4JStorage(BaseGraphStorage):
                         if label != workspace_label
                     ]
                 nodes[entity_id] = node_dict
-            await result.consume()  # Make sure to consume the result fully
             return nodes
 
     @READ_RETRY
@@ -776,14 +878,14 @@ class Neo4JStorage(BaseGraphStorage):
             query = f"""
                 UNWIND $node_ids AS id
                 MATCH (n:`{workspace_label}` {{entity_id: id}})
-                RETURN n.entity_id AS entity_id, count {{ (n)--() }} AS degree;
+                RETURN collect([n.entity_id, count {{ (n)--() }}]) AS rows;
             """
             result = await session.run(query, node_ids=node_ids)
-            degrees = {}
-            async for record in result:
-                entity_id = record["entity_id"]
-                degrees[entity_id] = record["degree"]
+            record = await result.single()
             await result.consume()  # Ensure result is fully consumed
+            degrees = {}
+            for entity_id, degree in record["rows"] if record else []:
+                degrees[entity_id] = degree
 
             # For any node_id that did not return a record, set degree to 0.
             for nid in node_ids:
@@ -952,32 +1054,38 @@ class Neo4JStorage(BaseGraphStorage):
         async with self._driver.session(
             database=self._DATABASE, default_access_mode="READ"
         ) as session:
+            # The whole batch comes back as one record: with a record per pair
+            # the Python driver spends far more of this call decoding records
+            # than the database spends answering the query. The per-pair
+            # grouping is unchanged, so a repeated pair or parallel
+            # relationships still yield one entry.
             query = f"""
             UNWIND $pairs AS pair
             MATCH (start:`{workspace_label}` {{entity_id: pair.src}})-[r:DIRECTED]-(end:`{workspace_label}` {{entity_id: pair.tgt}})
-            RETURN pair.src AS src_id, pair.tgt AS tgt_id, collect(properties(r)) AS edges
+            WITH pair.src AS src_id, pair.tgt AS tgt_id, collect(properties(r)) AS edges
+            RETURN collect([src_id, tgt_id, edges]) AS rows
             """
             result = await session.run(query, pairs=pairs)
-            edges_dict = {}
-            async for record in result:
-                src = record["src_id"]
-                tgt = record["tgt_id"]
-                edges = record["edges"]
-                # MATCH only emits records for existing relationships, so the
-                # aggregate always contains at least one relationship.
-                edge_props = dict(edges[0])  # choose the first if multiple exist
-                # Ensure required keys exist with defaults
-                for key, default in {
-                    "weight": 1.0,
-                    "source_id": None,
-                    "description": None,
-                    "keywords": None,
-                }.items():
-                    if key not in edge_props:
-                        edge_props[key] = default
-                edges_dict[(src, tgt)] = edge_props
+            record = await result.single()
             await result.consume()
-            return edges_dict
+
+        rows = record["rows"] if record is not None else None
+        edges_dict = {}
+        for src, tgt, edges in rows or []:
+            # MATCH only emits rows for existing relationships, so the
+            # aggregate always contains at least one relationship.
+            edge_props = dict(edges[0])  # choose the first if multiple exist
+            # Ensure required keys exist with defaults
+            for key, default in {
+                "weight": 1.0,
+                "source_id": None,
+                "description": None,
+                "keywords": None,
+            }.items():
+                if key not in edge_props:
+                    edge_props[key] = default
+            edges_dict[(src, tgt)] = edge_props
+        return edges_dict
 
     @READ_RETRY
     async def get_node_edges(self, source_node_id: str) -> list[tuple[str, str]] | None:
@@ -1074,47 +1182,93 @@ class Neo4JStorage(BaseGraphStorage):
             - Outgoing edges: (queried_node, connected_node)
             - Incoming edges: (connected_node, queried_node)
         """
+        # A repeated id would be unwound twice and list every edge twice.
+        node_ids = list(dict.fromkeys(node_ids))
         async with self._driver.session(
             database=self._DATABASE, default_access_mode="READ"
         ) as session:
             # Query to get both outgoing and incoming edges
+            # One record for the whole batch: a hub seed would otherwise come
+            # back as one record per incident edge. collect() drops the null
+            # an OPTIONAL MATCH gives a node without edges.
             workspace_label = self._get_workspace_label()
             query = f"""
                 UNWIND $node_ids AS id
                 MATCH (n:`{workspace_label}` {{entity_id: id}})
                 OPTIONAL MATCH (n)-[r]-(connected:`{workspace_label}`)
-                RETURN id AS queried_id, n.entity_id AS node_entity_id,
-                       connected.entity_id AS connected_entity_id,
-                       startNode(r).entity_id AS start_entity_id
+                WITH id, n,
+                     collect(CASE WHEN connected IS NULL THEN null
+                             ELSE [connected.entity_id, startNode(r).entity_id]
+                             END) AS incident
+                RETURN collect([id, n.entity_id, incident]) AS rows
             """
             result = await session.run(query, node_ids=node_ids)
+            record = await result.single()
+            await result.consume()  # Ensure results are fully consumed
 
             # Initialize the dictionary with empty lists for each node ID
             edges_dict = {node_id: [] for node_id in node_ids}
 
             # Process results to include both outgoing and incoming edges
-            async for record in result:
-                queried_id = record["queried_id"]
-                node_entity_id = record["node_entity_id"]
-                connected_entity_id = record["connected_entity_id"]
-                start_entity_id = record["start_entity_id"]
+            for queried_id, node_entity_id, incident in (
+                record["rows"] if record else []
+            ):
+                for connected_entity_id, start_entity_id in incident:
+                    # Skip if either node is None
+                    if not node_entity_id or not connected_entity_id:
+                        continue
 
-                # Skip if either node is None
-                if not node_entity_id or not connected_entity_id:
-                    continue
+                    # Determine the actual direction of the edge
+                    # If the start node is the queried node, it's an outgoing edge
+                    # Otherwise, it's an incoming edge
+                    if start_entity_id == node_entity_id:
+                        # Outgoing edge: (queried_node -> connected_node)
+                        edges_dict[queried_id].append(
+                            (node_entity_id, connected_entity_id)
+                        )
+                    else:
+                        # Incoming edge: (connected_node -> queried_node)
+                        edges_dict[queried_id].append(
+                            (connected_entity_id, node_entity_id)
+                        )
 
-                # Determine the actual direction of the edge
-                # If the start node is the queried node, it's an outgoing edge
-                # Otherwise, it's an incoming edge
-                if start_entity_id == node_entity_id:
-                    # Outgoing edge: (queried_node -> connected_node)
-                    edges_dict[queried_id].append((node_entity_id, connected_entity_id))
-                else:
-                    # Incoming edge: (connected_node -> queried_node)
-                    edges_dict[queried_id].append((connected_entity_id, node_entity_id))
-
-            await result.consume()  # Ensure results are fully consumed
             return edges_dict
+
+    @READ_RETRY
+    async def get_ranked_edges_batch(
+        self, node_ids: list[str], limit: int | None
+    ) -> tuple[list[tuple[str, str, int]], int]:
+        """Rank and cut in one query; only the kept rows come back.
+
+        Deduplicates by vertex and reads each vertex's own degree, which is by
+        entity_id only because ``_ensure_entity_id_unique`` holds at startup.
+        """
+        workspace_label = self._get_workspace_label()
+        async with self._driver.session(
+            database=self._DATABASE, default_access_mode="READ"
+        ) as session:
+            query = f"""
+                UNWIND $node_ids AS id
+                MATCH (n:`{workspace_label}` {{entity_id: id}})--(m:`{workspace_label}`)
+                WITH DISTINCT
+                    CASE WHEN n.entity_id <= m.entity_id THEN n ELSE m END AS a,
+                    CASE WHEN n.entity_id <= m.entity_id THEN m ELSE n END AS b
+                WITH a.entity_id AS src, b.entity_id AS tgt,
+                     count {{ (a)--() }} + count {{ (b)--() }} AS rank
+                ORDER BY rank DESC, src ASC, tgt ASC
+                WITH collect([src, tgt, rank]) AS edges
+                RETURN size(edges) AS total,
+                       CASE WHEN $limit IS NULL THEN edges ELSE edges[..$limit] END AS kept
+            """
+            result = await session.run(query, node_ids=node_ids, limit=limit)
+            record = await result.single()
+            await result.consume()
+
+        if record is None:
+            return [], 0
+        # Re-sort each pair: Cypher orders strings differently outside the BMP.
+        kept = [(*sorted((src, tgt)), rank) for src, tgt, rank in record["kept"]]
+        return kept, record["total"]
 
     @retry(
         stop=stop_after_attempt(3),
@@ -1130,6 +1284,7 @@ class Neo4JStorage(BaseGraphStorage):
                 OSError,
             )
         ),
+        reraise=True,
     )
     async def upsert_node(self, node_id: str, node_data: dict[str, str]) -> None:
         """
@@ -1176,6 +1331,7 @@ class Neo4JStorage(BaseGraphStorage):
                 OSError,
             )
         ),
+        reraise=True,
     )
     async def upsert_nodes_batch(self, nodes: list[tuple[str, dict[str, str]]]) -> None:
         """Batch insert/update multiple nodes using a single UNWIND Cypher query.
@@ -1234,12 +1390,12 @@ class Neo4JStorage(BaseGraphStorage):
                 query = f"""
                 UNWIND $ids AS id
                 MATCH (n:`{workspace_label}` {{entity_id: id}})
-                RETURN n.entity_id AS entity_id
+                RETURN collect(n.entity_id) AS ids
                 """
                 result = await session.run(query, ids=node_ids)
-                records = await result.data()
+                record = await result.single()
                 await result.consume()
-                return {r["entity_id"] for r in records}
+                return set(record["ids"]) if record else set()
         except Exception as e:
             logger.error(
                 f"[{self.workspace}] Error during batch node existence check: {str(e)}"
@@ -1260,6 +1416,7 @@ class Neo4JStorage(BaseGraphStorage):
                 OSError,
             )
         ),
+        reraise=True,
     )
     async def upsert_edges_batch(
         self, edges: list[tuple[str, str, dict[str, str]]]
@@ -1310,6 +1467,7 @@ class Neo4JStorage(BaseGraphStorage):
                 OSError,
             )
         ),
+        reraise=True,
     )
     async def upsert_edge(
         self, source_node_id: str, target_node_id: str, edge_data: dict[str, str]
@@ -1373,7 +1531,8 @@ class Neo4JStorage(BaseGraphStorage):
 
         Returns:
             KnowledgeGraph object containing nodes and edges, with an is_truncated flag
-            indicating whether the graph was truncated due to max_nodes limit
+            indicating whether nodes were left out: by the max_nodes cap or, on the
+            plain-Cypher fallback (no APOC), by its per-node neighbor scan limit.
         """
         # Get max_nodes from global_config if not provided
         if max_nodes is None:
@@ -1613,6 +1772,7 @@ class Neo4JStorage(BaseGraphStorage):
         # Initialize queue for BFS with (node, edge, depth) tuples
         # edge is None for the starting node
         queue = deque([(start_node, None, 0)])
+        max_neighbor_records = 1000
 
         # True BFS implementation using a queue
         while queue:
@@ -1630,9 +1790,8 @@ class Neo4JStorage(BaseGraphStorage):
                 continue
 
             # This is a real, not-yet-visited, in-depth-limit node that cannot
-            # be added because the cap is already full -- that's the only
-            # condition that proves truncation. Checking the cap here (rather
-            # than after appending, or via the while-loop condition) means a
+            # be added because the node cap is already full. Checking the cap
+            # here (rather than after appending or in the while condition) means a
             # queue that runs dry exactly at max_nodes never reaches this
             # check and is never falsely reported as truncated.
             if len(visited_nodes) >= max_nodes:
@@ -1663,9 +1822,17 @@ class Neo4JStorage(BaseGraphStorage):
                 """
                 results = await session.run(query, entity_id=current_node.id)
 
-                # Get all records and release database connection
-                records = await results.fetch(1000)  # Max neighbor nodes we can handle
+                # Probe one extra row to distinguish an exact fit from an incomplete scan.
+                records = await results.fetch(max_neighbor_records + 1)
                 await results.consume()  # Ensure results are consumed
+                if len(records) > max_neighbor_records:
+                    records.pop()
+                    # Only a cut below max_depth can drop a node: neighbors of a
+                    # max_depth node are never queued. A cut there can still drop
+                    # an edge between two max_depth nodes; that residue is
+                    # accepted rather than flagging every max_depth hub.
+                    if current_depth < max_depth:
+                        result.is_truncated = True
 
                 # Process all neighbors - capture all edges but only queue unvisited nodes
                 for record in records:
@@ -1698,7 +1865,7 @@ class Neo4JStorage(BaseGraphStorage):
 
                             # Check if the same edge already exists (considering undirectedness)
                             if sorted_pair not in visited_edge_pairs:
-                                # Only add the edge if the target node is already in the result or will be added
+                                # Keep edges to visited nodes and candidates within the depth limit.
                                 if target_id in visited_nodes or (
                                     target_id not in visited_nodes
                                     and current_depth < max_depth
@@ -1715,20 +1882,25 @@ class Neo4JStorage(BaseGraphStorage):
                                     # Edge is already added to result, so we pass None as edge
                                     queue.append((target_node, None, current_depth + 1))
                                 else:
-                                    # At max depth, we've already added the edge but we don't add the node
-                                    # This prevents adding nodes beyond max_depth to the result
                                     logger.debug(
-                                        f"[{self.workspace}] Node {target_id} beyond max depth {max_depth}, edge added but node not included"
+                                        f"[{self.workspace}] Node {target_id} beyond max depth {max_depth}, skipping node and edge"
                                     )
                             else:
-                                # If target node already exists in result, we don't need to add it again
                                 logger.debug(
-                                    f"[{self.workspace}] Node {target_id} already visited, edge added but node not queued"
+                                    f"[{self.workspace}] Node {target_id} already visited, not queued"
                                 )
                         else:
                             logger.warning(
                                 f"[{self.workspace}] Skipping edge {edge_id} due to missing entity_id on target node"
                             )
+
+        # Queued neighbors can be excluded by the node cap. Filter after
+        # traversal so edges seen before both endpoints were admitted survive.
+        result.edges = [
+            edge
+            for edge in result.edges
+            if edge.source in visited_nodes and edge.target in visited_nodes
+        ]
 
         logger.info(
             f"[{self.workspace}] BFS subgraph query successful | Node count: {len(result.nodes)} | Edge count: {len(result.edges)}"
@@ -1807,6 +1979,7 @@ class Neo4JStorage(BaseGraphStorage):
                 OSError,
             )
         ),
+        reraise=True,
     )
     async def delete_node(self, node_id: str) -> None:
         """Delete a node with the specified label
@@ -1832,21 +2005,6 @@ class Neo4JStorage(BaseGraphStorage):
             logger.error(f"[{self.workspace}] Error during node deletion: {str(e)}")
             raise
 
-    @retry(
-        stop=stop_after_attempt(3),
-        wait=wait_exponential(multiplier=1, min=4, max=10),
-        retry=retry_if_exception_type(
-            (
-                neo4jExceptions.ServiceUnavailable,
-                neo4jExceptions.TransientError,
-                neo4jExceptions.WriteServiceUnavailable,
-                neo4jExceptions.ClientError,
-                neo4jExceptions.SessionExpired,
-                ConnectionResetError,
-                OSError,
-            )
-        ),
-    )
     async def remove_nodes(self, nodes: list[str]):
         """Delete multiple nodes
 
@@ -1870,6 +2028,7 @@ class Neo4JStorage(BaseGraphStorage):
                 OSError,
             )
         ),
+        reraise=True,
     )
     async def remove_edges(self, edges: list[tuple[str, str]]):
         """Delete multiple edges
@@ -2033,11 +2192,39 @@ class Neo4JStorage(BaseGraphStorage):
                     await result.consume()
                 raise
 
+    async def _find_exact_label(
+        self, session, workspace_label: str, name: str
+    ) -> list[str]:
+        """Return ``[name]`` if a node in this workspace has that entity_id, else ``[]``.
+
+        Runs through the entity_id range index (a seek, not a scan). The
+        full-text index cannot find every stored name as typed: its ``cjk``
+        analyzer drops English stopwords, so "IT" or "AT&T" index no term at
+        all, the prefix wildcard is not analyzed, so a name whose punctuation
+        the analyzer drops or splits on ("C#", ".NET") never matches, and a
+        name made only of Lucene reserved characters cannot be queried at all.
+        """
+        result = await session.run(
+            f"""
+            MATCH (n:`{workspace_label}`)
+            WHERE n.entity_id = $entity_id
+            RETURN n.entity_id AS label
+            LIMIT 1
+            """,
+            entity_id=name,
+        )
+        labels = [record["label"] async for record in result]
+        await result.consume()
+        return labels
+
     async def search_labels(self, query: str, limit: int = 50) -> list[str]:
         """
         Search labels(entity names) with fuzzy matching, using a full-text index for performance if available.
         Enhanced with Chinese, Japanese and Korean support using the CJK analyzer.
         Falls back to a slower CONTAINS search if the index is not available or fails.
+        A label equal to the stripped query is always ranked first, through an
+        exact entity_id lookup: the index misses some names (see
+        _find_exact_label). The lookup is case-sensitive.
         """
         workspace_label = self._get_workspace_label()
         query_strip = query.strip()
@@ -2054,8 +2241,14 @@ class Neo4JStorage(BaseGraphStorage):
         sanitized_query = self._sanitize_fulltext_query(query_strip)
         if not sanitized_query:
             # Query was composed entirely of reserved characters (e.g. "---").
-            # Return empty rather than falling back to a full-graph CONTAINS scan.
-            return []
+            # Only an exact name can match; never fall back to a full-graph
+            # CONTAINS scan.
+            async with self._driver.session(
+                database=self._DATABASE, default_access_mode="READ"
+            ) as session:
+                return await self._find_exact_label(
+                    session, workspace_label, query_strip
+                )
 
         # Attempt to use the full-text index first
         try:
@@ -2111,6 +2304,12 @@ class Neo4JStorage(BaseGraphStorage):
                 )
                 labels = [record["label"] async for record in result]
                 await result.consume()
+
+                exact_labels = await self._find_exact_label(
+                    session, workspace_label, query_strip
+                )
+                if exact_labels:
+                    labels = list(dict.fromkeys(exact_labels + labels))[:limit]
 
                 logger.debug(
                     f"[{self.workspace}] Full-text search ({'CJK' if is_cjk else 'Latin'}) for '{query}' returned {len(labels)} results (limit: {limit})"

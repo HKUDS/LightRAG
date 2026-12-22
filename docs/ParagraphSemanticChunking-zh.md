@@ -114,6 +114,19 @@ P chunker 直接读取 `.blocks.jsonl`，每个 content 行作为后续 TableRow
 
 切片前预扣 `<table {attrs}></table>` 外壳 token 开销，使重新包裹后的切片尽量不超过 `table_max`。每个切片重新包裹为合法的 `<table>` 标签，便于下游解析。
 
+跨越切片边界的 body 单元格 `rowspan` 会在每个切片内局部化：前一切片中该单元格的 `rowspan` 截断为本切片实际包含的行数，并在下一切片首行的同一列重复该单元格（`rowspan` 为剩余行数）。否则边界之后的行在该列没有单元格，其数值会在表头下整体左移一列。`<thead>` 行保持原样。
+
+该修复（`lightrag/chunker/_html_rowspan.py`）以整张表为单位，要么全做要么不做。只有整个表体符合一套封闭语法时才执行；其他表格一律按原样切片，并打一条 `logger.warning` 注明表格和原因，因为对只读懂一部分的表格做布局，可能把单元格放到错误的列：
+
+- 表体是一个可选的 `<thead>` 块，后接 body 行，body 行要么裸露，要么位于唯一的 `<tbody>` 内；行与行之间没有其他内容（没有注释、`<caption>`、`<colgroup>`、`<tfoot>` 或第二个 `<tbody>`）；
+- 每个 body 行都由完整的 `<td>`/`<th>` 单元格组成，单元格内容中不含表格标记（没有嵌套表格，没有省略的结束标签），且其中的标签都完整，因此单元格不会在其内部元素的带引号属性值中结束；单元格内没有声明，也没有内容不按标记解析或会改变后续解析方式的元素（`<script>`、`<style>`、`<textarea>`、`<title>`、`<xmp>`、`<iframe>`、`<noembed>`、`<noframes>`、`<noscript>`、`<plaintext>`、`<svg>`、`<math>`、`<template>`、`<select>`）；
+- 空白仅指 HTML 的 ASCII 空白，因此 U+00A0 这类字符按 HTML 的读法属于属性名或文本的一部分；
+- `rowspan`/`colspan` 在每个单元格中至多出现一次，且为 HTML 允许范围内的整数（`rowspan` 1 至 65534，`colspan` 1 至 1000）；不支持 `rowspan="0"`；
+- 任何一行都不会在上方行跨入的单元格左侧留出空列，也没有单元格的 `colspan` 伸入这样的跨行单元格：否则在该行重复的单元格会落到错误的列；
+- 布局工作量（带入每一行的 span 数加上它们覆盖的列数，对所有行求和）不超过固定预算，恶意表格无法使其退化为平方级。
+
+重复的单元格会占用行切分时未计入的 token：因此超限的切片按常规继续细分，行切分无法再细分时对半切开，若单行仍放不下，则按 §3.2.2 整表降级。body 中没有 `rowspan` 的表格切分结果与此前完全一致。
+
 #### 3.2.2 行级递归二次切片
 
 若某个行子集重新包裹后仍超过 `table_max`，则在该行子集内继续细分。**当切片收敛到单行、且该单行无法在 `target_max` 内与表头并存（单行内容本身超上限，或没超但加上表头后超上限）时，整张表退化为对原始 `<table>` 文本（其 body 天然含表头）的 R 递归字符切分，并打一条 `logger.warning` 警告**——表头内容随原表文本以纯文本形式保留，绝不被静默丢弃，也不产生「部分 `<table>` 切片 + 部分孤立字符片段」的混合输出。不需要注入表头、且单行本身装得进 `target_max` 的切片仍原样保留为合法 `<table>` 标记。该机制使可被行边界表达的表格内容尽量保留合法表格结构。
@@ -201,6 +214,8 @@ P chunker 直接读取 `.blocks.jsonl`，每个 content 行作为后续 TableRow
 
 **规则**：当一个块是 heading-only（只有标题、没有自己的正文）且紧邻的下一块层级**严格更深**时，把它**向前并入**那个更深的子块，并保留较浅的**父标题**身份；其余情况原样留给 LevelMerge。
 
+如果下一块的 `parent_headings` 非空，其开头必须与当前标题的完整路径一致。这样，某节被过滤后，留下的子块不会错挂到其他标题下。整个 sidecar 都没有记录父路径时（旧解析器），仍只按层级判断；AnchorSplit 给切分片段补的局部路径不算记录的路径。
+
 **达到的效果**：像 `## 2.4`（无正文）这样的父标题，绝不会被单独切成孤块、再被 LevelMerge 向后吞进上一个同级块 `## 2.3` 而与它真正的子内容 `### 2.4.1` 失散——标题始终随其子内容走，标题路径层级无损。
 
 某些章节只有标题、没有自己的正文（heading-only），例如：
@@ -237,7 +252,7 @@ P chunker 直接读取 `.blocks.jsonl`，每个 content 行作为后续 TableRow
 3. **层级约束**：同级合并在相同 `level` 之间发生；跨级吸收只允许浅层吸收深层，**禁止深层反向吸收浅层**。
 4. **父标题路径一致性约束**：避免跨主题污染的关键，按合并方向取严格语义——
    - **同级合并（Phase A / 尾部吸收）**：两块 `parent_headings` 必须**完全相等**（真·兄弟）。仅 `level` 相同但父链不同（如 `2.4.1` 与 `2.5.1`）不允许合并。
-   - **跨级吸收（Phase B，浅吸深）**：深块必须是浅块的**后代**——浅块的完整标题路径（`parent_headings` + 自身 `heading`，已剥离 `[part n]`）是深块 `parent_headings` 的前缀。浅块吞并不同分支的深块被禁止。
+   - **跨级吸收（Phase B，浅吸深）**：深块必须是浅块的**后代**——浅块的完整标题路径（`parent_headings` + 分片编号前的自身标题，保留原文中的 `[part n]`）是深块 `parent_headings` 的前缀。浅块吞并不同分支的深块被禁止。
    - `parent_headings` 为空（preamble / 无层级输入）的块视为路径相容，放行（无层级可污染）。
 
 #### 3.6.2 Phase A：同级合并
@@ -317,7 +332,7 @@ P chunker 直接读取 `.blocks.jsonl`，每个 content 行作为后续 TableRow
 | `chunk_overlap_token_size` | `CHUNK_P_OVERLAP_SIZE` / `chunk_overlap_token_size` | 同一内容行内长正文 fallback 与表格桥接预算的上限，默认 `100` |
 | `drop_references` | hint `drop_references`（别名 `drop_rf`）/ `CHUNK_P_DROP_REFERENCES` | 是否在分块前丢弃匹配的参考文献块，默认 `False`；**入队冻结进 `chunk_options`，并记录到 `doc_status.metadata['chunk_opts']`**（开启时记为 `drop_rf=True`） |
 | `references_tail_n` | `CHUNK_P_REFERENCES_TAIL_N` | `0` 表示扫描全部内容块（默认）；正数表示只扫描文末最后 N 个内容块；**运行时实时读 env，不快照、不进 metadata** |
-| `references_headings` | `CHUNK_P_REFERENCES_HEADINGS`（竖线分隔） | 参考文献标题前缀，默认 `References\|Bibliography\|参考文献`；英文按单词边界、大小写不敏感匹配，`参考文献` 按前缀匹配；**运行时实时读 env，不快照、不进 metadata** |
+| `references_headings` | `CHUNK_P_REFERENCES_HEADINGS`（竖线分隔） | 参考文献标题前缀，默认 `References\|Bibliography\|参考文献\|참고문헌`；先忽略 `7.`、`第七章` 等前导编号；英文按单词边界、大小写不敏感匹配；`参考文献` / `참고문헌` 忽略空格匹配，其后只能是标点或 `列表` / `目录` / `목록` 等列表词（`参考文献格式` 不匹配）；**运行时实时读 env，不快照、不进 metadata** |
 | `tokenizer` | LightRAG 已解析好的 tokenizer | 所有 token 计数与文本 overlap 截取的基准 |
 
 P 策略**不接收** `split_by_character` / `split_by_character_only`，因为正常路径由标题和段落结构驱动。

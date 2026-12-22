@@ -9,7 +9,10 @@ from pathlib import Path
 
 import pytest
 
-from lightrag.chunker.paragraph_semantic import chunking_by_paragraph_semantic
+from lightrag.chunker.paragraph_semantic import (
+    _block_to_paragraphs,
+    chunking_by_paragraph_semantic,
+)
 from lightrag.parser.external.mineru import MinerUIRBuilder
 from lightrag.sidecar.writer import write_sidecar
 from lightrag.utils import Tokenizer, TokenizerInterface
@@ -134,7 +137,12 @@ def test_adapter_merges_mixed_payloads_under_heading(tmp_path: Path) -> None:
             },
             {"type": "image", "img_path": "images/fig1.png"},
             {"type": "equation", "text": "$$E = mc^2$$"},
-            {"type": "code", "code_body": "print('ok')"},
+            {
+                "type": "code",
+                "code_body": "print('ok')",
+                "code_caption": ["Listing 1", "Smoke test"],
+                "code_footnote": ["Python 3.12"],
+            },
         ],
     )
     ir = MinerUIRBuilder().normalize_from_workdir(raw, document_name="m.pdf")
@@ -152,7 +160,10 @@ def test_adapter_merges_mixed_payloads_under_heading(tmp_path: Path) -> None:
         f"{{{{TBL:{block.tables[0].placeholder_key}}}}}",
         f"{{{{IMG:{block.drawings[0].placeholder_key}}}}}",
         f"{{{{EQ:{block.equations[0].placeholder_key}}}}}",
+        "Listing 1",
+        "Smoke test",
         "print('ok')",
+        "Python 3.12",
     ]
     assert block.content_template == "\n".join(expected_lines)
 
@@ -167,13 +178,13 @@ def test_adapter_table_and_drawing_and_equation(tmp_path: Path) -> None:
                 "table_body": [["a", "b"], ["1", "2"]],
                 "num_rows": 2,
                 "num_cols": 2,
-                "table_caption": ["Tbl"],
+                "table_caption": ["Tbl", "Totals by group"],
                 "header": [["a", "b"]],
             },
             {
                 "type": "image",
                 "img_path": "images/img_001.jpg",
-                "image_caption": ["Fig 1"],
+                "image_caption": ["Fig 1", " ", "(a) before treatment"],
                 "page_idx": 1,
                 "bbox": [10, 20, 30, 40],
             },
@@ -188,14 +199,14 @@ def test_adapter_table_and_drawing_and_equation(tmp_path: Path) -> None:
     table = table_block.tables[0]
     assert table.rows == [["a", "b"], ["1", "2"]]
     assert table.num_rows == 2 and table.num_cols == 2
-    assert table.caption == "Tbl"
+    assert table.caption == "Tbl / Totals by group"
     assert table.table_header == [["a", "b"]]
     assert table.self_ref == "content_list.json#/0"
 
     drawing_block = next(b for b in ir.blocks if b.drawings)
     drawing = drawing_block.drawings[0]
     assert drawing.fmt == "jpg"
-    assert drawing.caption == "Fig 1"
+    assert drawing.caption == "Fig 1 / (a) before treatment"
     assert drawing.self_ref == "content_list.json#/1"
     # Position carried through. The bbox-bearing item produces exactly one
     # fine-grained position (anchor + range) and is NOT also rolled into the
@@ -601,7 +612,8 @@ def test_adapter_empty_equation_dropped(tmp_path: Path) -> None:
 
 @pytest.mark.offline
 def test_adapter_empty_table_dropped(tmp_path: Path) -> None:
-    """Table items with no usable body MUST NOT enter the IR.
+    """Table items with no usable body MUST NOT enter the IR, but their
+    caption and footnote stay in the reading flow as ordinary text.
 
     MinerU sometimes misidentifies a page-number / blank region as a table
     and emits a body-less ``table`` item (missing ``table_body``/``rows``,
@@ -612,10 +624,18 @@ def test_adapter_empty_table_dropped(tmp_path: Path) -> None:
     raw = _write_bundle(
         tmp_path,
         [
-            # 1) Body field completely absent.
-            {"type": "table", "num_rows": 0, "num_cols": 0},
-            # 2) Empty string body (matches the real m012-manual.pdf bug).
-            {"type": "table", "table_body": ""},
+            # 1) Body field completely absent. Its page must not leak into
+            #    the block: nothing of it is written.
+            {"type": "table", "num_rows": 0, "num_cols": 0, "page_idx": 6},
+            # 2) Empty string body (matches the real m012-manual.pdf bug),
+            #    here with a caption and a footnote, whose page is kept.
+            {
+                "type": "table",
+                "table_body": "",
+                "table_caption": ["Table 3", "Revenue"],
+                "table_footnote": ["Unaudited"],
+                "page_idx": 1,
+            },
             # 3) Empty list body.
             {"type": "table", "rows": []},
             # 4) Grid with only blank cells.
@@ -630,7 +650,10 @@ def test_adapter_empty_table_dropped(tmp_path: Path) -> None:
     # No table placeholder should leak into the rendered content either.
     joined = "\n".join(b.content_template for b in ir.blocks)
     assert "TBL:" not in joined
+    assert "Table 3\nRevenue\nUnaudited" in joined
     assert "kept" in joined
+    anchors = {p.anchor for b in ir.blocks for p in b.positions}
+    assert anchors == {"2"}
 
 
 @pytest.mark.offline
@@ -829,16 +852,74 @@ def test_adapter_missing_content_list_raises(tmp_path: Path) -> None:
         MinerUIRBuilder().normalize_from_workdir(raw_dir, document_name="x.pdf")
 
 
+def _single_block_paragraphs(tmp_path: Path, ir) -> list[dict]:
+    """Write a single-block sidecar and recover its P-chunker paragraphs."""
+    parsed = write_sidecar(
+        ir,
+        parsed_dir=tmp_path / "doc.parsed",
+        doc_id="doc-" + "0" * 32,
+        engine="mineru",
+    )
+    content_rows = [
+        row
+        for line in Path(parsed["blocks_path"]).read_text(encoding="utf-8").splitlines()
+        if (row := json.loads(line)).get("type") == "content"
+    ]
+    assert len(content_rows) == 1
+    return _block_to_paragraphs(content_rows[0]["content"])
+
+
+_HTML_MERGED_TABLE_CASES = [
+    pytest.param(
+        (
+            '<table><thead><tr><th rowspan="2">Metric</th>'
+            '<th colspan="2">Group</th></tr><tr><th>A</th><th>B</th></tr></thead>'
+            "<tbody><tr><td>Accuracy</td><td>91%</td><td>93%</td></tr></tbody></table>"
+        ),
+        (
+            '<table><thead><tr><th rowspan="2">Metric</th>'
+            '<th colspan="2">Group</th></tr><tr><th>A</th><th>B</th></tr></thead>'
+            "<tbody><tr><td>Accuracy</td><td>91%</td><td>93%</td></tr></tbody></table>"
+        ),
+        (
+            '<thead><tr><th rowspan="2">Metric</th>'
+            '<th colspan="2">Group</th></tr><tr><th>A</th><th>B</th></tr></thead>'
+        ),
+        id="single-line",
+    ),
+    pytest.param(
+        (
+            '<table>\r\n<thead>\n<tr><th rowspan="2">Metric</th>\r'
+            '<th colspan="2">Group</th></tr>\n<tr><th>A</th><th>B</th></tr>\r\n</thead>\n'
+            "<tbody>\r\n<tr><td>Accuracy</td><td>91%</td><td>93%</td></tr>\n</tbody>\r\n</table>"
+        ),
+        (
+            '<table> <thead> <tr><th rowspan="2">Metric</th> '
+            '<th colspan="2">Group</th></tr> <tr><th>A</th><th>B</th></tr> </thead> '
+            "<tbody> <tr><td>Accuracy</td><td>91%</td><td>93%</td></tr> </tbody> </table>"
+        ),
+        (
+            '<thead> <tr><th rowspan="2">Metric</th> '
+            '<th colspan="2">Group</th></tr> <tr><th>A</th><th>B</th></tr> </thead>'
+        ),
+        id="multiline-line-breaks",
+    ),
+]
+
+
 @pytest.mark.offline
+@pytest.mark.parametrize(
+    ("table_html", "expected_html", "expected_thead"),
+    _HTML_MERGED_TABLE_CASES,
+)
 def test_adapter_html_table_preserves_merged_cells_and_extracts_thead(
     tmp_path: Path,
+    table_html: str,
+    expected_html: str,
+    expected_thead: str,
 ) -> None:
-    """MinerU HTML table_body must stay HTML so rowspan/colspan survive."""
-    table_html = (
-        '<table><thead><tr><th rowspan="2">Metric</th>'
-        '<th colspan="2">Group</th></tr><tr><th>A</th><th>B</th></tr></thead>'
-        "<tbody><tr><td>Accuracy</td><td>91%</td><td>93%</td></tr></tbody></table>"
-    )
+    """MinerU HTML table_body must stay single-line HTML so rowspan/colspan
+    survive and P chunking recovers one intact table paragraph."""
     raw = _write_bundle(
         tmp_path,
         [
@@ -853,23 +934,28 @@ def test_adapter_html_table_preserves_merged_cells_and_extracts_thead(
     table = ir.blocks[0].tables[0]
 
     assert table.rows is None
-    assert table.html == table_html
+    assert table.html == expected_html
     assert 'rowspan="2"' in table.html
     assert 'colspan="2"' in table.html
-    assert table.body_override == table_html.removeprefix("<table>").removesuffix(
-        "</table>"
+    assert (
+        table.body_override
+        == expected_html.removeprefix("<table>").removesuffix("</table>").strip()
     )
     assert table.num_rows == 3
     assert table.num_cols == 3
     assert table.caption == "Tbl"
     # The <thead> is preserved verbatim (raw HTML) so rowspan/colspan survive —
     # not flattened into a grid.
-    assert table.table_header == (
-        '<thead><tr><th rowspan="2">Metric</th>'
-        '<th colspan="2">Group</th></tr><tr><th>A</th><th>B</th></tr></thead>'
-    )
+    assert table.table_header == expected_thead
     assert 'rowspan="2"' in table.table_header
     assert 'colspan="2"' in table.table_header
+
+    # End-to-end sidecar -> P chunker paragraph recovery: the emitted <table>
+    # tag must stay on a single line so split("\n") keeps is_table=True.
+    paragraphs = _single_block_paragraphs(tmp_path, ir)
+    assert len(paragraphs) == 1
+    assert paragraphs[0]["is_table"] is True
+    assert "\r" not in paragraphs[0]["text"]
 
 
 @pytest.mark.offline
@@ -930,7 +1016,8 @@ def test_adapter_html_table_without_thead_falls_back_to_header_grid(
 ) -> None:
     """An HTML table whose markup carries no <thead> but for which MinerU
     supplied a separate ``header`` grid keeps that grid (the writer renders it to
-    a span-less <thead>) rather than silently dropping the recovered header."""
+    a span-less single-line <thead>) rather than silently dropping the recovered
+    header or leaking embedded line breaks into ``tables.json``."""
     table_html = (
         "<table><tbody><tr><td>a</td><td>b</td></tr></tbody></table>"  # no <thead>
     )
@@ -940,7 +1027,7 @@ def test_adapter_html_table_without_thead_falls_back_to_header_grid(
             {
                 "type": "table",
                 "table_body": table_html,
-                "header": [["H1", "H2"]],
+                "header": [["H1\r\n(unit)", "H2\rA\nB"]],
                 "num_rows": 1,
                 "num_cols": 2,
             }
@@ -949,7 +1036,21 @@ def test_adapter_html_table_without_thead_falls_back_to_header_grid(
     ir = MinerUIRBuilder().normalize_from_workdir(raw, document_name="h.pdf")
     table = ir.blocks[0].tables[0]
     assert table.html == table_html
-    assert table.table_header == [["H1", "H2"]]  # grid kept, not dropped
+    assert table.table_header == [["H1 (unit)", "H2 A B"]]  # grid kept & flattened
+
+    parsed_dir = tmp_path / "doc.parsed"
+    write_sidecar(
+        ir,
+        parsed_dir=parsed_dir,
+        doc_id="doc-" + "0" * 32,
+        engine="mineru",
+    )
+    tables_json = json.loads((parsed_dir / "h.tables.json").read_text(encoding="utf-8"))
+    table_entry = next(iter(tables_json["tables"].values()))
+    assert (
+        table_entry["table_header"]
+        == "<thead><tr><th>H1 (unit)</th><th>H2 A B</th></tr></thead>"
+    )
 
 
 @pytest.mark.offline

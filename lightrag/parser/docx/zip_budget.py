@@ -34,6 +34,7 @@ from lightrag.constants import (
     DEFAULT_DOCX_MAX_ENTRIES,
     DEFAULT_DOCX_MAX_UNCOMPRESSED_BYTES,
     DEFAULT_DOCX_RATIO_FLOOR_BYTES,
+    DOCX_MAX_TABLE_EXPANSION_CHARS,
 )
 from lightrag.utils import get_env_value
 
@@ -196,7 +197,35 @@ def enforce_docx_decompression_budget(source: Path | bytes, file_path: str) -> N
         )
 
 
+class DocxTableExpansionBudget:
+    """What one document's tables may add beyond the text its XML carries.
+
+    Create one per document and call :meth:`spend` BEFORE building the output
+    it pays for: the text a vertically merged cell repeats from the row above
+    (its length), and the empty slots a grid attribute or a pre-filled grid row
+    asks for (their count). Both grow with a number in the XML, not with its
+    size, and the repeated text doubles with each table nested in a merged
+    cell, so the archive budget does not bound them.
+    """
+
+    def __init__(self, limit: int = DOCX_MAX_TABLE_EXPANSION_CHARS) -> None:
+        self._limit = limit
+        self._spent = 0
+
+    def spend(self, amount: int) -> None:
+        """Count ``amount`` characters or slots; raise once over the limit."""
+        self._spent += amount
+        if self._spent > self._limit:
+            raise DocxDecompressionBudgetError(
+                "Refusing document: its tables expand to more than "
+                f"{self._limit} characters of repeated text and empty cells "
+                "(vertically merged cells, w:gridBefore, w:gridAfter, "
+                "w:gridSpan, w:tblGrid)"
+            )
+
+
 __all__ = [
     "DocxDecompressionBudgetError",
+    "DocxTableExpansionBudget",
     "enforce_docx_decompression_budget",
 ]

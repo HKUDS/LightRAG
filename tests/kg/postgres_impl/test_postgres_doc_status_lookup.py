@@ -159,16 +159,7 @@ async def test_get_doc_by_content_hash_no_match_returns_none():
 
 
 @pytest.mark.asyncio
-async def test_get_doc_by_content_hash_also_excludes_rows_pointing_at_the_excluded_id():
-    """The second half of ``exclude_doc_id`` (base contract): a row marked
-    ``is_duplicate`` with ``original_doc_id == exclude_doc_id`` is a record that
-    the content belongs to the excluded document, not an independent holder, so
-    returning it would make the asking document a duplicate of a record of
-    itself — an is_duplicate cycle whose shared source has no primary left.
-
-    It is a WHERE predicate, not a post-filter on the single returned row, so
-    ``LIMIT 1`` still yields the earliest holder that survives it.
-    """
+async def test_dedup_filters_duplicate_markers_before_limiting():
     storage = _make_storage()
     storage.db.query.return_value = [_row(id="doc-3", content_hash="hash-abc")]
 
@@ -177,12 +168,9 @@ async def test_get_doc_by_content_hash_also_excludes_rows_pointing_at_the_exclud
     assert result is not None and result[0] == "doc-3"
     sql, params = storage.db.query.call_args.args[0], storage.db.query.call_args.args[1]
     assert "id <> $3" in sql
-    # Same flag reading as _PRIMARY_PREDICATE (a non-boolean raises, fail
-    # closed); original_doc_id COALESCEd so a NULL cannot make NOT(...) NULL and
-    # drop the row.
-    assert "COALESCE((metadata->>'is_duplicate')::boolean, false)" in sql
-    assert "COALESCE(metadata->>'original_doc_id', '') = $3" in sql
-    # One parameter for both halves: the SQL reuses $3 rather than binding twice.
+    assert "AND NOT (COALESCE((metadata->>'is_duplicate')::boolean, false)" in sql
+    assert "AND (COALESCE(metadata->>'duplicate_kind', '') = 'content_hash'" in sql
+    assert "OR COALESCE(metadata->>'original_doc_id', '') = $3))" in sql
     assert params == ["test_ws", "hash-abc", "doc-1"]
     assert "ORDER BY created_at ASC, id ASC" in sql and "LIMIT 1" in sql
 
@@ -190,4 +178,4 @@ async def test_get_doc_by_content_hash_also_excludes_rows_pointing_at_the_exclud
     storage.db.query.reset_mock()
     storage.db.query.return_value = [_row(content_hash="hash-abc")]
     await storage.get_doc_by_content_hash("hash-abc")
-    assert "original_doc_id" not in storage.db.query.call_args.args[0]
+    assert "is_duplicate" not in storage.db.query.call_args.args[0]

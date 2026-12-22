@@ -60,9 +60,7 @@ export const supportedFileTypes = {
     '.textpack', // # Markdown Bundle(zip)
     '.mdx', // # MDX (Markdown + JSX)
     '.rtf', // # Rich Text Format
-    '.odt', // # OpenDocument Text
     '.tex', // # LaTeX
-    '.epub', // # Electronic Publication
     '.html', // # HyperText Markup Language
     '.htm', // # HyperText Markup Language
     '.csv', // # Comma-Separated Values
@@ -91,7 +89,8 @@ export const supportedFileTypes = {
     '.php', // # PHP source code
     '.css', // # Cascading Style Sheets
     '.scss', // # Sassy CSS
-    '.less'
+    '.less', // # Less
+    '.ipynb' // # Jupyter Notebook
   ],
   'application/pdf': ['.pdf'],
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document': ['.docx'],

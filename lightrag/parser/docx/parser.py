@@ -117,6 +117,13 @@ class NativeDocxParser(NativeParserBase):
             parse_metadata=metadata,
         )
 
+    def drawings_incomplete(self, warnings: dict[str, Any]) -> bool:
+        """An image skipped by the byte budget or unreadable was dropped."""
+        return bool(
+            warnings.get("docx_image_budget_skipped_count")
+            or warnings.get("docx_image_read_failed_count")
+        )
+
     def finalize_parse_warnings(
         self,
         warnings: dict[str, Any],

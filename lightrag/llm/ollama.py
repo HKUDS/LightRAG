@@ -14,7 +14,6 @@ import ollama
 
 from tenacity import (
     retry,
-    stop_after_attempt,
     wait_exponential,
     retry_if_exception,
     retry_if_exception_type,
@@ -25,9 +24,16 @@ from lightrag.exceptions import (
     APITimeoutError,
 )
 from lightrag.api import __api_version__
+from lightrag.llm._rate_limit_retry import (
+    RateLimitAwareRetry,
+    complete_rate_limit_budget,
+    embedding_rate_limit_budget,
+    llm_call_rate_limit_budget,
+)
 
 import numpy as np
 from typing import Any, Optional, Union
+from lightrag.embedding_usage import report_embedding_usage
 from lightrag.llm_roles import apply_llm_timeout
 from lightrag.utils import (
     embedding_timeout,
@@ -236,9 +242,7 @@ def _is_retryable_ollama_response_error(exc: BaseException) -> bool:
     exception type alone. Any other 4xx (bad model name, bad request) is a
     caller error, not a transient one, and must not be retried.
 
-    A 429 is retried without distinguishing a short throttle from an exhausted
-    Ollama Cloud usage allowance: the docs give no field to tell them apart,
-    and the cost of a wrong retry is bounded at the two backoff waits.
+    A 429 is waited out on the shared 429 schedule (``_is_ollama_rate_limit_error``).
     """
     if not isinstance(exc, ollama.ResponseError):
         return False
@@ -246,9 +250,44 @@ def _is_retryable_ollama_response_error(exc: BaseException) -> bool:
     return status >= 500 or status in _RETRYABLE_OLLAMA_4XX_STATUS_CODES
 
 
+def _is_ollama_rate_limit_error(exc: BaseException) -> bool:
+    """A throughput 429 from Ollama Cloud: retried on the shared 429 schedule.
+
+    A 429 whose message names a usage limit ("you've reached your weekly
+    usage limit", "... session usage limit ...") keeps the transient
+    schedule: an hourly, session or weekly allowance does not refill within
+    the call's timeout. The docs define no field for this, so any other 429
+    counts as a throttle, and a spent allowance reported in other words costs
+    the call's timeout rather than two backoff waits; the error still reaches
+    the caller. ``ollama.ResponseError`` keeps no response headers, so there
+    is no ``Retry-After`` to honor.
+    """
+    return (
+        isinstance(exc, ollama.ResponseError)
+        and exc.status_code == 429
+        and "usage limit" not in str(exc.error).lower()
+    )
+
+
+def _ollama_retry(budget: Any) -> RateLimitAwareRetry:
+    """The decorators' schedule: a 429 is waited out within ``budget`` (the
+    shared schedule in lightrag.llm._rate_limit_retry); every other retryable
+    error gets three attempts."""
+    return RateLimitAwareRetry(
+        wait_exponential(multiplier=1, min=4, max=10),
+        budget,
+        is_rate_limit=_is_ollama_rate_limit_error,
+        retry_after=lambda _error: None,
+    )
+
+
+_COMPLETE_RETRY = _ollama_retry(complete_rate_limit_budget)
+_EMBED_RETRY = _ollama_retry(embedding_rate_limit_budget)
+
+
 @retry(
-    stop=stop_after_attempt(3),
-    wait=wait_exponential(multiplier=1, min=4, max=10),
+    stop=_COMPLETE_RETRY.stop,
+    wait=_COMPLETE_RETRY.wait,
     # Same transient set as ollama_embed: see _RETRYABLE_OLLAMA_TRANSPORT_ERRORS
     # and _is_retryable_ollama_response_error.
     retry=(
@@ -344,9 +383,10 @@ async def _ollama_model_if_cache(
         kwargs["options"] = {k: v for k, v in options.items() if k != "think"}
 
     host = kwargs.pop("host", None)
+    request_timeout = kwargs.pop("timeout", None)
     # <= 0 or unset: None, which is the Ollama client's own default.
-    timeout = provider_timeout(kwargs.pop("timeout", None))
-    kwargs.pop("hashing_kv", None)
+    timeout = provider_timeout(request_timeout)
+    hashing_kv = kwargs.pop("hashing_kv", None)
     api_key = kwargs.pop("api_key", None)
     # fallback to environment variable when not provided explicitly
     if not api_key:
@@ -361,7 +401,9 @@ async def _ollama_model_if_cache(
     host = _coerce_host_for_cloud_model(host, model)
 
     ollama_client = ollama.AsyncClient(host=host, timeout=timeout, headers=headers)
-
+    # This function closes the client on every exit except a successful stream
+    # setup, which hands it to inner(): that generator's finally closes it.
+    stream_owns_client = False
     try:
         messages = []
         if system_prompt:
@@ -377,12 +419,35 @@ async def _ollama_model_if_cache(
 
         response = await ollama_client.chat(model=model, messages=messages, **kwargs)
         if stream:
-            """cannot cache stream response and process reasoning"""
+            # The SDK sends the request on the stream's first read, after this
+            # decorated call has returned. Retry that read with the
+            # decorator's policy; fix the 429 budget now, while the role's
+            # timeout is in context, not in the task that reads the stream.
+            budget = llm_call_rate_limit_budget(hashing_kv, request_timeout)
+            stream_policy = _ollama_retry(lambda _state: budget)
+            stream_retry = _ollama_model_if_cache.retry.copy(
+                wait=stream_policy.wait, stop=stream_policy.stop
+            )
+
+            async def read_first_chunk():
+                nonlocal response
+                # Do not reuse an iterator after its request has failed.
+                current_response, response = response, None
+                if current_response is None:
+                    current_response = await ollama_client.chat(
+                        model=model, messages=messages, **kwargs
+                    )
+                iterator = aiter(current_response)
+                first_chunk = await anext(iterator, None)
+                response = iterator
+                return first_chunk
 
             async def inner():
                 usage_counts = None
                 try:
-                    async for chunk in response:
+                    chunk = await stream_retry(read_first_chunk)
+                    # Once a chunk arrives, another request could repeat output.
+                    while chunk is not None:
                         if token_tracker:
                             # The terminal chunk (done=true) is the one carrying
                             # the counters; earlier chunks have none. Keep the
@@ -392,7 +457,13 @@ async def _ollama_model_if_cache(
                             chunk_usage = _ollama_usage_counts(chunk)
                             if chunk_usage is not None:
                                 usage_counts = chunk_usage
-                        yield chunk["message"]["content"]
+                        message = chunk["message"]
+                        if chunk.get("done_reason") == "length":
+                            # The terminal chunk can carry only the reason, no text.
+                            yield TruncatedResponse(message.get("content") or "")
+                        else:
+                            yield message["content"]
+                        chunk = await anext(response, None)
                     # After the loop, inside the try: a consumer that
                     # disconnects mid-stream (GeneratorExit) is not billed,
                     # matching the OpenAI binding. The Gemini binding accounts
@@ -414,6 +485,7 @@ async def _ollama_model_if_cache(
                     except Exception as close_error:
                         logger.warning(f"Failed to close Ollama client: {close_error}")
 
+            stream_owns_client = True
             return inner()
         else:
             model_response = response["message"]["content"]
@@ -481,26 +553,13 @@ async def _ollama_model_if_cache(
                 model_response = TruncatedResponse(model_response)
 
             return model_response
-    except Exception as e:
-        try:
-            await ollama_client._client.aclose()
-            logger.debug("Successfully closed Ollama client after exception")
-        except Exception as close_error:
-            logger.warning(
-                f"Failed to close Ollama client after exception: {close_error}"
-            )
-        raise e
     finally:
-        if not stream:
+        if not stream_owns_client:
             try:
                 await ollama_client._client.aclose()
-                logger.debug(
-                    "Successfully closed Ollama client for non-streaming response"
-                )
+                logger.debug("Successfully closed Ollama client")
             except Exception as close_error:
-                logger.warning(
-                    f"Failed to close Ollama client in finally block: {close_error}"
-                )
+                logger.warning(f"Failed to close Ollama client: {close_error}")
 
 
 async def ollama_model_complete(
@@ -543,8 +602,8 @@ async def ollama_model_complete(
     supports_asymmetric=True,
 )
 @retry(
-    stop=stop_after_attempt(3),
-    wait=wait_exponential(multiplier=1, min=4, max=10),
+    stop=_EMBED_RETRY.stop,
+    wait=_EMBED_RETRY.wait,
     # Transport errors: see _RETRYABLE_OLLAMA_TRANSPORT_ERRORS. Its
     # httpx.TimeoutException member fires on the client ``timeout``, which
     # defaults to LightRAG's embedding timeout inside a LightRAG call. With
@@ -639,21 +698,16 @@ async def ollama_embed(
         if embedding_dim is not None:
             embed_kwargs["dimensions"] = embedding_dim
         data = await ollama_client.embed(**embed_kwargs)
-        if token_tracker:
-            usage_counts = _ollama_usage_counts(data)
-            if usage_counts is not None:
-                token_tracker.add_usage(usage_counts)
+        usage_counts = _ollama_usage_counts(data)
+        if token_tracker and usage_counts is not None:
+            token_tracker.add_usage(usage_counts)
+        # For the embedding token counter check; a no-op unless one is running.
+        if usage_counts is not None:
+            report_embedding_usage(usage_counts.get("prompt_tokens"))
         return np.array(data["embeddings"])
     except Exception as e:
         logger.error(f"Error in ollama_embed: {str(e)}")
-        try:
-            await ollama_client._client.aclose()
-            logger.debug("Successfully closed Ollama client after exception in embed")
-        except Exception as close_error:
-            logger.warning(
-                f"Failed to close Ollama client after exception in embed: {close_error}"
-            )
-        raise e
+        raise
     finally:
         try:
             await ollama_client._client.aclose()

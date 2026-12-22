@@ -48,9 +48,22 @@ def test_repeated_runs_leave_valid_current_results(script, tmp_path, monkeypatch
     output, errors = tmp_path / "results.json", tmp_path / "errors.json"
     answers = ["old answer", RuntimeError("old boom")]
     answers += ["new answer", RuntimeError("new boom")]
-    rag = type("Rag", (), {"aquery": AsyncMock(side_effect=answers)})()
+
+    async def answer(*args, **kwargs):
+        rag.initialize_storages.assert_awaited_once_with()
+        value = answers.pop(0)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    rag = type(
+        "Rag",
+        (),
+        {"aquery": AsyncMock(side_effect=answer), "initialize_storages": AsyncMock()},
+    )()
     try:
         for run in ["old", "new"]:
+            rag.initialize_storages.reset_mock()
             module.run_queries_and_save_to_json(
                 [f"{run} question", f"{run} failing"], rag, None, output, errors
             )

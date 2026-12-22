@@ -13,6 +13,7 @@ import json
 from unittest.mock import MagicMock
 
 import pytest
+from redis.exceptions import ConnectionError as RedisConnectionError
 
 from lightrag.base import DocStatus
 
@@ -91,6 +92,30 @@ def _store_raw(storage, doc_id: str, payload: dict) -> None:
     a content_hash field)."""
     key = f"{storage.final_namespace}:{doc_id}"
     storage._redis.store[key] = json.dumps(payload)
+
+
+async def test_get_by_id_reraises_redis_error_after_retry_limit(
+    redis_doc_status, monkeypatch
+):
+    from lightrag.kg.redis_impl import RETRY_ATTEMPTS, RedisDocStatusStorage
+
+    attempts = 0
+
+    async def failing_get(_key):
+        nonlocal attempts
+        attempts += 1
+        raise RedisConnectionError("connection lost")
+
+    async def no_sleep(_delay):
+        pass
+
+    monkeypatch.setattr(redis_doc_status._redis, "get", failing_get)
+    monkeypatch.setattr(RedisDocStatusStorage.get_by_id.retry, "sleep", no_sleep)
+
+    with pytest.raises(RedisConnectionError):
+        await redis_doc_status.get_by_id("doc-1")
+
+    assert attempts == RETRY_ATTEMPTS
 
 
 async def test_get_doc_by_file_basename_returns_tuple_on_hit(redis_doc_status):
@@ -279,17 +304,13 @@ async def test_get_doc_by_content_hash_refuses_to_skip_an_undecodable_row(
 async def test_get_doc_by_content_hash_skips_pointer_rows_and_keeps_looking(
     redis_doc_status,
 ):
-    """Second half of ``exclude_doc_id`` (base contract): a row marked
-    ``is_duplicate`` naming the excluded id as its original is a record that the
-    content belongs to the asking document, not a holder — returning it would
-    close an is_duplicate cycle whose shared source has no primary left.
-
-    And skipping it must not stop the search: the genuine third holder below is
-    created LAST, so a fix that only re-asked while excluding the pointer would
-    still miss it.
-    """
+    """Ignore a stale marker while looking for the earliest real holder."""
     pointer = _doc(DocStatus.FAILED.value, "b.pdf", content_hash="dup")
-    pointer["metadata"] = {"is_duplicate": True, "original_doc_id": "doc-asking"}
+    pointer["metadata"] = {
+        "is_duplicate": True,
+        "duplicate_kind": "content_hash",
+        "original_doc_id": "doc-deleted",
+    }
     pointer["created_at"] = "2024-01-01T00:00:00+00:00"
     _store_raw(redis_doc_status, "doc-pointer", pointer)
 

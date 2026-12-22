@@ -1,3 +1,5 @@
+import hashlib
+import hmac
 from datetime import datetime, timedelta, timezone
 
 import jwt
@@ -39,12 +41,19 @@ _DUMMY_VERIFY_SPEC = (
 # comment in validate_token.
 MAX_TOKEN_SUBJECT_LENGTH = 256
 
+# Domain separator for the credential-version claim, so the HMAC it carries
+# can never be confused with any other value derived from TOKEN_SECRET.
+_CREDENTIAL_VERSION_CONTEXT = b"lightrag-auth-credential-version-v1"
+
 
 class TokenPayload(BaseModel):
     sub: str  # Username
     exp: datetime  # Expiration time
     role: str = "user"  # User role, default is regular user
     metadata: dict = {}  # Additional metadata
+    # Credential version of an account token (see AuthHandler._credential_version).
+    # None for guest tokens, and then left out of the encoded payload.
+    cred: str | None = None
 
 
 class AuthHandler:
@@ -71,10 +80,10 @@ class AuthHandler:
         self.expire_hours = global_args.token_expire_hours
         self.guest_expire_hours = global_args.guest_token_expire_hours
         self.accounts = {}
-        invalid_accounts = []
+        invalid_positions = []
         oversized_username_lengths = []
         if auth_accounts:
-            for account in auth_accounts.split(","):
+            for position, account in enumerate(auth_accounts.split(","), start=1):
                 try:
                     username, password = account.split(":", 1)
                     # Whitespace around the username is list padding; the
@@ -83,7 +92,7 @@ class AuthHandler:
                     if not username or not password:
                         raise ValueError
                 except ValueError:
-                    invalid_accounts.append(account)
+                    invalid_positions.append(position)
                     continue
                 if len(username) > MAX_TOKEN_SUBJECT_LENGTH:
                     # Rejected at configuration time, not at login. create_token
@@ -95,9 +104,15 @@ class AuthHandler:
                     oversized_username_lengths.append(len(username))
                     continue
                 self.accounts[username] = password
-        if invalid_accounts:
-            invalid_entries = ", ".join(invalid_accounts)
-            logger.error(f"Invalid account format in AUTH_ACCOUNTS: {invalid_entries}")
+        if invalid_positions:
+            # Only the 1-based positions are logged: a malformed entry is often
+            # a password, whole or in part (the tail of one containing a comma,
+            # an entry with no username, a missing colon).
+            logger.error(
+                "Invalid account format in AUTH_ACCOUNTS at comma-separated "
+                f"position(s) {invalid_positions}: each entry must be "
+                "user:password, and a password cannot contain a comma"
+            )
             raise ValueError(
                 "AUTH_ACCOUNTS must use comma-separated user:password pairs."
             )
@@ -145,6 +160,31 @@ class AuthHandler:
         # Known {bcrypt} account: the real verification already costs one bcrypt.
         return verify_password(plain_password, stored_password)
 
+    def _credential_version(self, username: str) -> str | None:
+        """Version tag of ``username``'s configured credential, or None if unknown.
+
+        Embedded in every account token as the ``cred`` claim and compared by
+        ``validate_token``, so a token stops authenticating once its account is
+        removed from ``AUTH_ACCOUNTS`` or its password is changed (after the
+        restart that applies the new configuration).
+
+        It MUST stay a keyed HMAC: the JWT payload is readable by its holder,
+        and an unkeyed hash of a plaintext password would hand them an
+        offline-crackable digest of it.
+        """
+        stored_password = self.accounts.get(username)
+        if stored_password is None:
+            return None
+        message = b"\0".join(
+            (
+                _CREDENTIAL_VERSION_CONTEXT,
+                username.encode("utf-8"),
+                stored_password.encode("utf-8"),
+            )
+        )
+        digest = hmac.new(self.secret.encode("utf-8"), message, hashlib.sha256)
+        return digest.hexdigest()
+
     def create_token(
         self,
         username: str,
@@ -177,10 +217,18 @@ class AuthHandler:
 
         # Create payload
         payload = TokenPayload(
-            sub=username, exp=expire, role=role, metadata=metadata or {}
+            sub=username,
+            exp=expire,
+            role=role,
+            metadata=metadata or {},
+            cred=None if role == "guest" else self._credential_version(username),
         )
 
-        return jwt.encode(payload.model_dump(), self.secret, algorithm=self.algorithm)
+        return jwt.encode(
+            payload.model_dump(exclude_none=True),
+            self.secret,
+            algorithm=self.algorithm,
+        )
 
     def validate_token(self, token: str) -> dict:
         """
@@ -247,10 +295,34 @@ class AuthHandler:
                     status_code=status.HTTP_401_UNAUTHORIZED, detail="Token expired"
                 )
 
+            role = payload.get("role", "user")
+            if self.accounts and role != "guest":
+                # An account token is valid only while the account it names
+                # still exists with the credential it was issued under. The
+                # signature alone cannot say that: removing an account or
+                # changing its password must also end the sessions issued
+                # before, including their auto-renewed successors. A token
+                # without the claim predates this check and is rejected too,
+                # which costs one re-login after the upgrade.
+                expected = self._credential_version(username)
+                presented = payload.get("cred")
+                if (
+                    expected is None
+                    or not isinstance(presented, str)
+                    # bytes: compare_digest raises TypeError on non-ASCII str.
+                    or not hmac.compare_digest(
+                        presented.encode("utf-8"), expected.encode("utf-8")
+                    )
+                ):
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Invalid token",
+                    )
+
             # Return complete payload instead of just username
             return {
                 "username": username,
-                "role": payload.get("role", "user"),
+                "role": role,
                 "metadata": payload.get("metadata", {}),
                 "exp": expire_time,
             }

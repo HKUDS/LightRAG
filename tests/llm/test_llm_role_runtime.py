@@ -3,6 +3,8 @@
 import asyncio
 import json
 from argparse import Namespace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import numpy as np
 import pytest
@@ -137,6 +139,111 @@ def test_role_max_async_env_override_keeps_other_roles_inherited(tmp_path, monke
     assert rag._get_effective_role_llm_max_async("vlm") == 10
 
 
+ROLE_CACHE_SYSTEM_PROMPT_ENV_KEYS = (
+    "EXTRACT_LLM_CACHE_SYSTEM_PROMPT",
+    "KEYWORD_LLM_CACHE_SYSTEM_PROMPT",
+    "QUERY_LLM_CACHE_SYSTEM_PROMPT",
+    "VLM_LLM_CACHE_SYSTEM_PROMPT",
+)
+
+
+@pytest.mark.asyncio
+async def test_role_cache_system_prompt_env_seed_reaches_anthropic_request(
+    tmp_path, monkeypatch
+):
+    """{ROLE}_LLM_CACHE_SYSTEM_PROMPT reaches the request anthropic_complete
+    sends, and an explicit cache_system_prompt in the role's kwargs wins."""
+    from lightrag.llm.anthropic import anthropic_complete
+
+    for env_key in ROLE_CACHE_SYSTEM_PROMPT_ENV_KEYS:
+        monkeypatch.delenv(env_key, raising=False)
+    monkeypatch.setenv("EXTRACT_LLM_CACHE_SYSTEM_PROMPT", "true")
+    monkeypatch.setenv("QUERY_LLM_CACHE_SYSTEM_PROMPT", "true")
+
+    rag = _make_rag(
+        tmp_path,
+        extract_llm_model_func=anthropic_complete,
+        query_llm_model_func=anthropic_complete,
+        query_llm_model_kwargs={"cache_system_prompt": False},
+    )
+
+    assert rag._get_effective_role_llm_kwargs("query") == {"cache_system_prompt": False}
+    # The seed is not written into the role's own kwargs.
+    assert rag._role_llm_states["extract"].kwargs is None
+
+    response = SimpleNamespace(
+        content=[SimpleNamespace(type="text", text="answer")],
+        stop_reason="end_turn",
+        usage=SimpleNamespace(
+            input_tokens=10,
+            output_tokens=4,
+            cache_creation_input_tokens=None,
+            cache_read_input_tokens=None,
+        ),
+    )
+    create = AsyncMock(return_value=response)
+    client = SimpleNamespace(messages=SimpleNamespace(create=create), close=AsyncMock())
+
+    with patch("lightrag.llm.anthropic.AsyncAnthropic", return_value=client):
+        result = await rag.role_llm_funcs["extract"](
+            "extract prompt", system_prompt="shared extraction rules"
+        )
+
+    assert result == "answer"
+    assert create.await_args.kwargs["system"] == [
+        {
+            "type": "text",
+            "text": "shared extraction rules",
+            "cache_control": {"type": "ephemeral"},
+        }
+    ]
+
+
+def test_role_cache_system_prompt_env_seed_is_ignored_with_warning(
+    tmp_path, monkeypatch, lightrag_log_records
+):
+    """A role function that does not declare cache_system_prompt never gets
+    the seed (openai_complete_if_cache would forward it into the SDK call),
+    and the ignored variable is reported: at construction, and again when a
+    runtime update moves a seeded role onto such a function. A blank value
+    is unset, not False."""
+    from lightrag.llm.anthropic import anthropic_complete
+    from lightrag.llm.openai import openai_complete_if_cache
+
+    def ignored_warnings() -> list[str]:
+        return [
+            record.getMessage().split(" ", 1)[0]
+            for record in lightrag_log_records
+            if record.levelname == "WARNING" and "has no effect" in record.getMessage()
+        ]
+
+    for env_key in ROLE_CACHE_SYSTEM_PROMPT_ENV_KEYS:
+        monkeypatch.delenv(env_key, raising=False)
+    monkeypatch.setenv("KEYWORD_LLM_CACHE_SYSTEM_PROMPT", "true")
+    monkeypatch.setenv("QUERY_LLM_CACHE_SYSTEM_PROMPT", "true")
+    monkeypatch.setenv("VLM_LLM_CACHE_SYSTEM_PROMPT", "")
+
+    rag = _make_rag(
+        tmp_path,
+        keyword_llm_model_func=openai_complete_if_cache,
+        query_llm_model_func=anthropic_complete,
+        vlm_llm_model_func=anthropic_complete,
+    )
+
+    assert "cache_system_prompt" not in rag._get_effective_role_llm_kwargs("keyword")
+    assert "cache_system_prompt" not in rag._get_effective_role_llm_kwargs("vlm")
+    assert rag._get_effective_role_llm_kwargs("query")["cache_system_prompt"] is True
+    assert ignored_warnings() == ["KEYWORD_LLM_CACHE_SYSTEM_PROMPT"]
+
+    rag.update_llm_role_config("query", model_func=openai_complete_if_cache)
+
+    assert "cache_system_prompt" not in rag._get_effective_role_llm_kwargs("query")
+    assert ignored_warnings() == [
+        "KEYWORD_LLM_CACHE_SYSTEM_PROMPT",
+        "QUERY_LLM_CACHE_SYSTEM_PROMPT",
+    ]
+
+
 @pytest.mark.asyncio
 async def test_no_role_configs_keeps_base_raw_and_wraps_each_role(tmp_path):
     """Regression: base llm_model_func must stay raw; each role still gets
@@ -215,6 +322,9 @@ def test_role_llm_config_logs_once_on_init_with_metadata(
                             "temperature": 0.1,
                             "token": "nested-token",
                             "thinking_token_budget": 2000,
+                            "max_tokens": 2048,
+                            "max_completion_tokens": 3072,
+                            "max_output_tokens": 4096,
                         },
                         "bedrock_aws_options": {
                             "region_name": "us-east-1",
@@ -232,6 +342,9 @@ def test_role_llm_config_logs_once_on_init_with_metadata(
     assert snapshot["max_async"] == 7
     assert snapshot["timeout"] == 42
     assert snapshot["metadata"]["provider_options"]["thinking_token_budget"] == 2000
+    assert snapshot["metadata"]["provider_options"]["max_tokens"] == 2048
+    assert snapshot["metadata"]["provider_options"]["max_completion_tokens"] == 3072
+    assert snapshot["metadata"]["provider_options"]["max_output_tokens"] == 4096
     assert "token" not in snapshot["metadata"]["provider_options"]
 
     headers = _role_config_headers(caplog)
@@ -415,14 +528,24 @@ async def test_aupdate_llm_role_config_updates_cache_identity(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_update_llm_role_config_with_builder_metadata(tmp_path):
+@pytest.mark.parametrize(
+    "explicit_model_func", [False, True], ids=["builder", "explicit-model-func"]
+)
+async def test_update_llm_role_config_with_builder_metadata(
+    tmp_path, explicit_model_func
+):
+    """A metadata update rebuilds the role through the registered builder,
+    unless the caller also passes model_func: that function then wins and the
+    role keeps its existing kwargs."""
+    builder_calls = []
     built_calls = []
+    explicit_calls = []
 
     def builder(role: str, meta: dict):
+        builder_calls.append((role, dict(meta)))
+
         async def built_func(*args, **kwargs):
-            built_calls.append(
-                {"role": role, "meta": dict(meta), "kwargs": dict(kwargs)}
-            )
+            built_calls.append(dict(kwargs))
             return f"{meta['model']}"
 
         return built_func, {
@@ -430,7 +553,11 @@ async def test_update_llm_role_config_with_builder_metadata(tmp_path):
             "provider_options": meta["provider_options"],
         }
 
-    rag = _make_rag(tmp_path)
+    async def explicit_func(*args, **kwargs):
+        explicit_calls.append(dict(kwargs))
+        return "explicit"
+
+    rag = _make_rag(tmp_path, query_llm_model_kwargs={"tag": "existing"})
     rag.register_role_llm_builder(builder)
     rag.set_role_llm_metadata(
         "query",
@@ -441,22 +568,35 @@ async def test_update_llm_role_config_with_builder_metadata(tmp_path):
         provider_options={"temperature": 0.1},
     )
 
-    rag.update_llm_role_config(
-        "query",
-        binding="gemini",
-        model="gemini-2.0-flash",
-        host="https://new-host",
-        api_key="new-key",
-        provider_options={"temperature": 0.3, "top_k": 8},
-    )
+    update = {
+        "binding": "gemini",
+        "model": "gemini-2.0-flash",
+        "host": "https://new-host",
+        "api_key": "new-key",
+        "provider_options": {"temperature": 0.3, "top_k": 8},
+    }
+    if explicit_model_func:
+        update["model_func"] = explicit_func
+    rag.update_llm_role_config("query", **update)
 
     result = await rag.role_llm_funcs["query"]("hello")
-    assert result == "gemini-2.0-flash"
-    assert built_calls[-1]["role"] == "query"
-    assert built_calls[-1]["meta"]["binding"] == "gemini"
-    assert built_calls[-1]["meta"]["model"] == "gemini-2.0-flash"
-    assert built_calls[-1]["kwargs"]["runtime_host"] == "https://new-host"
-    assert built_calls[-1]["kwargs"]["provider_options"]["top_k"] == 8
+    metadata = rag._role_llm_states["query"].metadata
+    assert metadata["binding"] == "gemini"
+    assert metadata["model"] == "gemini-2.0-flash"
+    assert metadata["host"] == "https://new-host"
+    if explicit_model_func:
+        assert result == "explicit"
+        assert builder_calls == []
+        assert explicit_calls[-1]["tag"] == "existing"
+        assert "runtime_host" not in explicit_calls[-1]
+    else:
+        assert result == "gemini-2.0-flash"
+        assert builder_calls[-1][0] == "query"
+        assert builder_calls[-1][1]["binding"] == "gemini"
+        assert built_calls[-1]["runtime_host"] == "https://new-host"
+        assert built_calls[-1]["provider_options"]["top_k"] == 8
+        assert "tag" not in built_calls[-1]
+    await rag.wait_for_retired_llm_queues()
 
 
 def test_update_llm_role_config_logs_after_success(tmp_path, caplog, lightrag_caplog):
@@ -1033,12 +1173,13 @@ def test_options_dict_for_role_resets_cross_provider(monkeypatch):
     )
     _clear_role_provider_env(monkeypatch, "query", OpenAILLMOptions)
     monkeypatch.setenv("QUERY_OPENAI_LLM_TOP_P", "0.6")
+    monkeypatch.setenv("QUERY_OPENAI_LLM_MAX_COMPLETION_TOKENS", "500")
 
     options = OpenAILLMOptions.options_dict_for_role(
         args, "query", is_cross_provider=True
     )
 
-    assert options == {"top_p": 0.6}
+    assert options == {"top_p": 0.6, "max_completion_tokens": 500}
 
 
 def test_options_dict_for_role_parses_nested_extra_body_cross_provider(monkeypatch):

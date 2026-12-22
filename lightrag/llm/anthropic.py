@@ -21,13 +21,13 @@ from anthropic import (
     RateLimitError,
     APITimeoutError,
 )
-from lightrag.exceptions import EmptyTruncatedResponseError
+from lightrag.exceptions import ContentPolicyViolationError, EmptyTruncatedResponseError
 from lightrag.llm_roles import apply_llm_timeout
 from lightrag.utils import (
     empty_length_truncated_hint,
     format_response_diagnostics,
     provider_timeout,
-    safe_unicode_decode,
+    StreamingUnicodeDecoder,
     logger,
     TruncatedResponse,
 )
@@ -37,9 +37,10 @@ from lightrag.api import __api_version__
 class InvalidResponseError(Exception):
     """A non-streaming response with no text content block.
 
-    Raised only when the stop reason is not ``max_tokens`` (that case raises
-    ``EmptyTruncatedResponseError``). Nothing retries it: the SDK is this
-    binding's only retry layer and does not retry a successful response.
+    A response with no text block that hit the output or context token limit
+    raises ``EmptyTruncatedResponseError`` instead. Nothing retries this error:
+    the SDK is this binding's only retry layer and does not retry a successful
+    response.
     """
 
     pass
@@ -63,7 +64,58 @@ class InvalidResponseError(Exception):
 # permanent spend-stop 429s fast, which the body-blind SDK loop cannot. This
 # binding has no such classification to protect, and the SDK's
 # ``x-should-retry`` / ``retry-after`` handling is worth keeping.
+#
+# ContentPolicyViolationError is deliberately absent from every retry path: the
+# SDK only retries transport/status failures, never a successful response, so
+# the post-response moderation verdicts classified below fail once by design.
 _DEFAULT_MAX_RETRIES = 4
+
+# Stop reasons that mean generation hit a limit rather than finishing. The
+# non-streaming path wraps partial text in TruncatedResponse; the streaming
+# path has already yielded its text, so it emits the empty marker the
+# Ollama-compatible routes use to report done_reason="length".
+_TRUNCATION_STOP_REASONS = frozenset({"max_tokens", "model_context_window_exceeded"})
+
+
+def _refusal_error(stop_details: Any) -> ContentPolicyViolationError:
+    """Build the error for ``stop_reason="refusal"``, naming the category.
+
+    ``stop_details`` (``{type: "refusal", category, explanation}``) is absent on
+    older API versions; the category is reported only when present.
+    """
+    category = getattr(stop_details, "category", None)
+    if category is None and isinstance(stop_details, dict):
+        category = stop_details.get("category")
+    detail = "stop_reason=refusal"
+    if category:
+        detail = f"{detail}, category={category}"
+    return ContentPolicyViolationError(
+        f"Anthropic API refused to generate a response ({detail})"
+    )
+
+
+def _tracker_usage(read: Any) -> dict[str, int]:
+    """Map Anthropic usage fields to the TokenTracker shape.
+
+    Anthropic's ``input_tokens`` leaves out cached input, so the cache reads
+    and writes are added back into ``prompt_tokens`` (which then means the
+    same as OpenAI's) and are also passed on separately. A cache count the
+    response doesn't carry is left out instead of being reported as 0.
+    """
+    cache_write = read("cache_creation_input_tokens")
+    cache_read = read("cache_read_input_tokens")
+    prompt_tokens = (read("input_tokens") or 0) + (cache_write or 0) + (cache_read or 0)
+    output_tokens = read("output_tokens") or 0
+    counts = {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": output_tokens,
+        "total_tokens": prompt_tokens + output_tokens,
+    }
+    if cache_read is not None:
+        counts["cached_prompt_tokens"] = cache_read
+    if cache_write is not None:
+        counts["cache_creation_tokens"] = cache_write
+    return counts
 
 
 async def anthropic_complete_if_cache(
@@ -76,9 +128,25 @@ async def anthropic_complete_if_cache(
     api_key: str | None = None,
     image_inputs: list[Any] | None = None,
     token_tracker: Any | None = None,
+    cache_system_prompt: bool = False,
     **kwargs: Any,
 ) -> Union[str, AsyncIterator[str]]:
     """Call Anthropic Messages API with LightRAG-compatible shims.
+
+    Prompt caching:
+    - ``cache_system_prompt=True`` puts a ``cache_control`` breakpoint on the
+      system prompt, so calls that share it (every chunk of an extraction
+      run) read it from Anthropic's cache instead of paying for it again.
+      Off by default: a cache write costs more than plain input, so a run
+      with only a few calls can end up paying more. Prompts below the
+      model's minimum cacheable length are simply not cached.
+    - Turn it on for the ``extract`` role only, e.g. ``RoleLLMConfig(kwargs=
+      {"cache_system_prompt": True})``. The query roles put the retrieved
+      context into the system prompt, so there every call pays for a cache
+      write that is almost never read. It does not change LightRAG's own LLM
+      cache keys.
+    - With a ``token_tracker``, cache reads and writes show up as
+      ``cached_prompt_tokens`` and ``cache_creation_tokens``.
 
     Retries:
     - The Anthropic SDK is the only retry layer (see the comment on
@@ -167,8 +235,18 @@ async def anthropic_complete_if_cache(
         )
     )
 
+    # The Messages API accepts only user and assistant turns in ``messages``;
+    # a system turn in the history (an OpenAI-style chat client sends its
+    # system prompt that way) goes to the top-level ``system`` field instead.
+    # A blank one is dropped: the API rejects an empty text block.
     messages: list[dict[str, Any]] = []
-    messages.extend(history_messages)
+    history_system_texts: list[str] = []
+    for message in history_messages:
+        if message.get("role") == "system":
+            if message["content"].strip():
+                history_system_texts.append(message["content"])
+        else:
+            messages.append(message)
     if image_inputs:
         from lightrag.llm._vision_utils import normalize_image_inputs
 
@@ -203,8 +281,25 @@ async def anthropic_complete_if_cache(
             "stream": stream,
             **kwargs,
         }
+        system_blocks: list[dict[str, Any]] = []
         if system_prompt:
-            create_params["system"] = system_prompt
+            if cache_system_prompt:
+                system_blocks.append(
+                    {
+                        "type": "text",
+                        "text": system_prompt,
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                )
+            elif not history_system_texts:
+                create_params["system"] = system_prompt
+            else:
+                system_blocks.append({"type": "text", "text": system_prompt})
+        system_blocks.extend(
+            {"type": "text", "text": text} for text in history_system_texts
+        )
+        if system_blocks:
+            create_params["system"] = system_blocks
         response = await anthropic_async_client.messages.create(**create_params)
     except APITimeoutError as e:
         # APITimeoutError subclasses APIConnectionError, so it must come first
@@ -268,21 +363,8 @@ async def anthropic_complete_if_cache(
             # block -- that must not cost the tracker a real, billed call.
             if token_tracker and getattr(response, "usage", None):
                 usage = response.usage
-                prompt_tokens = sum(
-                    getattr(usage, field, 0) or 0
-                    for field in (
-                        "input_tokens",
-                        "cache_creation_input_tokens",
-                        "cache_read_input_tokens",
-                    )
-                )
-                output_tokens = getattr(usage, "output_tokens", 0) or 0
                 token_tracker.add_usage(
-                    {
-                        "prompt_tokens": prompt_tokens,
-                        "completion_tokens": output_tokens,
-                        "total_tokens": prompt_tokens + output_tokens,
-                    }
+                    _tracker_usage(lambda field: getattr(usage, field, None))
                 )
             # When extended thinking is enabled, the content list interleaves
             # ThinkingBlock/RedactedThinkingBlock entries with the visible
@@ -298,15 +380,18 @@ async def anthropic_complete_if_cache(
             ]
             content = "".join(text_blocks) if text_blocks else None
             stop_reason = getattr(response, "stop_reason", None)
-            if content is None:
-                if stop_reason == "max_tokens":
-                    # A thinking model can spend the whole output budget on
-                    # the reasoning trace and never reach a text block. Raise
-                    # the shared EmptyTruncatedResponseError, as the OpenAI
-                    # and Gemini bindings do, so the message names the knob
-                    # to turn. Nothing retries a 200 response here (the SDK
-                    # is the only retry layer), and the same prompt and
-                    # budget would fail identically anyway.
+            if stop_reason == "refusal":
+                # Anthropic's safety classifiers declined. Raised regardless of
+                # any text that survived: flagged partial output must never be
+                # returned or cached as a complete answer.
+                raise _refusal_error(getattr(response, "stop_details", None))
+            hit_context_limit = stop_reason == "model_context_window_exceeded"
+            truncated = stop_reason in _TRUNCATION_STOP_REASONS
+            if content is None or (truncated and not content.strip()):
+                if truncated:
+                    # Reasoning can use the remaining budget before any visible
+                    # text is produced. Retrying the same prompt and limits
+                    # would not make more room for the answer.
                     block_types = [
                         getattr(block, "type", None) for block in response.content
                     ]
@@ -321,23 +406,28 @@ async def anthropic_complete_if_cache(
                         content_block_types=block_types,
                         thinking_len=thinking_len,
                     )
-                    # Judged by block type, not thinking_len: a
-                    # redacted_thinking block has no readable length but
-                    # still spent budget on reasoning.
-                    hint = empty_length_truncated_hint(
-                        "consider raising max_tokens or lowering "
-                        "thinking.budget_tokens",
-                        reasoning_consumed_budget=any(
-                            t in ("thinking", "redacted_thinking") for t in block_types
-                        ),
+                    if hit_context_limit:
+                        hint = "shorten the input or use a model with a larger context window"
+                    else:
+                        # Redacted thinking spends budget despite having no
+                        # readable length.
+                        hint = empty_length_truncated_hint(
+                            "consider raising max_tokens or lowering "
+                            "thinking.budget_tokens",
+                            reasoning_consumed_budget=any(
+                                t in ("thinking", "redacted_thinking")
+                                for t in block_types
+                            ),
+                        )
+                    message = (
+                        f"Anthropic API returned no usable text ({diagnostics}): {hint}"
                     )
-                    message = f"Anthropic API returned no text content block ({diagnostics}): {hint}"
                     logger.error(message)
                     raise EmptyTruncatedResponseError(message)
                 raise InvalidResponseError(
                     f"Anthropic API returned no text content block (stop_reason={stop_reason})"
                 )
-            if stop_reason == "max_tokens":
+            if truncated:
                 content = TruncatedResponse(content)
             return content
         finally:
@@ -348,6 +438,8 @@ async def anthropic_complete_if_cache(
 
     async def stream_response():
         usage_counts: dict[str, int] = {}
+        decoder = StreamingUnicodeDecoder()
+        truncation_stop_reason: str | None = None
         try:
             async for event in response:
                 usage = getattr(event, "usage", None)
@@ -363,6 +455,18 @@ async def anthropic_complete_if_cache(
                         value = getattr(usage, field, None)
                         if value is not None:
                             usage_counts[field] = value
+                # ``message_delta`` carries the terminal stop_reason. Raise
+                # before yielding more text: a refusal must reach the consumer
+                # as an error, never as a completed stream.
+                delta = getattr(event, "delta", None)
+                stop_reason = getattr(delta, "stop_reason", None)
+                if stop_reason == "refusal":
+                    # The request is billed: count what it spent first.
+                    if token_tracker and usage_counts:
+                        token_tracker.add_usage(_tracker_usage(usage_counts.get))
+                    raise _refusal_error(getattr(delta, "stop_details", None))
+                if stop_reason in _TRUNCATION_STOP_REASONS:
+                    truncation_stop_reason = stop_reason
                 content = (
                     event.delta.text
                     if hasattr(event, "delta")
@@ -372,26 +476,18 @@ async def anthropic_complete_if_cache(
                 )
                 if content is None:
                     continue
-                if r"\u" in content:
-                    content = safe_unicode_decode(content.encode("utf-8"))
-                yield content
+                if text := decoder.feed(content):
+                    yield text
+            if tail := decoder.flush():
+                yield tail
             if token_tracker and usage_counts:
-                prompt_tokens = sum(
-                    usage_counts.get(field, 0)
-                    for field in (
-                        "input_tokens",
-                        "cache_creation_input_tokens",
-                        "cache_read_input_tokens",
-                    )
+                token_tracker.add_usage(_tracker_usage(usage_counts.get))
+            if truncation_stop_reason is not None:
+                logger.warning(
+                    "Anthropic stream truncated by token limit "
+                    f"(stop_reason={truncation_stop_reason}), returning partial content"
                 )
-                output_tokens = usage_counts.get("output_tokens", 0)
-                token_tracker.add_usage(
-                    {
-                        "prompt_tokens": prompt_tokens,
-                        "completion_tokens": output_tokens,
-                        "total_tokens": prompt_tokens + output_tokens,
-                    }
-                )
+                yield TruncatedResponse("")
         except Exception as e:
             logger.error(f"Error in stream response: {str(e)}")
             raise
@@ -425,8 +521,16 @@ async def anthropic_complete(
     system_prompt: str | None = None,
     history_messages: list[dict[str, Any]] | None = None,
     enable_cot: bool = False,
+    cache_system_prompt: bool = False,
     **kwargs: Any,
 ) -> Union[str, AsyncIterator[str]]:
+    """Prompt-first Anthropic completion, usable as ``llm_model_func``.
+
+    ``cache_system_prompt`` is a named parameter, not left to ``**kwargs``,
+    because the ``{ROLE}_LLM_CACHE_SYSTEM_PROMPT`` env seed is applied only to
+    a function that declares it; :func:`anthropic_complete_if_cache` documents
+    what the flag does.
+    """
     apply_llm_timeout(kwargs)
     if history_messages is None:
         history_messages = []
@@ -437,69 +541,7 @@ async def anthropic_complete(
         system_prompt=system_prompt,
         history_messages=history_messages,
         enable_cot=enable_cot,
-        **kwargs,
-    )
-
-
-# Claude 3 Opus specific completion
-async def claude_3_opus_complete(
-    prompt: str,
-    system_prompt: str | None = None,
-    history_messages: list[dict[str, Any]] | None = None,
-    enable_cot: bool = False,
-    **kwargs: Any,
-) -> Union[str, AsyncIterator[str]]:
-    apply_llm_timeout(kwargs)
-    if history_messages is None:
-        history_messages = []
-    return await anthropic_complete_if_cache(
-        "claude-3-opus-20240229",
-        prompt,
-        system_prompt=system_prompt,
-        history_messages=history_messages,
-        enable_cot=enable_cot,
-        **kwargs,
-    )
-
-
-# Claude 3 Sonnet specific completion
-async def claude_3_sonnet_complete(
-    prompt: str,
-    system_prompt: str | None = None,
-    history_messages: list[dict[str, Any]] | None = None,
-    enable_cot: bool = False,
-    **kwargs: Any,
-) -> Union[str, AsyncIterator[str]]:
-    apply_llm_timeout(kwargs)
-    if history_messages is None:
-        history_messages = []
-    return await anthropic_complete_if_cache(
-        "claude-3-sonnet-20240229",
-        prompt,
-        system_prompt=system_prompt,
-        history_messages=history_messages,
-        enable_cot=enable_cot,
-        **kwargs,
-    )
-
-
-# Claude 3 Haiku specific completion
-async def claude_3_haiku_complete(
-    prompt: str,
-    system_prompt: str | None = None,
-    history_messages: list[dict[str, Any]] | None = None,
-    enable_cot: bool = False,
-    **kwargs: Any,
-) -> Union[str, AsyncIterator[str]]:
-    apply_llm_timeout(kwargs)
-    if history_messages is None:
-        history_messages = []
-    return await anthropic_complete_if_cache(
-        "claude-3-haiku-20240307",
-        prompt,
-        system_prompt=system_prompt,
-        history_messages=history_messages,
-        enable_cot=enable_cot,
+        cache_system_prompt=cache_system_prompt,
         **kwargs,
     )
 

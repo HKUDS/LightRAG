@@ -202,6 +202,15 @@ class NativeParserBase(BaseParser):
         """Map parser warnings to the ``parse_warnings`` result field (opt)."""
         return None
 
+    def drawings_incomplete(self, warnings: dict[str, Any]) -> bool:
+        """Whether ``extract`` dropped an embedded image it found (opt).
+
+        True makes the document skip cross-filename content dedup: its
+        fingerprint cannot cover the dropped image, so equal text and kept
+        images do not prove equal content.
+        """
+        return False
+
     def finalize_parse_warnings(
         self,
         warnings: dict[str, Any],
@@ -478,6 +487,8 @@ class NativeParserBase(BaseParser):
             ctx.doc_id,
             {
                 "content": make_lightrag_doc_content(parsed_data["content"]),
+                "drawing_paths": parsed_data["drawing_paths"],
+                "incomplete_drawings": self.drawings_incomplete(warnings),
                 "file_path": ctx.file_path,
                 "parse_format": FULL_DOCS_FORMAT_LIGHTRAG,
                 "sidecar_location": sidecar_uri_for(parsed_dir),

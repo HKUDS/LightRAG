@@ -1,8 +1,11 @@
 import asyncio
+import hashlib
 import importlib
 import io
 import sys
 import threading
+import unicodedata
+from datetime import datetime, timedelta
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -137,6 +140,7 @@ class _FakeRag:
         process_options=None,
         chunk_options=None,
         from_scan=False,
+        source_digests=None,
     ):
         item = {
             "input": input,
@@ -147,6 +151,7 @@ class _FakeRag:
             "process_options": process_options,
             "chunk_options": chunk_options,
             "from_scan": from_scan,
+            "source_digests": source_digests,
         }
         self.enqueued.append(item)
         return track_id
@@ -184,6 +189,7 @@ class _ScanDocStatus:
     def __init__(self, docs_by_path):
         self.docs_by_path = docs_by_path
         self.deleted_ids: list[str] = []
+        self.field_updates: list[tuple[str, dict]] = []
 
     async def get_doc_by_file_path(self, file_path):
         return self.docs_by_path.get(file_path)
@@ -257,6 +263,19 @@ class _ScanDocStatus:
             self.docs_by_path.pop(doc_id, None)
             self.deleted_ids.append(doc_id)
 
+    async def get_by_id(self, doc_id):
+        row = self.docs_by_path.get(doc_id)
+        if row is None:
+            return None
+        return {**row, "metadata": self._metadata(doc_id, row)}
+
+    async def update_doc_status_fields(self, doc_id, fields, *, missing_ok=False):
+        self.field_updates.append((doc_id, fields))
+        self.docs_by_path[doc_id].update(fields)
+
+    async def index_done_callback(self):
+        return None
+
 
 class _ScanFullDocs:
     """Minimal full_docs double for run_scanning_process.
@@ -311,6 +330,7 @@ class _ScanRag:
         parse_engine=None,
         process_options=None,
         from_scan=False,
+        source_digests=None,
     ):
         item = {
             "input": input,
@@ -320,6 +340,7 @@ class _ScanRag:
             "parse_engine": parse_engine,
             "process_options": process_options,
             "from_scan": from_scan,
+            "source_digests": source_digests,
         }
         self.enqueued.append(item)
         return track_id
@@ -500,6 +521,13 @@ async def test_pipeline_enqueue_md_defers_to_legacy_parser(tmp_path, monkeypatch
             "process_options": PROCESS_OPTION_CHUNK_FIXED,
             "chunk_options": None,
             "from_scan": False,
+            # No digest from the caller (the scan path): the file is hashed.
+            "source_digests": [
+                {
+                    "sha256": hashlib.sha256(file_path.read_bytes()).hexdigest(),
+                    "size": 25,
+                }
+            ],
         }
     ]
     # Deferred: the source stays in place until the worker archives it.
@@ -540,7 +568,10 @@ async def test_pipeline_enqueue_passes_process_options_from_filename_hint(
     rag = _FakeRag()
 
     success, returned_track_id = await pipeline_enqueue_file(
-        rag, file_path, "track-options"
+        rag,
+        file_path,
+        "track-options",
+        source_digest={"sha256": "a" * 64, "size": 7},
     )
 
     assert success is True
@@ -555,6 +586,8 @@ async def test_pipeline_enqueue_passes_process_options_from_filename_hint(
             "process_options": "iet",
             "chunk_options": None,
             "from_scan": False,
+            # A caller's digest (the upload's) is forwarded, not recomputed.
+            "source_digests": [{"sha256": "a" * 64, "size": 7}],
         }
     ]
     # Native engine deferral keeps the source file in place for the parser.
@@ -748,8 +781,27 @@ async def test_pipeline_index_texts_sets_api_default_process_options():
     assert "fixed_token" in item["chunk_options"]
 
 
+@pytest.mark.parametrize(
+    ("seeded_location", "expected_location"),
+    [
+        # The row still tracks this very file (its parse-time archive move was
+        # skipped): the scan's move is recorded, numbered name included.
+        pytest.param(
+            "already-parsed.docx",
+            "__parsed__/already-parsed_001.docx",
+            id="tracked-source",
+        ),
+        # The row's source was archived already: the input file is another
+        # file of the same name and must not take over the locator.
+        pytest.param(
+            "__parsed__/already-parsed.docx",
+            "__parsed__/already-parsed.docx",
+            id="other-file",
+        ),
+    ],
+)
 async def test_scan_processed_same_name_archives_with_unique_name(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, seeded_location, expected_location
 ):
     file_path = tmp_path / "already-parsed.docx"
     file_path.write_bytes(b"docx bytes")
@@ -763,6 +815,10 @@ async def test_scan_processed_same_name_archives_with_unique_name(
                 "status": DocStatus.PROCESSED.value,
                 "file_path": str(file_path),
                 "track_id": "track-existing",
+                "metadata": {
+                    "source_file": file_path.name,
+                    "source_location": seeded_location,
+                },
             }
         }
     )
@@ -779,6 +835,9 @@ async def test_scan_processed_same_name_archives_with_unique_name(
     assert not file_path.exists()
     assert (parsed_dir / file_path.name).read_bytes() == b"previous parsed file"
     assert (parsed_dir / "already-parsed_001.docx").read_bytes() == b"docx bytes"
+    row = rag.doc_status.docs_by_path[str(file_path)]
+    assert row["metadata"]["source_location"] == expected_location
+    assert row["metadata"]["source_file"] == file_path.name
 
 
 async def test_scan_processed_canonical_name_archives_hinted_file(
@@ -793,6 +852,12 @@ async def test_scan_processed_canonical_name_archives_hinted_file(
                 "status": DocStatus.PROCESSED.value,
                 "file_path": "already-parsed.docx",
                 "track_id": "track-existing",
+                # Never archived, but under the plain spelling: the hinted
+                # input file is an alias, not the tracked source.
+                "metadata": {
+                    "source_file": "already-parsed.docx",
+                    "source_location": "already-parsed.docx",
+                },
             }
         }
     )
@@ -808,6 +873,7 @@ async def test_scan_processed_canonical_name_archives_hinted_file(
 
     assert not file_path.exists()
     assert (tmp_path / PARSED_DIR_NAME / file_path.name).read_bytes() == b"docx bytes"
+    assert rag.doc_status.field_updates == []
 
 
 async def test_scan_archives_scan_wide_canonical_duplicates(tmp_path, monkeypatch):
@@ -1081,8 +1147,20 @@ async def test_scan_failed_with_full_docs_resumes_normally(tmp_path, monkeypatch
     assert file_path.exists()
 
 
+@pytest.mark.parametrize(
+    "stored_name, uploaded_name",
+    [
+        ("failed.docx", "failed.docx"),
+        # The stored row holds the other Unicode spelling of the uploaded name.
+        pytest.param(
+            unicodedata.normalize("NFD", "été.docx"),
+            unicodedata.normalize("NFC", "été.docx"),
+            id="other-spelling",
+        ),
+    ],
+)
 async def test_upload_rejects_same_name_failed_doc_status_without_full_docs(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, stored_name, uploaded_name
 ):
     # Other tests (e.g. test_auth.py) may replace global_args with a SimpleNamespace
     # that lacks max_upload_size; pin a known state so the upload endpoint runs.
@@ -1092,9 +1170,9 @@ async def test_upload_rejects_same_name_failed_doc_status_without_full_docs(
     doc_manager = DocumentManager(str(tmp_path))
     rag = _DuplicateUploadRag(
         {
-            "failed.docx": {
+            stored_name: {
                 "status": DocStatus.FAILED.value,
-                "file_path": "failed.docx",
+                "file_path": stored_name,
                 "track_id": "track-failed",
                 "metadata": {"error_type": "file_extraction_error"},
             }
@@ -1107,7 +1185,7 @@ async def test_upload_rejects_same_name_failed_doc_status_without_full_docs(
         if getattr(route, "name", "") == "upload_to_input_dir"
     ][-1]
     upload_file = _document_routes.UploadFile(
-        filename="failed.docx",
+        filename=uploaded_name,
         file=BytesIO(b"replacement docx bytes"),
     )
 
@@ -1117,9 +1195,9 @@ async def test_upload_rejects_same_name_failed_doc_status_without_full_docs(
     with pytest.raises(_document_routes.HTTPException) as excinfo:
         await upload_endpoint(set(), upload_file)
     assert excinfo.value.status_code == 409
-    assert "failed.docx" in excinfo.value.detail
+    assert uploaded_name in excinfo.value.detail
     assert "Status: failed" in excinfo.value.detail
-    assert not (tmp_path / "failed.docx").exists()
+    assert not (tmp_path / uploaded_name).exists()
 
 
 async def test_upload_rejects_parser_hinted_filesystem_duplicate(tmp_path, monkeypatch):
@@ -1586,8 +1664,12 @@ async def test_upload_accepts_c_when_custom_callback_is_injected(tmp_path, monke
     shared_storage = importlib.import_module("lightrag.kg.shared_storage")
     await shared_storage.initialize_pipeline_status(workspace=rag.workspace)
 
-    async def _no_op_index(rag_arg, file_path, track_id=None, admission_token=None):
-        return None
+    indexed: list = []
+
+    async def _no_op_index(
+        rag_arg, file_path, track_id=None, admission_token=None, source_digest=None
+    ):
+        indexed.append(source_digest)
 
     monkeypatch.setattr(_document_routes, "pipeline_index_file", _no_op_index)
     router = create_document_routes(rag, doc_manager)
@@ -1607,6 +1689,11 @@ async def test_upload_accepts_c_when_custom_callback_is_injected(tmp_path, monke
 
     assert response.status == "success"
     assert (tmp_path / "custom.[native-C].docx").exists()
+    # The digest of the streamed bytes goes to the enqueue, counted even
+    # without an upload size limit (max_upload_size=None above).
+    assert indexed == [
+        {"sha256": hashlib.sha256(b"docx bytes").hexdigest(), "size": 10}
+    ]
 
 
 async def test_upload_returns_409_when_scanning_classification(tmp_path, monkeypatch):
@@ -1729,7 +1816,9 @@ async def test_upload_succeeds_during_scan_processing_phase(tmp_path, monkeypatc
 
     gate = asyncio.Event()
 
-    async def _gated_index(rag_arg, file_path, track_id=None, admission_token=None):
+    async def _gated_index(
+        rag_arg, file_path, track_id=None, admission_token=None, source_digest=None
+    ):
         await gate.wait()
 
     monkeypatch.setattr(_document_routes, "pipeline_index_file", _gated_index)
@@ -2133,7 +2222,7 @@ async def test_clear_endpoint_releases_destructive_busy_on_cancellation_during_s
 
     class _CancelNow:
         @staticmethod
-        def now():
+        def now(tz=None):
             # Cancellation delivered while writing job status, inside the
             # status-init lock (which the fix moved inside the endpoint's try).
             raise asyncio.CancelledError()
@@ -2373,6 +2462,11 @@ async def test_delete_release_drives_processing_on_mailbox_work(tmp_path):
         rag, doc_manager, ["doc-1"], token=destructive_token
     )
     assert drives["n"] == 1  # mailbox work → exactly one drive
+    # job_start is timezone-aware like every other job's: a naive local
+    # time is read by clients as their own local time.
+    assert datetime.fromisoformat(pipeline_status["job_start"]).utcoffset() == (
+        timedelta(0)
+    )
     assert pipeline_status.get("busy") is False
     assert pipeline_status.get("destructive_busy") is False
 
@@ -2662,7 +2756,9 @@ async def test_two_concurrent_uploads_both_succeed_when_pipeline_busy(
 
     gate = asyncio.Event()
 
-    async def _gated_index(rag_arg, file_path, track_id=None, admission_token=None):
+    async def _gated_index(
+        rag_arg, file_path, track_id=None, admission_token=None, source_digest=None
+    ):
         await gate.wait()
 
     monkeypatch.setattr(_document_routes, "pipeline_index_file", _gated_index)
@@ -2812,6 +2908,7 @@ async def test_clear_documents_sets_and_clears_destructive_busy(tmp_path):
             self.full_relations = spy
             self.entity_chunks = spy
             self.relation_chunks = spy
+            self.chunk_kg_refs = spy
             self.entities_vdb = spy
             self.relationships_vdb = spy
             self.chunks_vdb = spy
@@ -2956,7 +3053,7 @@ async def test_delete_document_reserves_destructive_busy_synchronously(tmp_path)
 
     managed: set = set()
     response = await delete_endpoint(
-        DeleteDocRequest(doc_ids=["doc-1"]),
+        DeleteDocRequest(doc_ids=["receipt-17", " receipt-17 "]),
         managed,
     )
     assert response.status == "deletion_started"
@@ -2968,6 +3065,7 @@ async def test_delete_document_reserves_destructive_busy_synchronously(tmp_path)
     # Let the child finish; background_delete_documents releases in its finally.
     gate.set()
     await _await_managed(managed)
+    assert rag.deleted_doc_ids == [("receipt-17", False), (" receipt-17 ", False)]
     assert pipeline_status["busy"] is False
     assert pipeline_status["destructive_busy"] is False
     rag.adelete_by_doc_id = _orig_delete
@@ -3075,7 +3173,9 @@ async def test_upload_managed_task_released_on_shutdown_drain(tmp_path, monkeypa
 
     gate = asyncio.Event()
 
-    async def _gated_index(rag_arg, file_path, track_id=None, admission_token=None):
+    async def _gated_index(
+        rag_arg, file_path, track_id=None, admission_token=None, source_digest=None
+    ):
         await gate.wait()
 
     monkeypatch.setattr(_document_routes, "pipeline_index_file", _gated_index)
@@ -3422,6 +3522,90 @@ async def test_background_delete_keeps_shared_archive_when_lookup_fails(tmp_path
     assert any(
         "Archived file kept" in msg and "could not be checked" in msg for msg in history
     )
+
+
+class _VersionConfigKV:
+    """Configuration storage double that counts corpus-version writes."""
+
+    supports_strict_point_reads = True
+
+    def __init__(self):
+        self.rows = {}
+        self.writers = []
+
+    async def get_by_id_strict(self, key):
+        return self.rows.get(key)
+
+    async def upsert(self, data):
+        self.rows.update(data)
+        self.writers.extend(row["updated_by"] for row in data.values())
+
+    async def index_done_callback(self):
+        return None
+
+
+def _delete_result(status, status_code):
+    return DeletionResult(
+        status=status, doc_id="-", message=status, status_code=status_code
+    )
+
+
+@pytest.mark.parametrize(
+    "results, version_writes",
+    [
+        # One write per batch, not one per deleted document.
+        pytest.param(
+            [_delete_result("success", 200), _delete_result("success", 200)],
+            1,
+            id="two-deleted",
+        ),
+        # A deletion that failed after it could have changed data counts.
+        pytest.param(
+            [_delete_result("not_found", 404), _delete_result("fail", 500)],
+            1,
+            id="failed-after-mutation",
+        ),
+        # These exits delete nothing, so cached answers stay valid.
+        pytest.param(
+            [
+                _delete_result("not_found", 404),
+                _delete_result("not_allowed", 403),
+                _delete_result("fail", 409),
+            ],
+            0,
+            id="nothing-deleted",
+        ),
+    ],
+)
+async def test_background_delete_moves_the_corpus_version_once_per_batch(
+    tmp_path, results, version_writes
+):
+    shared_storage = importlib.import_module("lightrag.kg.shared_storage")
+    rag = _DeleteRag(None)
+    rag.configuration_storage = config = _VersionConfigKV()
+    outcomes = iter(results)
+
+    told_the_batch_owns_the_write = []
+
+    async def _adelete(doc_id, delete_llm_cache=False):
+        told_the_batch_owns_the_write.append(owned_by_batch.get())
+        return next(outcomes)
+
+    owned_by_batch = _document_routes.CORPUS_VERSION_WRITE_OWNED_BY_BATCH
+    rag.adelete_by_doc_id = _adelete
+    shared_storage.initialize_share_data()
+    await shared_storage.initialize_pipeline_status(workspace=rag.workspace)
+
+    await _document_routes.background_delete_documents(
+        rag, DocumentManager(str(tmp_path)), [f"doc-{i}" for i in range(len(results))]
+    )
+
+    assert next(outcomes, None) is None  # every document was attempted
+    # Each deletion is told the batch writes the version, so it skips its
+    # own -- and only for the length of that call.
+    assert told_the_batch_owns_the_write == [True] * len(results)
+    assert owned_by_batch.get() is False
+    assert config.writers == ["lightrag.delete_document"] * version_writes
 
 
 async def test_background_delete_removes_parser_hint_file_variants(tmp_path):
@@ -4116,12 +4300,15 @@ def test_third_party_engine_suffixes_join_allowlist_and_scan(tmp_path, monkeypat
 class _DropStorage:
     """Minimal storage stub whose drop() returns a preset result dict."""
 
-    def __init__(self, drop_result, namespace="ns", workspace="clear-test"):
+    def __init__(self, drop_result, namespace="ns", workspace="clear-test", log=None):
         self._drop_result = drop_result
         self.namespace = namespace
         self.workspace = workspace
+        self._log = log
 
     async def drop(self):
+        if self._log is not None:
+            self._log.append(self.namespace)
         return self._drop_result
 
 
@@ -4130,19 +4317,21 @@ class _ClearRag:
 
     def __init__(self, chunks_drop_result):
         self.workspace = "clear-test"
+        self.dropped: list[str] = []
         ok = {"status": "success", "message": "data dropped"}
-        self.text_chunks = _DropStorage(ok, "text_chunks")
-        self.full_docs = _DropStorage(ok, "full_docs")
-        self.full_entities = _DropStorage(ok, "full_entities")
-        self.full_relations = _DropStorage(ok, "full_relations")
-        self.entity_chunks = _DropStorage(ok, "entity_chunks")
-        self.relation_chunks = _DropStorage(ok, "relation_chunks")
-        self.entities_vdb = _DropStorage(ok, "entities")
-        self.relationships_vdb = _DropStorage(ok, "relationships")
+        self.text_chunks = _DropStorage(ok, "text_chunks", log=self.dropped)
+        self.full_docs = _DropStorage(ok, "full_docs", log=self.dropped)
+        self.full_entities = _DropStorage(ok, "full_entities", log=self.dropped)
+        self.full_relations = _DropStorage(ok, "full_relations", log=self.dropped)
+        self.entity_chunks = _DropStorage(ok, "entity_chunks", log=self.dropped)
+        self.relation_chunks = _DropStorage(ok, "relation_chunks", log=self.dropped)
+        self.chunk_kg_refs = _DropStorage(ok, "chunk_kg_refs", log=self.dropped)
+        self.entities_vdb = _DropStorage(ok, "entities", log=self.dropped)
+        self.relationships_vdb = _DropStorage(ok, "relationships", log=self.dropped)
         # The storage under test: drop() result is configurable.
-        self.chunks_vdb = _DropStorage(chunks_drop_result, "chunks")
-        self.chunk_entity_relation_graph = _DropStorage(ok, "graph")
-        self.doc_status = _DropStorage(ok, "doc_status")
+        self.chunks_vdb = _DropStorage(chunks_drop_result, "chunks", log=self.dropped)
+        self.chunk_entity_relation_graph = _DropStorage(ok, "graph", log=self.dropped)
+        self.doc_status = _DropStorage(ok, "doc_status", log=self.dropped)
 
 
 def _clear_endpoint(router):
@@ -4192,3 +4381,19 @@ async def test_clear_documents_succeeds_when_all_drops_succeed(tmp_path):
     response = await _clear_endpoint(router)()
 
     assert response.status == "success"
+    assert sorted(rag.dropped) == sorted(
+        [
+            "text_chunks",
+            "full_docs",
+            "full_entities",
+            "full_relations",
+            "entity_chunks",
+            "relation_chunks",
+            "chunk_kg_refs",
+            "entities",
+            "relationships",
+            "chunks",
+            "graph",
+            "doc_status",
+        ]
+    )

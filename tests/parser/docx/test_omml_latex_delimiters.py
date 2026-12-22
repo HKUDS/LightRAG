@@ -23,7 +23,12 @@ from lightrag.parser.docx.omml.ommlparser import (
 MATH_NS = 'xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"'
 
 
-def _delimited(beg: str, end: str) -> ET.Element:
+def _chr(tag: str, val: str | None) -> str:
+    """Write ``m:<tag>``; ``None`` leaves out its ``m:val`` attribute."""
+    return f"<m:{tag}/>" if val is None else f'<m:{tag} m:val="{val}"/>'
+
+
+def _delimited(beg: str | None, end: str | None) -> ET.Element:
     """Build an ``m:oMath`` holding a single delimited ``x``.
 
     Word writes the element with an empty value for a one-sided delimiter, so
@@ -31,7 +36,7 @@ def _delimited(beg: str, end: str) -> ET.Element:
     """
     return ET.fromstring(
         f"<m:oMath {MATH_NS}><m:d>"
-        f'<m:dPr><m:begChr m:val="{beg}"/><m:endChr m:val="{end}"/></m:dPr>'
+        f"<m:dPr>{_chr('begChr', beg)}{_chr('endChr', end)}</m:dPr>"
         "<m:e><m:r><m:t>x</m:t></m:r></m:e></m:d></m:oMath>"
     )
 
@@ -60,6 +65,11 @@ def test_other_delimiters_are_unchanged(beg, end, expected):
     [
         ("{", "", r"\left\{ x \right."),
         ("", "}", r"\left. x \right\}"),
+        # A malformed DOCX omits the schema-required m:val; Word draws that
+        # side as empty, not as the "(" / ")" default.
+        ("{", None, r"\left\{ x \right."),
+        (None, "}", r"\left. x \right\}"),
+        (None, None, "x"),
     ],
 )
 @pytest.mark.offline
@@ -117,13 +127,16 @@ def test_delimiter_side_follows_position_not_character(beg, end, expected):
     assert convert_omml_to_latex(_delimited(beg, end)) == expected
 
 
-def _matrix(beg: str, end: str) -> ET.Element:
-    """Build an ``m:oMath`` holding a one-cell matrix inside a delimiter."""
+_MATRIX = "<m:m><m:mr><m:e><m:r><m:t>a</m:t></m:r></m:e></m:mr></m:m>"
+_MATRIX_ARG = f"<m:e>{_MATRIX}</m:e>"
+
+
+def _matrix(beg: str, end: str, elements: str = _MATRIX_ARG) -> ET.Element:
+    """Wrap the given matrix expression in a delimiter."""
     return ET.fromstring(
         f"<m:oMath {MATH_NS}><m:d>"
         f'<m:dPr><m:begChr m:val="{beg}"/><m:endChr m:val="{end}"/></m:dPr>'
-        "<m:e><m:m><m:mr><m:e><m:r><m:t>a</m:t></m:r></m:e></m:mr></m:m></m:e>"
-        "</m:d></m:oMath>"
+        f"{elements}</m:d></m:oMath>"
     )
 
 
@@ -159,6 +172,25 @@ def test_both_angle_bracket_spellings_reach_the_map(beg, end):
     )
 
 
+@pytest.mark.offline
+def test_a_text_ampersand_does_not_split_a_matrix_cell() -> None:
+    # The row separator is " & ", so a literal & in a cell used to be emitted
+    # verbatim: this 2x2 row holding R&D rendered as three cells.
+    matrix = ET.fromstring(
+        f"<m:oMath {MATH_NS}><m:m>"
+        "<m:mr><m:e><m:r><m:t>R&amp;D</m:t></m:r></m:e>"
+        "<m:e><m:r><m:t>b</m:t></m:r></m:e></m:mr>"
+        "<m:mr><m:e><m:r><m:t>c</m:t></m:r></m:e>"
+        "<m:e><m:r><m:t>d</m:t></m:r></m:e></m:mr>"
+        "</m:m></m:oMath>"
+    )
+
+    assert (
+        convert_omml_to_latex(matrix)
+        == r"\begin{matrix} R\&D & b \\ c & d \end{matrix}"
+    )
+
+
 @pytest.mark.parametrize(
     ("beg", "end", "expected"),
     [
@@ -188,22 +220,60 @@ def test_double_angle_brackets_are_fixed_size(beg, end, expected):
 
 
 @pytest.mark.parametrize(
-    ("beg", "end", "expected"),
+    ("math", "expected"),
     [
-        ("（", "）", r"\begin{pmatrix} a \end{pmatrix}"),
-        ("｜", "｜", r"\begin{vmatrix} a \end{vmatrix}"),
-        ("‖", "‖", r"\begin{Vmatrix} a \end{Vmatrix}"),
+        (_matrix("（", "）"), r"\begin{pmatrix} a \end{pmatrix}"),
+        (_matrix("｜", "｜"), r"\begin{vmatrix} a \end{vmatrix}"),
+        (_matrix("‖", "‖"), r"\begin{Vmatrix} a \end{Vmatrix}"),
         # bmatrix is reached through the square bracket these map to.
-        ("[", "]", r"\begin{bmatrix} a \end{bmatrix}"),
-        ("【", "】", r"\begin{bmatrix} a \end{bmatrix}"),
+        (_matrix("[", "]"), r"\begin{bmatrix} a \end{bmatrix}"),
+        (_matrix("【", "】"), r"\begin{bmatrix} a \end{bmatrix}"),
+        (
+            _matrix(
+                "(",
+                ")",
+                f"<m:e><m:r><m:t>I+</m:t></m:r>{_MATRIX}<m:r><m:t>-B</m:t></m:r></m:e>",
+            ),
+            r"\left( I+\begin{matrix} a \end{matrix}-B \right)",
+        ),
+        (
+            _matrix("[", "]", _MATRIX_ARG + "<m:e><m:r><m:t>y</m:t></m:r></m:e>"),
+            r"\left[ \begin{matrix} a \end{matrix}|y \right]",
+        ),
+        (
+            _matrix("(", ")", f"<m:e><m:m><m:mr>{_MATRIX_ARG}</m:mr></m:m></m:e>"),
+            r"\begin{pmatrix} \begin{matrix} a \end{matrix} \end{pmatrix}",
+        ),
+        (
+            _matrix(
+                "(",
+                ")",
+                f"<m:e>{_MATRIX}<m:r><m:t>-B</m:t></m:r></m:e>",
+            ),
+            r"\left( \begin{matrix} a \end{matrix}-B \right)",
+        ),
+        # m:ctrlPr renders nothing, so it must not count as a second part.
+        (
+            _matrix("(", ")", f"<m:e>{_MATRIX}<m:ctrlPr/></m:e>"),
+            r"\begin{pmatrix} a \end{pmatrix}",
+        ),
+    ],
+    ids=[
+        "fullwidth-parentheses",
+        "fullwidth-bars",
+        "double-bars",
+        "square-brackets",
+        "cjk-brackets",
+        "terms-on-both-sides",
+        "separate-arguments",
+        "only-outer-matrix-gets-parentheses",
+        "term-after-matrix",
+        "control-properties-are-ignored",
     ],
 )
 @pytest.mark.offline
-def test_matrix_flavour_follows_the_normalized_delimiter(beg, end, expected):
-    # The matrix branch compares the character itself rather than looking it up,
-    # so normalizing at the lookup alone would leave a fullwidth-delimited
-    # matrix falling through to bmatrix.
-    assert convert_omml_to_latex(_matrix(beg, end)) == expected
+def test_matrix_flavour_follows_the_normalized_delimiter(math, expected):
+    assert convert_omml_to_latex(math) == expected
 
 
 @pytest.mark.parametrize(
@@ -231,20 +301,35 @@ def test_matrix_without_a_named_environment_keeps_its_own_delimiters(
 
 @pytest.mark.parametrize(
     ("sep", "expected"),
-    [("｜", "|"), ("，", ","), ("；", ";"), ("：", ":"), ("．", "."), ("／", "/")],
+    [
+        # sepChr is emitted verbatim between the elements, so a fullwidth bar
+        # would otherwise put a CJK codepoint into math mode.
+        ("｜", "|"),
+        ("，", ","),
+        ("；", ";"),
+        ("：", ":"),
+        ("．", "."),
+        ("／", "/"),
+        # An empty m:val is valid and means no separator; Word renders a
+        # malformed sepChr without m:val the same way, so it must neither
+        # raise and fail the whole document nor fall back to "|".
+        (None, ""),
+        ("", ""),
+    ],
 )
 @pytest.mark.offline
-def test_fullwidth_separator_is_normalized(sep, expected):
-    # sepChr is emitted verbatim between the elements, so a fullwidth bar would
-    # otherwise put a CJK codepoint into math mode.
+def test_separator_is_normalized_or_defaulted(sep, expected):
     assert convert_omml_to_latex(_separated(sep)) == f"\\left( x{expected}y \\right)"
 
 
-def _separated(sep: str) -> ET.Element:
-    """Build an ``m:oMath`` holding two elements split by ``sep``."""
+def _separated(sep: str | None) -> ET.Element:
+    """Build an ``m:oMath`` holding two elements split by ``sep``.
+
+    ``None`` writes an ``m:sepChr`` without its ``m:val`` attribute.
+    """
     return ET.fromstring(
         f"<m:oMath {MATH_NS}><m:d>"
-        f'<m:dPr><m:begChr m:val="("/><m:endChr m:val=")"/><m:sepChr m:val="{sep}"/></m:dPr>'
+        f'<m:dPr><m:begChr m:val="("/><m:endChr m:val=")"/>{_chr("sepChr", sep)}</m:dPr>'
         "<m:e><m:r><m:t>x</m:t></m:r></m:e>"
         "<m:e><m:r><m:t>y</m:t></m:r></m:e>"
         "</m:d></m:oMath>"
@@ -291,6 +376,102 @@ def test_delimiter_of_a_latex_special_character_never_reaches_the_output():
     assert convert_omml_to_latex(_delimited("＆", "％")) == r"\left( x \right)"
 
 
+@pytest.mark.parametrize(
+    ("lead", "phant_pr", "base", "expected"),
+    [
+        # Without m:show, or with it on, the base is shown (Word's \smash).
+        ("a+", "", "x", r"a+x"),
+        (
+            "a+",
+            '<m:phantPr><m:show m:val="1"/><m:zeroAsc m:val="1"/></m:phantPr>',
+            "x",
+            r"a+x",
+        ),
+        ("a+", "<m:phantPr><m:show/></m:phantPr>", "x", r"a+x"),
+        # m:show off hides it but keeps its space (Word's \phantom).
+        ("a+", '<m:phantPr><m:show m:val="0"/></m:phantPr>', "x", r"a+\phantom{x}"),
+        ("a+", '<m:phantPr><m:show m:val="off"/></m:phantPr>', "x", r"a+\phantom{x}"),
+        (
+            "a+",
+            '<m:phantPr><m:show m:val="false"/></m:phantPr>',
+            "x",
+            r"a+\phantom{x}",
+        ),
+        # The base is escaped with the whole equation: the backslash before it
+        # already escapes its brace, which must not gain a second one.
+        ("a\\", "", "{", r"a\{"),
+    ],
+    ids=[
+        "no-show",
+        "smash",
+        "show-without-val",
+        "hidden",
+        "hidden-off",
+        "hidden-false",
+        "escape-spans-phantom",
+    ],
+)
+@pytest.mark.offline
+def test_phantom_keeps_its_base(lead, phant_pr, base, expected):
+    # No existing test covers m:phant; the tests above build m:d.
+    math = ET.fromstring(
+        f"<m:oMath {MATH_NS}><m:r><m:t>{lead}</m:t></m:r>"
+        f"<m:phant>{phant_pr}<m:e><m:r><m:t>{base}</m:t></m:r></m:e></m:phant></m:oMath>"
+    )
+    assert convert_omml_to_latex(math) == expected
+
+
+_HIDE_ALL = "<m:hideTop/><m:hideBot/><m:hideLeft/><m:hideRight/>"
+
+
+@pytest.mark.parametrize(
+    ("box_pr", "expected"),
+    [
+        # A plain border box, and one whose hides are switched off, is boxed.
+        ("", r"a+\boxed{x}"),
+        (
+            '<m:borderBoxPr><m:hideTop m:val="0"/><m:hideBot m:val="off"/>'
+            '<m:hideLeft m:val="false"/><m:hideRight m:val="0"/></m:borderBoxPr>',
+            r"a+\boxed{x}",
+        ),
+        # Hiding only some sides has no LaTeX form; the box stays.
+        ("<m:borderBoxPr><m:hideTop/><m:hideBot/></m:borderBoxPr>", r"a+\boxed{x}"),
+        # All four sides hidden: no box is drawn.
+        (f"<m:borderBoxPr>{_HIDE_ALL}</m:borderBoxPr>", r"a+x"),
+        # Word's cancel: no box, a diagonal strike.
+        (f"<m:borderBoxPr>{_HIDE_ALL}<m:strikeBLTR/></m:borderBoxPr>", r"a+\cancel{x}"),
+        (
+            f'<m:borderBoxPr>{_HIDE_ALL}<m:strikeTLBR m:val="1"/></m:borderBoxPr>',
+            r"a+\bcancel{x}",
+        ),
+        (
+            f"<m:borderBoxPr>{_HIDE_ALL}<m:strikeBLTR/><m:strikeTLBR/></m:borderBoxPr>",
+            r"a+\xcancel{x}",
+        ),
+        # A strike over a visible box keeps the box.
+        ("<m:borderBoxPr><m:strikeBLTR/></m:borderBoxPr>", r"a+\cancel{\boxed{x}}"),
+    ],
+    ids=[
+        "plain",
+        "hides-off",
+        "partial-hide",
+        "all-hidden",
+        "cancel",
+        "bcancel",
+        "xcancel",
+        "strike-over-box",
+    ],
+)
+@pytest.mark.offline
+def test_border_box_honours_hidden_sides_and_strikes(box_pr, expected):
+    # No existing test covers m:borderBox; built like test_phantom_keeps_its_base.
+    math = ET.fromstring(
+        f"<m:oMath {MATH_NS}><m:r><m:t>a+</m:t></m:r>"
+        f"<m:borderBox>{box_pr}<m:e><m:r><m:t>x</m:t></m:r></m:e></m:borderBox></m:oMath>"
+    )
+    assert convert_omml_to_latex(math) == expected
+
+
 @pytest.mark.offline
 def test_delimiter_map_keys_are_nfkc_normalized():
     # Lookups are handed an NFKC-normalized character, so a key that is not in
@@ -298,3 +479,78 @@ def test_delimiter_map_keys_are_nfkc_normalized():
     # dead code. This guards every future entry, not just that one.
     keys = [*DELIMITER_MAP, *FIXED_SIZE_DELIMITER_MAP]
     assert [k for k in keys if unicodedata.normalize("NFKC", k) != k] == []
+
+
+_ANGLED_X = (
+    '<m:d><m:dPr><m:begChr m:val="⟨"/><m:endChr m:val="⟩"/></m:dPr>'
+    "<m:e><m:r><m:t>x</m:t></m:r></m:e></m:d>"
+)
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        # \rangle is a control word: a letter written right after it extends
+        # its name, and "\right\rangley" is an undefined command.
+        (_ANGLED_X + "<m:r><m:t>y</m:t></m:r>", r"\left\langle x \right\rangle y"),
+        # Only a letter does that, so every other follower stays as it was.
+        (_ANGLED_X + "<m:r><m:t>2</m:t></m:r>", r"\left\langle x \right\rangle2"),
+        # ... and so does a letter after a delimiter that is not a control word.
+        (
+            "<m:d><m:e><m:r><m:t>x</m:t></m:r></m:e></m:d><m:r><m:t>y</m:t></m:r>",
+            r"\left( x \right)y",
+        ),
+        # The elements of a delimiter with an empty separator are joined too.
+        (
+            '<m:d><m:dPr><m:sepChr m:val=""/></m:dPr>'
+            f"<m:e>{_ANGLED_X}</m:e><m:e><m:r><m:t>y</m:t></m:r></m:e></m:d>",
+            r"\left( \left\langle x \right\rangle y \right)",
+        ),
+        # ... and the texts of one run, where the control word comes from m:t.
+        ("<m:r><m:t>≜</m:t><m:t>y</m:t></m:r>", r"\triangleq y"),
+    ],
+    ids=["letter", "digit", "after-parenthesis", "empty-separator", "same-run"],
+)
+@pytest.mark.offline
+def test_control_word_is_separated_from_a_following_letter(body, expected):
+    # test_other_delimiters_are_unchanged has nothing after the delimiter.
+    math = ET.fromstring(f"<m:oMath {MATH_NS}>{body}</m:oMath>")
+    assert convert_omml_to_latex(math) == expected
+
+
+@pytest.mark.parametrize(
+    ("chr_val", "operator"),
+    [
+        # Word's large-operator gallery writes these as m:chr; each one used
+        # to fall back to \sum, turning a direct sum into a sum.
+        ("⨀", r"\bigodot"),
+        ("⨁", r"\bigoplus"),
+        ("⨂", r"\bigotimes"),
+        ("⨄", r"\biguplus"),
+        ("⨆", r"\bigsqcup"),
+        # An operator with no command keeps its own glyph.
+        ("∱", r"\mathop{∱}"),
+        # ...escaped where the glyph is LaTeX syntax, or the formula would
+        # not render at all.
+        ("{", r"\mathop{\{}"),
+        ("}", r"\mathop{\}}"),
+        ("\\", r"\mathop{\backslash}"),
+        ("_", r"\mathop{\_}"),
+        ("^", r"\mathop{\text{\textasciicircum}}"),
+        ("~", r"\mathop{\text{\textasciitilde}}"),
+        # Without m:chr the operator is the integral.
+        (None, r"\int"),
+        ("∑", r"\sum"),
+    ],
+)
+@pytest.mark.offline
+def test_nary_operator_keeps_its_meaning(chr_val, operator):
+    # No existing test covers m:nary; the delimiter tests above build m:d.
+    pr = "" if chr_val is None else f"<m:naryPr>{_chr('chr', chr_val)}</m:naryPr>"
+    math = ET.fromstring(
+        f"<m:oMath {MATH_NS}><m:nary>{pr}"
+        "<m:sub><m:r><m:t>i=1</m:t></m:r></m:sub>"
+        "<m:sup><m:r><m:t>n</m:t></m:r></m:sup>"
+        "<m:e><m:r><m:t>x</m:t></m:r></m:e></m:nary></m:oMath>"
+    )
+    assert convert_omml_to_latex(math) == operator + "_{i=1}^{n}{x}"

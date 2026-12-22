@@ -6,7 +6,8 @@ import re
 import zlib
 from functools import partial
 from hashlib import md5
-from typing import Any, Awaitable, Callable, final
+from math import isfinite
+from typing import Any, Awaitable, Callable, Collection, final
 from dataclasses import dataclass
 import numpy as np
 import time
@@ -22,12 +23,14 @@ from lightrag.utils import (
     compute_mdhash_id,
     log_without_raising,
     logger,
+    read_json_text,
     validate_workspace,
 )
 
 from lightrag.base import BaseVectorStorage
 from lightrag.constants import DEFAULT_QUERY_PRIORITY
 from nano_vectordb import NanoVectorDB
+from nano_vectordb import dbs as _nano_dbs
 from . import file_fingerprint
 from .vector_space import (
     assert_vector_space_matches,
@@ -103,6 +106,32 @@ def _sanitize_record_value(value: Any) -> Any:
             for k, v in value.items()
         }
     return value
+
+
+def _load_nano_storage(file_name):
+    """``nano_vectordb.dbs.load_storage``, reading through ``read_json_text``.
+
+    It must stay a drop-in for the library's loader: the same return shape, and
+    the same exceptions for a truncated file, a damaged matrix or a foreign
+    payload, because ``_build_client`` classifies a refusal by exception type.
+    One departure, by design: a leading UTF-8 BOM is dropped instead of refused.
+    Why the library's text-mode read is replaced: *Reading a snapshot file* in
+    ``docs/design/FileBackedSnapshotContract.md``.
+    """
+    if not os.path.exists(file_name):
+        return None
+    data = json.loads(read_json_text(file_name))
+    data["matrix"] = _nano_dbs.buffer_string_to_array(data["matrix"]).reshape(
+        -1, data["embedding_dim"]
+    )
+    _nano_dbs.logger.info(f"Load {data['matrix'].shape} data")
+    return data
+
+
+# ``NanoVectorDB.__post_init__`` resolves ``load_storage`` from its module
+# globals at call time and offers no hook, so the module attribute is the one
+# place a loader can be supplied without re-implementing the constructor.
+_nano_dbs.load_storage = _load_nano_storage
 
 
 @final
@@ -378,7 +407,9 @@ class NanoVectorDBStorage(BaseVectorStorage):
         treats as absent evidence rather than as a mismatch.
         """
         try:
-            with open(self._client_file_name, encoding="utf-8") as f:
+            # ``utf-8-sig``: the loader drops a leading BOM, so this probe must
+            # too, or a BOM file's mismatch is reported as a bare assert.
+            with open(self._client_file_name, encoding="utf-8-sig") as f:
                 stored = json.load(f)
         except (OSError, ValueError):
             return None
@@ -753,39 +784,16 @@ class NanoVectorDBStorage(BaseVectorStorage):
         ]
 
         if to_embed:
-            contents = [pdoc.record["content"] for _, pdoc in to_embed]
-            batches = [
-                contents[i : i + self._max_batch_size]
-                for i in range(0, len(contents), self._max_batch_size)
-            ]
-            logger.info(
-                f"[{self.workspace}] {self.namespace} flush: embedding "
-                f"{len(to_embed)} vectors in {len(batches)} batch(es) "
-                f"(batch_num={self._max_batch_size})"
+
+            def _store(batch, vectors) -> None:
+                for (_, pdoc), embedding in zip(batch, vectors):
+                    pdoc.vector = embedding
+
+            await self._embed_pending_batches(
+                to_embed,
+                [pdoc.record["content"] for _, pdoc in to_embed],
+                _store,
             )
-            try:
-                embeddings_list = await asyncio.gather(
-                    *[
-                        self.embedding_func(batch, context="document")
-                        for batch in batches
-                    ]
-                )
-            except Exception as e:
-                logger.error(
-                    f"[{self.workspace}] Error embedding pending vector ops "
-                    f"(upserts={len(to_embed)}): {e}"
-                )
-                raise
-            embeddings = np.concatenate(embeddings_list)
-            if len(embeddings) != len(to_embed):
-                # Explicit raise (not a log): a mismatch would mis-pair vectors
-                # with records. Keep pending intact so the next flush retries.
-                raise RuntimeError(
-                    f"[{self.workspace}] embedding is not 1-1 with pending data, "
-                    f"{len(embeddings)} != {len(to_embed)}"
-                )
-            for (_, pdoc), embedding in zip(to_embed, embeddings):
-                pdoc.vector = embedding
 
         list_data = []
         for _, pdoc in pending_items:
@@ -951,8 +959,16 @@ class NanoVectorDBStorage(BaseVectorStorage):
                 "wrote.",
             )
 
+    def doc_filter_unavailable(self) -> str | None:
+        return self._chunk_doc_filter_unavailable()
+
     async def query(
-        self, query: str, top_k: int, query_embedding: list[float] = None
+        self,
+        query: str,
+        top_k: int,
+        query_embedding: list[float] = None,
+        *,
+        doc_ids: Collection[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Similarity search over data already materialized into ``self._client``.
 
@@ -963,6 +979,15 @@ class NanoVectorDBStorage(BaseVectorStorage):
         ``get_vectors_by_ids``, which consult both buffers) or flush first.
         Matches the contract documented for the other buffering backends.
         """
+        # nano-vectordb selects with ``np.argsort(...)[-top_k:]``: for top_k=0
+        # that slice is the whole array and a negative value drops only the
+        # best rows, so a non-positive k would return rows nobody asked for.
+        if top_k < 1:
+            raise ValueError(f"top_k must be a positive integer (got {top_k!r}).")
+        allowed = self._doc_filter_ids(doc_ids)
+        if allowed is not None and not allowed:
+            return []
+
         # Use provided embedding or compute it
         if query_embedding is not None:
             embedding = query_embedding
@@ -973,22 +998,58 @@ class NanoVectorDBStorage(BaseVectorStorage):
             )  # higher priority for query
             embedding = embedding[0]
 
+        # A finite float32 vector can still overflow or underflow during
+        # normalization. Widening the search cannot fix an unusable query.
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            norm = float(np.linalg.norm(embedding))
+        if not isfinite(norm) or norm == 0.0:
+            # An embedder that returns such a vector is broken; say so rather
+            # than let the empty result read as "nothing matched".
+            logger.warning(
+                f"[{self.workspace}] {self.namespace}: query embedding has an "
+                f"unusable norm ({norm}); no vector search was run"
+            )
+            return []
+
         client = await self._get_client()
-        results = client.query(
-            query=embedding,
-            top_k=top_k,
-            better_than_threshold=self.cosine_better_than_threshold,
-        )
-        results = [
+        filter_lambda = None
+        if allowed is not None:
+            wanted = set(allowed)
+
+            def filter_lambda(row: dict) -> bool:
+                return row.get("full_doc_id") in wanted
+
+            # nano-vectordb cannot score an empty selection (it indexes the
+            # matrix with an empty float array), so answer that case here.
+            rows = getattr(client, "_NanoVectorDB__storage")["data"]
+            if not any(filter_lambda(row) for row in rows):
+                return []
+
+        # A zero row in an existing index normalizes to NaNs. NumPy sorts
+        # them first in descending order, so dropping them after top_k alone
+        # would lose valid matches. Widen only when they took a result slot.
+        limit = top_k
+        while True:
+            hits = client.query(
+                query=embedding,
+                top_k=limit,
+                better_than_threshold=self.cosine_better_than_threshold,
+                filter_lambda=filter_lambda,
+            )
+            results = [hit for hit in hits if isfinite(hit["__metrics__"])]
+            if len(results) >= top_k or len(hits) < limit or limit >= len(client):
+                break
+            limit = min(2 * limit, len(client))
+
+        return [
             {
                 **{k: v for k, v in dp.items() if k not in ("vector", WRITE_SEQ_FIELD)},
                 "id": dp["__id__"],
                 "distance": dp["__metrics__"],
                 "created_at": dp.get("__created_at__"),
             }
-            for dp in results
+            for dp in results[:top_k]
         ]
-        return results
 
     @property
     async def client_storage(self):
@@ -1706,6 +1767,7 @@ class NanoVectorDBStorage(BaseVectorStorage):
         if remaining:
             client = await self._get_client()
             resident_map: dict[str, dict[str, Any]] = {}
+            matrix_only_ids: list[str] = []
             for result in client.get(remaining):
                 if not result:
                     continue
@@ -1723,6 +1785,18 @@ class NanoVectorDBStorage(BaseVectorStorage):
                     vector_f16 = np.frombuffer(decompressed, dtype=np.float16)
                     vector_f32 = vector_f16.astype(np.float32).tolist()
                     vectors_dict[result["__id__"]] = vector_f32
+                elif doc_id is not None:
+                    matrix_only_ids.append(doc_id)
+            if matrix_only_ids:
+                # A row written before the compressed "vector" field existed
+                # keeps its vector only in the client matrix. That copy is
+                # L2-normalized, which every caller (cosine scoring) accepts.
+                storage = getattr(client, "_NanoVectorDB__storage")
+                row_index = {dp["__id__"]: i for i, dp in enumerate(storage["data"])}
+                for doc_id in matrix_only_ids:
+                    vectors_dict[doc_id] = (
+                        storage["matrix"][row_index[doc_id]].astype(np.float32).tolist()
+                    )
             for requested_id, redo in redo_docs.items():
                 resident = resident_map.get(str(requested_id))
                 if (

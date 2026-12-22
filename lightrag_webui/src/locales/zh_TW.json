@@ -77,6 +77,7 @@
       "confirmPrompt": "請輸入 yes 確認操作",
       "confirmPlaceholder": "輸入 yes 以確認",
       "confirmButton": "確定",
+      "deleting": "刪除中...",
       "deleteFileOption": "同時刪除上傳檔案",
       "deleteFileTooltip": "選取此選項將同時刪除伺服器上對應的上傳檔案",
       "deleteLLMCacheOption": "同時刪除實體關係擷取 LLM 快取",
@@ -109,10 +110,12 @@
       "generalError": "上傳失敗\n{{error}}",
       "fileTypes": "支援的檔案類型：{{types}}",
       "fileUploader": {
+        "uploadProgress": "{{name}} 的上傳進度",
         "singleFileLimit": "一次只能上傳一個檔案",
         "maxFilesLimit": "最多只能上傳 {{count}} 個檔案",
         "fileRejected": "檔案 {{name}} 被拒絕",
         "unsupportedType": "不支援的檔案類型",
+        "invalidFileName": "檔案名稱無效",
         "fileTooLarge": "檔案過大，最大允許 {{maxSize}}",
         "dropHere": "將檔案拖放至此處",
         "dragAndDrop": "拖放檔案至此處，或點擊選擇檔案",
@@ -122,6 +125,7 @@
       }
     },
     "documentManager": {
+      "selectDocument": "選擇文件 {{name}}",
       "title": "文件管理",
       "scanButton": "掃描/重試",
       "scanTooltip": "掃描處理輸入目錄中的文件，同時重新處理所有失敗的文件",
@@ -188,6 +192,9 @@
       }
     },
     "pipelineStatus": {
+      "positionLeft": "靠左對齊",
+      "positionCenter": "置中對齊",
+      "positionRight": "靠右對齊",
       "title": "流水線狀態",
       "busy": "流水線忙碌",
       "cancellationRequested": "取消請求",
@@ -203,6 +210,7 @@
       "cancelConfirmButton": "確認中斷",
       "cancelInProgress": "取消請求進行中...",
       "pipelineNotRunning": "流水線未運行",
+      "noActiveJob": "流水線未運行",
       "cancelSuccess": "流水線中斷請求已發送",
       "cancelFailed": "中斷流水線失敗\n{{error}}",
       "cancelNotBusy": "流水線未運行，無需中斷",
@@ -222,19 +230,11 @@
     "legend": "圖例",
     "nodeTypes": {
       "person": "人物角色",
-      "category": "分類",
-      "geo": "地理名稱",
       "location": "位置",
       "organization": "組織機構",
       "event": "事件",
-      "equipment": "設備",
-      "weapon": "武器",
-      "animal": "動物",
       "unknown": "未知",
-      "object": "物品",
       "group": "群組",
-      "technology": "技術",
-      "product": "產品",
       "document": "文檔",
       "content": "內容",
       "data": "資料",
@@ -243,10 +243,6 @@
       "naturalobject": "自然物品",
       "method": "方法",
       "creature": "生物神怪",
-      "plant": "植物",
-      "disease": "疾病",
-      "drug": "藥物",
-      "food": "食物",
       "table": "表格",
       "drawing": "圖片",
       "equation": "公式",
@@ -417,7 +413,6 @@
       "copyEmpty": "沒有內容可複製",
       "copySuccess": "內容已複製到剪貼簿",
       "copySuccessLegacy": "內容已複製（傳統方法）",
-      "copySuccessManual": "內容已複製（手動方法）",
       "copyFailed": "複製內容失敗",
       "copyManualInstruction": "請手動選取並複製文字",
       "thinking": "正在思考...",
@@ -447,7 +442,12 @@
       "queryModePrefixInvalid": "無效的查詢模式前綴。請使用：/<模式> [空格] 查詢內容",
       "queryEmpty": "傳送前請先輸入問題。",
       "queryTooShort": "查詢內容太短。請至少輸入 3 個英文字元或等效組合；每個中日韓字元按 2 個英文字元計算。",
-      "dismissError": "關閉錯誤提示"
+      "dismissError": "關閉錯誤提示",
+      "clearConfirmTitle": "清空對話？",
+      "clearConfirmDescription": "此操作將刪除所有訊息和已儲存的聊天歷史，且無法復原。",
+      "clearConfirmCancel": "取消",
+      "clearConfirmButton": "清空對話",
+      "conversationLabel": "對話"
     },
     "querySettings": {
       "parametersTitle": "參數",
@@ -497,10 +497,13 @@
       "enableRerankTooltip": "為檢索到的文本塊啟用重排。如果為True但未配置重排模型，將發出警告。默認為True。",
       "maxEntityTokens": "實體詞元數上限",
       "maxEntityTokensTooltip": "統一詞元控制系統中分配給實體上下文的最大詞元數",
+      "maxEntityTokensPlaceholder": "輸入 max_entity_tokens 值",
       "maxRelationTokens": "關係詞元數上限",
       "maxRelationTokensTooltip": "統一詞元控制系統中分配給關係上下文的最大詞元數",
+      "maxRelationTokensPlaceholder": "輸入 max_relation_tokens 值",
       "maxTotalTokens": "總詞元數上限",
-      "maxTotalTokensTooltip": "整個查詢上下文的最大總詞元預算（實體+關係+文檔塊+系統提示）"
+      "maxTotalTokensTooltip": "整個查詢上下文的最大總詞元預算（實體+關係+文檔塊+系統提示）",
+      "maxTotalTokensPlaceholder": "輸入 max_total_tokens 值"
     }
   },
   "pagination": {

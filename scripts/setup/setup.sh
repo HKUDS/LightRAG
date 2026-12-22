@@ -72,6 +72,9 @@ COMPOSE_LIGHTRAG_WORKING_DIR="/app/data/rag_storage"
 COMPOSE_LIGHTRAG_INPUT_DIR="/app/data/inputs"
 COMPOSE_LIGHTRAG_PROMPT_DIR="/app/data/prompts"
 COMPOSE_LIGHTRAG_UI_TEMPLATES_DIR="/app/data/ui_templates"
+COMPOSE_LIGHTRAG_TOKENIZER_DIR="/app/data/tokenizers"
+# Host root when TOKENIZER_DIR is unset; equals lightrag.constants.DEFAULT_TOKENIZER_DIR.
+DEFAULT_HOST_TOKENIZER_DIR="./tokenizers"
 # shellcheck disable=SC2034
 COLOR_RESET=""
 COLOR_BOLD=""
@@ -158,7 +161,7 @@ normalize_vllm_rerank_binding_state() {
   fi
 }
 
-# Backfill sentinel hosts for bedrock/gemini bindings when LLM_BINDING_HOST or
+# Backfill sentinel hosts for bedrock/gemini/voyageai bindings when LLM_BINDING_HOST or
 # EMBEDDING_BINDING_HOST is missing or empty. Flows that skip collect_llm_config /
 # collect_embedding_config (--server, --storage) would otherwise let the openai URL
 # hardcoded in env.example leak into the regenerated .env.
@@ -171,6 +174,7 @@ normalize_provider_binding_hosts() {
   case "${ENV_VALUES[EMBEDDING_BINDING]:-}" in
     bedrock) embedding_sentinel="DEFAULT_BEDROCK_ENDPOINT" ;;
     gemini) embedding_sentinel="DEFAULT_GEMINI_ENDPOINT" ;;
+    voyageai) embedding_sentinel="DEFAULT_VOYAGEAI_ENDPOINT" ;;
   esac
   if [[ -n "$llm_sentinel" && -z "${ENV_VALUES[LLM_BINDING_HOST]:-}" ]]; then
     ENV_VALUES["LLM_BINDING_HOST"]="$llm_sentinel"
@@ -1162,6 +1166,9 @@ select_storage_backends() {
     log_info "To move to PGTableGraphStorage without indexing the documents again," \
       "stop LightRAG and run 'python -m lightrag.tools.migrate_graph_storage --apply'" \
       "while the AGE-enabled PostgreSQL is still running, then choose it here."
+    log_info "For a Docker Compose deployment, follow 'Migrate from PGGraphStorage to" \
+      "PGTableGraphStorage' in docs/DockerDeployment.md: it runs the tool in a" \
+      "one-off container and removes the AGE graph before the PostgreSQL image is switched."
   fi
 
   while true; do
@@ -2418,6 +2425,9 @@ default_embedding_model_for_binding() {
     gemini)
       printf 'gemini-embedding-001'
       ;;
+    voyageai)
+      printf 'voyage-3'
+      ;;
     bedrock)
       printf 'amazon.titan-embed-text-v2:0'
       ;;
@@ -2437,7 +2447,7 @@ default_embedding_dim_for_binding() {
     openai|azure_openai)
       printf '3072'
       ;;
-    ollama|bedrock|lollms)
+    ollama|bedrock|lollms|voyageai)
       printf '1024'
       ;;
     jina)
@@ -2521,7 +2531,7 @@ collect_llm_config() {
 }
 
 collect_embedding_config() {
-  local options=("openai" "azure_openai" "ollama" "jina" "lollms" "gemini" "bedrock")
+  local options=("openai" "azure_openai" "ollama" "jina" "lollms" "gemini" "bedrock" "voyageai")
   local current_binding="${ENV_VALUES[EMBEDDING_BINDING]:-openai}"
   local binding model model_default host host_default api_key dim dim_default
 
@@ -2577,6 +2587,13 @@ collect_embedding_config() {
       host_default="$(provider_default_or_existing "$binding" "$current_binding" "${ENV_VALUES[EMBEDDING_BINDING_HOST]:-}" "${llm_host_fallback:-https://api.jina.ai/v1/embeddings}")"
       host="$(prompt_with_default "Jina endpoint" "$host_default")"
       api_key="$(prompt_secret_until_valid_with_default "Jina API key: " "${ENV_VALUES[EMBEDDING_BINDING_API_KEY]:-$llm_api_key_default}" validate_api_key jina)"
+      ;;
+    voyageai)
+      # DEFAULT_VOYAGEAI_ENDPOINT lets the SDK pick the host from the key type;
+      # set a URL only for a gateway or proxy in front of VoyageAI.
+      host_default="$(provider_default_or_existing "$binding" "$current_binding" "${ENV_VALUES[EMBEDDING_BINDING_HOST]:-}" "DEFAULT_VOYAGEAI_ENDPOINT")"
+      host="$(prompt_with_default "VoyageAI endpoint" "$host_default")"
+      api_key="$(prompt_secret_until_valid_with_default "VoyageAI API key: " "${ENV_VALUES[EMBEDDING_BINDING_API_KEY]:-$llm_api_key_default}" validate_api_key voyageai)"
       ;;
     *)
       host_default="$(provider_default_or_existing "$binding" "$current_binding" "${ENV_VALUES[EMBEDDING_BINDING_HOST]:-}" "${llm_host_fallback:-https://api.openai.com/v1}")"
@@ -3036,6 +3053,23 @@ env_base_flow() {
       "http://vllm-embed:${ENV_VALUES[VLLM_EMBED_PORT]:-8001}/v1"
   else
     collect_embedding_config
+  fi
+
+  local tokenizer_default="" embedding_tokenizer
+  if [[ "${ENV_VALUES[EMBEDDING_BINDING]:-}" == "${ORIGINAL_ENV_VALUES[EMBEDDING_BINDING]:-}" &&
+        "${ENV_VALUES[EMBEDDING_MODEL]:-}" == "${ORIGINAL_ENV_VALUES[EMBEDDING_MODEL]:-}" ]]; then
+    tokenizer_default="${ORIGINAL_ENV_VALUES[EMBEDDING_TOKENIZER]:-}"
+  fi
+  embedding_tokenizer="$(prompt_clearable_with_default "Embedding tokenizer (optional, e.g. hf:BAAI/bge-m3)" "$tokenizer_default")"
+  apply_clearable_env_value "EMBEDDING_TOKENIZER" "$embedding_tokenizer"
+  # A relative hf: name resolves under TOKENIZER_DIR, which stays as the
+  # operator left it: an unset value already means the code default, and
+  # writing another root would orphan files placed under that default.
+  if [[ "${ENV_VALUES[EMBEDDING_TOKENIZER]:-}" == hf:* &&
+        "${ENV_VALUES[EMBEDDING_TOKENIZER]#hf:}" != /* ]]; then
+    echo "  The Docker images include hf:BAAI/bge-m3. For a source run, place the file at"
+    echo "  ${ENV_VALUES[TOKENIZER_DIR]:-$DEFAULT_HOST_TOKENIZER_DIR}/hf/${ENV_VALUES[EMBEDDING_TOKENIZER]#hf:}/tokenizer.json"
+    echo "  (lightrag-download-cache --hf-tokenizers fetches the bundled ones)."
   fi
   echo ""
 

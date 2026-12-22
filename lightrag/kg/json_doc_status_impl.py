@@ -38,6 +38,7 @@ from lightrag.utils import (
 )
 from lightrag.exceptions import (
     CommitBookkeepingError,
+    CorruptStorageRecordError,
     SourceConflictRepairCASError,
     StorageControlPlaneError,
     StorageNotInitializedError,
@@ -193,17 +194,33 @@ class JsonDocStatusStorage(DocStatusStorage):
         async with self._storage_lock:
             return set(keys) - set(self._data.keys())
 
+    def _as_row(self, key: str, value: Any) -> Any:
+        """Refuse a stored payload that is not a row, naming it.
+
+        Mirrors ``JsonKVStorage._as_row``: a key mapped to a string or a
+        number -- a hand-edited file, a truncated one repaired by hand, a
+        foreign writer -- must not reach a caller that expects
+        ``dict[str, Any] | None`` (the ``get_by_id`` / ``get_by_id_strict``
+        contract). Raise the damage by name instead of handing back a value
+        whose shape the caller never asked for.
+        """
+        if value is not None and not isinstance(value, dict):
+            raise CorruptStorageRecordError(
+                f"[{self.workspace}] {self.namespace} record {key!r} in "
+                f"{self._file_name} is {type(value).__name__}, not a mapping: "
+                f"{value!r}"
+            )
+        return value
+
     async def get_by_ids(self, ids: list[str]) -> list[dict[str, Any]]:
         ordered_results: list[dict[str, Any] | None] = []
         if self._storage_lock is None:
             raise StorageNotInitializedError("JsonDocStatusStorage")
         async with self._storage_lock:
             for id in ids:
-                data = self._data.get(id, None)
+                data = self._as_row(id, self._data.get(id, None))
                 if data:
-                    ordered_results.append(
-                        copy.deepcopy(data) if isinstance(data, dict) else data
-                    )
+                    ordered_results.append(copy.deepcopy(data))
                 else:
                     ordered_results.append(None)
         return ordered_results
@@ -464,8 +481,8 @@ class JsonDocStatusStorage(DocStatusStorage):
         if self._storage_lock is None:
             raise StorageNotInitializedError("JsonDocStatusStorage")
         async with self._storage_lock:
-            data = self._data.get(id)
-            return copy.deepcopy(data) if isinstance(data, dict) else data
+            data = self._as_row(id, self._data.get(id))
+            return copy.deepcopy(data) if data is not None else data
 
     async def get_docs_paginated(
         self,
@@ -559,7 +576,7 @@ class JsonDocStatusStorage(DocStatusStorage):
             total_count = len(projections)
 
             reverse_sort = sort_direction.lower() == "desc"
-            projections.sort(key=lambda t: t[0], reverse=reverse_sort)
+            projections.sort(reverse=reverse_sort)
 
             start_idx = (page - 1) * page_size
             end_idx = start_idx + page_size
@@ -693,66 +710,81 @@ class JsonDocStatusStorage(DocStatusStorage):
     async def resolve_doc_source_strict(
         self, canonical_source_key: str
     ) -> SourceResolution:
-        """Typed source resolution (see base contract).
+        """Resolve one exact spelling with the same primary rules as a batch."""
+        return (await self.resolve_doc_sources_strict([canonical_source_key]))[
+            canonical_source_key
+        ]
 
-        Collects up to two PRIMARY (``metadata.is_duplicate != true``) rows for
-        the canonical basename and maps 0/1/≥2 → Absent/Unique/Conflict. The
-        in-memory scan has no transport failure surface, so a returned
-        ``SourceAbsent`` IS confirmed absence (uninitialized storage raises).
+    async def resolve_doc_sources_strict(
+        self, canonical_source_keys: Sequence[str]
+    ) -> dict[str, SourceResolution]:
+        """Resolve exact spellings in one pass over the shared status map.
+
+        A manager proxy copies the whole table for each items() call. Keep
+        at most two primary candidates per requested name, as a third cannot
+        change a conflict. Only a unique match needs a scheduling record.
         """
         if self._storage_lock is None:
             raise StorageNotInitializedError("JsonDocStatusStorage")
-        if not canonical_source_key or canonical_source_key == "unknown_source":
-            return SourceAbsent()
-        candidates: list[tuple[str, dict[str, Any]]] = []
+        matches: dict[str, list[tuple[str, dict[str, Any]]]] = {
+            key: [] for key in canonical_source_keys if key and key != "unknown_source"
+        }
+        result: dict[str, SourceResolution] = dict.fromkeys(
+            canonical_source_keys, SourceAbsent()
+        )
+        if not matches:
+            return result
+        outstanding = len(matches)
         async with self._storage_lock:
             for doc_id, row in self._data.items():
                 if not isinstance(row, dict):
                     continue
-                if row.get("file_path") == canonical_source_key and not (
-                    self._is_duplicate_row(row)
-                ):
-                    candidates.append((doc_id, dict(row)))
-                    if len(candidates) >= 2:
+                key = row.get("file_path")
+                if not isinstance(key, str) or key not in matches:
+                    continue
+                candidates = matches[key]
+                if len(candidates) == 2 or self._is_duplicate_row(row):
+                    continue
+                candidates.append((doc_id, dict(row)))
+                if len(candidates) == 2:
+                    outstanding -= 1
+                    if not outstanding:
                         break
-        if not candidates:
-            return SourceAbsent()
-        if len(candidates) == 1:
-            doc_id, row = candidates[0]
-            return SourceUnique(
-                doc_id=doc_id,
-                doc=self._scheduling_record_from_raw(doc_id, row),
-            )
-        return SourceConflict(
-            candidate_count=None,
-            sample_doc_ids=tuple(sorted(doc_id for doc_id, _ in candidates)),
-        )
+
+        for key, candidates in matches.items():
+            if len(candidates) == 1:
+                doc_id, row = candidates[0]
+                result[key] = SourceUnique(
+                    doc_id=doc_id,
+                    doc=self._scheduling_record_from_raw(doc_id, row),
+                )
+            elif candidates:
+                result[key] = SourceConflict(
+                    candidate_count=None,
+                    sample_doc_ids=tuple(sorted(doc_id for doc_id, _ in candidates)),
+                )
+        return result
 
     async def get_by_id_strict(self, id: str) -> Union[dict[str, Any], None]:
         """Strict point read: complete-or-raise (base contract).
 
-        In-memory shared dict — a miss is a confirmed absence; the only
-        failure surface is uninitialized storage, which raises.
+        In-memory shared dict — a miss is a confirmed absence; the other
+        failure surfaces are uninitialized storage and a damaged record,
+        both of which raise rather than hand back a non-mapping value in
+        place of ``dict | None``.
         """
         if self._storage_lock is None:
             raise StorageNotInitializedError("JsonDocStatusStorage")
         async with self._storage_lock:
-            row = self._data.get(id)
-        return copy.deepcopy(row) if isinstance(row, dict) else row
+            row = self._as_row(id, self._data.get(id))
+        return copy.deepcopy(row) if row is not None else row
 
     async def get_doc_by_content_hash(
         self, content_hash: str, *, exclude_doc_id: str | None = None
     ) -> Union[tuple[str, dict[str, Any]], None]:
         """Find an existing record whose content_hash field matches.
 
-        ``exclude_doc_id`` skips that row AND any row that merely points at it
-        (``is_duplicate`` naming it as ``original_doc_id``) so the duplicate
-        check can neither be answered with the row being processed nor with a
-        record of that row (see base contract). JSON has no content_hash index,
-        so this is a single full dict scan either way — both exclusions are
-        predicates in the same pass, which is also why skipping a pointer row
-        cannot truncate the search: the scan keeps looking for the earliest
-        remaining holder.
+        Apply the base dedup exclusions during the scan before choosing a holder.
 
         Returns the EARLIEST match by ``(created_at, id)`` rather than the
         first in dict order: insertion order is not creation order once rows
@@ -770,7 +802,7 @@ class JsonDocStatusStorage(DocStatusStorage):
             for doc_id, doc_data in self._data.items():
                 if doc_id == exclude_doc_id:
                     continue
-                if self._row_points_at_as_duplicate(doc_data, exclude_doc_id):
+                if self._skip_hash_marker(doc_data, exclude_doc_id):
                     continue
                 if doc_data.get("content_hash") != content_hash:
                     continue
@@ -905,7 +937,9 @@ class JsonDocStatusStorage(DocStatusStorage):
         construction — counting it as present without confirming that
         would let ``total_count`` overstate what pages can actually
         deliver. (Fields the dataclass does not declare are tolerated,
-        not treated as malformed.)
+        not treated as malformed.) A row whose ``created_at`` or
+        ``updated_at`` is not a string is rejected too: it would break the
+        sort below and cannot be serialized by the paginated REST response.
 
         Attempts the SAME normalisation + construction as
         ``_doc_processing_status_from_row``, but on a shallow copy that is
@@ -915,7 +949,11 @@ class JsonDocStatusStorage(DocStatusStorage):
         ever deep-copied.
         """
         try:
-            DocProcessingStatus.from_stored(self._normalize_status_row(dict(row)))
+            doc = DocProcessingStatus.from_stored(self._normalize_status_row(dict(row)))
+            if not isinstance(doc.created_at, str) or not isinstance(
+                doc.updated_at, str
+            ):
+                raise TypeError("created_at/updated_at must be strings")
             return True
         except (KeyError, TypeError) as e:
             logger.error(f"[{self.workspace}] Error processing document {doc_id}: {e}")

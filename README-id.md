@@ -36,6 +36,7 @@
       <a href="README.md"><img src="https://img.shields.io/badge/🇺🇸English-1a1a2e?style=for-the-badge"></a>
       <a href="README-ja.md"><img src="https://img.shields.io/badge/🇯🇵日本語版-1a1a2e?style=for-the-badge"></a>
       <a href="README-id.md"><img src="https://img.shields.io/badge/🇮🇩Bahasa%20Indonesia-1a1a2e?style=for-the-badge"></a>
+      <a href="README-ar.md"><img src="https://img.shields.io/badge/%D8%A7%D9%84%D8%B9%D8%B1%D8%A8%D9%8A%D8%A9-1a1a2e?style=for-the-badge"></a>
     </p>
     <p>
       <a href="https://pepy.tech/projects/lightrag-hku"><img src="https://static.pepy.tech/personalized-badge/lightrag-hku?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=GREEN&left_text=downloads"></a>
@@ -46,9 +47,12 @@
 
 </div>
 
-<div align="center" style="margin: 30px 0;">
-  <img src="https://user-images.githubusercontent.com/74038190/212284100-561aa473-3905-4a80-b561-0d28506553ee.gif" width="800">
-</div>
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="assets/stargazers/stargazer-affiliations.png">
+    <img src="assets/stargazers/stargazer-affiliations.gif" width="900" alt="Organisasi pilihan dari 304 organisasi yang teridentifikasi dari afiliasi yang dilaporkan sendiri oleh para pemberi bintang LightRAG di GitHub pada 23 November 2026. Bintang bersifat pribadi.">
+  </picture>
+</p>
 
 <div align="center" style="margin: 30px 0;">
     <img src="./README.assets/b2aaf634151b4706892693ffb43d9093.png" width="800" alt="LightRAG Diagram">
@@ -131,7 +135,7 @@ lightrag-server
 | Tool | Kegunaan | Cara instal |
 |---|---|---|
 | git | Clone repository | Package manager sistem |
-| [uv](https://docs.astral.sh/uv/) | Virtual environment dan dependency Python. Mengunduh Python yang sesuai (3.11+) bila sistem tidak memilikinya | Lihat catatan uv di atas |
+| [uv](https://docs.astral.sh/uv/) | Virtual environment dan dependency Python. Mengunduh Python yang sesuai (3.11–3.14) bila sistem tidak memilikinya | Lihat catatan uv di atas |
 | [bun](https://bun.sh/docs/installation) | Build WebUI | `curl -fsSL https://bun.sh/install \| bash` (Windows: `powershell -c "irm bun.sh/install.ps1 \| iex"`). Script Linux memerlukan `unzip`, yang tidak ada di image Debian / Ubuntu minimal: `sudo apt-get install -y unzip` |
 | make | Opsional: shortcut `make dev` dan setup wizard `make env-*` | Package manager sistem |
 
@@ -155,7 +159,7 @@ uv sync --extra api
 uv sync --extra test --extra offline
 ```
 
-`uv sync` membuat virtual environment di `.venv/`. Aktifkan dengan `source .venv/bin/activate` (Windows: `.venv\Scripts\activate`). Dengan pip alih-alih uv: `python -m venv .venv`, aktifkan, lalu `pip install -e ".[api]"` (atau `pip install -e ".[test,offline]"`).
+`uv sync` membuat virtual environment di `.venv/` dengan Python 3.12 yang dipatok oleh `.python-version` (versi yang dipakai CI dan image Docker); uv mengunduhnya bila belum ada, dan `--python 3.13` atau `UV_PYTHON` memilih versi lain (3.11 sampai 3.14; CI menguji 3.11, 3.12 dan 3.14, dan rilis yang lebih baru belum diuji: spaCy 3.8 gagal memuat modelnya di 3.15). Aktifkan dengan `source .venv/bin/activate` (Windows: `.venv\Scripts\activate`). Dengan pip alih-alih uv: `python -m venv .venv`, aktifkan, lalu `pip install -e ./lightrag-cli -e ".[api]"` (atau `pip install -e ./lightrag-cli -e ".[test,offline]"`). `./lightrag-cli` memasang perintah `lightrag` dari checkout; tanpanya pip mencari `lightrag-cli` versi yang dipatok di PyPI.
 
 **Langkah 3 — Build WebUI**
 
@@ -308,6 +312,25 @@ LightRAG server tidak hanya menyediakan UI berbasis web untuk mengeksplorasi fun
 
 ![iShot_2025-03-23_12.40.08](./README.assets/iShot_2025-03-23_12.40.08.png)
 
+### LightRAG Client CLI
+
+Perintah `lightrag` adalah REST client untuk LightRAG server yang sedang berjalan: menjalankan query, mengunggah dan melacak dokumen, serta menjelajahi knowledge graph, dengan satu dokumen JSON per perintah sehingga mudah digabungkan dengan `jq`, skrip, job CI, dan coding agent. Perintah ini terpasang bersama `lightrag-hku`, dan juga dirilis terpisah sebagai `lightrag-cli`, yang hanya bergantung pada `aiohttp` dan dapat dipasang tanpa dependensi server.
+
+```bash
+# Hanya CLI, untuk mesin yang tidak menjalankan server
+pip install lightrag-cli
+
+# Arahkan ke server; server harus memiliki LIGHTRAG_API_KEY
+export LIGHTRAG_URL="http://127.0.0.1:9621"
+export LIGHTRAG_API_KEY="your-api-key"
+
+lightrag status
+lightrag query "How does LightRAG build the knowledge graph?" --mode mix
+lightrag documents upload ./docs/paper.pdf
+```
+
+Untuk semua perintah, exit code, dan Python client (`lightrag_cli`), lihat [ClientCLI.md](./docs/ClientCLI.md).
+
 ## Panduan Konfigurasi Utama
 
 ### Memilih Model LLM
@@ -390,7 +413,7 @@ LightRAG membutuhkan empat jenis backend storage:
 
 **Keempat storage default adalah database in-memory** (`JsonKVStorage`, `NanoVectorDBStorage`, `NetworkXStorage`, `JsonDocStatusStorage`): seluruh dataset berada di memori proses server dan file lokal di bawah `WORKING_DIR` hanya berfungsi sebagai persistensi, sehingga kapasitasnya dibatasi oleh RAM yang tersedia. Karena itu, storage default **hanya ditujukan untuk pengujian, evaluasi, dan debugging skala kecil, dan tidak cocok untuk production**.
 
-Untuk production, **PostgreSQL adalah backend yang direkomendasikan** — PostgreSQL dapat melayani keempat jenis storage sendirian; MongoDB dan OpenSearch adalah opsi single-backend lainnya. Sebagai alternatif, Anda dapat memilih database khusus untuk vector atau graph storage, misalnya Milvus atau Qdrant untuk vector storage, serta Neo4j atau Memgraph untuk graph storage.
+Untuk production, **PostgreSQL adalah backend yang direkomendasikan** — PostgreSQL dapat melayani keempat jenis storage sendirian; MongoDB adalah opsi single-backend lainnya. Storage OpenSearch **tidak direkomendasikan**: storage ini sudah deprecated dan akan dihapus di LightRAG 2.0, sehingga deployment OpenSearch yang sudah ada perlu merencanakan [migrasi ke PostgreSQL](docs/LightRAG-API-Server.md#migrating-off-opensearch-storage). Sebagai alternatif, Anda dapat memilih database khusus untuk vector atau graph storage, misalnya Milvus atau Qdrant untuk vector storage, serta Neo4j atau Memgraph untuk graph storage.
 
 Untuk daftar lengkap implementasi yang tersedia per jenis storage, lihat [Storage Types Supported](./docs/LightRAG-API-Server.md#storage-types-supported).
 
@@ -453,19 +476,19 @@ Dua hal yang perlu diketahui sebelum mengarahkan end user ke `/workspace`. Perta
 
 ```bash
 cd LightRAG
-# 注意: uv sync 会自动在 .venv/ 目录创建虚拟环境
+# Catatan: uv sync otomatis membuat virtual environment di .venv/
 uv sync
-source .venv/bin/activate  # 激活虚拟环境 (Linux/macOS)
-# Windows 系统: .venv\Scripts\activate
+source .venv/bin/activate  # Aktifkan virtual environment (Linux/macOS)
+# Di Windows: .venv\Scripts\activate
 
-# 或: pip install -e .
+# Atau: pip install -e ./lightrag-cli -e .
 ```
 
 * Instal dari PyPI
 
 ```bash
 uv pip install lightrag-hku
-# 或: pip install lightrag-hku
+# Atau: pip install lightrag-hku
 ```
 
 ### Contoh Kode LightRAG SDK
@@ -547,6 +570,8 @@ Entri yang ditandai 🇨🇳 juga menyediakan terjemahan bahasa Mandarin sebagai
 |---|---|
 | [LightRAG-API-Server.md](./docs/LightRAG-API-Server.md) [🇨🇳](./docs/LightRAG-API-Server-zh.md) | Panduan server lengkap: startup, konfigurasi, autentikasi, REST endpoint, dan penggunaan WebUI |
 | [UserDefinedUI.md](./docs/UserDefinedUI.md) [🇨🇳](./docs/UserDefinedUI-zh.md) | Mengganti welcome page, teks login page, user agreement, query empty state, copyright line, dan brand logo per bahasa (`UI_TEMPLATES_DIR`) |
+| [ClientCLI.md](./docs/ClientCLI.md) | Perintah `lightrag` dan REST client `lightrag_cli` untuk server yang sedang berjalan: instalasi, perintah, output JSON, dan exit code |
+| [MCPServer.md](./docs/MCPServer.md) | Adapter stdio opsional `lightrag-mcp` (`lightrag-cli[mcp]`) untuk host MCP tanpa shell: instalasi, tool, tool tulis yang harus diaktifkan secara eksplisit, dan konfigurasi |
 
 **Pemrosesan Dokumen**
 
@@ -599,6 +624,14 @@ Menghapus entri cache LLM yang chunk pemiliknya sudah tidak ada dan tidak lagi d
 **`migrate_llm_cache.py`** — `lightrag-migrate-llm-cache` — [README_MIGRATE_LLM_CACHE.md](./lightrag/tools/README_MIGRATE_LLM_CACHE.md)
 
 Memigrasikan cache mode default (extraction, summary, analisis multimodal, smart-heading) antar-KV storage backend dengan tetap mempertahankan isolasi workspace.
+
+**`migrate_mongo_doc_filter.py`** — `lightrag-migrate-mongo-doc-filter [--recreate]` — [README_MIGRATE_MONGO_DOC_FILTER.md](./lightrag/tools/README_MIGRATE_MONGO_DOC_FILTER.md)
+
+Menambahkan `full_doc_id` sebagai filter field ke indeks vektor chunk MongoDB yang dibuat sebelum dukungan `doc_ids` (diperbarui di tempat bila Atlas mengizinkan), sehingga kueri `doc_ids` berfungsi tanpa restart.
+
+**`rebuild_chunk_kg_refs.py`** — `lightrag-rebuild-chunk-kg-refs [--apply]` — [README_REBUILD_CHUNK_KG_REFS.md](./lightrag/tools/README_REBUILD_CHUNK_KG_REFS.md)
+
+Menulis baris indeks maju `chunk_kg_refs` (entitas dan relasi setiap chunk) untuk data yang diindeks sebelum indeks itu ada, dari chunk tracking. Secara default hanya dry run; tidak pernah menghapus apa pun. Server harus dihentikan.
 
 **`kg_integrity_repair.py`** — `python -m lightrag.tools.kg_integrity_repair [--apply]` — [README_KG_INTEGRITY_REPAIR.md](./lightrag/tools/README_KG_INTEGRITY_REPAIR.md)
 

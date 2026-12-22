@@ -3,7 +3,10 @@
 import httpx
 import pytest
 
+from lightrag.llm import openai as openai_module
 from lightrag.llm.openai import (
+    azure_openai_complete_if_cache,
+    azure_openai_embed,
     create_openai_async_client,
     openai_complete_if_cache,
     openai_embed,
@@ -87,7 +90,10 @@ async def test_client_config_headers_reach_requests(monkeypatch, operation):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "configs", [None, {}, {"default_headers": None}, {"default_headers": {}}]
+    # None takes the ``client_configs is None`` branch; every other empty
+    # shape reaches the same ``.get("default_headers") or {}``.
+    "configs",
+    [None, {"default_headers": None}],
 )
 async def test_missing_custom_headers_keep_lightrag_defaults(monkeypatch, configs):
     monkeypatch.setenv("DASHSCOPE_WORKSPACE_ID", "  environment-workspace  ")
@@ -99,6 +105,158 @@ async def test_missing_custom_headers_keep_lightrag_defaults(monkeypatch, config
         assert (
             client.default_headers["X-DashScope-Workspace"] == "environment-workspace"
         )
+
+
+_ENV_BASE_URL = "https://environment.invalid/v1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("explicit", "configs", "env_base_url", "expected"),
+    [
+        pytest.param(
+            {},
+            {"base_url": "http://localhost:8000/v1", "api_key": "configs-key"},
+            _ENV_BASE_URL,
+            {"base_url": "http://localhost:8000/v1", "api_key": "configs-key"},
+            id="configs-beat-defaults",
+        ),
+        pytest.param(
+            {"base_url": "https://explicit.invalid/v1", "api_key": "explicit-key"},
+            {"base_url": "http://localhost:8000/v1", "api_key": "configs-key"},
+            _ENV_BASE_URL,
+            {"base_url": "https://explicit.invalid/v1", "api_key": "explicit-key"},
+            id="explicit-beats-configs",
+        ),
+        pytest.param(
+            {},
+            {},
+            _ENV_BASE_URL,
+            {"base_url": _ENV_BASE_URL, "api_key": "env-key"},
+            id="environment-without-configs",
+        ),
+        pytest.param(
+            {"base_url": ""},
+            {},
+            _ENV_BASE_URL,
+            {"base_url": _ENV_BASE_URL, "api_key": "env-key"},
+            id="empty-explicit-base-url-uses-environment",
+        ),
+        pytest.param(
+            {"base_url": "   "},
+            {},
+            _ENV_BASE_URL,
+            {"base_url": _ENV_BASE_URL, "api_key": "env-key"},
+            id="whitespace-explicit-base-url-uses-environment",
+        ),
+        pytest.param(
+            {"base_url": ""},
+            {},
+            " ",
+            {"base_url": "https://api.openai.com/v1", "api_key": "env-key"},
+            id="blank-environment-base-url-uses-default",
+        ),
+    ],
+)
+async def test_client_configs_endpoint_and_key_precedence(
+    monkeypatch, explicit, configs, env_base_url, expected
+):
+    """explicit params > client_configs > environment, as the docstring says.
+
+    A ``base_url`` in ``client_configs`` used to be replaced by
+    OPENAI_API_BASE (or api.openai.com), sending the request and its key to
+    another endpoint than the one configured. A blank explicit value or a
+    blank OPENAI_API_BASE is unset, not an empty endpoint.
+    """
+    monkeypatch.setenv("OPENAI_API_BASE", env_base_url)
+    monkeypatch.setenv("OPENAI_API_KEY", "env-key")
+    async with create_openai_async_client(client_configs=configs, **explicit) as client:
+        assert str(client.base_url).rstrip("/") == expected["base_url"]
+        assert client.api_key == expected["api_key"]
+
+
+@pytest.mark.asyncio
+async def test_empty_azure_base_url_uses_azure_endpoint_environment(monkeypatch):
+    """The env template's blank host must not become an empty Azure endpoint."""
+    monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://azure.invalid")
+    monkeypatch.setenv("AZURE_OPENAI_API_KEY", "azure-key")
+
+    async with create_openai_async_client(
+        base_url="", use_azure=True, api_version="2024-02-01"
+    ) as client:
+        assert str(client.base_url).startswith("https://azure.invalid")
+
+
+class _ClientBuilt(Exception):
+    """Stops a wrapper once its client exists; no retry predicate matches it."""
+
+
+async def _key_built_by(monkeypatch, call):
+    """Run a wrapper up to its client construction; return the client's key."""
+    real_builder = openai_module.create_openai_async_client
+    built = []
+
+    def recording_builder(**kwargs):
+        built.append(real_builder(**kwargs).api_key)
+        raise _ClientBuilt
+
+    monkeypatch.setattr(openai_module, "create_openai_async_client", recording_builder)
+    with pytest.raises(_ClientBuilt):
+        await call()
+    return built[0]
+
+
+async def _azure_builder(monkeypatch, configs):
+    async with create_openai_async_client(
+        base_url="https://example.invalid",
+        use_azure=True,
+        api_version="2024-02-01",
+        client_configs=configs,
+    ) as client:
+        return client.api_key
+
+
+async def _azure_complete(monkeypatch, configs):
+    return await _key_built_by(
+        monkeypatch,
+        lambda: azure_openai_complete_if_cache(
+            "deployment",
+            "prompt",
+            base_url="https://example.invalid",
+            openai_client_configs=configs,
+        ),
+    )
+
+
+async def _azure_embed(monkeypatch, configs):
+    return await _key_built_by(
+        monkeypatch,
+        lambda: azure_openai_embed.func(
+            ["text"], base_url="https://example.invalid", client_configs=configs
+        ),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "entry",
+    [
+        pytest.param(_azure_builder, id="builder"),
+        pytest.param(_azure_complete, id="complete-wrapper"),
+        pytest.param(_azure_embed, id="embed-wrapper"),
+    ],
+)
+async def test_azure_client_configs_key_beats_environment(monkeypatch, entry):
+    """The Azure wrappers read the environment key themselves, so every entry
+    point, not only the builder, must consult client_configs first."""
+    for name in (
+        "AZURE_OPENAI_API_KEY",
+        "LLM_BINDING_API_KEY",
+        "AZURE_EMBEDDING_API_KEY",
+        "EMBEDDING_BINDING_API_KEY",
+    ):
+        monkeypatch.setenv(name, "env-key")
+    assert await entry(monkeypatch, {"api_key": "configs-key"}) == "configs-key"
 
 
 @pytest.mark.asyncio

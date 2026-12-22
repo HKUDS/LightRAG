@@ -3,7 +3,7 @@ import os
 import time
 import asyncio
 from hashlib import md5
-from typing import Any, Awaitable, Callable, final
+from typing import Any, Awaitable, Callable, Collection, final
 import json
 import numpy as np
 from dataclasses import dataclass
@@ -513,8 +513,24 @@ class FaissVectorDBStorage(BaseVectorStorage):
                 self._pending_deletes.discard(doc_id)
                 self._pending_upserts[doc_id] = _PendingFaissDoc(record=record)
 
+    def doc_filter_unavailable(self) -> str | None:
+        # The filtered search needs faiss.SearchParameters, which the older
+        # faiss-cpu releases the declared floor admits do not have.
+        if not hasattr(faiss, "SearchParameters"):
+            return (
+                f"{type(self).__name__} cannot filter a vector search by document: "
+                f"faiss {getattr(faiss, '__version__', '?')} has no "
+                f"SearchParameters; upgrade faiss-cpu"
+            )
+        return self._chunk_doc_filter_unavailable()
+
     async def query(
-        self, query: str, top_k: int, query_embedding: list[float] = None
+        self,
+        query: str,
+        top_k: int,
+        query_embedding: list[float] = None,
+        *,
+        doc_ids: Collection[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Similarity search over data already materialized into ``self._index``.
 
@@ -525,7 +541,19 @@ class FaissVectorDBStorage(BaseVectorStorage):
         pending data before a flush.
 
         Returns top_k results with their metadata + similarity distance.
+        With ``doc_ids``, the exact search is restricted to the rows of those
+        documents (found by scanning the metadata, as this storage is for
+        small-scale use).
         """
+        # faiss's Python wrapper asserts k > 0 and raises a bare AssertionError;
+        # refuse up front so callers get a diagnosable error, matching the Nano
+        # storage contract. Checked before the doc filter so an empty filter
+        # cannot swallow an invalid request.
+        if top_k < 1:
+            raise ValueError(f"top_k must be a positive integer (got {top_k!r}).")
+        allowed = self._doc_filter_ids(doc_ids)
+        if allowed is not None and not allowed:
+            return []
         if query_embedding is not None:
             embedding = np.array([query_embedding], dtype=np.float32)
         else:
@@ -539,7 +567,21 @@ class FaissVectorDBStorage(BaseVectorStorage):
 
         # Perform the similarity search
         index = await self._get_index()
-        distances, indices = index.search(embedding, top_k)
+        if allowed is None:
+            distances, indices = index.search(embedding, top_k)
+        else:
+            wanted = set(allowed)
+            fids = [
+                fid
+                for fid, meta in self._id_to_meta.items()
+                if meta.get("full_doc_id") in wanted
+            ]
+            if not fids:
+                return []
+            selector = faiss.IDSelectorBatch(np.array(fids, dtype=np.int64))
+            distances, indices = index.search(
+                embedding, top_k, params=faiss.SearchParameters(sel=selector)
+            )
 
         distances = distances[0]
         indices = indices[0]
@@ -1129,41 +1171,20 @@ class FaissVectorDBStorage(BaseVectorStorage):
         ]
 
         if to_embed:
-            contents = [pdoc.record["content"] for _, pdoc in to_embed]
-            batches = [
-                contents[i : i + self._max_batch_size]
-                for i in range(0, len(contents), self._max_batch_size)
-            ]
-            logger.info(
-                f"[{self.workspace}] {self.namespace} flush: embedding "
-                f"{len(to_embed)} vectors in {len(batches)} batch(es) "
-                f"(batch_num={self._max_batch_size})"
+
+            def _store(batch, vectors) -> None:
+                # Normalize once per batch (faiss.normalize_L2 requires 2D), so
+                # a cached vector is already L2-normalized float32.
+                arr = np.array(vectors, dtype=np.float32)
+                faiss.normalize_L2(arr)
+                for i, (_, pdoc) in enumerate(batch):
+                    pdoc.vector = arr[i].copy()
+
+            await self._embed_pending_batches(
+                to_embed,
+                [pdoc.record["content"] for _, pdoc in to_embed],
+                _store,
             )
-            try:
-                embeddings_list = await asyncio.gather(
-                    *[
-                        self.embedding_func(batch, context="document")
-                        for batch in batches
-                    ]
-                )
-            except Exception as e:
-                logger.error(
-                    f"[{self.workspace}] Error embedding pending vector ops "
-                    f"(upserts={len(to_embed)}): {e}"
-                )
-                raise
-            arr = np.concatenate(embeddings_list, axis=0).astype(np.float32)
-            if len(arr) != len(to_embed):
-                # Explicit raise (not a log): a mismatch would mis-pair vectors
-                # with records. Keep pending intact so the next flush retries.
-                raise RuntimeError(
-                    f"[{self.workspace}] embedding is not 1-1 with pending data, "
-                    f"{len(arr)} != {len(to_embed)}"
-                )
-            # Batch in-place normalize once (faiss.normalize_L2 requires 2D).
-            faiss.normalize_L2(arr)
-            for i, (_, pdoc) in enumerate(to_embed):
-                pdoc.vector = arr[i].copy()
 
         # All pending vectors are now non-None and already-normalized float32.
         # Note which existing fids the re-upserted ids occupy (find-all so

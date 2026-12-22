@@ -31,6 +31,8 @@ LightRAG有两种推荐的部署方法：
 
 您可以使用提供的便捷脚本或直接使用Helm命令部署LightRAG。两种方法都配置了`lightrag/values.yaml`文件中定义的相同环境变量。
 
+两个便捷脚本都会等待 LightRAG 工作负载（Deployment；设置 `workload.kind: StatefulSet` 时为 StatefulSet，此时须使用默认的 `RollingUpdate` 策略，因为 `kubectl rollout status` 无法跟踪 `OnDelete`）部署就绪，然后显示访问地址并启动端口转发。如果 Helm 或部署失败，脚本会返回失败命令的退出状态。运行脚本的 Kubernetes 身份需要在该发行版的命名空间内具备对 Deployment 和 StatefulSet 的 `get`、`list` 和 `watch` 权限。
+
 ### 使用便捷脚本（推荐）：
 
 ```bash
@@ -50,7 +52,8 @@ helm upgrade --install lightrag ./lightrag \
   --set-string env.LIGHTRAG_GRAPH_STORAGE=NetworkXStorage \
   --set-string env.LIGHTRAG_DOC_STATUS_STORAGE=JsonDocStatusStorage \
   --set-string env.LLM_BINDING=openai \
-  --set-string env.LLM_MODEL=gpt-4o-mini \
+  --set-string env.LLM_MODEL=gpt-6-luna \
+  --set-string env.OPENAI_LLM_REASONING_EFFORT=low \
   --set-string env.LLM_BINDING_HOST=$OPENAI_API_BASE \
   --set-string env.LLM_BINDING_API_KEY=$OPENAI_API_KEY \
   --set-string env.EMBEDDING_BINDING=openai \
@@ -216,7 +219,9 @@ env:
 
   # LLM配置
   LLM_BINDING: openai            # LLM服务提供商
-  LLM_MODEL: gpt-4o-mini         # LLM模型
+  LLM_MODEL: gpt-6-luna          # LLM模型
+  # GPT-6 默认为 medium；仅在所选服务器支持时取消注释。
+  # OPENAI_LLM_REASONING_EFFORT: low
   LLM_BINDING_HOST:              # API基础URL（可选）
   LLM_BINDING_API_KEY:           # API密钥
 

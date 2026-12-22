@@ -114,6 +114,19 @@ The P chunker reads `.blocks.jsonl` directly, treating each content line as an i
 
 Before slicing, the `<table {attrs}></table>` wrapper token overhead is debited so that re-wrapped slices stay within `table_max` as much as possible. Each slice is re-wrapped as a legal `<table>` tag for easy downstream parsing.
 
+A body cell with `rowspan` that crosses a slice boundary is made local to each slice: in the earlier slice its `rowspan` is cut to the rows that slice holds, and the cell is repeated (with the remaining `rowspan`) in the first row of the next slice, at the same column. Without this, the rows after the boundary would have no cell for that column and their values would shift one column left under the header. `<thead>` rows are kept verbatim.
+
+This repair (`lightrag/chunker/_html_rowspan.py`) is all or nothing per table. It runs only when the whole table body is in a closed grammar; any other table is sliced exactly as cut, with one `logger.warning` naming the table and the reason, because a layout built from a partly understood table could move a cell into the wrong column:
+
+- the body is an optional `<thead>` block followed by the body rows, either bare or inside a single `<tbody>`; nothing else stands between the rows (no comment, `<caption>`, `<colgroup>`, `<tfoot>` or second `<tbody>`);
+- every body row is a sequence of complete `<td>`/`<th>` cells whose content holds no table markup (no nested table, no omitted end tag) and only complete tags, so a cell cannot end inside a quoted attribute of an element it contains; it holds no declaration and no element whose content HTML does not read as markup or that changes how the rest is parsed (`<script>`, `<style>`, `<textarea>`, `<title>`, `<xmp>`, `<iframe>`, `<noembed>`, `<noframes>`, `<noscript>`, `<plaintext>`, `<svg>`, `<math>`, `<template>`, `<select>`);
+- whitespace is HTML's ASCII whitespace only, so a character such as U+00A0 is part of an attribute name or of the text, as HTML reads it;
+- `rowspan`/`colspan` appear at most once per cell and are plain integers within HTML's limits (`rowspan` 1 to 65534, `colspan` 1 to 1000); `rowspan="0"` is not supported;
+- no row leaves a column empty to the left of a cell that spans into it from an earlier row, and no cell's `colspan` runs into such a span: a cell repeated into that row would otherwise land in the wrong column;
+- the layout work (spans carried into each row plus the columns they cover, summed over the rows) stays within a fixed budget, so a hostile table cannot make it quadratic.
+
+A repeated cell costs tokens the row splitter did not count: a slice it pushes over the cap is re-split like any other, halved when the splitter cannot reduce it, and a single row that still does not fit degrades the table as described in §3.2.2. A table with no body `rowspan` splits exactly as before.
+
 #### 3.2.2 Row-Level Recursive Re-Slicing
 
 If a row subset still exceeds `table_max` after re-wrapping, it is subdivided further within that row subset. **When a slice has converged to a single row that cannot be kept both `≤ target_max` and header-complete (the row's content itself exceeds the cap, or it fits but leaves no room for the header it would need), the whole table degrades to an R recursive character split of the original `<table>` text (whose body still carries the header), and a `logger.warning` is logged** — the header content survives as plain text along with the original table text and is never silently dropped, nor is a "some `<table>` slices + some orphaned character fragments" mixed output produced. A slice that needs no injected header and whose single row fits `target_max` is still kept whole as legal `<table>` markup. This mechanism keeps table content expressible by row boundaries in legal table structure as much as possible.
@@ -201,6 +214,8 @@ The no-anchor fallback path guarantees the algorithm **does not discard content*
 
 **Rule**: when a block is heading-only (only a heading, no body of its own) and the immediately following block is **strictly deeper**, glue it **forward** into that deeper child block while preserving the shallower **parent-heading** identity; all other cases are left as-is for LevelMerge.
 
+If the next block has a nonempty `parent_headings` path, that path must start with the current heading's full path. This prevents a filtered section from leaving its child attached to an unrelated heading. A sidecar that records no paths at all (older parsers) still uses depth alone; the partial paths AnchorSplit adds to its fragments do not count.
+
 **Effect**: a parent heading like `## 2.4` (no body) is never sliced off as a lone chunk and then absorbed backward by LevelMerge into the previous peer chunk `## 2.3`, becoming separated from its actual child content `### 2.4.1` — the heading always travels with its child content, with no loss of heading-path levels.
 
 Some sections have only a heading and no body of their own (heading-only), e.g.:
@@ -237,7 +252,7 @@ A pre-pass (`_glue_heading_only_blocks`) is therefore inserted before LevelMerge
 3. **Level constraint**: same-level merging happens between equal `level`s; cross-level absorption allows only shallow-absorbs-deep, **forbidding deep from absorbing shallow in reverse**.
 4. **Parent-heading-path consistency constraint**: the key to avoiding cross-topic pollution, with strict semantics by merge direction —
    - **Same-level merging (Phase A / tail absorption)**: the two blocks' `parent_headings` must be **exactly equal** (true siblings). Blocks with the same `level` but different parent chains (e.g. `2.4.1` and `2.5.1`) may not merge.
-   - **Cross-level absorption (Phase B, shallow-absorbs-deep)**: the deep block must be a **descendant** of the shallow one — the shallow block's full heading path (`parent_headings` + its own `heading`, with any `[part n]` stripped) must be a prefix of the deep block's `parent_headings`. A shallow block absorbing a deep block from a different branch is forbidden.
+   - **Cross-level absorption (Phase B, shallow-absorbs-deep)**: the deep block must be a **descendant** of the shallow one — the shallow block's full heading path (`parent_headings` + its own heading before part numbering, including any literal `[part n]` in the source) must be a prefix of the deep block's `parent_headings`. A shallow block absorbing a deep block from a different branch is forbidden.
    - Blocks with empty `parent_headings` (preamble / non-hierarchical input) are treated as path-compatible and allowed (no hierarchy to pollute).
 
 #### 3.6.2 Phase A: Peer Merging

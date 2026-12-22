@@ -370,10 +370,12 @@ def test_first_line_size_restat_for_softbreak(tmp_path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# run elements that stand for a character (w:cr, w:ptab, w:noBreakHyphen)
+# run elements that stand for a character (w:cr, w:ptab, w:noBreakHyphen,
+# w:sym)
 # ---------------------------------------------------------------------------
 
 _W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+_M_NS = "http://schemas.openxmlformats.org/officeDocument/2006/math"
 
 
 def _xml_para(body: str):
@@ -392,6 +394,7 @@ def _xml_para(body: str):
         '<w:br w:type="page"/>',
         "<w:cr/>",
         "<w:noBreakHyphen/>",
+        '<w:sym w:font="Symbol" w:char="F0B1"/>',
     ],
 )
 def test_run_text_matches_body_extractor(child_xml) -> None:
@@ -406,11 +409,107 @@ def test_run_text_matches_body_extractor(child_xml) -> None:
     assert _run_visible_text(run) == extract_text_from_run(run, {"w": _W_NS})
 
 
+def test_alternate_content_run_is_counted_once() -> None:
+    """Word repeats a w14 text-effect run in mc:Choice and mc:Fallback.  The
+    body extractor reads one branch; the feature walks must read the same
+    branch, or the visible text, run weighting, font size and the first-line
+    padding double-count it (a wrapped run of spaces would double the pad).
+    """
+    from lightrag.parser.docx.parse_document import extract_paragraph_content
+
+    mc = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+
+    def wrapped(text: str) -> str:
+        run = (
+            '<w:r><w:rPr><w:sz w:val="20"/></w:rPr>'
+            f'<w:t xml:space="preserve">{text}</w:t></w:r>'
+        )
+        return (
+            f'<mc:AlternateContent xmlns:mc="{mc}">'
+            f'<mc:Choice Requires="w14">{run}</mc:Choice>'
+            f"<mc:Fallback>{run}</mc:Fallback></mc:AlternateContent>"
+        )
+
+    para = _xml_para(
+        wrapped("    ")
+        + wrapped("AAAA")
+        + '<w:r><w:rPr><w:sz w:val="22"/></w:rPr><w:t>BBBBB</w:t></w:r>'
+    )
+
+    assert extract_paragraph_content(para, {"w": _W_NS}) == "    AAAABBBBB"
+    feats = extract_paragraph_physical_features(para, StyleAttributes())
+    assert feats.visible_char_count == 9
+    assert feats.font_size_pt == 11.0
+    assert [(rf.text, rf.size_half_points) for rf in feats.run_features] == [
+        ("    ", 20),
+        ("AAAA", 20),
+        ("BBBBB", 22),
+    ]
+    assert leading_pad_em(para) == pytest.approx(2.0)
+
+
+@pytest.mark.parametrize(
+    "nested_result",
+    [
+        pytest.param("<w:r><w:t>1</w:t></w:r>", id="run"),
+        # A hidden display equation must not count as leading non-text content.
+        pytest.param(
+            f'<m:oMathPara xmlns:m="{_M_NS}"><m:oMath><m:r><m:t>1</m:t></m:r>'
+            "</m:oMath></m:oMathPara>",
+            id="display-equation",
+        ),
+    ],
+)
+def test_nested_field_result_in_field_code_is_not_measured(nested_result) -> None:
+    """{ IF { PAGE } = 1 "one" "many" } shows "one"; the PAGE result "1" sits
+    in the IF code and the body extractor leaves it out, so the feature walks
+    must too. test_run_text_matches_body_extractor compares one run at a time
+    and cannot see which field a run belongs to."""
+    from lightrag.parser.docx.smart_heading.features import _visible_first_line
+
+    def fld(kind: str) -> str:
+        return f'<w:r><w:fldChar w:fldCharType="{kind}"/></w:r>'
+
+    para = _xml_para(
+        fld("begin")
+        + "<w:r><w:instrText> IF </w:instrText></w:r>"
+        + fld("begin")
+        + "<w:r><w:instrText> PAGE </w:instrText></w:r>"
+        + fld("separate")
+        + nested_result
+        + fld("end")
+        + '<w:r><w:instrText> = 1 "one" "many" </w:instrText></w:r>'
+        + fld("separate")
+        + "<w:r><w:t>one</w:t></w:r>"
+        + fld("end")
+    )
+    feats = extract_paragraph_physical_features(para, StyleAttributes())
+    assert "".join(rf.text for rf in feats.run_features) == "one"
+    assert _visible_first_line(para) == (False, "one")
+
+
 def test_visible_char_count_counts_a_non_breaking_hyphen() -> None:
     para = _xml_para("<w:r><w:t>COVID</w:t><w:noBreakHyphen/><w:t>19</w:t></w:r>")
     feats = extract_paragraph_physical_features(para, StyleAttributes())
     assert feats.run_features[0].text == "COVID-19"
     assert feats.visible_char_count == 8
+
+
+def test_ruby_reading_is_not_measured_as_paragraph_text() -> None:
+    """The body extractor reads a ruby's word, not the reading printed above
+    it in small type; measuring the reading made a 16pt "東京" a 5pt line."""
+    from lightrag.parser.docx.smart_heading.features import _visible_first_line
+
+    para = _xml_para(
+        "<w:r><w:ruby><w:rubyPr/>"
+        '<w:rt><w:r><w:rPr><w:sz w:val="10"/></w:rPr><w:t>とうきょう</w:t></w:r></w:rt>'
+        '<w:rubyBase><w:r><w:rPr><w:sz w:val="32"/></w:rPr><w:t>東京</w:t></w:r>'
+        "</w:rubyBase></w:ruby></w:r>"
+    )
+    feats = extract_paragraph_physical_features(para, StyleAttributes())
+    assert feats.font_size_pt == 16.0
+    assert feats.visible_char_count == 2
+    assert _visible_first_line(para) == (False, "東京")
 
 
 def test_first_line_size_restat_stops_at_a_carriage_return() -> None:
@@ -475,9 +574,12 @@ def test_leading_pad_em_reads_ptab_and_carriage_return() -> None:
     assert leading_pad_em(
         _xml_para("<w:r><w:t>标题</w:t><w:cr/><w:tab/><w:tab/><w:t>续行</w:t></w:r>")
     ) == pytest.approx(0.0)
-    # A non-breaking hyphen is visible text, so it ends the pad scan.
+    # A non-breaking hyphen or a symbol is visible text, so it ends the pad scan.
     assert leading_pad_em(
         _xml_para("<w:r><w:noBreakHyphen/><w:t>    1</w:t></w:r>")
+    ) == pytest.approx(0.0)
+    assert leading_pad_em(
+        _xml_para('<w:r><w:sym w:font="Symbol" w:char="F0B1"/><w:t>    1</w:t></w:r>')
     ) == pytest.approx(0.0)
 
 
@@ -513,16 +615,15 @@ def test_page_break_evidence(tmp_path) -> None:
     assert p2.has_page_break_run is False
 
 
-def test_page_break_after_a_non_breaking_hyphen_is_not_leading() -> None:
-    """A w:noBreakHyphen is visible text: a page break after it in the same
-    run trails the paragraph's text, it does not lead it."""
-    from lxml import etree
-
-    w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
-    para = etree.fromstring(
-        f'<w:p xmlns:w="{w}"><w:r><w:noBreakHyphen/>'
-        '<w:br w:type="page"/><w:t>1</w:t></w:r></w:p>'
-    )
+@pytest.mark.parametrize(
+    "visible_xml",
+    ["<w:noBreakHyphen/>", '<w:sym w:font="Symbol" w:char="F0B1"/>'],
+    ids=["noBreakHyphen", "sym"],
+)
+def test_page_break_after_a_visible_run_element_is_not_leading(visible_xml) -> None:
+    """A w:noBreakHyphen or a w:sym is visible text: a page break after it in
+    the same run trails the paragraph's text, it does not lead it."""
+    para = _xml_para(f'<w:r>{visible_xml}<w:br w:type="page"/><w:t>1</w:t></w:r>')
     feats = extract_paragraph_physical_features(para, StyleAttributes())
     assert feats.has_page_break_run is True
     assert feats.has_leading_page_break_run is False

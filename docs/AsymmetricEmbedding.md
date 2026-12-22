@@ -25,6 +25,10 @@ the source files:
 - Provider task behavior such as Jina `task`, Gemini `task_type`, or VoyageAI
   `input_type`
 
+One exception: enabling `EMBEDDING_ASYMMETRIC` for a Bedrock Cohere Embed model
+changes query vectors only. Stored document vectors were already produced with
+`input_type=search_document`, so no re-indexing is needed there.
+
 Do not reuse an existing vector store across asymmetric embedding configuration
 changes. Mixing vectors generated with different query/document behavior can
 make retrieval quality unpredictable.
@@ -35,7 +39,7 @@ LightRAG distinguishes two asymmetric embedding styles:
 
 | Style | Bindings | How asymmetric behavior is applied |
 | --- | --- | --- |
-| Provider task parameters | `jina`, `gemini`, `voyageai` | LightRAG passes query/document context to the provider-specific `task`, `task_type`, or `input_type` parameter. |
+| Provider task parameters | `jina`, `gemini`, `voyageai`, `bedrock` (Cohere Embed models only) | LightRAG passes query/document context to the provider-specific `task`, `task_type`, or `input_type` parameter. |
 | Text task prefixes | `openai`, `azure_openai`, `ollama` | LightRAG prepends configured text prefixes before calling the embedding API. Use this only when the model card explicitly requires separate query/document prefixes. |
 
 Other server embedding bindings do not currently support
@@ -111,6 +115,20 @@ EMBEDDING_BINDING=voyageai
 EMBEDDING_ASYMMETRIC=true
 EMBEDDING_MODEL=voyage-3
 ```
+
+Bedrock example (Cohere Embed only):
+
+```env
+EMBEDDING_BINDING=bedrock
+EMBEDDING_ASYMMETRIC=true
+EMBEDDING_MODEL=us.cohere.embed-v4:0
+EMBEDDING_DIM=1536
+```
+
+On Bedrock, queries are sent with Cohere's `input_type=search_query` and
+documents with `search_document`. Without `EMBEDDING_ASYMMETRIC=true` both are
+sent as `search_document`. Titan models have no query/document input types, so
+the server refuses to start with `EMBEDDING_ASYMMETRIC=true` and a Titan model.
 
 If `EMBEDDING_QUERY_PREFIX` or `EMBEDDING_DOCUMENT_PREFIX` is also configured
 for these bindings, LightRAG logs a warning and ignores the prefixes.
