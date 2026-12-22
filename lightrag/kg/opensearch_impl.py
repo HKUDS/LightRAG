@@ -751,6 +751,15 @@ def _canonical_edge_id(source_node_id: str, target_node_id: str) -> str:
     read-then-write and no lock needed. The canonical id is always one of the
     two directed ids ``hash("src-tgt")``/``hash("tgt-src")``, so the
     bidirectional ``mget`` in ``has_edge``/``get_edge`` keeps finding it.
+
+    Known limitation: the endpoints are joined with an unescaped ``-``, so two
+    different edges whose names join to the same string, such as
+    ``("A", "B-C")`` and ``("A-B", "C")``, share one document. The later write
+    replaces the earlier edge, reading either pair returns the surviving
+    document, and removing either pair removes it. The lost edge cannot be
+    recovered from this index: rename one of the entities, then create the edge
+    again. Fixing the id means rewriting every stored edge document, which this
+    rare case does not justify.
     """
     lo, hi = sorted((source_node_id, target_node_id))
     return compute_mdhash_id(f"{lo}-{hi}", prefix="edge-")
@@ -4158,6 +4167,9 @@ class OpenSearchGraphStorage(BaseGraphStorage):
     the OPENSEARCH_USE_PPL_GRAPHLOOKUP environment variable (any boolean spelling
     get_env_value accepts, e.g. true/false or 1/0); an unset, blank or
     unrecognized value keeps auto-detection.
+
+    Known limitation: two edges whose endpoint names join with ``-`` to the same
+    string overwrite each other; see ``_canonical_edge_id``.
     """
 
     client: AsyncOpenSearch = field(default=None)

@@ -120,10 +120,10 @@ class TestMongoGraphStorage:
         self,
     ):
         storage = self._make_storage()
-        storage.collection.count_documents = AsyncMock(return_value=5)
+        storage.collection.count_documents = AsyncMock(return_value=7)
         storage.edge_collection.aggregate = AsyncMock(
             return_value=_AsyncCursor(
-                [{"_id": "A", "degree": 1}, {"_id": "B", "degree": 1}]
+                [{"_id": name, "degree": 1} for name in ["A", "A-B", "B-C", "C"]]
             )
         )
 
@@ -132,19 +132,19 @@ class TestMongoGraphStorage:
         # the top-up excludes what that resolved to. Deliberately answers out of
         # order: _fetch_nodes_by_ids re-imposes the requested order.
         def collection_find_side_effect(query, projection=None):
-            if query == {"_id": {"$in": ["A", "B"]}}:
+            if query == {"_id": {"$in": ["A", "A-B", "B-C", "C"]}}:
                 return _AsyncCursor(
                     [
-                        {"_id": "B", "entity_type": "person"},
-                        {"_id": "A", "entity_type": "person"},
+                        {"_id": name, "entity_type": "person"}
+                        for name in ["C", "B-C", "A-B", "A"]
                     ]
                 )
-            if query == {"_id": {"$nin": ["A", "B"]}}:
+            if query == {"_id": {"$nin": ["A", "A-B", "B-C", "C"]}}:
                 return _AsyncCursor(
                     [
-                        {"_id": "C", "entity_type": "person"},
                         {"_id": "D", "entity_type": "person"},
                         {"_id": "E", "entity_type": "person"},
+                        {"_id": "F", "entity_type": "person"},
                     ]
                 )
             raise AssertionError(f"Unexpected node query: {query}")
@@ -154,23 +154,33 @@ class TestMongoGraphStorage:
             return_value=_AsyncCursor(
                 [
                     {
-                        "source_node_id": "A",
-                        "target_node_id": "B",
+                        "source_node_id": source,
+                        "target_node_id": target,
                         "relationship": "knows",
                     }
+                    for source, target in [("A", "B-C"), ("A-B", "C")]
                 ]
             )
         )
 
         result = await storage.get_knowledge_graph_all_by_degree(
-            max_depth=2, max_nodes=4
+            max_depth=2, max_nodes=6
         )
 
         assert result.is_truncated is True
-        assert [node.id for node in result.nodes] == ["A", "B", "C", "D"]
-        assert len(result.edges) == 1
-        assert result.edges[0].source == "A"
-        assert result.edges[0].target == "B"
+        assert [node.id for node in result.nodes] == [
+            "A",
+            "A-B",
+            "B-C",
+            "C",
+            "D",
+            "E",
+        ]
+        # Two edges, though both display ids read "A-B-C".
+        assert [(edge.id, edge.source, edge.target) for edge in result.edges] == [
+            ("A-B-C", "A", "B-C"),
+            ("A-B-C", "A-B", "C"),
+        ]
 
     @pytest.mark.asyncio
     async def test_get_knowledge_graph_all_breaks_degree_ties_on_the_label(self):
@@ -413,15 +423,16 @@ class TestMongoGraphStorage:
 
     @pytest.mark.asyncio
     async def test_bidirectional_bfs_not_truncated_when_exactly_at_cap(self):
-        """Diamond graph (A-B-D, A-C-D) whose 4 nodes exactly fill max_nodes
-        must not be falsely reported as truncated."""
+        """Diamond graph whose 4 nodes exactly fill max_nodes must not be falsely
+        reported as truncated, and must keep all 4 edges: A to "B-C" and "A-B" to
+        C share the display id "A-B-C"."""
         storage = self._make_storage()
-        real_ids = {"A", "B", "C", "D"}
+        real_ids = {"A", "B-C", "A-B", "C"}
         edges = [
-            {"source_node_id": "A", "target_node_id": "B"},
-            {"source_node_id": "A", "target_node_id": "C"},
-            {"source_node_id": "B", "target_node_id": "D"},
-            {"source_node_id": "C", "target_node_id": "D"},
+            {"source_node_id": "A", "target_node_id": "B-C"},
+            {"source_node_id": "A", "target_node_id": "A-B"},
+            {"source_node_id": "B-C", "target_node_id": "C"},
+            {"source_node_id": "A-B", "target_node_id": "C"},
         ]
         storage.collection.find = Mock(
             side_effect=_make_node_find_side_effect(real_ids)
@@ -439,6 +450,9 @@ class TestMongoGraphStorage:
 
         assert result.is_truncated is False
         assert {node.id for node in result.nodes} == real_ids
+        assert [(edge.source, edge.target) for edge in result.edges] == [
+            (edge["source_node_id"], edge["target_node_id"]) for edge in edges
+        ]
 
     @pytest.mark.asyncio
     async def test_bidirectional_bfs_depth_limit_not_reported_as_node_truncation(self):
@@ -532,8 +546,11 @@ class TestMongoGraphStorage:
 
     @pytest.mark.asyncio
     async def test_in_out_bound_bfs_not_truncated_when_exactly_at_cap(self):
+        """Also keeps every edge: A to "B-C" and "A-B" to C share the display id
+        "A-B-C"."""
         storage = self._make_storage()
-        real_ids = {"A", "B", "C"}
+        real_ids = {"A", "B-C", "A-B", "C"}
+        pairs = [("A", "B-C"), ("A", "A-B"), ("A-B", "C")]
         storage.collection.find_one = AsyncMock(
             return_value={"_id": "A", "entity_type": "person"}
         )
@@ -543,12 +560,12 @@ class TestMongoGraphStorage:
                     {
                         "connected_edges": [
                             {
-                                "source_node_id": "A",
-                                "target_node_id": leaf,
+                                "source_node_id": source,
+                                "target_node_id": target,
                                 "depth": 0,
                                 "weight": 1.0,
                             }
-                            for leaf in ["B", "C"]
+                            for source, target in pairs
                         ]
                     }
                 ]
@@ -559,11 +576,12 @@ class TestMongoGraphStorage:
         )
 
         result = await storage.get_knowledge_subgraph_in_out_bound_bfs(
-            "A", max_depth=2, max_nodes=3
+            "A", max_depth=2, max_nodes=4
         )
 
         assert result.is_truncated is False
         assert {node.id for node in result.nodes} == real_ids
+        assert [(edge.source, edge.target) for edge in result.edges] == pairs
 
     @pytest.mark.asyncio
     async def test_in_out_bound_bfs_dangling_edge_endpoint_does_not_steal_real_node_slot(
