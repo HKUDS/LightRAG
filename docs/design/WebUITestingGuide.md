@@ -39,17 +39,24 @@ the preload paths inside the file are still resolved against the CWD.
   Pages behind `useCustomizedContent` render NOTHING until the first
   customization response settles, so an unseeded render finds an empty page:
   use `seedCustomization()` from `src/test/customization.ts`. Where a page
-  really does call the API on mount, stub the module and import the component
-  dynamically AFTER the mock, then restore the module in `afterAll`. What
-  `mock.module` does and does not reach, measured on Bun 1.3.11: it DOES
-  update a live import binding, including inside a module evaluated earlier —
-  a consumer that does `import { queryTextStream } from '@/api/lightrag'` and
-  calls it picks the stub up, and so does one reading the function off a
-  namespace import. What it cannot reach is a value COPIED out at evaluation
-  time (`const send = queryTextStream` at module scope), or work a module
-  ALREADY DID when it was first imported. Importing after the mock is
-  unconditionally safe and costs nothing, so do that rather than auditing
-  which access pattern every module in the chain happens to use.
+  really does call the API on mount, stub the module with `mock.module` in
+  `beforeAll` and restore it in `afterAll`.
+- **Load a component and the stores the test touches the same way, on the same
+  side of `mock.module`.** Since Bun 1.5.0, when an earlier test file already
+  loaded a module, mocking one of its dependencies makes the next dynamic
+  `import()` evaluate that module AGAIN. A test that imports `useAuthStore`
+  statically and the page dynamically after mocking `@/api/lightrag` then seeds
+  one store while the page renders another. It passes alone and fails, or
+  silently asserts nothing, depending on file order. Two arrangements are safe:
+  - **Import both statically** (the default). The stub still arrives, because
+    `mock.module` updates live import bindings, including inside a module
+    evaluated earlier: a consumer that does
+    `import { getAuthStatus } from '@/api/lightrag'` and calls it picks the
+    stub up. Assert that the stub was called where the test depends on it.
+  - **Import both dynamically after the mock.** Needed only when a module COPIES
+    a mocked value at evaluation time (`const send = queryTextStream` at module
+    scope) or already did its work on first import, neither of which a live
+    binding can reach.
 - **Inputs must tell the right answer from the wrong one.** A setting left at
   its default cannot show that an entry overrode it back to the default, and
   two switches that always take the same value cannot show that one was copied

@@ -1,6 +1,5 @@
 /// <reference types="bun" />
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
-import type { ComponentType } from 'react'
 import { act, cleanup, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 
@@ -12,6 +11,7 @@ import { useWebuiRetrievalHistoryStore } from '@/stores/webuiRetrievalHistory'
 import { useWorkspaceRetrievalHistoryStore } from '@/stores/workspaceRetrievalHistory'
 import { useIdentityEpochStore } from '@/lib/loginIdentity'
 import { useBackendState } from '@/stores/state'
+import WorkspaceApp from './WorkspaceApp'
 import { resetVersionCheckCache } from '@/lib/versionCheckCache'
 import {
   captureProcessState,
@@ -34,7 +34,6 @@ const TITLE = 'Research Cluster'
 const DESCRIPTION = 'Production cluster — read only'
 
 let realApiModule: Record<string, unknown>
-let WorkspaceApp: ComponentType
 let authStatusFetches = 0
 /**
  * Everything a mounted shell writes OUTSIDE React.
@@ -75,7 +74,10 @@ let fileSnapshot: ProcessStateSnapshot
 
 beforeAll(async () => {
   realApiModule = { ...(await import('@/api/lightrag')) }
-  // Stub discovery and health checks before mounting the shell.
+  // Stub discovery and health checks before mounting the shell. The shell is
+  // imported STATICALLY, like the stores this file seeds: a dynamic import
+  // after the mock can evaluate it against a second instance of those stores
+  // (see docs/design/WebUITestingGuide.md).
   mock.module('@/api/lightrag', () => ({
     ...realApiModule,
     getAuthStatus: mock(async () => ({
@@ -97,8 +99,6 @@ beforeAll(async () => {
       webui_description: DESCRIPTION
     }))
   }))
-
-  WorkspaceApp = (await import('./WorkspaceApp')).default
 })
 
 afterAll(() => {
