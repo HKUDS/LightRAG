@@ -101,3 +101,18 @@ async def test_a_missing_key_is_still_a_confirmed_absence(tmp_path):
 
     assert await storage.get_by_id("nope") is None
     assert await storage.get_by_id_strict("nope") is None
+
+
+@pytest.mark.asyncio
+async def test_an_empty_row_is_present_not_absent(tmp_path):
+    """A stored ``{}`` is a mapping, so ``_as_row`` accepts it and
+    ``filter_keys`` counts the key as present. The point/batch reads must
+    agree: truthiness checks handed the empty row back unnormalised from
+    ``get_by_id`` and as ``None`` (a confirmed absence) from ``get_by_ids``.
+    """
+    storage = await _storage_over(tmp_path, {"chunk-1": {}})
+
+    row = await storage.get_by_id("chunk-1")
+    assert row == {"create_time": 0, "update_time": 0, "_id": "chunk-1"}
+    assert await storage.get_by_ids(["chunk-1", "nope"]) == [row, None]
+    assert await storage.filter_keys({"chunk-1", "nope"}) == {"nope"}

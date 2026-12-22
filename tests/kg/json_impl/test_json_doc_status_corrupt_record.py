@@ -101,3 +101,18 @@ async def test_point_read_names_the_damaged_record(
     assert f"is {type_name}, not a mapping" in message
     # The healthy neighbour is unaffected: this is a per-row verdict.
     assert (await _read_one(storage, method, "doc-2"))["file_path"] == "fine.pdf"
+
+
+@pytest.mark.asyncio
+async def test_an_empty_row_is_present_not_absent(tmp_path):
+    """A stored ``{}`` is a mapping, so ``_as_row`` accepts it, the point
+    reads return it, and ``filter_keys`` counts the key as present. The
+    batch read must agree: its truthiness check returned ``None`` (a
+    confirmed absence) for the same row.
+    """
+    storage = await _storage_over(tmp_path, {"doc-1": {}})
+
+    assert await storage.get_by_id("doc-1") == {}
+    assert await storage.get_by_id_strict("doc-1") == {}
+    assert await storage.get_by_ids(["doc-1", "nope"]) == [{}, None]
+    assert await storage.filter_keys({"doc-1", "nope"}) == {"nope"}

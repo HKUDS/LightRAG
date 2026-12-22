@@ -219,7 +219,7 @@ class JsonDocStatusStorage(DocStatusStorage):
         async with self._storage_lock:
             for id in ids:
                 data = self._as_row(id, self._data.get(id, None))
-                if data:
+                if data is not None:
                     ordered_results.append(copy.deepcopy(data))
                 else:
                     ordered_results.append(None)
