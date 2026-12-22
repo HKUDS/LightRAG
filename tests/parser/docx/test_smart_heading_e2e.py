@@ -771,7 +771,9 @@ def test_softbreak_heading_lands_single_line(monkeypatch, tmp_path) -> None:
 
     Pass3 renders it as a single CJK-joined line. Multi-line
     headings could never match their I1 source paragraph and would fall the
-    whole document back to baseline."""
+    whole document back to baseline. A second heading whose own text starts
+    with "#" is rendered "# #1 ..."; I1 must strip only that prefix, or the
+    source paragraph reads as lost and the document falls back too."""
     from docx import Document
     from docx.enum.text import WD_BREAK
     from docx.oxml import OxmlElement
@@ -791,6 +793,15 @@ def test_softbreak_heading_lands_single_line(monkeypatch, tmp_path) -> None:
     lvl.set(qn("w:val"), "0")
     para._p.get_or_add_pPr().append(lvl)
     _body_filler(doc, 6)
+    para = doc.add_paragraph()
+    para.add_run("#1 Safety procedures").font.size = Pt(16)
+    lvl = OxmlElement("w:outlineLvl")
+    lvl.set(qn("w:val"), "0")
+    para._p.get_or_add_pPr().append(lvl)
+    _body_filler(doc, 4)
+    # A later paragraph equal to the soft-break heading's first line: split
+    # into lines, the heading would take this paragraph's output in I1.
+    _p(doc, "年度工作总结")
     path = tmp_path / "softbreak.docx"
     doc.save(str(path))
 
@@ -805,6 +816,7 @@ def test_softbreak_heading_lands_single_line(monkeypatch, tmp_path) -> None:
     assert "smart_fallback_baseline" not in warnings  # I1 held
     headings = [b["heading"] for b in blocks]
     assert "年度工作总结与下年度展望" in headings
+    assert "#1 Safety procedures" in headings
     assert all("\n" not in h for h in headings)
     joined = "\n".join(b["content"] for b in blocks)
     assert "# 年度工作总结与下年度展望" in joined

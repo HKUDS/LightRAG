@@ -37,6 +37,7 @@ if not pm.is_installed("qdrant-client"):
     pm.install("qdrant-client")
 
 from qdrant_client import QdrantClient, models  # type: ignore
+from qdrant_client.http.exceptions import UnexpectedResponse  # type: ignore
 
 
 # ---------------------------------------------------------------------------
@@ -480,6 +481,23 @@ def _normalize_qdrant_point_id(point_id: Any) -> str:
         return str(point_id)
 
 
+def _is_collection_already_exists_error(exc: Exception) -> bool:
+    """Return True only when Qdrant rejected create_collection because the
+    collection already exists: another server instance created it between our
+    ``collection_exists`` check and the create (workers of one gunicorn server
+    are serialized by the data-init lock, separate instances are not).
+
+    Matches HTTP 409 Conflict whose response body reports "already exists".
+    Other 409 conflicts (e.g. a collection being deleted) and all other status
+    codes return False so they propagate. The caller must still confirm the
+    collection exists before reusing it.
+    """
+    if not isinstance(exc, UnexpectedResponse) or exc.status_code != 409:
+        return False
+    body = (exc.content or b"").decode("utf-8", errors="ignore")
+    return "already exists" in body.lower()
+
+
 def _ensure_payload_indexes(
     client: QdrantClient, collection_name: str, namespace: str
 ) -> None:
@@ -784,17 +802,29 @@ class QdrantVectorDBStorage(BaseVectorStorage):
                     vectors_config,
                 )
 
-            client.create_collection(
-                collection_name,
-                vectors_config=vectors_config,
-                hnsw_config=hnsw_config,
-                quantization_config=quantization_config,
-            )
-            logger.info(f"Qdrant: Collection '{collection_name}' created successfully")
-            if not legacy_collection:
-                logger.warning(
-                    "Qdrant: Ensure this new collection creation is caused by new workspace setup and not an unexpected embedding model change."
+            try:
+                client.create_collection(
+                    collection_name,
+                    vectors_config=vectors_config,
+                    hnsw_config=hnsw_config,
+                    quantization_config=quantization_config,
                 )
+            except Exception as exc:
+                if not _is_collection_already_exists_error(
+                    exc
+                ) or not client.collection_exists(collection_name):
+                    raise
+                logger.info(
+                    f"Qdrant: Collection '{collection_name}' was created concurrently by another server instance; reusing it"
+                )
+            else:
+                logger.info(
+                    f"Qdrant: Collection '{collection_name}' created successfully"
+                )
+                if not legacy_collection:
+                    logger.warning(
+                        "Qdrant: Ensure this new collection creation is caused by new workspace setup and not an unexpected embedding model change."
+                    )
 
         _ensure_payload_indexes(client, collection_name, namespace)
 

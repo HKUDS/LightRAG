@@ -5,6 +5,7 @@ XML namespace helpers for the OMML to LaTeX parser.
 ns_map = {
     "w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
     "m": "http://schemas.openxmlformats.org/officeDocument/2006/math",
+    "mc": "http://schemas.openxmlformats.org/markup-compatibility/2006",
 }
 
 

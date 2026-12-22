@@ -798,8 +798,13 @@ async def test_table_routes_to_extract_role_not_vlm(tmp_path):
         parsed_dir = tmp_path / "parsed"
         parsed_dir.mkdir()
         blocks_path = parsed_dir / "doc.blocks.jsonl"
+        # The sidecar writer keeps Unicode separators inside a JSON string.
         blocks_path.write_text(
-            json.dumps({"type": "meta", "doc_id": "doc-1"}) + "\n",
+            json.dumps(
+                {"type": "meta", "doc_id": "doc-1", "doc_title": "Sales\u2028Q1"},
+                ensure_ascii=False,
+            )
+            + "\n",
             encoding="utf-8",
         )
         tables_path = parsed_dir / "doc.tables.json"

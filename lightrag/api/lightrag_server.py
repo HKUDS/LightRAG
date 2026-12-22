@@ -2959,10 +2959,12 @@ def create_app(args):
                 "ai_content_notice_enabled": ai_content_notice_enabled,
             }
         username = form_data.username
-        # Rate-limit key is client IP + username. X-Forwarded-For is NOT trusted
-        # (spoofable); behind a reverse proxy all clients may share the proxy IP,
-        # so buckets are separated by username to avoid one attacker locking out
-        # unrelated accounts. request.client can be None for some transports.
+        # Rate-limit key is client IP + username. request.client is the peer
+        # address, or the X-Forwarded-For client when the peer is listed in
+        # FORWARDED_ALLOW_IPS (uvicorn's proxy headers, default 127.0.0.1,::1).
+        # Behind a proxy that is not listed, all clients share the proxy IP, so
+        # buckets are also separated by username to avoid one attacker locking
+        # out unrelated accounts. request.client can be None for some transports.
         client_ip = request.client.host if request.client else "unknown"
         rate_limit_key = f"{client_ip}:{username}"
 

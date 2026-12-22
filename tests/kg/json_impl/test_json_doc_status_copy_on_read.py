@@ -219,9 +219,9 @@ async def test_get_docs_paginated_returns_copy(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_get_docs_paginated_excludes_rows_missing_required_fields(tmp_path):
+async def test_get_docs_paginated_excludes_rows_with_invalid_required_fields(tmp_path):
     """
-    get_docs_paginated's validation pass rejects rows missing a required
+    get_docs_paginated's validation pass rejects rows with an invalid required
     DocProcessingStatus field before sorting/pagination, so such rows are
     dropped from both total_count and every page — not just logged and
     silently miscounted.
@@ -234,16 +234,17 @@ async def test_get_docs_paginated_excludes_rows_missing_required_fields(tmp_path
     )
     await storage.initialize()
 
+    good = {
+        "status": "pending",
+        "file_path": "good.pdf",
+        "content_summary": "summary",
+        "content_length": 100,
+        "created_at": "2026-01-01T00:00:00",
+        "updated_at": "2026-01-01T00:00:00",
+    }
     await storage.upsert(
         {
-            "doc7": {
-                "status": "pending",
-                "file_path": "good.pdf",
-                "content_summary": "summary",
-                "content_length": 100,
-                "created_at": "2026-01-01T00:00:00",
-                "updated_at": "2026-01-01T00:00:00",
-            },
+            "doc7": good,
             # Missing content_summary/content_length: upsert() itself does
             # not validate required fields, so a malformed row can reach
             # storage (e.g. from a partial write or external tooling).
@@ -253,6 +254,8 @@ async def test_get_docs_paginated_excludes_rows_missing_required_fields(tmp_path
                 "created_at": "2026-01-01T00:00:00",
                 "updated_at": "2026-01-01T00:00:00",
             },
+            "doc9": {**good, "updated_at": None},
+            "doc10": {**good, "created_at": 123},
         }
     )
 
