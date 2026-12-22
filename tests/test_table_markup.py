@@ -205,6 +205,27 @@ _MARKUP_ROWS = [
             + "</table>",
             id="literal-opener-before-a-closing-bracket",
         ),
+        # In a JSON body a plain quote delimits cells and is no attribute quote,
+        # and a cell's own tag may hold JSON escapes (the Windows path).
+        pytest.param(
+            '<table id="tb-doc-0001" format="json">'
+            + dumps_json_table_body(
+                [
+                    ["<table id=", ">12%", "<equation id="],
+                    [">2025", '<drawing id="1" src="C:\\img\\a.png" />', "logo"],
+                ]
+            )
+            + "</table>",
+            '<table format="json">'
+            + dumps_json_table_body(
+                [
+                    ["<table id=", ">12%", "<equation id="],
+                    [">2025", "", "logo"],
+                ]
+            )
+            + "</table>",
+            id="json-cell-delimiters-and-escapes",
+        ),
         # Opener-like text inside a real body must not keep the real tag's
         # id either: a nested table whose own id looks writer-assigned, and
         # LaTeX that spells the tag out.

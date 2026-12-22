@@ -236,13 +236,20 @@ def normalize_chunk_sidecar(dp: dict[str, Any]) -> dict[str, Any] | None:
 
 
 # One ``name="value"`` attribute. Writers escape ``<``, ``>`` and ``"`` in a
-# value. The second form is the same attribute inside a JSON table cell,
-# where the encoder wrote each quote as ``\"``. The tag patterns below and
-# the code that picks the attributes to keep are built from the same parts,
-# so whatever counts as an attribute is read back the same way.
+# value. The tag patterns below and the code that picks the attributes to
+# keep are built from the same parts, so whatever counts as an attribute is
+# read back the same way.
+#
+# A tag can also sit inside a cell of a JSON table body, which adds two rules:
+# - Its quotes are written ``\"``, and its value may hold any other JSON
+#   escape (a Windows path in a drawing's ``src`` arrives as ``C:\\img``).
+# - A plain quote there delimits cells. After a cell ending in ``<table id=``
+#   the text between two cells (``", "`` or ``"], ["``) looks like a quoted
+#   value, so a value that is only such a separator is refused; accepting it
+#   would merge the cells.
 _ATTR_NAME = r"[\w:-]+"
-_ATTR_VALUE = r'[^"<>]*'
-_ATTR_JSON_VALUE = r'[^"<>\\]*'
+_ATTR_VALUE = r'(?!\s*(?:\]\s*)?,\s*(?:\[\s*)?")[^"<>]*'
+_ATTR_JSON_VALUE = r'(?:[^"<>\\]|\\[^"])*'
 _TAG_ATTR = rf'{_ATTR_NAME}\s*=\s*(?:"{_ATTR_VALUE}"|\\"{_ATTR_JSON_VALUE}\\")'
 _TAG_ATTR_RE = re.compile(
     rf'({_ATTR_NAME})\s*=\s*(?:(")({_ATTR_VALUE})"|(\\")({_ATTR_JSON_VALUE})\\")'
