@@ -235,12 +235,20 @@ def normalize_chunk_sidecar(dp: dict[str, Any]) -> dict[str, Any] | None:
     return {"type": sidecar_type, "id": sidecar_id, "refs": refs}
 
 
-# One ``name="value"`` attribute. Writers escape ``<``, ``>`` and ``"`` in a
-# value. The tag patterns below and the code that picks the attributes to
-# keep are built from the same parts, so whatever counts as an attribute is
-# read back the same way.
+# The cleaner below never rebuilds a tag and never pairs ``<table>`` or
+# ``<equation>`` with its closing tag. Neither prose nor a tag body is
+# escaped, so text that looks like a tag can sit anywhere; rebuilding a tag
+# from "everything up to the next ``>``" deletes the prose a literal opener
+# is followed by, and pairing lets a literal opener take a real tag's closer
+# (or a body's own text stop the real tag from matching), which leaves the
+# real tag's id in place. Instead, inside a span shaped like an opening tag,
+# each complete attribute that is not kept is deleted and every other
+# character stays as written. A span that was no tag loses nothing but such
+# attributes, and one malformed attribute does not keep the others.
 #
-# A tag can also sit inside a cell of a JSON table body, which adds two rules:
+# One ``name="value"`` attribute. Writers escape ``<``, ``>`` and ``"`` in a
+# value. A tag can also sit inside a cell of a JSON table body, which adds
+# two rules:
 # - Its quotes are written ``\"``, and its value may hold any other JSON
 #   escape (a Windows path in a drawing's ``src`` arrives as ``C:\\img``).
 # - A plain quote there delimits cells. After a cell ending in ``<table id=``
@@ -251,19 +259,14 @@ _ATTR_NAME = r"[\w:-]+"
 _ATTR_VALUE = r'(?!\s*(?:\]\s*)?,\s*(?:\[\s*)?")[^"<>]*'
 _ATTR_JSON_VALUE = r'(?:[^"<>\\]|\\[^"])*'
 _TAG_ATTR = rf'{_ATTR_NAME}\s*=\s*(?:"{_ATTR_VALUE}"|\\"{_ATTR_JSON_VALUE}\\")'
+# The attribute with the whitespace before it, so deleting a match leaves the
+# rest of the tag spaced as it was. Group 1 is the name; the value is group 2
+# (plain quotes) or group 3 (JSON-quoted). The lookbehind starts a match only
+# at the head of a whitespace run: without it every position of a long run is
+# tried and the scan is quadratic in the run's length.
 _TAG_ATTR_RE = re.compile(
-    rf'({_ATTR_NAME})\s*=\s*(?:(")({_ATTR_VALUE})"|(\\")({_ATTR_JSON_VALUE})\\")'
+    rf'(?<!\s)\s+({_ATTR_NAME})\s*=\s*(?:"({_ATTR_VALUE})"|\\"({_ATTR_JSON_VALUE})\\")'
 )
-
-# What may stand between a tag name and its closing ``>`` or ``/>``: complete
-# attributes and nothing else. Neither prose nor a tag body is escaped, so a
-# literal ``<table`` or ``<drawing`` is ordinary input; with a looser rule
-# ("anything up to the next ``>``") such an opener takes the text after it
-# for its attributes, and rewriting the tag deletes that text. With this one
-# a match holds only attributes, so that is all a rewrite can remove. A tag
-# written any other way (single quotes, a bare value, a raw ``<`` in a value)
-# is not matched and stays as it is.
-_TAG_ATTRS = rf"(?:\s+{_TAG_ATTR})*\s*"
 
 # `<cite type="..." refid="...">visible text</cite>` → `visible text`.
 # Unlike the tags below, the wrapper goes away, so its two ends must be
@@ -287,60 +290,44 @@ _CITE_REFID_ATTR_RE = re.compile(
     flags=re.IGNORECASE,
 )
 
-# Self-closing `<drawing ...>` placeholder.  We keep `caption` (visible) and
-# drop `id`, `path`, `src`, `format`, etc.  Tags without any caption are
-# removed entirely so they don't pollute extraction input.
-_DRAWING_RE = re.compile(
-    rf"<drawing({_TAG_ATTRS})/>",
+# A span shaped like the opening tag of a container, ``<table id="tb-..."
+# format="json" caption="...">`` or ``<equation id="eq-..." format="latex">``,
+# or like a self-closing ``<drawing id="im-..." path="..." src="..."
+# caption="..." />``. It stops at the next ``<`` or ``>``, which a real tag
+# never holds before its end. The native parser emits the internal ``tb-`` /
+# ``eq-`` / ``im-`` identifier in these tags, which would otherwise leak into
+# the entity-extraction prompt and become a noisy entity.
+_TAG_SPAN_RE = re.compile(
+    r"<(table|equation|drawing)(?=[\s/>])([^<>]*)>",
     flags=re.IGNORECASE,
 )
 
-# Opening tag of a container: ``<table id="tb-..." format="json"
-# caption="...">`` or ``<equation id="eq-..." format="latex">``. The native
-# parser emits the internal ``tb-`` / ``eq-`` identifier there, which would
-# otherwise leak into the entity-extraction prompt and become a noisy entity.
-# Only ``format`` and ``caption`` are kept.
-#
-# The opening tag is rewritten on its own and the body is never matched: a
-# body is not escaped either (LaTeX, a nested HTML table, a JSON cell), so
-# any rule that pairs an opener with a closer can be made to pair a literal
-# ``<table>`` with a later real tag, or to give up on a real tag whose body
-# holds one. Accepted in exchange: a nested table of an HTML body and a
-# literal opener in prose lose their other attributes as well, in the
-# extraction input only.
-_CONTAINER_OPEN_RE = re.compile(
-    rf"<(table|equation)({_TAG_ATTRS})>",
-    flags=re.IGNORECASE,
-)
+# What survives in each tag; a caption of only whitespace counts as absent.
+_KEPT_TAG_ATTRS = {
+    "table": ("format", "caption"),
+    "equation": ("format", "caption"),
+    "drawing": ("caption",),
+}
 
 
-def _kept_attrs(attr_string: str, names: tuple[str, ...]) -> str:
-    """Render the attributes of ``names`` that carry a value, in that order.
+def _clean_tag_span(match: re.Match[str]) -> str:
+    name = match.group(1).lower()
+    inner = match.group(2)
+    kept = _KEPT_TAG_ATTRS[name]
 
-    Each is written back in the quoting it was read in. A caption of only
-    whitespace counts as absent.
-    """
-    found: dict[str, tuple[str, str]] = {}
-    for match in _TAG_ATTR_RE.finditer(attr_string):
-        if match.group(2):
-            found[match.group(1).lower()] = (match.group(2), match.group(3))
-        else:
-            found[match.group(1).lower()] = (match.group(4), match.group(5))
-    kept = []
-    for name in names:
-        quote, value = found.get(name, ('"', ""))
-        if value.strip() if name == "caption" else value:
-            kept.append(f" {name}={quote}{value}{quote}")
-    return "".join(kept)
+    def _keep_or_drop(attr: re.Match[str]) -> str:
+        value = attr.group(2) if attr.group(2) is not None else attr.group(3)
+        if attr.group(1).lower() not in kept:
+            return ""
+        if not (value.strip() if attr.group(1).lower() == "caption" else value):
+            return ""
+        return attr.group(0)
 
-
-def _replace_drawing(match: re.Match[str]) -> str:
-    caption = _kept_attrs(match.group(1), ("caption",))
-    return f"<drawing{caption} />" if caption else ""
-
-
-def _replace_container_open(match: re.Match[str]) -> str:
-    return f"<{match.group(1)}{_kept_attrs(match.group(2), ('format', 'caption'))}>"
+    cleaned = _TAG_ATTR_RE.sub(_keep_or_drop, inner)
+    # A drawing left with no caption has nothing visible: drop the tag.
+    if name == "drawing" and cleaned != inner and cleaned.strip() == "/":
+        return ""
+    return f"<{match.group(1)}{cleaned}>"
 
 
 def strip_internal_multimodal_markup_for_extraction(
@@ -362,8 +349,10 @@ def strip_internal_multimodal_markup_for_extraction(
     - ``<equation id="eq-…" format="latex">…</equation>``
         → ``<equation format="latex">…</equation>``
 
-    For ``<table>`` and ``<equation>`` only the opening tag is rewritten,
-    wherever one occurs: the body and the closing tag are never matched.
+    Inside these tags the other attributes are deleted in place and nothing
+    is rebuilt; a ``<table>`` / ``<equation>`` body and closing tag are never
+    matched. Tag-like text in prose or in a body is therefore left alone,
+    apart from losing such attributes itself.
 
     Cite-tag handling depends on ``keep_cite_tag``:
 
@@ -384,9 +373,7 @@ def strip_internal_multimodal_markup_for_extraction(
         cleaned = _CITE_REFID_ATTR_RE.sub("", content)
     else:
         cleaned = _CITE_RE.sub(lambda m: m.group(1), content)
-    cleaned = _DRAWING_RE.sub(_replace_drawing, cleaned)
-    cleaned = _CONTAINER_OPEN_RE.sub(_replace_container_open, cleaned)
-    return cleaned
+    return _TAG_SPAN_RE.sub(_clean_tag_span, cleaned)
 
 
 __all__ = [

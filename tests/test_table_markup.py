@@ -118,6 +118,7 @@ def test_random_cells_round_trip() -> None:
 
 
 _MARKUP_ROWS = [
+    ['attribute-like text a="1" > in a body', "stays"],
     ["E", "<equation>x</equation>"],
     ["area", "25 m<sup>2</sup>"],
     ["</table>", "closes a table"],
@@ -143,7 +144,7 @@ _MARKUP_ROWS = [
         # which would drop the prose between them.
         pytest.param(
             "Figures use a <drawing tag.\n\nRevenue grew 12%.\n\n"
-            '<drawing id="im-doc-0001" path="a.png" />',
+            '<drawing id="im-doc-0001" caption=" " path="a.png" />',
             "Figures use a <drawing tag.\n\nRevenue grew 12%.\n\n",
             id="unclosed-drawing-opener",
         ),
@@ -182,7 +183,7 @@ _MARKUP_ROWS = [
         # and caption.
         pytest.param(
             "Use <table tags when x > 3, a <drawing with a 16/9 ratio />, "
-            "or a <cite closed by > and </cite>.\n\n"
+            "a <cite closed by > and </cite>, or an empty <drawing />.\n\n"
             '<table id="tb-doc-0001" format="json">'
             + dumps_json_table_body(
                 [
@@ -193,7 +194,7 @@ _MARKUP_ROWS = [
             )
             + "</table>",
             "Use <table tags when x > 3, a <drawing with a 16/9 ratio />, "
-            "or a <cite closed by > and </cite>.\n\n"
+            "a <cite closed by > and </cite>, or an empty <drawing />.\n\n"
             '<table format="json">'
             + dumps_json_table_body(
                 [
@@ -225,6 +226,13 @@ _MARKUP_ROWS = [
             )
             + "</table>",
             id="json-cell-delimiters-and-escapes",
+        ),
+        # Attributes go one by one: a malformed one stays where it is and does
+        # not keep the internal ones around it.
+        pytest.param(
+            '<drawing id="im-doc-0001" format="png" name=Pic caption="Fig 1" src="a" />',
+            '<drawing name=Pic caption="Fig 1" />',
+            id="malformed-attribute-among-real-ones",
         ),
         # Opener-like text inside a real body must not keep the real tag's
         # id either: a nested table whose own id looks writer-assigned, and
