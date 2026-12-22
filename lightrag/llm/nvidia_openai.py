@@ -133,8 +133,11 @@ async def nvidia_openai_embed(
         report_embedding_usage(getattr(usage, "prompt_tokens", None))
         rows = response.data
         if rows is None:
+            # A gateway can answer 200 with an error body and no ``data``.
+            error = getattr(response, "error", None)
             raise ValueError(
                 f"NVIDIA API returned no embeddings for {len(texts)} texts"
+                + (f": {error}" if error else "")
             )
         # NIM labels every row with its input position; vector stores consume
         # rows positionally. An endpoint that omits indices entirely keeps its
