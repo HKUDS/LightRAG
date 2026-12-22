@@ -5048,6 +5048,20 @@ class MongoVectorDBStorage(BaseVectorStorage):
             # Convert numpy array to a list to ensure compatibility with MongoDB
             query_vector = embedding[0].tolist()
 
+        # A zero or non-finite query vector (including float32 norm overflow /
+        # underflow) has no cosine direction: Atlas Vector Search rejects zero
+        # and non-finite vectors with OperationFailure.
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            norm = float(np.linalg.norm(np.asarray(query_vector, dtype=np.float32)))
+        if not math.isfinite(norm) or norm == 0.0:
+            # An embedder that returns such a vector is broken; say so rather
+            # than let the empty result read as "nothing matched".
+            logger.warning(
+                f"[{self.workspace}] {self.namespace}: query embedding has an "
+                f"unusable norm ({norm}); no vector search was run"
+            )
+            return []
+
         # Atlas rejects limit > numCandidates and numCandidates > 10000 (see
         # _VECTOR_SEARCH_MIN_NUM_CANDIDATES above): widen the candidate pool
         # to top_k, never below the previous fixed 100. A doc_ids search
