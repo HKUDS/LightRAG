@@ -503,7 +503,11 @@ WRITERS = {"jsonl": JsonlWriter, "csv": CsvWriter, "graphml": GraphmlWriter}
 # --------------------------------------------------------------------------
 
 
-async def _check_capability(batches: AsyncIterator[Any]) -> Any:
+async def _check_capability(
+    batches: AsyncIterator[Any],
+    *,
+    error_cls: type[Exception] = ExportError,
+) -> Any:
     """First batch of an iterator, turning a missing capability into a refusal."""
     from lightrag.exceptions import StorageCapabilityError
 
@@ -512,14 +516,18 @@ async def _check_capability(batches: AsyncIterator[Any]) -> Any:
     except StopAsyncIteration:
         return None
     except StorageCapabilityError as exc:
-        raise ExportError(
+        raise error_cls(
             f"{exc}; this tool needs iter_labels() and iter_edges() and does not "
             "fall back to loading the whole graph"
         ) from exc
 
 
-async def _drain(batches: AsyncIterator[Any]):
-    first = await _check_capability(batches)
+async def _drain(
+    batches: AsyncIterator[Any],
+    *,
+    error_cls: type[Exception] = ExportError,
+):
+    first = await _check_capability(batches, error_cls=error_cls)
     if first is None:
         return
     yield first
