@@ -4,7 +4,6 @@ import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 
 import { renderWithProviders } from '@/test/render'
-import { useAuthStore } from '@/stores/state'
 import { resetCustomization, seedCustomization } from '@/test/customization'
 
 const DOCUMENT_HEADING = 'Acme Terms of Service'
@@ -13,11 +12,13 @@ const LINK_TEXT = 'Terms and Privacy Policy'
 
 /**
  * The page reconciles the session against `/auth-status` on mount, through
- * the axios-based API module. Import ORDER is what makes the stub effective:
- * `mock.module` only reaches importers that have not been evaluated yet, so
- * the page is imported dynamically AFTER it. Restored in afterAll.
+ * the axios-based API module. Import ORDER keeps one store instance shared by
+ * the test and the page: on Bun 1.5.0 a dynamic import after `mock.module`
+ * evaluates its importers again, so both the store and the page are imported
+ * dynamically AFTER the mock. Restored in afterAll.
  */
 let realApiModule: Record<string, unknown>
+let useAuthStore: typeof import('@/stores/state').useAuthStore
 let LoginPage: typeof import('./LoginPage').default
 
 beforeAll(async () => {
@@ -26,6 +27,7 @@ beforeAll(async () => {
     ...realApiModule,
     getAuthStatus: mock(async () => ({ auth_configured: true }))
   }))
+  useAuthStore = (await import('@/stores/state')).useAuthStore
   LoginPage = (await import('./LoginPage')).default
 })
 

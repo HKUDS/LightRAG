@@ -4,15 +4,6 @@ import type { ComponentType } from 'react'
 import { act, cleanup, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 
-import { renderWithProviders } from '@/test/render'
-import { resetCustomization, seedCustomization } from '@/test/customization'
-import { useAuthStore } from '@/stores/state'
-import { useSettingsStore } from '@/stores/settings'
-import { useWebuiRetrievalHistoryStore } from '@/stores/webuiRetrievalHistory'
-import { useWorkspaceRetrievalHistoryStore } from '@/stores/workspaceRetrievalHistory'
-import { useIdentityEpochStore } from '@/lib/loginIdentity'
-import { useBackendState } from '@/stores/state'
-import { resetVersionCheckCache } from '@/lib/versionCheckCache'
 import {
   captureProcessState,
   restoreProcessState,
@@ -33,6 +24,29 @@ const TOOLTIP_OPEN_DELAY_MS = 700
 const TITLE = 'Research Cluster'
 const DESCRIPTION = 'Production cluster — read only'
 
+/**
+ * Everything whose module graph reaches `@/api/lightrag` is loaded AFTER the
+ * mock below, together with `WorkspaceApp`.
+ *
+ * On Bun 1.5.0 `mock.module` makes the next dynamic import evaluate a mocked
+ * module's importers again. A static `import { useAuthStore } from
+ * '@/stores/state'` at the top of this file would then leave the test seeding
+ * and restoring one store instance while the component reads a second one —
+ * the title/description assertions would see the fake values no matter what
+ * the test wrote. Dynamic imports after `mock.module` keep one instance
+ * shared by the test and the component on every Bun version.
+ */
+let renderWithProviders: typeof import('@/test/render').renderWithProviders
+let resetCustomization: typeof import('@/test/customization').resetCustomization
+let seedCustomization: typeof import('@/test/customization').seedCustomization
+let useAuthStore: typeof import('@/stores/state').useAuthStore
+let useBackendState: typeof import('@/stores/state').useBackendState
+let useSettingsStore: typeof import('@/stores/settings').useSettingsStore
+let useWebuiRetrievalHistoryStore: typeof import('@/stores/webuiRetrievalHistory').useWebuiRetrievalHistoryStore
+let useWorkspaceRetrievalHistoryStore: typeof import('@/stores/workspaceRetrievalHistory').useWorkspaceRetrievalHistoryStore
+let useIdentityEpochStore: typeof import('@/lib/loginIdentity').useIdentityEpochStore
+let resetVersionCheckCache: typeof import('@/lib/versionCheckCache').resetVersionCheckCache
+
 let realApiModule: Record<string, unknown>
 let WorkspaceApp: ComponentType
 let authStatusFetches = 0
@@ -44,30 +58,11 @@ let authStatusFetches = 0
  * authenticated with this file's fake title and version, and seven
  * `LIGHTRAG-*` keys land in localStorage, `LIGHTRAG-API-TOKEN` among them.
  * `cleanup()` unmounts the tree and touches none of it.
+ *
+ * Assigned in `beforeAll`, after the dynamic imports, so the test and the
+ * component share these store instances.
  */
-const sharedStores = [
-  useAuthStore,
-  useSettingsStore,
-  // Reconciling an identity CLEARS both retrieval histories — the whole point
-  // of `activateLoginIdentityFromToken` — so a shell mount empties whatever a
-  // previous file left in these singletons. Restoring localStorage alone puts
-  // the persisted envelopes back and leaves the hydrated stores empty, which
-  // is the harder half to notice.
-  useWebuiRetrievalHistoryStore,
-  useWorkspaceRetrievalHistoryStore,
-  // The epoch does NOT move under this file today, and the comment above is
-  // why it is captured anyway: the same reconciliation that clears those two
-  // histories is one line away from bumping it. Only `handleIdentityStorageEvent`
-  // does so now — the CROSS-TAB listener, installed by the entry bootstraps this
-  // file never imports — while `applyLoginIdentity`, the same-tab path a shell
-  // mount actually runs, leaves it alone. That split is a fact about today's
-  // implementation, not about the state's kind: the shell reads the epoch as a
-  // remount key, so an advanced one leaking into a later file would remount its
-  // query view against a session key nothing in that file set.
-  useIdentityEpochStore,
-  // The shell can update backend status; preserve it across rendered tests.
-  useBackendState
-]
+let sharedStores: Parameters<typeof captureProcessState>[0]
 let processSnapshot: ProcessStateSnapshot
 /** As in `queryEntryAlignment`: mount-time reconciliation is async, so a write
  * can land after the test that triggered it was restored. */
@@ -97,6 +92,47 @@ beforeAll(async () => {
       webui_description: DESCRIPTION
     }))
   }))
+
+  renderWithProviders = (await import('@/test/render')).renderWithProviders
+  ;({
+    resetCustomization,
+    seedCustomization
+  } = await import('@/test/customization'))
+  ;({
+    useAuthStore,
+    useBackendState
+  } = await import('@/stores/state'))
+  useSettingsStore = (await import('@/stores/settings')).useSettingsStore
+  useWebuiRetrievalHistoryStore = (await import('@/stores/webuiRetrievalHistory'))
+    .useWebuiRetrievalHistoryStore
+  useWorkspaceRetrievalHistoryStore = (await import('@/stores/workspaceRetrievalHistory'))
+    .useWorkspaceRetrievalHistoryStore
+  useIdentityEpochStore = (await import('@/lib/loginIdentity')).useIdentityEpochStore
+  resetVersionCheckCache = (await import('@/lib/versionCheckCache')).resetVersionCheckCache
+
+  sharedStores = [
+    useAuthStore,
+    useSettingsStore,
+    // Reconciling an identity CLEARS both retrieval histories — the whole point
+    // of `activateLoginIdentityFromToken` — so a shell mount empties whatever a
+    // previous file left in these singletons. Restoring localStorage alone puts
+    // the persisted envelopes back and leaves the hydrated stores empty, which
+    // is the harder half to notice.
+    useWebuiRetrievalHistoryStore,
+    useWorkspaceRetrievalHistoryStore,
+    // The epoch does NOT move under this file today, and the comment above is
+    // why it is captured anyway: the same reconciliation that clears those two
+    // histories is one line away from bumping it. Only `handleIdentityStorageEvent`
+    // does so now — the CROSS-TAB listener, installed by the entry bootstraps this
+    // file never imports — while `applyLoginIdentity`, the same-tab path a shell
+    // mount actually runs, leaves it alone. That split is a fact about today's
+    // implementation, not about the state's kind: the shell reads the epoch as a
+    // remount key, so an advanced one leaking into a later file would remount its
+    // query view against a session key nothing in that file set.
+    useIdentityEpochStore,
+    // The shell can update backend status; preserve it across rendered tests.
+    useBackendState
+  ]
 
   WorkspaceApp = (await import('./WorkspaceApp')).default
 })

@@ -40,8 +40,15 @@ the preload paths inside the file are still resolved against the CWD.
   customization response settles, so an unseeded render finds an empty page:
   use `seedCustomization()` from `src/test/customization.ts`. Where a page
   really does call the API on mount, stub the module and import the component
-  dynamically AFTER the mock, then restore the module in `afterAll`. What
-  `mock.module` does and does not reach, measured on Bun 1.3.11: it DOES
+  dynamically AFTER the mock, then restore the module in `afterAll`. Import
+  anything else whose module graph reaches the mocked module AFTER the mock
+  too — stores, helpers that use them, the component. On Bun 1.5.0 a dynamic
+  import after `mock.module` evaluates that module's importers again, so a
+  static `import { useAuthStore } from '@/stores/state'` (whose module imports
+  `@/api/lightrag`) leaves the test mutating one store singleton while the
+  component reads a second one; this is file-order dependent because an
+  earlier file may have loaded the importer first. What `mock.module` does and
+  does not reach, measured on Bun 1.3.11: it DOES
   update a live import binding, including inside a module evaluated earlier —
   a consumer that does `import { queryTextStream } from '@/api/lightrag'` and
   calls it picks the stub up, and so does one reading the function off a
