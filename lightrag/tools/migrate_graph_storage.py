@@ -1091,14 +1091,15 @@ def _precheck_requested_workspace(requested: str) -> None:
     if env_workspace is not None:
         # An env var set to "" is what get_config passes on, and an empty
         # workspace is falsy to the backend, so the constructor argument still
-        # wins — and config.ini is never consulted. Mirror that exactly.
-        effective, origin = env_workspace, "POSTGRES_WORKSPACE"
+        # wins — and config.ini is never consulted. Mirror that exactly,
+        # stripped as validate_workspace_override does for the backend.
+        effective, origin = env_workspace.strip(), "POSTGRES_WORKSPACE"
     else:
         # Same read as PGPostgresDB.get_config: cwd-relative, and a missing
         # file makes ConfigParser.read a silent no-op.
         config = configparser.ConfigParser()
         config.read("config.ini", "utf-8")
-        effective = config.get("postgres", "workspace", fallback=None) or ""
+        effective = (config.get("postgres", "workspace", fallback=None) or "").strip()
         origin = "config.ini [postgres] workspace"
     if requested and effective and effective != requested:
         raise MigrationPreconditionError(

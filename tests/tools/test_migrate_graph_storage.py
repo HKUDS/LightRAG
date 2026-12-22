@@ -887,17 +887,18 @@ class TestResolvedWorkspace:
         assert "fromfile" not in str(excinfo.value)
 
     @pytest.mark.parametrize(
-        "env_var, precheck",
+        "env_var, value, precheck",
         [
-            ("POSTGRES_WORKSPACE", _precheck_requested_workspace),
-            ("NEO4J_WORKSPACE", _precheck_neo4j_workspace),
+            # The PostgreSQL client strips its override; Neo4JStorage does not.
+            ("POSTGRES_WORKSPACE", " production ", _precheck_requested_workspace),
+            ("NEO4J_WORKSPACE", "production", _precheck_neo4j_workspace),
         ],
         ids=["postgres", "neo4j"],
     )
     def test_precheck_allows_matching_or_unnamed_workspace(
-        self, monkeypatch, env_var, precheck
+        self, monkeypatch, env_var, value, precheck
     ):
-        monkeypatch.setenv(env_var, "production")
+        monkeypatch.setenv(env_var, value)
         precheck("production")
         precheck("")  # operator named nothing
         monkeypatch.delenv(env_var, raising=False)
