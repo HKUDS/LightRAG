@@ -358,6 +358,30 @@ def _done_reason(response: object) -> str:
     return "length" if is_truncated_response(response) else "stop"
 
 
+def _closing_bracket(query: str, start: int) -> int:
+    """Index of the ``]`` that closes a user prompt opening at ``start``.
+
+    Nested pairs, as in ``[cite as [1]]``, stay inside the prompt. Falls back to
+    the first ``]`` when the brackets do not balance, and returns -1 when the
+    line has none.
+    """
+    depth = 0
+    first_close = -1
+    for index in range(start, len(query)):
+        char = query[index]
+        if char == "\n":
+            break
+        if char == "[":
+            depth += 1
+        elif char == "]":
+            if depth == 0:
+                return index
+            depth -= 1
+            if first_close < 0:
+                first_close = index
+    return first_close
+
+
 def parse_query_mode(query: str) -> tuple[str, SearchMode, bool, Optional[str]]:
     """Parse query prefix to determine search mode
     Returns tuple of (cleaned_query, search_mode, only_need_context, user_prompt)
@@ -375,16 +399,16 @@ def parse_query_mode(query: str) -> tuple[str, SearchMode, bool, Optional[str]]:
     # Initialize user_prompt as None
     user_prompt = None
 
-    # First check if there's a bracket format for user prompt. The trailing
-    # group spans newlines so a multi-line question is not truncated at the
-    # first one; the prompt group stays single-line, as before.
-    bracket_pattern = r"^/([a-z]*)\[(.*?)\]([\s\S]*)"
-    bracket_match = re.match(bracket_pattern, query)
+    # First check if there's a bracket format for user prompt. The prompt stays
+    # on one line; the question after it may span several, so it is not
+    # truncated at the first newline.
+    bracket_match = re.match(r"^/([a-z]*)\[", query)
+    close = _closing_bracket(query, bracket_match.end()) if bracket_match else -1
 
-    if bracket_match:
+    if close >= 0:
         mode_prefix = bracket_match.group(1)
-        user_prompt = bracket_match.group(2)
-        remaining_query = bracket_match.group(3).lstrip()
+        user_prompt = query[bracket_match.end() : close]
+        remaining_query = query[close + 1 :].lstrip()
 
         # Reconstruct query, removing the bracket part. Keep a separator so the
         # mode key still ends at a word boundary, and emit no bare "/" without a
