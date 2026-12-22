@@ -204,6 +204,13 @@ MIN_CHUNK_TOKEN_SIZE = 64
 DEFAULT_P_REFERENCES_TAIL_N = 0
 DEFAULT_P_REFERENCES_HEADINGS = ("References", "Bibliography", "参考文献", "참고문헌")
 
+# DEFAULT_P_TABLE_HEADER_MAX_RATIO: the largest share of a table slice's body
+# budget that P's HeaderRecovery lets a repeated header take.  Above it the
+# table is row-split as if it had no stored header: the first slice keeps the
+# table's own header rows and later slices carry none.  Tunable via env
+# (CHUNK_P_TABLE_HEADER_MAX_RATIO), read live by the chunker at run time.
+DEFAULT_P_TABLE_HEADER_MAX_RATIO = 0.3
+
 # Decompression budget for the native DOCX engine. A .docx is a ZIP, so the
 # bytes it costs to parse are its UNCOMPRESSED size, which no other control on
 # the ingestion path bounds: MAX_UPLOAD_SIZE bounds the compressed artifact on

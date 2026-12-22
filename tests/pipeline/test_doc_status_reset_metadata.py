@@ -58,6 +58,7 @@ _FULL_ATTEMPT_METADATA = {
     "skip_kg": True,
     "mm_chunks": 3,
     "hard_fallback_split": "256 -> 512",
+    "table_header_skipped": 2,
 }
 
 

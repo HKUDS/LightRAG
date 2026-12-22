@@ -911,6 +911,7 @@ _DOC_STATUS_METADATA_ATTEMPT_KEYS: frozenset[str] = frozenset(
         "skip_kg",
         "mm_chunks",
         "hard_fallback_split",
+        "table_header_skipped",
         "error_type",
         "error_stage",
         # Token-limit truncation summary for THIS attempt. Deliberately absent

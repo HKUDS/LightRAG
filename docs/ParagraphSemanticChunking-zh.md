@@ -129,7 +129,7 @@ P chunker 直接读取 `.blocks.jsonl`，每个 content 行作为后续 TableRow
 
 #### 3.2.2 行级递归二次切片
 
-若某个行子集重新包裹后仍超过 `table_max`，则在该行子集内继续细分。**当切片收敛到单行、且该单行无法在 `target_max` 内与表头并存（单行内容本身超上限，或没超但加上表头后超上限）时，整张表退化为对原始 `<table>` 文本（其 body 天然含表头）的 R 递归字符切分，并打一条 `logger.warning` 警告**——表头内容随原表文本以纯文本形式保留，绝不被静默丢弃，也不产生「部分 `<table>` 切片 + 部分孤立字符片段」的混合输出。不需要注入表头、且单行本身装得进 `target_max` 的切片仍原样保留为合法 `<table>` 标记。该机制使可被行边界表达的表格内容尽量保留合法表格结构。
+若某个行子集重新包裹后仍超过 `table_max`，则在该行子集内继续细分。**当切片收敛到单行、且该单行装得进 `target_max` 但加上所需表头后超上限时，整张表改为不重复表头地重新按行切分**（即 §3.3.3 的表头回退）：每个切片仍是合法 `<table>` 标记，首切片保留表格自身的表头行。**只有单行内容本身就超上限时，整张表才退化为对原始 `<table>` 文本（其 body 天然含表头）的 R 递归字符切分，并打一条 `logger.warning` 警告**——表头内容随原表文本以纯文本形式保留，绝不被静默丢弃，也不产生「部分 `<table>` 切片 + 部分孤立字符片段」的混合输出。不需要注入表头、且单行本身装得进 `target_max` 的切片仍原样保留为合法 `<table>` 标记。该机制使可被行边界表达的表格内容尽量保留合法表格结构。
 
 #### 3.2.3 末片回吞
 
@@ -176,9 +176,10 @@ P chunker 直接读取 `.blocks.jsonl`，每个 content 行作为后续 TableRow
 大表按行边界切片后，表头行只保留在**首切片**内；`middle` / `last` 切片因此丢失列名，单独召回时无法判断每列含义。为此在 **TableRowSplit 切分的同时**，把表头行直接拼回非首切片自身的 `<table>`，使每个切片重新成为带表头的完整表格。
 
 1. **表头来源**：解析期已把每张表的「跨页重复表头」写入同目录的 `.tables.json`（条目字段 `table_header`；**只有真正带重复表头的表才有该字段**）。**该字段按表格自身格式原生存储，使合并单元格语义全程存活**：`format="json"` 表存为 JSON 二维数组字符串（如 `[["H1","H2"]]`），`format="html"` 表存为原始 `<thead>…</thead>` 片段（保留 `rowspan` / `colspan`）。P 按待拆 `<table>` 标签保留的 `id` 关联回对应表条目，取其 `table_header`。
-2. **预扣预算、切分时注入**：表头的 token 数在切分**之前**就从每片 body 上限中预扣（与 `<table {attrs}></table>` 包裹开销一并扣除）。`_split_table_text` 据此切分，再把表头拼回每个非首切片——`format="json"` 切片把表头行 prepend 到行数组，`format="html"` 切片把存储的原始 `<thead>` 片段 **verbatim 拼回 body 开头**（保留 `rowspan` / `colspan` 合并单元格语义，不再展开为无 span 的网格）；若 HTML 切片已自带 `<thead>`（切点落在多行表头内部）则跳过，避免重复。切片原有 `attrs`（含首位的 `id`）保持不变。由于已预扣，**切片含表头后仍 ≤ `target_max`**，硬上限由所有下游阶段自然保证，不存在事后回填导致的超限。首切片自带真实表头行，不重复注入。若某切片收敛到单行后已无法在 `target_max` 内同时容纳行内容与表头（见 §3.2.2），则**整张表退化为 R 递归字符切分（含表头）并打 warning**，绝不保留无表头的孤立切片。
-3. **绝不臆造表头**——以下情形均不注入：源表在 `.tables.json` 中没有 `table_header` 字段（无重复表头）、`.tables.json` 缺失/不可读、切片已退化为字符级非 `<table>` 片段（无 `id` 可关联），或表格未发生真正的多片切分。
-4. **格式一致性硬校验（损坏即报错）**：注入前先判定 `table_header` 的格式（JSON 二维数组 vs `<thead>` 片段）并与待拆表格自身的 `format` 比对。两者明确冲突（如 HTML 表却拿到 JSON 数组表头，反之亦然）意味着 sidecar 已损坏或张冠李戴，此时 **`_split_table_text` 直接 `raise ValueError` 中断该文档分块**，而非用错位表头产出畸形切片。这是刻意的「损坏即硬报错」语义，与第 3 点「表头缺失则静默跳过」相区分——缺失是可容忍的常态，格式冲突是数据损坏信号。
+2. **预扣预算、切分时注入**：表头的 token 数在切分**之前**就从每片 body 上限中预扣（与 `<table {attrs}></table>` 包裹开销一并扣除）。`_split_table_text` 据此切分，再把表头拼回每个非首切片——`format="json"` 切片把表头行 prepend 到行数组，`format="html"` 切片把存储的原始 `<thead>` 片段 **verbatim 拼回 body 开头**（保留 `rowspan` / `colspan` 合并单元格语义，不再展开为无 span 的网格）；若 HTML 切片已自带 `<thead>`（切点落在多行表头内部）则跳过，避免重复。切片原有 `attrs`（含首位的 `id`）保持不变。由于已预扣，**切片含表头后仍 ≤ `target_max`**，硬上限由所有下游阶段自然保证，不存在事后回填导致的超限。首切片自带真实表头行，不重复注入。
+3. **表头回退——表头足够小才重复**：以下两种情况**不**重复表头，整张表按没有 `table_header` 的方式按行切分：(a) 表头占单个切片 body 预算（`table_max` 减去 `<table {attrs}></table>` 包裹开销）的比例超过 `CHUNK_P_TABLE_HEADER_MAX_RATIO`（默认 `0.3`）；(b) 某切片收敛到单行后，该行装得进 `target_max` 但加上表头后超上限（见 §3.2.2）。此时各行使用完整预算，首切片保留表格自身的表头行，后续切片不带表头。否则过高的表头会让每个切片只剩几行，而宽到无法与表头共处一片的行会把整张表切碎为字符片段。每张这样的表打一条 `logger.warning`（含表 id），其数量记录在 `doc_status.metadata['table_header_skipped']`（为零时不写入）。单行内容本身超上限时，仍整表退化为 R 递归字符切分（含表头）。
+4. **绝不臆造表头**——以下情形均不注入：源表在 `.tables.json` 中没有 `table_header` 字段（无重复表头）、`.tables.json` 缺失/不可读、切片已退化为字符级非 `<table>` 片段（无 `id` 可关联），或表格未发生真正的多片切分。
+5. **格式一致性硬校验（损坏即报错）**：注入前先判定 `table_header` 的格式（JSON 二维数组 vs `<thead>` 片段）并与待拆表格自身的 `format` 比对。两者明确冲突（如 HTML 表却拿到 JSON 数组表头，反之亦然）意味着 sidecar 已损坏或张冠李戴，此时 **`_split_table_text` 直接 `raise ValueError` 中断该文档分块**，而非用错位表头产出畸形切片。这是刻意的「损坏即硬报错」语义，与第 4 点「表头缺失则静默跳过」相区分——缺失是可容忍的常态，格式冲突是数据损坏信号。
 
 > 因为表头在切分时即进入切片，被拆表的各切片在 LevelMerge 中被**完全冻结、互不重新合并**（见 §3.6.1）——否则把同一张表的两个切片重新合并会在表中重复一次表头。表头**进入 `content`**，计入该 chunk 的 token 数（表头通常很小）；不写入 `heading`。
 
@@ -395,6 +396,9 @@ parser 保证「一条标题下的正文作为一个基础块」（native 经按
 | `CHUNK_P_SIZE` | `2000`（未设时使用 `DEFAULT_CHUNK_P_SIZE`，**不**沿用 `CHUNK_SIZE`） | P 专用 `chunk_token_size`；段落语义合并需要比全局默认更大的上限，因此独立默认而非回退到 `CHUNK_SIZE` |
 | `CHUNK_P_OVERLAP_SIZE` | 未设（沿用 `CHUNK_OVERLAP_SIZE`） | P 专用 overlap；只影响同一内容行内长正文 fallback 和表格桥接预算，**不**让表格行级切片互相重叠 |
 | `CHUNK_OVERLAP_SIZE` / `LightRAG(chunk_overlap_token_size=…)` | `100` | 未设 P 专用 overlap 时的全局兜底 |
+| `CHUNK_P_TABLE_HEADER_MAX_RATIO` | `0.3` | 重复表头最多可占表格切片 body 预算的比例（取值 `(0, 1]`；非法值打 warning 并使用默认值）。超过时不重复表头（§3.3.3 第 3 点）。分块时实时读取，不做快照 |
+
+`CHUNK_P_SIZE` 应不大于 embedding token 上限（`EMBEDDING_TOKEN_LIMIT` 或 embedding 绑定的默认值）。更大的 P 块会在 embedding 前被重切（§7.4.4），表格的重复表头只留在第一段，`<table>` 也可能被切成两半；流水线检测到该配置时每个进程打一次 warning。
 
 配置语法、优先级链、`addon_params["chunker"]` 运行时改值等详见 [FileProcessingPipeline-zh.md](./FileProcessingPipeline-zh.md)。
 
@@ -504,7 +508,7 @@ jq '.[] | {heading: .heading.heading, level: .heading.level, tokens, parent_head
 正常情况下 LevelMerge 的真实 token 复测会拒绝超限合并，但以下场景仍可能出现超限块：
 
 - 单行表格自身超过 `target_max`，无锚点可拆，最终走 R 字符切分但单 chunk 仍超限。
-- `enforce_chunk_token_limit_before_embedding` 在 embedding 前会做最后的硬切分，下游不会真把超限 chunk 嵌入向量库。
+- `enforce_chunk_token_limit_before_embedding` 在 embedding 前会做最后的硬切分，下游不会真把超限 chunk 嵌入向量库。若 `CHUNK_P_SIZE` 大于 embedding token 上限，该硬切分也会重切普通 P 块，表格切片在第一段之后的各段会丢失重复表头；进程内会打一次 warning，给出两个数值。
 
 #### 7.4.5 `[part n]` 后缀异常（§3.4 / §4.4）
 
@@ -520,6 +524,7 @@ P 策略相关日志关键字（用于 `grep` 排查）：
 - `table_chunk_role` — 表格角色相关（§3.3）
 - `bridge` — TableBridge 桥接文字处理（§3.3.2）
 - `table_header` / `tables.json` — HeaderRecovery 表头恢复（§3.3.3）
+- `without repeating the` — 表头回退：表格切分时未重复表头（§3.3.3 第 3 点）
 - `anchor` — AnchorSplit 锚点选择（§3.4）
 
 ### 7.6 阶段名 ↔ 规则对照
