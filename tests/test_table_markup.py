@@ -117,34 +117,159 @@ def test_random_cells_round_trip() -> None:
     assert mismatches == []
 
 
-def test_cell_markup_does_not_capture_a_later_real_tag() -> None:
-    """Inner markup in a cell stays balanced, so the extraction cleaner still
-    reaches the real tags that follow the table.
+_MARKUP_ROWS = [
+    ['attribute-like text a="1" > in a body', "stays"],
+    ["E", "<equation>x</equation>"],
+    ["area", "25 m<sup>2</sup>"],
+    ["</table>", "closes a table"],
+]
 
-    Escaping every ``</`` in the body left a cell's ``<equation>`` opener
-    without its closer; the cleaner then paired it with the next real
-    ``</equation>`` and that equation kept its internal ``id``.
+
+@pytest.mark.parametrize(
+    ("chunk", "expected"),
+    [
+        # Markup inside a JSON cell, the closing ``</table>`` text included,
+        # leaves the body as written and the real tags after it cleaned.
+        pytest.param(
+            f'<table id="tb-doc-0001" format="json">'
+            f"{dumps_json_table_body(_MARKUP_ROWS)}</table>\n"
+            '<equation id="eq-doc-0001" format="latex">y</equation>\n'
+            'see <cite type="table" refid="tb-doc-0002">Table 2</cite>',
+            f'<table format="json">{dumps_json_table_body(_MARKUP_ROWS)}</table>\n'
+            '<equation format="latex">y</equation>\n'
+            "see Table 2",
+            id="markup-in-json-cells",
+        ),
+        # An unclosed opener must not pair with a later caption-less drawing,
+        # which would drop the prose between them.
+        pytest.param(
+            "Figures use a <drawing tag.\n\nRevenue grew 12%.\n\n"
+            '<drawing id="im-doc-0001" caption=" " path="a.png" />',
+            "Figures use a <drawing tag.\n\nRevenue grew 12%.\n\n",
+            id="unclosed-drawing-opener",
+        ),
+        # A literal opener must not swallow a later real equation, which would
+        # keep that equation's internal id.
+        pytest.param(
+            "Equations are written as <equation> tags.\n\n"
+            '<equation id="eq-doc-0001" format="latex">E=mc^2</equation>',
+            "Equations are written as <equation> tags.\n\n"
+            '<equation format="latex">E=mc^2</equation>',
+            id="literal-equation-opener",
+        ),
+        # The same for tables and cites.
+        pytest.param(
+            "Use <table tags.\n\nRevenue grew 12%.\n\n"
+            '<table id="tb-doc-0001" format="json">[[1]]</table>',
+            "Use <table tags.\n\nRevenue grew 12%.\n\n"
+            '<table format="json">[[1]]</table>',
+            id="unclosed-table-opener",
+        ),
+        pytest.param(
+            "HTML uses <table> tags.\n\n"
+            '<table id="tb-doc-0001" format="json">[[1]]</table>',
+            'HTML uses <table> tags.\n\n<table format="json">[[1]]</table>',
+            id="literal-table-opener",
+        ),
+        pytest.param(
+            'HTML uses <cite> tags.\n\nSee <cite type="table" refid="tb-1">'
+            "Table 1</cite>.",
+            "HTML uses <cite> tags.\n\nSee Table 1.",
+            id="literal-cite-opener",
+        ),
+        # A literal opener takes no later text for its attributes: neither
+        # prose up to a ``>`` or ``/>``, nor the cells that follow it. A real
+        # tag quoted inside a JSON cell is still cleaned, and keeps its format
+        # and caption.
+        pytest.param(
+            "Use <table tags when x > 3, a <drawing with a 16/9 ratio />, "
+            "a <cite closed by > and </cite>, or an empty <drawing />.\n\n"
+            '<table id="tb-doc-0001" format="json">'
+            + dumps_json_table_body(
+                [
+                    ["<equation", "Revenue grew 12%", ">"],
+                    ['<equation id="eq-doc-0002" format="latex">z</equation>'],
+                    ['a <table class="q" caption="Revenue grew 12%"> opener'],
+                ]
+            )
+            + "</table>",
+            "Use <table tags when x > 3, a <drawing with a 16/9 ratio />, "
+            "a <cite closed by > and </cite>, or an empty <drawing />.\n\n"
+            '<table format="json">'
+            + dumps_json_table_body(
+                [
+                    ["<equation", "Revenue grew 12%", ">"],
+                    ['<equation format="latex">z</equation>'],
+                    ['a <table caption="Revenue grew 12%"> opener'],
+                ]
+            )
+            + "</table>",
+            id="literal-opener-before-a-closing-bracket",
+        ),
+        # In a JSON body a plain quote delimits cells and is no attribute quote,
+        # and a cell's own tag may hold JSON escapes (the Windows path).
+        pytest.param(
+            '<table id="tb-doc-0001" format="json">'
+            + dumps_json_table_body(
+                [
+                    ["<table id=", ">12%", "<equation id="],
+                    [">2025", '<drawing id="1" src="C:\\img\\a.png" />', "logo"],
+                ]
+            )
+            + "</table>",
+            '<table format="json">'
+            + dumps_json_table_body(
+                [
+                    ["<table id=", ">12%", "<equation id="],
+                    [">2025", "", "logo"],
+                ]
+            )
+            + "</table>",
+            id="json-cell-delimiters-and-escapes",
+        ),
+        # Attributes go one by one: a malformed one stays where it is and does
+        # not keep the internal ones around it.
+        pytest.param(
+            '<drawing id="im-doc-0001" format="png" name=Pic caption="Fig 1" src="a" />',
+            '<drawing name=Pic caption="Fig 1" />',
+            id="malformed-attribute-among-real-ones",
+        ),
+        # Opener-like text inside a real body must not keep the real tag's
+        # id either: a nested table whose own id looks writer-assigned, and
+        # LaTeX that spells the tag out.
+        pytest.param(
+            '<table id="tb-doc-0001" format="html"><tr><td>'
+            '<table id="tb-summary"><tr><td>x</td></tr></table>'
+            "</td></tr></table>",
+            '<table format="html"><tr><td>'
+            "<table><tr><td>x</td></tr></table></td></tr></table>",
+            id="nested-table-with-id",
+        ),
+        pytest.param(
+            r'<equation id="eq-doc-0001" format="latex">\text{<equation>}</equation>',
+            r'<equation format="latex">\text{<equation>}</equation>',
+            id="equation-text-in-latex",
+        ),
+        # A cite whose label spells the tag out is still unwrapped; one that
+        # never closes does not take the next cite's label for its own.
+        pytest.param(
+            '<cite type="table" refid="tb-1">The <cite> tag</cite>, '
+            '<cite type="table">open, <cite type="table" refid="tb-2">Table 2</cite>.',
+            'The <cite> tag, <cite type="table">open, Table 2.',
+            id="cite-text-in-label",
+        ),
+    ],
+)
+def test_cleaner_does_not_pair_markup_with_a_later_real_tag(
+    chunk: str, expected: str
+) -> None:
+    """Neither prose nor a tag body is escaped, so opener-like text can sit
+    anywhere. The extraction cleaner must strip every real tag's internal id
+    and drop no prose, whatever precedes the tag or sits inside it.
     """
     from lightrag.chunk_schema import strip_internal_multimodal_markup_for_extraction
 
-    rows = [
-        ["E", "<equation>x</equation>"],
-        ["area", "25 m<sup>2</sup>"],
-        ["</table>", "closes a table"],
-    ]
-    chunk = (
-        f'<table id="tb-doc-0001" format="json">{dumps_json_table_body(rows)}</table>\n'
-        '<equation id="eq-doc-0001" format="latex">y</equation>\n'
-        'see <cite type="table" refid="tb-doc-0002">Table 2</cite>'
-    )
-
-    table_line, equation_line, cite_line = (
-        strip_internal_multimodal_markup_for_extraction(chunk).split("\n")
-    )
-
-    assert equation_line == '<equation format="latex">y</equation>'
-    assert cite_line == "see Table 2"
-    assert parse_table_tag(table_line) == ('format="json"', rows)
+    assert strip_internal_multimodal_markup_for_extraction(chunk) == expected
 
 
 def test_detect_table_format_explicit_attr() -> None:
