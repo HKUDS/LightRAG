@@ -75,10 +75,7 @@ def main():
     from lightrag.api.config import global_args, initialize_config
     from lightrag.utils import get_env_value
     from lightrag.kg.shared_storage import initialize_share_data
-    from lightrag.constants import (
-        DEFAULT_WOKERS,
-        DEFAULT_TIMEOUT,
-    )
+    from lightrag.constants import DEFAULT_WOKERS
 
     # Explicitly initialize configuration for Gunicorn mode
     initialize_config()
@@ -240,12 +237,10 @@ def main():
             )
 
             # Timeout configuration prioritizes command line arguments
+            # global_args.timeout is None only for TIMEOUT=None, which asks for
+            # an infinite worker timeout; Gunicorn's 0 disables the timeout.
             gunicorn_config.timeout = (
-                global_args.timeout + 30
-                if global_args.timeout is not None
-                else get_env_value(
-                    "TIMEOUT", DEFAULT_TIMEOUT + 30, int, special_none=True
-                )
+                global_args.timeout + 30 if global_args.timeout is not None else 0
             )
 
             # Keepalive configuration
