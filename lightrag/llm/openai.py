@@ -49,6 +49,7 @@ from lightrag.utils import (
 from lightrag.api import __api_version__
 from lightrag.exceptions import ContentPolicyViolationError, EmptyTruncatedResponseError
 from lightrag.tiktoken_cache import load_tiktoken_encoding
+from lightrag.llm.binding_options import mask_extra_headers
 from lightrag.llm._error_utils import (
     CONTENT_POLICY_FINISH_REASONS,
     is_content_policy_error,
@@ -696,7 +697,7 @@ async def openai_complete_if_cache(
     logger.debug("===== Entering func of LLM =====")
     logger.debug(f"Model: {model}   Base URL: {base_url}")
     logger.debug(f"Client Configs: {client_configs}")
-    logger.debug(f"Additional kwargs: {kwargs}")
+    logger.debug(f"Additional kwargs: {mask_extra_headers(kwargs)}")
     logger.debug(f"Num of history messages: {len(history_messages)}")
     verbose_debug(f"System prompt: {system_prompt}")
     verbose_debug(f"Query: {prompt}")
@@ -794,7 +795,8 @@ async def openai_complete_if_cache(
             extra_parts.append(f"Request URL: {req.url}")
         extra = ("\n" + "\n".join(extra_parts)) if extra_parts else ""
         logger.error(
-            f"OpenAI API Call Failed,\nModel: {model},\nParams: {kwargs}, Got: {e}{extra}"
+            f"OpenAI API Call Failed,\nModel: {model},\n"
+            f"Params: {mask_extra_headers(kwargs)}, Got: {e}{extra}"
         )
         await _close_openai_client_if_unowned(
             openai_async_client, caller_supplied_http_client

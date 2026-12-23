@@ -100,6 +100,14 @@ def test_cli_bool_option_ignores_surrounding_whitespace(monkeypatch, raw, expect
             ["END"],
             True,
         ),
+        (
+            OpenAILLMOptions,
+            "EXTRACT_OPENAI_LLM_EXTRA_HEADERS",
+            '{"X-Gateway-Key": "gateway-secret"',
+            "extra_headers",
+            {"X-Gateway-Key": "base"},
+            True,
+        ),
         # A blank override is "unset", quietly: it keeps the base instead of
         # sending e.g. reasoning_effort="".
         (
@@ -125,6 +133,7 @@ def test_cli_bool_option_ignores_surrounding_whitespace(monkeypatch, raw, expect
         "float",
         "json-invalid",
         "json-wrong-shape",
+        "json-headers",
         "str-empty",
         "str-whitespace",
     ],
@@ -151,6 +160,8 @@ def test_role_override_that_does_not_parse_keeps_base(
     assert len(warnings) == int(warns)
     # The warning names what applies instead, not the internal sentinel.
     assert all("base option or provider default" in m for m in warnings)
+    # A header value can be a credential, so it is not echoed back.
+    assert all("gateway-secret" not in m for m in warnings)
 
 
 def test_cli_bool_option_rejects_typo(monkeypatch, capsys):

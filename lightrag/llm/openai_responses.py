@@ -70,6 +70,7 @@ from tenacity import (
 
 from lightrag.exceptions import ContentPolicyViolationError, EmptyTruncatedResponseError
 from lightrag.llm._error_utils import is_content_policy_error
+from lightrag.llm.binding_options import mask_extra_headers
 from lightrag.llm_roles import apply_llm_timeout
 from lightrag.utils import (
     provider_timeout,
@@ -172,9 +173,9 @@ def _loggable_kwargs(api_kwargs: dict[str, Any]) -> dict[str, Any]:
 
     ``instructions`` carries the system prompt, which holds retrieved document
     context; it is replaced by its length. Full prompts are logged only through
-    ``verbose_debug``.
+    ``verbose_debug``. Values of ``extra_headers`` are hidden.
     """
-    loggable = dict(api_kwargs)
+    loggable = dict(mask_extra_headers(api_kwargs))
     instructions = loggable.get("instructions")
     if isinstance(instructions, str):
         loggable["instructions"] = f"<{len(instructions)} chars>"
