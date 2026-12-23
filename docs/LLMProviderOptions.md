@@ -133,6 +133,7 @@ Prefix `OPENAI_LLM_` — shared by the `openai` and `azure_openai` bindings.
 | `OPENAI_LLM_SERVICE_TIER` | str | Service tier for API usage. |
 | `OPENAI_LLM_SAFETY_IDENTIFIER` | str | Safety identifier for content filtering. |
 | `OPENAI_LLM_EXTRA_BODY` | JSON dict | Extra top-level request-body fields, merged into the request. The escape hatch for anything not in this table — vLLM/SGLang chat-template switches, OpenRouter routing and reasoning controls. |
+| `OPENAI_LLM_EXTRA_HEADERS` | JSON dict | Extra HTTP headers sent with every request, for a gateway that requires one, e.g. `'{"X-Session-Id": "lightrag"}'`. Values are strings. They are sent unchanged on every call, and logs show only the header names. |
 
 Notes:
 
