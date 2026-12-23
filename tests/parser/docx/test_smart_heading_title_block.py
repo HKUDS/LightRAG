@@ -110,6 +110,42 @@ def test_multi_window_requires_two_paragraphs_and_big_line() -> None:
     assert _find(records) == []
 
 
+def test_para_window_title_sharing_line_with_logo_judges_semantic_text() -> None:
+    """A 22pt title sharing its paragraph with a long <drawing/> logo tag
+    still forms a multi-window: strong-body and title-line length judgments
+    use semantic text rather than placeholder attribute text."""
+    records = [
+        _para(
+            '<drawing id="1" name="logo" '
+            'path="assets/very-long-path-to-image-file-name-here.png"/> 某某管理办法',
+            size=22.0,
+        ),
+        _para("副题行", size=12.0),
+        _para("正文以句号结尾。", size=12.0),
+    ]
+    assert [(c.start, c.end) for c in _find(records)] == [(0, 2)]
+
+
+def test_pure_image_first_paragraph_is_not_single_line_candidate() -> None:
+    """An image-only opening paragraph carries no judgeable text and must not
+    become the document's single-line title candidate."""
+    records = [
+        _para('<drawing id="1" />', size=22.0, visible_char_count=0),
+        _para("正文以句号结尾。", size=12.0),
+    ]
+    assert _find(records) == []
+
+    # Such a candidate would be unjudgeable: the mandatory line renders empty
+    # and locate-back has an empty scope, so any positive verdict fails.
+    cand = TitleBlockCandidate(start=0, end=1, single=True, trigger="single_line")
+
+    def _llm(prompt: str, *, system_prompt: str | None = None) -> str:
+        return json.dumps({"is_title_block": True, "main_title": "正文以句号结尾。"})
+
+    with pytest.raises(TitleBlockLLMError, match="cannot be located"):
+        judge_title_block(cand, records, _llm)
+
+
 @pytest.mark.requires_spacy_models
 def test_two_line_cover_with_decimal_lead_in_forms_window() -> None:
     """Regression (test13 事故调查报告): a two-line 22pt cover whose first line
