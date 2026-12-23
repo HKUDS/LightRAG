@@ -597,12 +597,6 @@ async def zhipu_embedding(
                         input=[text],
                         **request_kwargs,
                     )
-                    embeddings.append(response.data[0].embedding)
-                    reported = getattr(
-                        getattr(response, "usage", None), "prompt_tokens", None
-                    )
-                    if isinstance(reported, int):
-                        prompt_tokens.append(reported)
                 except Exception as e:
                     # Preserve SDK exception types for the retry decorator.
                     if _is_retryable_zhipu_error(e):
@@ -610,6 +604,20 @@ async def zhipu_embedding(
                     raise Exception(
                         f"Error calling ChatGLM Embedding API: {str(e)}"
                     ) from e
+                rows = getattr(response, "data", None)
+                if not rows:
+                    # A gateway can answer 200 with an error body and no ``data``.
+                    error = getattr(response, "error", None)
+                    raise ValueError(
+                        "Zhipu API returned no embeddings"
+                        + (f": {error}" if error else "")
+                    )
+                embeddings.append(rows[0].embedding)
+                reported = getattr(
+                    getattr(response, "usage", None), "prompt_tokens", None
+                )
+                if isinstance(reported, int):
+                    prompt_tokens.append(reported)
             # For the embedding token counter check; a no-op unless one is
             # running. Reported once, and only for a batch whose every text
             # was embedded with usage: the retry decorator repeats the whole
