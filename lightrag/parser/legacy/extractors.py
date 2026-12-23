@@ -25,6 +25,7 @@ from itertools import zip_longest
 
 from lightrag.parser._html_table import _cell_span
 from lightrag.parser.text_decoding import TextDecodeError, decode_text_bytes
+from lightrag.utils import strip_control_characters
 
 
 class LegacyExtractionError(ValueError):
@@ -529,6 +530,61 @@ def _xlsx_empty_cached_formula_cells(sheet) -> set[tuple[int, int]]:
     return cells
 
 
+# Each escape is one UTF-16 code unit, so a surrogate pair takes two in a row.
+_XLSX_ESCAPES = re.compile(r"(?:_x[0-9a-fA-F]{4}_)+")
+
+
+def _decode_xlsx_escapes(text: str) -> str:
+    """Cell text as Excel shows it, with its ``_xHHHH_`` escapes decoded.
+
+    Excel stores a carriage return, and every character XML cannot hold, as
+    such an escape. Text that only looks like one has its underscore escaped:
+    ``_x005F_x000D_`` is the literal ``_x000D_``.
+
+    A vertical tab or form feed becomes a line break, so the words around it
+    stay apart. Other control characters and lone surrogates are left out: the
+    pipeline drops them from every document, and a cell that holds nothing
+    else is empty.
+    """
+
+    def decode(match: re.Match[str]) -> str:
+        codes = match.group().replace("_x", "").replace("_", "")
+        chars = bytes.fromhex(codes).decode("utf-16-be", "ignore")
+        return strip_control_characters(chars.replace("\v", "\n").replace("\f", "\n"))
+
+    return _XLSX_ESCAPES.sub(decode, text)
+
+
+def _restore_xlsx_escaped_underscores(workbook) -> None:
+    """Put back the ``x005F_`` that openpyxl deletes from the shared strings.
+
+    Without it the literal text ``_x000D_`` cannot be told from an escaped
+    carriage return. Inline strings and formula results still have theirs, so
+    call this before decoding any cell of a read-only ``workbook``.
+
+    Costs one more pass over the shared strings, made only when one of them
+    still looks like an escape.
+    """
+    from defusedxml.ElementTree import fromstring, iterparse  # type: ignore
+    from openpyxl.cell.text import Text
+    from openpyxl.packaging.manifest import Manifest
+    from openpyxl.xml.constants import ARC_CONTENT_TYPES, SHARED_STRINGS, SHEET_MAIN_NS
+
+    # Every sheet refers to the one list the workbook loaded.
+    strings = next((sheet._shared_strings for sheet in workbook), [])
+    if not any(_XLSX_ESCAPES.search(text) for text in strings):
+        return
+
+    archive = workbook._archive
+    manifest = Manifest.from_tree(fromstring(archive.read(ARC_CONTENT_TYPES)))
+    item_tag = f"{{{SHEET_MAIN_NS}}}si"
+    with archive.open(manifest.find(SHARED_STRINGS).PartName[1:]) as source:
+        items = (item for _, item in iterparse(source) if item.tag == item_tag)
+        for index, item in enumerate(items):
+            strings[index] = Text.from_tree(item).content
+            item.clear()
+
+
 def _extract_xlsx(file_bytes: bytes) -> str:
     """Extract XLSX content in tab-delimited format with sheet separators.
 
@@ -538,6 +594,10 @@ def _extract_xlsx(file_bytes: bytes) -> str:
     (see :func:`_xlsx_empty_cached_formula_cells`). openpyxl
     fixes ``data_only`` at load time, so the workbook is deliberately loaded
     twice -- ``data_only=True`` for values, ``data_only=False`` for formulas.
+
+    Cell text is indexed with its ``_xHHHH_`` escapes decoded (see
+    :func:`_decode_xlsx_escapes`). Formula text is indexed as stored: the
+    producers that leave a formula uncalculated do not escape it.
 
     A workbook with no cell content, or with only whitespace cells, returns an
     empty string: sheet titles, separators and whitespace are formatting, and
@@ -605,6 +665,7 @@ def _extract_xlsx(file_bytes: bytes) -> str:
     with ExitStack() as stack:
         wb_values = load_workbook(BytesIO(file_bytes), data_only=True, read_only=True)
         stack.callback(wb_values.close)
+        _restore_xlsx_escaped_underscores(wb_values)
         wb_formulas = load_workbook(
             BytesIO(file_bytes), data_only=False, read_only=True
         )
@@ -657,6 +718,8 @@ def _extract_xlsx(file_bytes: bytes) -> str:
                                 empty_cached = _xlsx_empty_cached_formula_cells(sheet)
                             if (row_number, column) not in empty_cached:
                                 cell_value = fallback
+                    elif isinstance(cell_value, str):
+                        cell_value = _decode_xlsx_escapes(cell_value)
                     # Judge usefulness before escaping: escaping turns a tab
                     # or newline into a visible backslash sequence, and a
                     # whitespace-only value is not body text either.
