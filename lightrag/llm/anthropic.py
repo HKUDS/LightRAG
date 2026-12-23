@@ -22,6 +22,7 @@ from anthropic import (
     APITimeoutError,
 )
 from lightrag.exceptions import ContentPolicyViolationError, EmptyTruncatedResponseError
+from lightrag.llm._stream_utils import ManagedAsyncStream, make_once_async_closer
 from lightrag.llm_roles import apply_llm_timeout
 from lightrag.utils import (
     empty_length_truncated_hint,
@@ -436,6 +437,23 @@ async def anthropic_complete_if_cache(
             except Exception as close_error:
                 logger.warning(f"Failed to close Anthropic client: {close_error}")
 
+    async def _cleanup() -> None:
+        # The client close lives in an outer finally so it still runs if
+        # response.close() is interrupted by CancelledError (a BaseException,
+        # not caught by `except Exception`) — otherwise task cancellation /
+        # client disconnect during stream teardown would leak the client.
+        try:
+            await response.close()
+        except Exception as close_error:
+            logger.warning(f"Failed to close Anthropic stream: {close_error}")
+        finally:
+            try:
+                await anthropic_async_client.close()
+            except Exception as close_error:
+                logger.warning(f"Failed to close Anthropic client: {close_error}")
+
+    close_resources = make_once_async_closer(_cleanup)
+
     async def stream_response():
         usage_counts: dict[str, int] = {}
         decoder = StreamingUnicodeDecoder()
@@ -495,24 +513,12 @@ async def anthropic_complete_if_cache(
             # Release the streaming response and the client. The generator owns
             # the client lifetime, so the caller never closes it; finally also
             # runs on GeneratorExit (early break) which the except clause above
-            # cannot catch. AsyncStream exposes close() (not aclose()).
-            #
-            # The client close lives in an outer finally so it still runs if
-            # response.close() is interrupted by CancelledError (a BaseException,
-            # not caught by `except Exception`) — otherwise task cancellation /
-            # client disconnect during stream teardown would leak the client.
-            try:
-                try:
-                    await response.close()
-                except Exception as close_error:
-                    logger.warning(f"Failed to close Anthropic stream: {close_error}")
-            finally:
-                try:
-                    await anthropic_async_client.close()
-                except Exception as close_error:
-                    logger.warning(f"Failed to close Anthropic client: {close_error}")
+            # cannot catch. AsyncStream exposes close() (not aclose()). The
+            # same once-only cleanup also runs when ManagedAsyncStream.aclose()
+            # is called before iteration starts.
+            await close_resources()
 
-    return stream_response()
+    return ManagedAsyncStream(stream_response(), close_resources)
 
 
 # Generic Anthropic completion function

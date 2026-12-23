@@ -30,6 +30,7 @@ from lightrag.llm._rate_limit_retry import (
     embedding_rate_limit_budget,
     llm_call_rate_limit_budget,
 )
+from lightrag.llm._stream_utils import ManagedAsyncStream, make_once_async_closer
 
 import numpy as np
 from typing import Any, Optional, Union
@@ -402,7 +403,8 @@ async def _ollama_model_if_cache(
 
     ollama_client = ollama.AsyncClient(host=host, timeout=timeout, headers=headers)
     # This function closes the client on every exit except a successful stream
-    # setup, which hands it to inner(): that generator's finally closes it.
+    # setup, which hands it to the returned ManagedAsyncStream; its cleanup
+    # closes the stream and the client.
     stream_owns_client = False
     try:
         messages = []
@@ -419,6 +421,27 @@ async def _ollama_model_if_cache(
 
         response = await ollama_client.chat(model=model, messages=messages, **kwargs)
         if stream:
+
+            async def _cleanup() -> None:
+                try:
+                    if response is not None:
+                        aclose = getattr(response, "aclose", None)
+                        if callable(aclose):
+                            try:
+                                await aclose()
+                            except Exception as close_error:
+                                logger.warning(
+                                    f"Failed to close Ollama stream: {close_error}"
+                                )
+                finally:
+                    try:
+                        await ollama_client._client.aclose()
+                        logger.debug("Successfully closed Ollama client for streaming")
+                    except Exception as close_error:
+                        logger.warning(f"Failed to close Ollama client: {close_error}")
+
+            close_resources = make_once_async_closer(_cleanup)
+
             # The SDK sends the request on the stream's first read, after this
             # decorated call has returned. Retry that read with the
             # decorator's policy; fix the 429 budget now, while the role's
@@ -438,7 +461,19 @@ async def _ollama_model_if_cache(
                         model=model, messages=messages, **kwargs
                     )
                 iterator = aiter(current_response)
-                first_chunk = await anext(iterator, None)
+                try:
+                    first_chunk = await anext(iterator, None)
+                except BaseException:
+                    aclose = getattr(iterator, "aclose", None)
+                    if callable(aclose):
+                        try:
+                            await aclose()
+                        except Exception as close_error:
+                            logger.warning(
+                                f"Failed to close Ollama stream after failed first "
+                                f"read: {close_error}"
+                            )
+                    raise
                 response = iterator
                 return first_chunk
 
@@ -479,14 +514,10 @@ async def _ollama_model_if_cache(
                     logger.error(f"Error in stream response: {str(e)}")
                     raise
                 finally:
-                    try:
-                        await ollama_client._client.aclose()
-                        logger.debug("Successfully closed Ollama client for streaming")
-                    except Exception as close_error:
-                        logger.warning(f"Failed to close Ollama client: {close_error}")
+                    await close_resources()
 
             stream_owns_client = True
-            return inner()
+            return ManagedAsyncStream(inner(), close_resources)
         else:
             model_response = response["message"]["content"]
 

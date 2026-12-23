@@ -46,6 +46,67 @@ Starlette does not clean up behind it:
   overlap without closing a stream twice; a second caller waits for the first
   close to finish.
 
+## LLM bindings: closing an unstarted stream
+
+The OpenAI, OpenAI Responses, Anthropic and Ollama bindings create an
+SDK/HTTP client before returning an async iterator, and OpenAI, OpenAI
+Responses, Anthropic and Gemini also acquire (or start reading) the streaming
+response before returning (Gemini reuses a cached client, so only its opened
+`stream_iter` needs per-call closing, while Ollama sends its HTTP request on
+the first read). In Python, calling `await agen.aclose()` on an async
+generator that has never been started closes it without entering its body or
+running its `finally`. A streaming route whose body generator never starts, or
+closes the iterator before its first `__anext__()`, therefore used to leak the
+pre-created client and response: the cleanup lived only in the iterator's
+`finally`.
+
+`lightrag/llm/_stream_utils.py` closes that gap:
+
+- `make_once_async_closer(cleanup)` runs `cleanup` at most once. A concurrent
+  caller waits for the first run to finish; a caller arriving after it finished
+  returns without another await point, so overlapping close paths do not close
+  an SDK client twice.
+- `ManagedAsyncStream(stream, on_close)` wraps the binding's iterator. It runs
+  `on_close` (the same once-only closer) when the stream ends, raises, or is
+  closed early. An unstarted `aclose()` closes the wrapped iterator when it
+  has an `aclose` method and then runs `on_close` directly, so resources
+  acquired before the generator body runs are still released. Once closed,
+  later `__anext__()` calls raise `StopAsyncIteration` and extra `aclose()`
+  calls are no-ops.
+
+Each affected binding builds `_cleanup` and
+`close_resources = make_once_async_closer(_cleanup)` before returning
+`ManagedAsyncStream(...)`, calls `await close_resources()` in the iterator's
+`finally`, and runs the same cleanup when the wrapper is closed before
+iteration. OpenAI and OpenAI Responses keep a caller-supplied `http_client`
+open because `_close_openai_client_if_unowned` is the client step of
+`_cleanup`. Ollama and Gemini also close the iterator whose first read failed
+before re-raising, so a retry opens a fresh stream instead of reusing a failed
+one.
+
+### Nested try/finally invariant
+
+`_cleanup` must nest the two closes:
+
+```python
+async def _cleanup() -> None:
+    try:
+        await close_stream_response()
+    finally:
+        await close_client_if_unowned()
+```
+
+`asyncio.CancelledError` is a `BaseException`, so a cancellation delivered
+while closing the stream response would otherwise skip the client close and
+leak the outer client. For the same reason, a generator's `finally` puts its
+COT-tag close in a `try` whose `finally` awaits `close_resources()`, keeping
+resource cleanup alive if that close raises a `BaseException`.
+
+Bedrock and Lollms are intentionally not wrapped: they open their
+client/session lazily inside an `async with` inside the stream generator
+itself, so an unstarted iterator holds no pre-acquired client or response to
+leak.
+
 ## Rules for a new streaming route
 
 - Return `ManagedStreamingResponse` with an `on_close` that closes the body

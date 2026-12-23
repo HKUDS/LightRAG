@@ -70,6 +70,7 @@ from tenacity import (
 
 from lightrag.exceptions import ContentPolicyViolationError, EmptyTruncatedResponseError
 from lightrag.llm._error_utils import is_content_policy_error
+from lightrag.llm._stream_utils import ManagedAsyncStream, make_once_async_closer
 from lightrag.llm_roles import apply_llm_timeout
 from lightrag.utils import (
     provider_timeout,
@@ -641,7 +642,7 @@ async def openai_responses_complete_if_cache(
     )
 
 
-async def _stream_response(
+def _stream_response(
     response: Any,
     client: Any,
     enable_cot: bool,
@@ -701,331 +702,358 @@ async def _stream_response(
     raises rather than ending the iterator on nothing, matching the
     non-streaming path's rule for the same payload.
     """
-    cot_active = False
-    body_text_seen = False
-    output_text_delta_keys: set[tuple[Any, Any]] = set()
-    unindexed_delta_seen = False
-    reasoning_text_seen = False
-    truncated = False
-    incomplete_reason: str | None = None
-    refusal_parts: list[str] = []
-    refusal_seen = False
-    final_terminal = None
-    terminal_seen = False
-    final_usage = None
-    body_decoder = StreamingUnicodeDecoder()
-    reasoning_decoder = StreamingUnicodeDecoder()
-    # Set on GeneratorExit and CancelledError: the finally block must not
-    # yield on either, or cleanup is suspended before stream/client close.
-    closing_without_yield = False
 
-    try:
-        async for event in response:
-            event_type = getattr(event, "type", "") or ""
+    async def _cleanup() -> None:
+        try:
+            await _close_openai_stream_response(response)
+        finally:
+            await _close_openai_client_if_unowned(client, caller_supplied_http_client)
 
-            if event_type in ("response.completed", "response.incomplete"):
-                # Exhausting max_output_tokens terminates the stream with
-                # `response.incomplete` instead of `response.completed`. Both
-                # carry the terminal usage; only the latter is a clean finish.
-                terminal = getattr(event, "response", None)
-                final_terminal = terminal
-                terminal_seen = True
-                usage = getattr(terminal, "usage", None)
-                if usage is not None:
-                    final_usage = usage
-                if event_type == "response.incomplete":
-                    truncated = _is_truncated(terminal)
-                    if not truncated:
-                        # An incomplete terminal for any reason other than the
-                        # output budget is not truncation; it is a generation
-                        # that was stopped, most often by a content filter. A
-                        # terminal this driver cannot read reports "unknown"
-                        # and takes the same path: incomplete is not complete,
-                        # and guessing which reason it was would be worse.
-                        incomplete_reason = _incomplete_reason(terminal)
-                continue
+    close_resources = make_once_async_closer(_cleanup)
 
-            if event_type == "response.reasoning_summary_text.delta":
-                if not enable_cot or body_text_seen:
+    async def _inner() -> AsyncIterator[str]:
+        cot_active = False
+        body_text_seen = False
+        output_text_delta_keys: set[tuple[Any, Any]] = set()
+        unindexed_delta_seen = False
+        reasoning_text_seen = False
+        truncated = False
+        incomplete_reason: str | None = None
+        refusal_parts: list[str] = []
+        refusal_seen = False
+        final_terminal = None
+        terminal_seen = False
+        final_usage = None
+        body_decoder = StreamingUnicodeDecoder()
+        reasoning_decoder = StreamingUnicodeDecoder()
+        # Set on GeneratorExit and CancelledError: the finally block must not
+        # yield on either, or cleanup is suspended before stream/client close.
+        closing_without_yield = False
+
+        try:
+            async for event in response:
+                event_type = getattr(event, "type", "") or ""
+
+                if event_type in ("response.completed", "response.incomplete"):
+                    # Exhausting max_output_tokens terminates the stream with
+                    # `response.incomplete` instead of `response.completed`. Both
+                    # carry the terminal usage; only the latter is a clean finish.
+                    terminal = getattr(event, "response", None)
+                    final_terminal = terminal
+                    terminal_seen = True
+                    usage = getattr(terminal, "usage", None)
+                    if usage is not None:
+                        final_usage = usage
+                    if event_type == "response.incomplete":
+                        truncated = _is_truncated(terminal)
+                        if not truncated:
+                            # An incomplete terminal for any reason other than the
+                            # output budget is not truncation; it is a generation
+                            # that was stopped, most often by a content filter. A
+                            # terminal this driver cannot read reports "unknown"
+                            # and takes the same path: incomplete is not complete,
+                            # and guessing which reason it was would be worse.
+                            incomplete_reason = _incomplete_reason(terminal)
                     continue
-                delta = getattr(event, "delta", "") or ""
-                if not delta:
-                    continue
-                if not cot_active:
-                    yield "<think>"
-                    cot_active = True
-                reasoning_text_seen = True
-                if text := reasoning_decoder.feed(delta):
-                    yield text
-                continue
 
-            if event_type == "response.output_text.delta":
-                delta = getattr(event, "delta", "") or ""
-                if not delta:
+                if event_type == "response.reasoning_summary_text.delta":
+                    if not enable_cot or body_text_seen:
+                        continue
+                    delta = getattr(event, "delta", "") or ""
+                    if not delta:
+                        continue
+                    if not cot_active:
+                        yield "<think>"
+                        cot_active = True
+                    reasoning_text_seen = True
+                    if text := reasoning_decoder.feed(delta):
+                        yield text
                     continue
-                # First body text closes any open reasoning block, matching the
-                # Chat Completions rule that COT stops once content arrives.
-                if cot_active:
-                    if tail := reasoning_decoder.flush():
-                        yield tail
-                    yield "</think>"
-                    cot_active = False
-                body_text_seen = True
-                part_key = (
-                    getattr(event, "output_index", None),
-                    getattr(event, "content_index", None),
-                )
-                output_text_delta_keys.add(part_key)
-                if None in part_key:
-                    unindexed_delta_seen = True
-                if text := body_decoder.feed(delta):
-                    yield text
-                continue
 
-            if event_type == "response.output_text.done":
-                # Carries the whole output_text part. Only used when that part
-                # received no deltas, since otherwise it would duplicate them.
-                # A proxy that omits indices on either event cannot be matched
-                # to a part, so once any delta has streamed it is treated as
-                # already delivered. Keyed on deltas, not on body text: an
-                # earlier `.done` fallback must not suppress the next part.
-                part_key = (
-                    getattr(event, "output_index", None),
-                    getattr(event, "content_index", None),
-                )
-                if not (
-                    part_key in output_text_delta_keys
-                    or (
-                        bool(output_text_delta_keys)
-                        and (unindexed_delta_seen or None in part_key)
-                    )
-                ):
-                    done_text = getattr(event, "text", "") or ""
-                    if done_text:
-                        if cot_active:
-                            if tail := reasoning_decoder.flush():
-                                yield tail
-                            yield "</think>"
-                            cot_active = False
-                        if tail := body_decoder.flush():
+                if event_type == "response.output_text.delta":
+                    delta = getattr(event, "delta", "") or ""
+                    if not delta:
+                        continue
+                    # First body text closes any open reasoning block, matching the
+                    # Chat Completions rule that COT stops once content arrives.
+                    if cot_active:
+                        if tail := reasoning_decoder.flush():
                             yield tail
-                        if r"\u" in done_text:
-                            done_text = safe_unicode_decode(done_text.encode("utf-8"))
-                        body_text_seen = True
-                        logger.debug(
-                            "OpenAI Responses stream: output_text part without "
-                            "deltas, using response.output_text.done"
+                        yield "</think>"
+                        cot_active = False
+                    body_text_seen = True
+                    part_key = (
+                        getattr(event, "output_index", None),
+                        getattr(event, "content_index", None),
+                    )
+                    output_text_delta_keys.add(part_key)
+                    if None in part_key:
+                        unindexed_delta_seen = True
+                    if text := body_decoder.feed(delta):
+                        yield text
+                    continue
+
+                if event_type == "response.output_text.done":
+                    # Carries the whole output_text part. Only used when that part
+                    # received no deltas, since otherwise it would duplicate them.
+                    # A proxy that omits indices on either event cannot be matched
+                    # to a part, so once any delta has streamed it is treated as
+                    # already delivered. Keyed on deltas, not on body text: an
+                    # earlier `.done` fallback must not suppress the next part.
+                    part_key = (
+                        getattr(event, "output_index", None),
+                        getattr(event, "content_index", None),
+                    )
+                    if not (
+                        part_key in output_text_delta_keys
+                        or (
+                            bool(output_text_delta_keys)
+                            and (unindexed_delta_seen or None in part_key)
                         )
-                        yield done_text
-                continue
+                    ):
+                        done_text = getattr(event, "text", "") or ""
+                        if done_text:
+                            if cot_active:
+                                if tail := reasoning_decoder.flush():
+                                    yield tail
+                                yield "</think>"
+                                cot_active = False
+                            if tail := body_decoder.flush():
+                                yield tail
+                            if r"\u" in done_text:
+                                done_text = safe_unicode_decode(
+                                    done_text.encode("utf-8")
+                                )
+                            body_text_seen = True
+                            logger.debug(
+                                "OpenAI Responses stream: output_text part without "
+                                "deltas, using response.output_text.done"
+                            )
+                            yield done_text
+                    continue
 
-            if event_type == "response.refusal.delta":
-                # A refusal streams on its own event type and never as body
-                # text, so an unhandled one ends the iterator successfully with
-                # nothing yielded. It is collected here and raised after the
-                # terminal, so the terminal usage is still accounted.
-                #
-                # The event and its text are tracked apart: an empty delta is
-                # still a refusal, and letting it stand in for the text would
-                # both suppress the raise and disarm the `.done` fallback.
-                refusal_seen = True
-                delta = getattr(event, "delta", "") or ""
-                if delta:
-                    refusal_parts.append(delta)
-                continue
+                if event_type == "response.refusal.delta":
+                    # A refusal streams on its own event type and never as body
+                    # text, so an unhandled one ends the iterator successfully with
+                    # nothing yielded. It is collected here and raised after the
+                    # terminal, so the terminal usage is still accounted.
+                    #
+                    # The event and its text are tracked apart: an empty delta is
+                    # still a refusal, and letting it stand in for the text would
+                    # both suppress the raise and disarm the `.done` fallback.
+                    refusal_seen = True
+                    delta = getattr(event, "delta", "") or ""
+                    if delta:
+                        refusal_parts.append(delta)
+                    continue
 
-            if event_type == "response.refusal.done":
-                # Carries the whole refusal. Only used when the deltas carried
-                # no text, since otherwise it would duplicate them.
-                refusal_seen = True
-                if not refusal_parts:
-                    done_text = getattr(event, "refusal", "") or ""
-                    if done_text:
-                        refusal_parts.append(done_text)
-                continue
+                if event_type == "response.refusal.done":
+                    # Carries the whole refusal. Only used when the deltas carried
+                    # no text, since otherwise it would duplicate them.
+                    refusal_seen = True
+                    if not refusal_parts:
+                        done_text = getattr(event, "refusal", "") or ""
+                        if done_text:
+                            refusal_parts.append(done_text)
+                    continue
 
-            if event_type == "response.failed":
-                # A request the transport accepted can still fail during
-                # generation. That terminates the stream with `response.failed`
-                # -- neither a completed/incomplete terminal nor the separate
-                # `error` event -- so without this branch the iterator would end
-                # successfully on whatever partial text had already been
-                # yielded, discarding the provider's reason.
-                terminal = getattr(event, "response", None)
-                _account_stream_usage(token_tracker, getattr(terminal, "usage", None))
-                raise InvalidResponseError(
-                    f"OpenAI Responses stream failed ({_failure_reason(terminal)})"
-                )
+                if event_type == "response.failed":
+                    # A request the transport accepted can still fail during
+                    # generation. That terminates the stream with `response.failed`
+                    # -- neither a completed/incomplete terminal nor the separate
+                    # `error` event -- so without this branch the iterator would end
+                    # successfully on whatever partial text had already been
+                    # yielded, discarding the provider's reason.
+                    terminal = getattr(event, "response", None)
+                    _account_stream_usage(
+                        token_tracker, getattr(terminal, "usage", None)
+                    )
+                    raise InvalidResponseError(
+                        f"OpenAI Responses stream failed ({_failure_reason(terminal)})"
+                    )
 
-            if event_type == "error":
-                message = getattr(event, "message", "") or "unknown streaming error"
-                raise InvalidResponseError(f"OpenAI Responses stream error: {message}")
+                if event_type == "error":
+                    message = getattr(event, "message", "") or "unknown streaming error"
+                    raise InvalidResponseError(
+                        f"OpenAI Responses stream error: {message}"
+                    )
 
-        if tail := body_decoder.flush():
-            yield tail
-        if cot_active:
-            if tail := reasoning_decoder.flush():
+            if tail := body_decoder.flush():
                 yield tail
-            yield "</think>"
-            cot_active = False
-
-        _account_stream_usage(token_tracker, final_usage)
-
-        refusal = "".join(refusal_parts).strip()
-        if not refusal:
-            # Same fallback as `_extract_text`: a server that populates the
-            # terminal payload but does not emit the refusal events would
-            # otherwise end the iterator empty and successful.
-            refusal = _extract_refusal(final_terminal).strip()
-        if refusal or refusal_seen:
-            error_message = (
-                "OpenAI Responses stream refused the request: "
-                f"{refusal or 'no reason given'}"
-            )
-            logger.error(error_message)
-            raise ResponseRefusedError(error_message)
-
-        if not terminal_seen:
-            # The Responses protocol always ends a stream with a terminal event
-            # (or `response.failed` / `error`, both raised above). Ending
-            # without one means the transport was cut short, so text already
-            # yielded is a fragment, not an answer -- and no usage was billed.
-            error_message = (
-                "OpenAI Responses stream ended without a terminal event "
-                "(no response.completed / response.incomplete); the connection "
-                "was likely closed early by a gateway or proxy"
-            )
-            logger.error(error_message)
-            raise InvalidResponseError(error_message)
-
-        if incomplete_reason is not None:
-            # Text already yielded is the tail of a generation that did not
-            # finish, so ending here would present it as a complete answer. The
-            # budget case below is the one incomplete reason that keeps its
-            # partial output, because the model chose where to stop within a
-            # limit the caller set.
-            error_message = (
-                "OpenAI Responses stream stopped before completion "
-                f"(incomplete_reason={incomplete_reason})"
-            )
-            logger.error(error_message)
-            # content_filter is a provider moderation verdict, deterministic
-            # for the prompt: the non-retryable typed error. Any other reason
-            # keeps the retryable InvalidResponseError.
-            if incomplete_reason == "content_filter":
-                raise ContentPolicyViolationError(error_message)
-            raise InvalidResponseError(error_message)
-
-        if not body_text_seen and final_terminal is not None:
-            # Same fallback as `_extract_text`: a server that populates the
-            # terminal payload but streams no output_text events. It runs after
-            # every raise above, so a refused, failed or filtered generation
-            # never leaks text first.
-            terminal_text = _extract_text(final_terminal)
-            if terminal_text and terminal_text.strip():
-                if r"\u" in terminal_text:
-                    terminal_text = safe_unicode_decode(terminal_text.encode("utf-8"))
-                body_text_seen = True
-                logger.debug(
-                    "OpenAI Responses stream carried no output_text events, "
-                    "using the terminal payload's text"
-                )
-                yield terminal_text
-
-        if truncated:
-            if body_text_seen or reasoning_text_seen:
-                # Partial output already reached the consumer, so raising here
-                # would discard text it can still salvage. Emit an empty
-                # TruncatedResponse marker so streaming consumers (such as the
-                # Ollama-compatible routes) can distinguish a token-limit stop
-                # from a normal completion without repeating text.
-                logger.warning(
-                    "OpenAI Responses stream truncated by token limit, "
-                    "returning partial content"
-                )
-                yield TruncatedResponse("")
-            else:
-                output_tokens = getattr(final_usage, "output_tokens", None)
-                usage_details = getattr(final_usage, "output_tokens_details", None)
-                reasoning_tokens = getattr(usage_details, "reasoning_tokens", None)
-                hint = empty_length_truncated_hint(
-                    "consider raising max_output_tokens or lowering reasoning effort",
-                    reasoning_consumed_budget=bool(reasoning_tokens),
-                )
-                error_message = (
-                    "Received empty content from OpenAI Responses stream "
-                    "(status=incomplete, incomplete_reason=max_output_tokens, "
-                    f"output_tokens={output_tokens if output_tokens is not None else 'n/a'}, "
-                    f"reasoning_tokens={reasoning_tokens if reasoning_tokens is not None else 'n/a'}"
-                    f"): {hint}"
-                )
-                logger.error(error_message)
-                # Budget exhaustion is deterministic for a given prompt and
-                # budget, so it raises the non-retryable type rather than
-                # buying two more full-budget generations.
-                raise EmptyTruncatedResponseError(error_message)
-        elif not body_text_seen and not reasoning_text_seen:
-            # A clean `response.completed` with no output_text delta and no
-            # reasoning delta at all -- a forwarded `tools` request that only
-            # produced a function call, or a compatible gateway supplying an
-            # empty terminal -- is exactly the payload `_handle_non_streaming`
-            # raises InvalidResponseError for. Without this check the
-            # generator simply ends here, reporting a clean success with
-            # nothing yielded to the caller.
-            error_message = (
-                "OpenAI Responses stream completed with no usable output "
-                "(no body text and no reasoning text)"
-            )
-            logger.error(error_message)
-            raise InvalidResponseError(error_message)
-    except GeneratorExit:
-        # Consumer disconnected: the finally block must not yield, or cleanup
-        # aborts with "async generator ignored GeneratorExit".
-        closing_without_yield = True
-        raise
-    except asyncio.CancelledError:
-        # BaseException, so neither handler around it sees it. Yielding the
-        # closing tag here would hand `</think>` to the cancelled read instead
-        # of the cancellation, and leave cleanup suspended at that yield.
-        closing_without_yield = True
-        raise
-    except Exception as e:
-        if cot_active:
-            try:
+            if cot_active:
+                if tail := reasoning_decoder.flush():
+                    yield tail
                 yield "</think>"
                 cot_active = False
-            except GeneratorExit:
-                # The consumer disconnected while the closing tag was being
-                # delivered. GeneratorExit is a BaseException, so it escapes
-                # the handler below; without recording it the finally block
-                # would yield into a closing generator, aclose() would raise
-                # "async generator ignored GeneratorExit", and the frame would
-                # be abandoned before the stream and the client were closed.
-                closing_without_yield = True
-                raise
-            except Exception as close_error:  # noqa: BLE001 - cleanup only
-                logger.warning(f"Failed to close COT tag on error: {close_error}")
-        logger.error(f"Error in Responses stream: {e}")
-        # A mid-stream moderation error (DashScope SSE verdict raised as
-        # APIError) is classified here too; the finally block still closes
-        # the stream and client.
-        if is_content_policy_error(e):
-            raise ContentPolicyViolationError(
-                "Content policy violation (provider moderation rejected "
-                f"the stream): {e}"
-            ) from e
-        raise
-    finally:
-        if cot_active and not closing_without_yield:
+
+            _account_stream_usage(token_tracker, final_usage)
+
+            refusal = "".join(refusal_parts).strip()
+            if not refusal:
+                # Same fallback as `_extract_text`: a server that populates the
+                # terminal payload but does not emit the refusal events would
+                # otherwise end the iterator empty and successful.
+                refusal = _extract_refusal(final_terminal).strip()
+            if refusal or refusal_seen:
+                error_message = (
+                    "OpenAI Responses stream refused the request: "
+                    f"{refusal or 'no reason given'}"
+                )
+                logger.error(error_message)
+                raise ResponseRefusedError(error_message)
+
+            if not terminal_seen:
+                # The Responses protocol always ends a stream with a terminal event
+                # (or `response.failed` / `error`, both raised above). Ending
+                # without one means the transport was cut short, so text already
+                # yielded is a fragment, not an answer -- and no usage was billed.
+                error_message = (
+                    "OpenAI Responses stream ended without a terminal event "
+                    "(no response.completed / response.incomplete); the connection "
+                    "was likely closed early by a gateway or proxy"
+                )
+                logger.error(error_message)
+                raise InvalidResponseError(error_message)
+
+            if incomplete_reason is not None:
+                # Text already yielded is the tail of a generation that did not
+                # finish, so ending here would present it as a complete answer. The
+                # budget case below is the one incomplete reason that keeps its
+                # partial output, because the model chose where to stop within a
+                # limit the caller set.
+                error_message = (
+                    "OpenAI Responses stream stopped before completion "
+                    f"(incomplete_reason={incomplete_reason})"
+                )
+                logger.error(error_message)
+                # content_filter is a provider moderation verdict, deterministic
+                # for the prompt: the non-retryable typed error. Any other reason
+                # keeps the retryable InvalidResponseError.
+                if incomplete_reason == "content_filter":
+                    raise ContentPolicyViolationError(error_message)
+                raise InvalidResponseError(error_message)
+
+            if not body_text_seen and final_terminal is not None:
+                # Same fallback as `_extract_text`: a server that populates the
+                # terminal payload but streams no output_text events. It runs after
+                # every raise above, so a refused, failed or filtered generation
+                # never leaks text first.
+                terminal_text = _extract_text(final_terminal)
+                if terminal_text and terminal_text.strip():
+                    if r"\u" in terminal_text:
+                        terminal_text = safe_unicode_decode(
+                            terminal_text.encode("utf-8")
+                        )
+                    body_text_seen = True
+                    logger.debug(
+                        "OpenAI Responses stream carried no output_text events, "
+                        "using the terminal payload's text"
+                    )
+                    yield terminal_text
+
+            if truncated:
+                if body_text_seen or reasoning_text_seen:
+                    # Partial output already reached the consumer, so raising here
+                    # would discard text it can still salvage. Emit an empty
+                    # TruncatedResponse marker so streaming consumers (such as the
+                    # Ollama-compatible routes) can distinguish a token-limit stop
+                    # from a normal completion without repeating text.
+                    logger.warning(
+                        "OpenAI Responses stream truncated by token limit, "
+                        "returning partial content"
+                    )
+                    yield TruncatedResponse("")
+                else:
+                    output_tokens = getattr(final_usage, "output_tokens", None)
+                    usage_details = getattr(final_usage, "output_tokens_details", None)
+                    reasoning_tokens = getattr(usage_details, "reasoning_tokens", None)
+                    hint = empty_length_truncated_hint(
+                        "consider raising max_output_tokens or lowering reasoning effort",
+                        reasoning_consumed_budget=bool(reasoning_tokens),
+                    )
+                    error_message = (
+                        "Received empty content from OpenAI Responses stream "
+                        "(status=incomplete, incomplete_reason=max_output_tokens, "
+                        f"output_tokens={output_tokens if output_tokens is not None else 'n/a'}, "
+                        f"reasoning_tokens={reasoning_tokens if reasoning_tokens is not None else 'n/a'}"
+                        f"): {hint}"
+                    )
+                    logger.error(error_message)
+                    # Budget exhaustion is deterministic for a given prompt and
+                    # budget, so it raises the non-retryable type rather than
+                    # buying two more full-budget generations.
+                    raise EmptyTruncatedResponseError(error_message)
+            elif not body_text_seen and not reasoning_text_seen:
+                # A clean `response.completed` with no output_text delta and no
+                # reasoning delta at all -- a forwarded `tools` request that only
+                # produced a function call, or a compatible gateway supplying an
+                # empty terminal -- is exactly the payload `_handle_non_streaming`
+                # raises InvalidResponseError for. Without this check the
+                # generator simply ends here, reporting a clean success with
+                # nothing yielded to the caller.
+                error_message = (
+                    "OpenAI Responses stream completed with no usable output "
+                    "(no body text and no reasoning text)"
+                )
+                logger.error(error_message)
+                raise InvalidResponseError(error_message)
+        except GeneratorExit:
+            # Consumer disconnected: the finally block must not yield, or cleanup
+            # aborts with "async generator ignored GeneratorExit".
+            closing_without_yield = True
+            raise
+        except asyncio.CancelledError:
+            # BaseException, so neither handler around it sees it. Yielding the
+            # closing tag here would hand `</think>` to the cancelled read instead
+            # of the cancellation, and leave cleanup suspended at that yield.
+            closing_without_yield = True
+            raise
+        except Exception as e:
+            if cot_active:
+                try:
+                    yield "</think>"
+                    cot_active = False
+                except (GeneratorExit, asyncio.CancelledError):
+                    # The consumer disconnected or the read was cancelled while
+                    # the closing tag was being delivered. Both are
+                    # BaseExceptions, so they escape the handler below; without
+                    # recording this the finally block would yield into a
+                    # closing or cancelled generator, aclose() would raise
+                    # "async generator ignored GeneratorExit" (or the
+                    # cancellation would be swallowed), and the frame would be
+                    # abandoned before the stream and the client were closed.
+                    closing_without_yield = True
+                    raise
+                except Exception as close_error:  # noqa: BLE001 - cleanup only
+                    logger.warning(f"Failed to close COT tag on error: {close_error}")
+            logger.error(f"Error in Responses stream: {e}")
+            # A mid-stream moderation error (DashScope SSE verdict raised as
+            # APIError) is classified here too; the finally block still closes
+            # the stream and client.
+            if is_content_policy_error(e):
+                raise ContentPolicyViolationError(
+                    "Content policy violation (provider moderation rejected "
+                    f"the stream): {e}"
+                ) from e
+            raise
+        finally:
             try:
-                yield "</think>"
-            except Exception as final_error:  # noqa: BLE001 - cleanup only
-                logger.warning(f"Failed to close COT tag in finally: {final_error}")
-        # openai 2.x AsyncStream has close() only. A caller-supplied
-        # http_client is left open below, so an unreleased stream would hold
-        # its pooled connection.
-        await _close_openai_stream_response(response)
-        await _close_openai_client_if_unowned(client, caller_supplied_http_client)
+                if cot_active and not closing_without_yield:
+                    try:
+                        yield "</think>"
+                    except Exception as final_error:  # noqa: BLE001 - cleanup only
+                        logger.warning(
+                            f"Failed to close COT tag in finally: {final_error}"
+                        )
+            finally:
+                # openai 2.x AsyncStream has close() only. A caller-supplied
+                # http_client is left open below, so an unreleased stream would
+                # hold its pooled connection. The outer finally keeps
+                # close_resources running even when closing the COT tag raises
+                # a BaseException.
+                await close_resources()
+
+    return ManagedAsyncStream(_inner(), close_resources)
 
 
 async def _handle_non_streaming(

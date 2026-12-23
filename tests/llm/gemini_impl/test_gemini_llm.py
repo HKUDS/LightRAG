@@ -1,6 +1,8 @@
+import asyncio
 import importlib
 import sys
 from types import ModuleType, SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -1372,3 +1374,209 @@ async def test_gemini_embed_reports_vertex_token_count_to_monitor_and_tracker(
         assert tracker_calls == [
             {"prompt_tokens": expected_tokens, "total_tokens": expected_tokens}
         ]
+
+
+class _TrackingGeminiStream:
+    """Async iterator shaped like google-genai's streaming response."""
+
+    def __init__(self, chunks=(), *, error=None, block=False, close_error=None):
+        self._chunks = list(chunks)
+        self._error = error
+        self._block = block
+        self.aclose = AsyncMock(side_effect=close_error)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if self._chunks:
+            return self._chunks.pop(0)
+        if self._error is not None:
+            raise self._error
+        if self._block:
+            await asyncio.Event().wait()
+        raise StopAsyncIteration
+
+
+def _patch_gemini_stream_factory(monkeypatch, gemini_module, *streams):
+    attempts = []
+
+    async def _fake_generate_content_stream(**kwargs):
+        stream = streams[len(attempts)]
+        attempts.append(stream)
+        return stream
+
+    fake_client = SimpleNamespace(
+        aio=SimpleNamespace(
+            models=SimpleNamespace(
+                generate_content_stream=_fake_generate_content_stream
+            )
+        )
+    )
+    monkeypatch.setattr(gemini_module, "_get_gemini_client", lambda *args: fake_client)
+    return attempts
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_gemini_stream_unstarted_aclose_closes_stream_once(monkeypatch, request):
+    gemini_module = _load_gemini_module(monkeypatch, request)
+    stream_iter = _TrackingGeminiStream(
+        [_make_fake_gemini_response(regular_text="hello")]
+    )
+    _patch_gemini_stream_factory(monkeypatch, gemini_module, stream_iter)
+
+    stream = await gemini_module.gemini_complete_if_cache(
+        model="gemini-model", prompt="hello", stream=True, api_key="test-key"
+    )
+    assert stream_iter.aclose.await_count == 0
+
+    await stream.aclose()
+    await stream.aclose()
+    with pytest.raises(StopAsyncIteration):
+        await stream.__anext__()
+
+    stream_iter.aclose.assert_awaited_once()
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_gemini_stream_full_consumption_extra_aclose_closes_stream_once(
+    monkeypatch, request
+):
+    gemini_module = _load_gemini_module(monkeypatch, request)
+    stream_iter = _TrackingGeminiStream(
+        [
+            _make_fake_gemini_response(regular_text="hello"),
+            _make_fake_gemini_response(regular_text=" world", finish_reason="STOP"),
+        ]
+    )
+    _patch_gemini_stream_factory(monkeypatch, gemini_module, stream_iter)
+
+    stream = await gemini_module.gemini_complete_if_cache(
+        model="gemini-model", prompt="hello", stream=True, api_key="test-key"
+    )
+    chunks = [chunk async for chunk in stream]
+    await stream.aclose()
+
+    assert "".join(chunks) == "hello world"
+    stream_iter.aclose.assert_awaited_once()
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_gemini_stream_early_aclose_closes_stream_once(monkeypatch, request):
+    gemini_module = _load_gemini_module(monkeypatch, request)
+    stream_iter = _TrackingGeminiStream(
+        [
+            _make_fake_gemini_response(regular_text="hello"),
+            _make_fake_gemini_response(regular_text=" world"),
+        ]
+    )
+    _patch_gemini_stream_factory(monkeypatch, gemini_module, stream_iter)
+
+    stream = await gemini_module.gemini_complete_if_cache(
+        model="gemini-model", prompt="hello", stream=True, api_key="test-key"
+    )
+    assert await stream.__anext__() == "hello"
+    await stream.aclose()
+    await stream.aclose()
+    with pytest.raises(StopAsyncIteration):
+        await stream.__anext__()
+
+    stream_iter.aclose.assert_awaited_once()
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_gemini_stream_cancelled_read_closes_stream_once(monkeypatch, request):
+    gemini_module = _load_gemini_module(monkeypatch, request)
+    stream_iter = _TrackingGeminiStream(
+        [_make_fake_gemini_response(regular_text="hello")], block=True
+    )
+    _patch_gemini_stream_factory(monkeypatch, gemini_module, stream_iter)
+
+    stream = await gemini_module.gemini_complete_if_cache(
+        model="gemini-model", prompt="hello", stream=True, api_key="test-key"
+    )
+    assert await stream.__anext__() == "hello"
+    pending = asyncio.ensure_future(stream.__anext__())
+    await asyncio.sleep(0)
+    pending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+
+    stream_iter.aclose.assert_awaited_once()
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_gemini_stream_close_cancelled_propagates(monkeypatch, request):
+    gemini_module = _load_gemini_module(monkeypatch, request)
+    stream_iter = _TrackingGeminiStream(
+        [_make_fake_gemini_response(regular_text="hello")],
+        close_error=asyncio.CancelledError(),
+    )
+    _patch_gemini_stream_factory(monkeypatch, gemini_module, stream_iter)
+
+    stream = await gemini_module.gemini_complete_if_cache(
+        model="gemini-model", prompt="hello", stream=True, api_key="test-key"
+    )
+    assert await stream.__anext__() == "hello"
+    with pytest.raises(asyncio.CancelledError):
+        await stream.aclose()
+
+    stream_iter.aclose.assert_awaited_once()
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_gemini_stream_first_chunk_failure_closes_failed_stream_before_retry(
+    monkeypatch, request
+):
+    from tenacity import wait_none
+
+    gemini_module = _load_gemini_module(monkeypatch, request)
+    monkeypatch.setattr(
+        gemini_module.gemini_complete_if_cache.retry, "wait", wait_none()
+    )
+    failed = _TrackingGeminiStream([], error=_FakeGeminiServerError(503))
+    healthy = _TrackingGeminiStream([_make_fake_gemini_response(regular_text="ok")])
+    attempts = _patch_gemini_stream_factory(monkeypatch, gemini_module, failed, healthy)
+
+    stream = await gemini_module.gemini_complete_if_cache(
+        model="gemini-model", prompt="hi", stream=True, api_key="test-key"
+    )
+    chunks = [chunk async for chunk in stream]
+
+    assert len(attempts) == 2
+    assert chunks == ["ok"]
+    failed.aclose.assert_awaited_once()
+    healthy.aclose.assert_awaited_once()
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_gemini_stream_closes_stream_when_usage_tracker_raises(
+    monkeypatch, request
+):
+    gemini_module = _load_gemini_module(monkeypatch, request)
+    stream_iter = _TrackingGeminiStream(
+        [_make_fake_gemini_response(regular_text="hello", total=4)]
+    )
+    _patch_gemini_stream_factory(monkeypatch, gemini_module, stream_iter)
+
+    def _fail_usage(_counts):
+        raise RuntimeError("tracker failed")
+
+    stream = await gemini_module.gemini_complete_if_cache(
+        model="gemini-model",
+        prompt="hello",
+        stream=True,
+        api_key="test-key",
+        token_tracker=SimpleNamespace(add_usage=_fail_usage),
+    )
+    with pytest.raises(RuntimeError, match="tracker failed"):
+        [chunk async for chunk in stream]
+
+    stream_iter.aclose.assert_awaited_once()

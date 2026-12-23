@@ -6,6 +6,7 @@ Verifies that the ``AsyncAnthropic`` HTTP client is properly closed in:
   * Streaming path (stream + client closed in the generator's finally)
 """
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -115,7 +116,7 @@ async def test_client_closed_on_rate_limit_error():
             model="claude-3-opus", prompt="hello", api_key="test-key"
         )
 
-    fake_client.close.assert_awaited()
+    fake_client.close.assert_awaited_once()
 
 
 @pytest.mark.offline
@@ -139,7 +140,7 @@ async def test_client_closed_on_api_connection_error():
             model="claude-3-opus", prompt="hello", api_key="test-key"
         )
 
-    fake_client.close.assert_awaited()
+    fake_client.close.assert_awaited_once()
 
 
 @pytest.mark.offline
@@ -166,7 +167,7 @@ async def test_client_closed_on_api_timeout_error():
             model="claude-3-opus", prompt="hello", api_key="test-key"
         )
 
-    fake_client.close.assert_awaited()
+    fake_client.close.assert_awaited_once()
     logged = " ".join(str(call) for call in mock_logger.error.call_args_list)
     assert "Timeout" in logged
     assert "Connection" not in logged
@@ -187,7 +188,7 @@ async def test_client_closed_on_generic_exception():
             model="claude-3-opus", prompt="hello", api_key="test-key"
         )
 
-    fake_client.close.assert_awaited()
+    fake_client.close.assert_awaited_once()
 
 
 @pytest.mark.offline
@@ -199,8 +200,6 @@ async def test_client_closed_on_create_cancelled():
     branches; a dedicated BaseException handler must close the client before
     re-raising so a cancellation before we hold the response doesn't leak it.
     """
-    import asyncio
-
     fake_client = _make_error_client(asyncio.CancelledError())
 
     with (
@@ -211,7 +210,7 @@ async def test_client_closed_on_create_cancelled():
             model="claude-3-opus", prompt="hello", api_key="test-key"
         )
 
-    fake_client.close.assert_awaited()
+    fake_client.close.assert_awaited_once()
 
 
 # ---------------------------------------------------------------------------
@@ -231,7 +230,7 @@ async def test_client_closed_after_non_streaming_success():
         )
 
     assert result == "test response"
-    fake_client.close.assert_awaited()
+    fake_client.close.assert_awaited_once()
 
 
 # ---------------------------------------------------------------------------
@@ -281,10 +280,11 @@ async def test_stream_closed_after_full_consumption():
             model="claude-3-opus", prompt="hello", api_key="test-key", stream=True
         )
         chunks = [chunk async for chunk in gen]
+        await gen.aclose()
 
     assert chunks == ["hello ", "world"]
-    stream.close.assert_awaited()
-    fake_client.close.assert_awaited()
+    stream.close.assert_awaited_once()
+    fake_client.close.assert_awaited_once()
 
 
 @pytest.mark.offline
@@ -302,8 +302,8 @@ async def test_stream_closed_on_early_consumer_break():
         await gen.aclose()
 
     assert first == "a"
-    stream.close.assert_awaited()
-    fake_client.close.assert_awaited()
+    stream.close.assert_awaited_once()
+    fake_client.close.assert_awaited_once()
 
 
 @pytest.mark.offline
@@ -321,8 +321,8 @@ async def test_stream_closed_on_iteration_error():
             async for _ in gen:
                 pass
 
-    stream.close.assert_awaited()
-    fake_client.close.assert_awaited()
+    stream.close.assert_awaited_once()
+    fake_client.close.assert_awaited_once()
 
 
 @pytest.mark.offline
@@ -340,8 +340,8 @@ async def test_stream_close_error_does_not_block_client_close():
         chunks = [chunk async for chunk in gen]
 
     assert chunks == ["x"]
-    stream.close.assert_awaited()
-    fake_client.close.assert_awaited()
+    stream.close.assert_awaited_once()
+    fake_client.close.assert_awaited_once()
 
 
 @pytest.mark.offline
@@ -353,8 +353,6 @@ async def test_client_closed_when_stream_close_cancelled():
     client close must live in an outer finally so cancellation during stream
     teardown does not leak the client.
     """
-    import asyncio
-
     stream = _FakeAnthropicStream([_make_text_event("x")])
     stream.close = AsyncMock(side_effect=asyncio.CancelledError())
     fake_client = _make_stream_client(stream)
@@ -367,5 +365,58 @@ async def test_client_closed_when_stream_close_cancelled():
             async for _ in gen:
                 pass
 
-    stream.close.assert_awaited()
-    fake_client.close.assert_awaited()
+    stream.close.assert_awaited_once()
+    fake_client.close.assert_awaited_once()
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_stream_unstarted_aclose_closes_stream_and_client_once():
+    """Closing the stream before iteration still closes stream and client once."""
+    stream = _FakeAnthropicStream([_make_text_event("a")])
+    fake_client = _make_stream_client(stream)
+
+    with patch("lightrag.llm.anthropic.AsyncAnthropic", return_value=fake_client):
+        gen = await anthropic_complete_if_cache(
+            model="claude-3-opus", prompt="hello", api_key="test-key", stream=True
+        )
+        assert stream.close.await_count == 0
+        assert fake_client.close.await_count == 0
+        await gen.aclose()
+        await gen.aclose()
+        with pytest.raises(StopAsyncIteration):
+            await gen.__anext__()
+
+    stream.close.assert_awaited_once()
+    fake_client.close.assert_awaited_once()
+
+
+class _StallingAnthropicStream(_FakeAnthropicStream):
+    """Fake stream that blocks indefinitely once its events run out."""
+
+    async def __anext__(self):
+        if not self._events:
+            await asyncio.Event().wait()
+        return await super().__anext__()
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_client_closed_when_read_cancelled():
+    """CancelledError during a read closes stream and client, then propagates."""
+    stream = _StallingAnthropicStream([_make_text_event("a")])
+    fake_client = _make_stream_client(stream)
+
+    with patch("lightrag.llm.anthropic.AsyncAnthropic", return_value=fake_client):
+        gen = await anthropic_complete_if_cache(
+            model="claude-3-opus", prompt="hello", api_key="test-key", stream=True
+        )
+        assert await gen.__anext__() == "a"
+        pending = asyncio.ensure_future(gen.__anext__())
+        await asyncio.sleep(0)
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+
+    stream.close.assert_awaited_once()
+    fake_client.close.assert_awaited_once()

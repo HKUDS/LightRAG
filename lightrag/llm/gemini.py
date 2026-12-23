@@ -31,6 +31,7 @@ from lightrag.llm._rate_limit_retry import (
     embedding_rate_limit_budget,
     retry_after_from_headers,
 )
+from lightrag.llm._stream_utils import ManagedAsyncStream, make_once_async_closer
 from lightrag.exceptions import ContentPolicyViolationError, EmptyTruncatedResponseError
 from lightrag.llm_roles import apply_llm_timeout
 from lightrag.utils import (
@@ -726,11 +727,31 @@ async def gemini_complete_if_cache(
     if stream:
         # The SDK request starts on first iteration, so fetch one chunk inside
         # this retry-decorated coroutine. Later failures stay with the consumer
-        # to avoid duplicating output. A returned stream that is never iterated
-        # keeps its response open until it is garbage-collected, and its token
-        # usage is not recorded.
+        # to avoid duplicating output. Calling aclose() on the returned stream
+        # before iterating it closes the already-started stream_iter immediately,
+        # so its response is not left open; token usage is still only recorded
+        # once chunks have been iterated.
         stream_iter = await client.aio.models.generate_content_stream(**request_kwargs)
-        first_chunk = await anext(stream_iter, None)
+
+        async def _close_gemini_stream() -> None:
+            # A moderation verdict (or a consumer that stops early) leaves the
+            # SDK stream suspended mid-response; close it rather than leaving
+            # the response open until garbage collection. A no-op on a stream
+            # that already ended.
+            aclose = getattr(stream_iter, "aclose", None)
+            if callable(aclose):
+                try:
+                    await aclose()
+                except Exception as close_error:  # noqa: BLE001 - cleanup only
+                    logger.warning(f"Failed to close Gemini stream: {close_error}")
+
+        close_resources = make_once_async_closer(_close_gemini_stream)
+
+        try:
+            first_chunk = await anext(stream_iter, None)
+        except BaseException:
+            await _close_gemini_stream()
+            raise
 
         async def _stream_with_first_chunk() -> AsyncIterator[Any]:
             if first_chunk is None:
@@ -841,21 +862,14 @@ async def gemini_complete_if_cache(
                         pass
                 raise
             finally:
-                # Track token usage after streaming completes
-                if token_tracker and usage_metadata:
-                    token_tracker.add_usage(_usage_counts(usage_metadata))
-                # A moderation verdict (or a consumer that stops early) leaves
-                # the SDK stream suspended mid-response; close it rather than
-                # leaving the response open until garbage collection. A no-op
-                # on a stream that already ended.
-                aclose = getattr(stream_iter, "aclose", None)
-                if aclose is not None:
-                    try:
-                        await aclose()
-                    except Exception as close_error:  # noqa: BLE001 - cleanup only
-                        logger.warning(f"Failed to close Gemini stream: {close_error}")
+                try:
+                    # Track token usage after streaming completes
+                    if token_tracker and usage_metadata:
+                        token_tracker.add_usage(_usage_counts(usage_metadata))
+                finally:
+                    await close_resources()
 
-        return _async_stream()
+        return ManagedAsyncStream(_async_stream(), close_resources)
 
     # Non-streaming: use native async client
     response = await client.aio.models.generate_content(**request_kwargs)
