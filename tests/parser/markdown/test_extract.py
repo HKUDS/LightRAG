@@ -22,6 +22,7 @@ from lightrag.parser.markdown.extract import (
     PREFACE_HEADING,
     ResolvedImage,
     _PAREN_SOURCE_MAX_CHARS,
+    _alt_plain_text,
     _has_unescaped_pipe,
     _replace_inline_images,
     _split_pipe_row,
@@ -1272,6 +1273,20 @@ def test_strict_grammar_wins_over_the_lenient_retry():
 )
 def test_inline_image_scanner_keeps_balanced_parentheses_in_source(line, expected):
     assert _replace_inline_images(line, lambda src, alt: f"<{src}>") == expected
+
+
+@pytest.mark.parametrize(
+    ("alt", "caption"),
+    [
+        ("Fig. 3 **bold** and `code` alt", "Fig. 3 bold and code alt"),
+        ("see [Table 1](t.md) and ![_x_](y.png)", "see Table 1 and x"),
+        ("snake_case, 2 * 3, R\\_1 &lt; `a_b`", "snake_case, 2 * 3, R_1 < a_b"),
+        ('A "quoted" <alt> & more', 'A "quoted" <alt> & more'),
+        ("ends in \\\\", "ends in \\"),
+    ],
+)
+def test_image_caption_is_alt_text_without_inline_markup(alt, caption):
+    assert _alt_plain_text(alt) == caption
 
 
 def test_image_path_with_spaces_becomes_a_drawing():

@@ -377,6 +377,25 @@ class _ForwardFinder:
         return None
 
 
+_INLINE_PARSER = MarkdownIt("commonmark")
+
+
+def _alt_plain_text(alt: str) -> str:
+    """The alt text of an image as a renderer shows it: no inline markup.
+
+    Unlike MarkdownIt's own ``renderInlineAsText``, this keeps the text of a
+    code span, and a raw HTML tag as written: ``<k>`` may be a plain word.
+    """
+
+    def _text(tokens: Iterable[Token]) -> str:
+        return "".join(
+            _text(token.children or ()) if token.type == "image" else token.content
+            for token in tokens
+        )
+
+    return _text(_INLINE_PARSER.parseInline(alt)[0].children or ()).strip()
+
+
 def _replace_inline_images(line: str, replace: Callable[[str, str], str]) -> str:
     """Replace supported inline images without retrying a regex at each ``![``.
 
@@ -829,7 +848,7 @@ def extract_markdown(
         # bloat the sidecar (the bytes are already materialized as an asset),
         # so it is not echoed into ``src``.
         display_src = "" if src.lower().startswith("data:") else src
-        caption = unescapeAll(alt).strip()
+        caption = _alt_plain_text(alt)
         ref = _next_ref("d")
         if resolved.kind == "local":
             asset_ref = resolved.asset_ref
