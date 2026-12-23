@@ -76,8 +76,8 @@ _LONE_SURROGATE_PATTERN = re.compile("[\ud800-\udfff]")
 def _sanitize_record_value(value: Any) -> Any:
     """Strip lone surrogates from a record value; keep everything else.
 
-    The namespace file is written by the external ``NanoVectorDB.save`` with
-    ``json.dump(..., ensure_ascii=False)`` into a UTF-8 file, so a lone
+    The namespace file is written with ``ensure_ascii=False`` into a UTF-8 file
+    (``_save_nano_storage``, like the library's own save), so a lone
     surrogate anywhere in a record makes the commit raise
     ``UnicodeEncodeError`` — and the poisoned row stays buffered, so every
     later commit on that namespace fails the same way until the row is
@@ -132,6 +132,46 @@ def _load_nano_storage(file_name):
 # globals at call time and offers no hook, so the module attribute is the one
 # place a loader can be supplied without re-implementing the constructor.
 _nano_dbs.load_storage = _load_nano_storage
+
+
+# Matrix bytes encoded per write. A multiple of 3, so only the last block can be
+# padded and the blocks concatenate to the base64 of the whole matrix.
+_MATRIX_BLOCK_BYTES = 3 << 20
+
+# Every write syscall releases the GIL, and taking it back from a busy event loop
+# can cost a whole switch interval. The default 8 KiB buffer pays that every few
+# rows.
+_WRITE_BUFFER_BYTES = 1 << 20
+
+
+def _save_nano_storage(self: NanoVectorDB) -> None:
+    """``NanoVectorDB.save()``, writing the same bytes a block at a time.
+
+    It must stay a drop-in for the library's save: byte-identical output, and the
+    same exception for a record that cannot be encoded. Why the library's
+    whole-matrix encode is replaced: *Writing a vector snapshot* in
+    ``docs/design/FileBackedSnapshotContract.md``.
+    """
+    with open(self.storage_file, "w", _WRITE_BUFFER_BYTES, encoding="utf-8") as f:
+        separator = "{"
+        for key, value in getattr(self, "_NanoVectorDB__storage").items():
+            f.write(f"{separator}{json.dumps(key, ensure_ascii=False)}: ")
+            separator = ", "
+            if key != "matrix":
+                json.dump(value, f, ensure_ascii=False)
+                continue
+            raw = np.ascontiguousarray(value).reshape(-1).view(np.uint8)
+            f.write('"')
+            for start in range(0, raw.size, _MATRIX_BLOCK_BYTES):
+                block = raw[start : start + _MATRIX_BLOCK_BYTES]
+                f.write(base64.b64encode(block).decode("ascii"))
+            f.write('"')
+        f.write("}")
+
+
+# Replaced on the class, not called in place of ``client.save()``, so every caller
+# of the library's method gets it.
+NanoVectorDB.save = _save_nano_storage
 
 
 @final
@@ -866,12 +906,8 @@ class NanoVectorDBStorage(BaseVectorStorage):
         renamed into place by then, so raising would tell the caller the vectors
         were never written.
 
-        Only PART of the stall goes away. ``NanoVectorDB.save()`` base64-encodes
-        the entire matrix through ``tobytes()`` and ``b64encode()``, two single C
-        calls that hold the GIL for their whole duration no matter which thread
-        they run on; a 400 MB matrix still stalls the loop for that stretch. The
-        ``json.dump`` that follows is the cooperative part. Fixing the encode
-        needs a chunked or binary format and is tracked separately.
+        The save itself is ``_save_nano_storage``, which encodes the matrix in
+        blocks: no single C call holds the GIL for the whole of it.
         """
 
         def _save_atomic(tmp: str) -> None:
