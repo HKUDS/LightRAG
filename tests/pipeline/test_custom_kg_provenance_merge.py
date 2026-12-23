@@ -11,6 +11,7 @@ only provenance is merged. Every case runs the real pipeline on the
 file-backed default storages with a stub LLM.
 """
 
+import asyncio
 from uuid import uuid4
 
 import numpy as np
@@ -18,6 +19,7 @@ import pytest
 
 from lightrag import LightRAG
 from lightrag.constants import GRAPH_FIELD_SEP
+from lightrag.exceptions import IndexFlushError
 from lightrag.utils import (
     EmbeddingFunc,
     Tokenizer,
@@ -362,3 +364,67 @@ async def test_tracking_rows_are_committed_before_the_graph_is_written(
     assert {"commit:entity_chunks", "commit:relation_chunks"} <= set(
         events[:first_graph_write]
     )
+
+
+@pytest.mark.asyncio
+async def test_custom_kg_uses_cleanup_flush_when_admin_gate_required(rag, monkeypatch):
+    assert rag._admin_write_gate_required() is True
+    calls: list[str] = []
+
+    async def cleanup_flush():
+        calls.append("cleanup")
+
+    async def plain_flush(*args, **kwargs):
+        calls.append("plain")
+
+    monkeypatch.setattr(rag, "_insert_done_with_cleanup", cleanup_flush)
+    monkeypatch.setattr(rag, "_insert_done", plain_flush)
+
+    await rag.ainsert_custom_kg(_custom_kg())
+
+    assert calls == ["cleanup"]
+    assert await rag.chunk_entity_relation_graph.get_node("Foo") is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "flush_error",
+    [
+        pytest.param(None, id="success"),
+        pytest.param(
+            IndexFlushError("MilvusVectorDBStorage", "entities", RuntimeError("boom")),
+            id="index-flush-error",
+        ),
+        pytest.param(asyncio.CancelledError("cancelled"), id="cancelled"),
+    ],
+)
+async def test_custom_kg_without_admin_gate_uses_plain_flush_only(
+    rag, monkeypatch, flush_error
+):
+    monkeypatch.setattr(rag, "_admin_write_gate_required", lambda: False)
+    calls: list[str] = []
+
+    async def tripwire_cleanup():
+        calls.append("cleanup")
+        raise AssertionError("_insert_done_with_cleanup must not run without the gate")
+
+    async def tripwire_discard(*, skip_enqueue_owned=True):
+        calls.append("discard")
+        raise AssertionError("_discard_pending_index_ops must not run without the gate")
+
+    async def plain_flush(*args, **kwargs):
+        calls.append("plain")
+        if flush_error is not None:
+            raise flush_error
+
+    monkeypatch.setattr(rag, "_insert_done_with_cleanup", tripwire_cleanup)
+    monkeypatch.setattr(rag, "_discard_pending_index_ops", tripwire_discard)
+    monkeypatch.setattr(rag, "_insert_done", plain_flush)
+
+    if flush_error is None:
+        await rag.ainsert_custom_kg(_custom_kg())
+    else:
+        with pytest.raises(type(flush_error)):
+            await rag.ainsert_custom_kg(_custom_kg())
+
+    assert calls == ["plain"]
