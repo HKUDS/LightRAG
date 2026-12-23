@@ -551,6 +551,10 @@ class TestMixedBackendDurability:
         assert RELATION_KEY not in deferred.relation_chunks.disk
         # The unrelated entity keeps its provenance through the failure.
         assert deferred.entity_chunks.disk[OTHER] == CHUNKS
+        # The deferred vector deletes ran and stayed buffered for the next
+        # flush even though this store's flush failed.
+        assert deferred.entities_vdb.deleted_entities == [ENTITY]
+        assert deferred.relationships_vdb.deleted_entity_relations == [ENTITY]
 
     @pytest.mark.asyncio
     async def test_relation_vector_flush_failure_still_clears_tracking(self, deferred):
@@ -561,6 +565,7 @@ class TestMixedBackendDurability:
         assert result.status == "fail"
         assert not deferred.persisted_graph().has_edge(ENTITY, OTHER)
         assert RELATION_KEY not in deferred.relation_chunks.disk
+        assert deferred.relationships_vdb.deleted_ids
 
 
 class TestFailedCommitsAreRetried:
@@ -1036,6 +1041,9 @@ class TestPublishedCommitIsNotAFailure:
         # Only this entity's rows: the sweep must not widen on a publication
         # failure any more than on a clean commit.
         assert rag.entity_chunks.records[OTHER] == CHUNKS
+        # The published commit is still a removal: its vector deletes ran.
+        assert rag.entities_vdb.deleted_entities == [ENTITY]
+        assert rag.relationships_vdb.deleted_entity_relations == [ENTITY]
 
     @pytest.mark.asyncio
     async def test_a_cancelled_commit_keeps_every_row(self, rag, monkeypatch):
@@ -1069,6 +1077,7 @@ class TestPublishedCommitIsNotAFailure:
         assert result.status == "success"
         assert not rag.persisted_graph().has_edge(ENTITY, OTHER)
         assert RELATION_KEY not in rag.relation_chunks.records
+        assert rag.relationships_vdb.deleted_ids
 
 
 class TestPublishedCommitSurvivesABrokenSink:

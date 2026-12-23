@@ -499,6 +499,29 @@ class TestFailedCommitKeepsProvenance:
         assert rag.relationships_vdb.upserted_ids == []
 
     @pytest.mark.asyncio
+    async def test_merge_pre_commit_tracking_failure_leaves_vectors_untouched(
+        self, rag, monkeypatch
+    ):
+        # A tracking flush that fails before Commit 1 must abort the merge
+        # before any vector store is mutated.
+        rag.use_deferred_tracking()
+
+        async def _fail_flush():
+            raise _Boom("tracking flush failed")
+
+        monkeypatch.setattr(rag.entity_chunks, "index_done_callback", _fail_flush)
+
+        with pytest.raises(VectorStorageConsistencyError) as excinfo:
+            await rag.merge()
+
+        assert isinstance(excinfo.value.__cause__, _Boom)
+        assert rag.persisted_graph().has_node(SOURCE)
+        assert rag.entities_vdb.deleted_ids == []
+        assert rag.entities_vdb.upserted_ids == []
+        assert rag.relationships_vdb.deleted_ids == []
+        assert rag.relationships_vdb.upserted_ids == []
+
+    @pytest.mark.asyncio
     async def test_merge_source_removal_failure_keeps_rows(self, rag, monkeypatch):
         # Let the relation redirection commit, then fail the commit that would
         # make the source entity's removal durable.
@@ -794,6 +817,8 @@ class TestImmediateWriteBackendsRemoveTheNodeInsideTheRegion:
         assert _rows_without_live_objects(immediate_rag) == []
         assert immediate_rag.entities_vdb.deleted_ids == []
         assert immediate_rag.relationships_vdb.deleted_ids == []
+        assert immediate_rag.entities_vdb.upserted_ids == []
+        assert immediate_rag.relationships_vdb.upserted_ids == []
 
     @pytest.mark.asyncio
     async def test_merge_retires_rows_when_cancelled_during_the_node_removal(
@@ -830,12 +855,14 @@ class TestADurableWriteWhoseNotificationFailedIsStillDurable:
     """
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("after", [0, 1])
     async def test_merge_retires_rows_when_the_notification_fails(
-        self, rag, monkeypatch
+        self, rag, monkeypatch, after
     ):
-        # after=1: the first commit publishes the merged target, the second one
-        # the source removal. Only the second leaves rows owed.
-        rag.fail_publication(monkeypatch, after=1)
+        # after=0 fails Commit 1's notification, after=1 fails Commit 2's. The
+        # write already landed either way, so the merge must still retire its
+        # tracking rows and run its vector mutations.
+        rag.fail_publication(monkeypatch, after=after)
 
         await rag.merge()
 
@@ -843,6 +870,10 @@ class TestADurableWriteWhoseNotificationFailedIsStillDurable:
         assert SOURCE not in rag.entity_chunks.records
         assert _rows_without_live_objects(rag) == []
         assert _live_objects_without_rows(rag) == []
+        assert rag.entities_vdb.upserted_ids
+        assert rag.entities_vdb.deleted_ids
+        assert rag.relationships_vdb.upserted_ids
+        assert rag.relationships_vdb.deleted_ids
 
     @pytest.mark.asyncio
     async def test_rename_retires_rows_when_the_notification_fails(
@@ -857,6 +888,10 @@ class TestADurableWriteWhoseNotificationFailedIsStillDurable:
         assert rag.entity_chunks.records[RENAMED] == CHUNKS
         assert _rows_without_live_objects(rag) == []
         assert _live_objects_without_rows(rag) == []
+        assert rag.entities_vdb.deleted_ids
+        assert rag.entities_vdb.upserted_ids
+        assert rag.relationships_vdb.deleted_ids
+        assert rag.relationships_vdb.upserted_ids
 
 
 class TestADurableMergeIsNeverReportedAsNotHavingHappened:
@@ -894,6 +929,31 @@ class TestADurableMergeIsNeverReportedAsNotHavingHappened:
 
         assert SOURCE not in rag.persisted_graph().nodes()
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("store_attr", ("relationships_vdb", "entities_vdb"))
+    async def test_a_failed_vector_flush_after_commit_1_is_typed(self, rag, store_attr):
+        boom = _Boom("embedding backend timed out")
+        getattr(rag, store_attr).flush_error = boom
+
+        with pytest.raises(VectorStorageConsistencyError) as excinfo:
+            await rag.merge()
+
+        # `safe_vdb_operation_with_exception` adds its retry context around the
+        # store's own exception, so the injected failure is the root cause.
+        assert excinfo.value.__cause__.__cause__ is boom
+        # The Commit-1 vector mutations ran and stayed buffered for the next
+        # successful flush.
+        assert rag.relationships_vdb.deleted_ids
+        assert rag.relationships_vdb.upserted_ids
+        assert rag.entities_vdb.upserted_ids
+        # Step 11 comes after the flush, so the source entity's vector record
+        # was not deleted.
+        assert rag.entities_vdb.deleted_ids == []
+        # Commit 1 landed; the source removal did not.
+        persisted = rag.persisted_graph()
+        assert SOURCE in persisted.nodes()
+        assert persisted.has_edge(TARGET, OTHER)
+
 
 class TestADurableRenameIsNeverReportedAsNotHavingHappened:
     """A vector flush failing after the rename commit is typed, not bare.
@@ -923,6 +983,12 @@ class TestADurableRenameIsNeverReportedAsNotHavingHappened:
         # SOURCE is a prefix of RENAMED, so match the quoted pair.
         assert f"`{SOURCE}` to `{RENAMED}`" in message
         assert "lightrag-rebuild-vdb" in message
+        # The rename vector deletes and upserts ran and stayed buffered when
+        # the flush failed.
+        assert rag.entities_vdb.deleted_ids
+        assert rag.entities_vdb.upserted_ids
+        assert rag.relationships_vdb.deleted_ids
+        assert rag.relationships_vdb.upserted_ids
         # The rename really did land, rows included: the report has to match.
         persisted = rag.persisted_graph()
         assert RENAMED in persisted.nodes()
