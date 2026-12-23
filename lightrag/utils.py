@@ -8413,6 +8413,15 @@ class TokenTracker:
         return summary
 
 
+def normalize_rerank_top_n(top_n: int | None) -> int | None:
+    """Return a document count usable in both JSON payloads and result slices."""
+    if top_n is None:
+        return None
+    if isinstance(top_n, bool) or not isinstance(top_n, numbers.Integral) or top_n < 0:
+        raise ValueError("top_n must be a non-negative integer")
+    return int(top_n)
+
+
 async def apply_rerank_if_enabled(
     query: str,
     retrieved_docs: list[dict],
@@ -8495,10 +8504,8 @@ async def _rerank_documents(
             )
             document_texts.append(content)
 
-        # Custom rerank functions bypass generic_rerank_api's check, and the
-        # slice below would treat a negative top_n as "drop N".
-        if top_n is not None and top_n < 0:
-            raise ValueError(f"top_n must be non-negative, got {top_n}")
+        # Custom rerank functions bypass generic_rerank_api's check.
+        top_n = normalize_rerank_top_n(top_n)
 
         # Which chunk each text came from, None when several share it. Built
         # before the call: the reranker receives document_texts itself and may

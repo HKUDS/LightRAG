@@ -211,11 +211,13 @@ async def test_legacy_documents_keep_their_order_with_index_metadata(
 
 
 @pytest.mark.parametrize(
-    ("top_n", "expected_calls"), [(-1, []), (0, [0])], ids=["negative", "zero"]
+    ("top_n", "expected_calls"),
+    [(-1, []), (False, []), (0, [0])],
+    ids=["negative", "boolean", "zero"],
 )
 @pytest.mark.asyncio
 async def test_non_positive_top_n_with_legacy_documents(top_n, expected_calls):
-    """Negative limits bypass the reranker. Zero is a valid limit."""
+    """Invalid limits bypass the reranker. Zero is a valid limit."""
     calls = []
 
     async def rerank_func(**kwargs):
@@ -231,5 +233,5 @@ async def test_non_positive_top_n_with_legacy_documents(top_n, expected_calls):
         top_n=top_n,
     )
 
-    assert result == (documents if top_n < 0 else [])
+    assert result == ([] if expected_calls else documents)
     assert calls == expected_calls
