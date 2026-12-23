@@ -975,7 +975,17 @@ async def test_streaming_textless_refusal_still_raises(monkeypatch):
         await _collect(result)
 
 
-async def test_streaming_refusal_falls_back_to_the_terminal_content_parts(monkeypatch):
+@pytest.mark.parametrize(
+    "output, expected",
+    [
+        ([_refusal("I will not answer that")], "I will not answer that"),
+        ([_message("partial"), _refusal("  ")], "no reason given"),
+    ],
+    ids=["with-reason", "blank-refusal-with-partial-text"],
+)
+async def test_streaming_refusal_falls_back_to_the_terminal_content_parts(
+    monkeypatch, output, expected
+):
     """Sibling of the `_extract_text` fallback: a server that populates the
     terminal payload without emitting the refusal events must not end the
     iterator empty and successful."""
@@ -983,7 +993,7 @@ async def test_streaming_refusal_falls_back_to_the_terminal_content_parts(monkey
         [
             SimpleNamespace(
                 type="response.completed",
-                response=_response(output=[_refusal("I will not answer that")]),
+                response=_response(output=output),
             ),
         ]
     )
@@ -991,9 +1001,8 @@ async def test_streaming_refusal_falls_back_to_the_terminal_content_parts(monkey
 
     result = await openai_responses_complete_if_cache("gpt-5.6", "hi", stream=True)
 
-    with pytest.raises(ResponseRefusedError) as excinfo:
-        await _collect(result)
-    assert "I will not answer that" in str(excinfo.value)
+    with pytest.raises(ResponseRefusedError, match=expected):
+        await anext(result)
 
 
 async def test_streaming_unreadable_incomplete_terminal_raises(monkeypatch):
@@ -1199,18 +1208,22 @@ async def test_failed_status_counts_usage_before_raising(monkeypatch):
     )
 
 
+@pytest.mark.parametrize(
+    "reason, expected",
+    [("I will not answer that", "I will not answer that"), ("", "no reason given")],
+    ids=["with-reason", "empty-reason"],
+)
 async def test_refusal_content_part_raises_rather_than_reporting_empty_output(
-    monkeypatch,
+    monkeypatch, reason, expected
 ):
     """The non-streaming sibling of the refusal events: a refused turn carries
     `refusal` content parts, which the body walk skips, so the payload would
     otherwise be diagnosed as "model produced no output"."""
-    payload = _response(output=[_refusal("I will not answer that")])
+    client = _patch_client(monkeypatch, _response(output=[_refusal(reason)]))
 
-    error = await _non_streaming_failure(monkeypatch, payload)
-
-    assert isinstance(error, ResponseRefusedError)
-    assert "I will not answer that" in str(error)
+    with pytest.raises(ResponseRefusedError, match=expected):
+        await openai_responses_complete_if_cache("gpt-5.6", "hi")
+    assert len(client.responses.calls) == 1
 
 
 @pytest.mark.parametrize(
