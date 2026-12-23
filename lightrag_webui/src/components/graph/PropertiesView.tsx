@@ -32,10 +32,10 @@ const PropertiesView = () => {
       element = getNode(selectedNode)
     } else if (focusedEdge) {
       type = 'edge'
-      element = getEdge(focusedEdge, true)
+      element = getEdge(focusedEdge)
     } else if (selectedEdge) {
       type = 'edge'
-      element = getEdge(selectedEdge, true)
+      element = getEdge(selectedEdge)
     }
 
     if (element) {
@@ -96,7 +96,7 @@ const refineNodeProperties = (node: RawNodeType): NodeType => {
       for (const edgeId of edges) {
         if (!state.sigmaGraph.hasEdge(edgeId)) continue;
 
-        const edge = state.rawGraph.getEdge(edgeId, true)
+        const edge = state.rawGraph.getEdge(edgeId)
         if (edge) {
           const isTarget = node.id === edge.source
           const neighbourId = isTarget ? edge.target : edge.source
@@ -165,7 +165,6 @@ const PropertyRow = ({
   onClick,
   tooltip,
   nodeId,
-  edgeId,
   dynamicId,
   entityId,
   entityType,
@@ -181,7 +180,6 @@ const PropertyRow = ({
   tooltip?: string
   nodeId?: string
   entityId?: string
-  edgeId?: string
   dynamicId?: string
   entityType?: 'node' | 'edge'
   sourceId?: string
@@ -218,7 +216,6 @@ const PropertyRow = ({
         onClick={onClick}
         nodeId={nodeId}
         entityId={entityId}
-        edgeId={edgeId}
         dynamicId={dynamicId}
         entityType={entityType}
         sourceId={sourceId}
@@ -406,7 +403,6 @@ const EdgePropertiesView = ({ edge, pipelineBusy }: { edge: EdgeType; pipelineBu
                 key={name}
                 name={name}
                 value={edge.properties[name]}
-                edgeId={String(edge.id)}
                 dynamicId={String(edge.dynamicId)}
                 entityType="edge"
                 sourceId={edge.sourceNode?.properties['entity_id'] || edge.source}

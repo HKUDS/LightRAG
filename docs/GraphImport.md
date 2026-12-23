@@ -42,6 +42,13 @@ written. `lightrag-rebuild-vdb` reads its graph backend from
 it with that variable set to the same backend; the summary's `next_step` gives
 the full command.
 
+A deprecated per-storage variable (`NEO4J_WORKSPACE`, `POSTGRES_WORKSPACE`, ...
+or `[postgres] workspace` in `config.ini`) outranks both. An explicit
+`--workspace` that such an override would redirect is refused. A deployment that runs with one
+sets `WORKSPACE` as its server does and omits `--workspace`: the graph is then
+written where that server reads it, and `next_step` names the `WORKSPACE` whose
+vectors to rebuild.
+
 | Option | Default | Meaning |
 |---|---|---|
 | `--input` | (required) | the `graph.jsonl` to import |

@@ -43,3 +43,28 @@ async def test_get_knowledge_graph_is_truncated_only_when_nodes_are_omitted(
     )
     assert len(result.nodes) == expected_nodes
     assert result.is_truncated is expected_truncated
+
+
+@pytest.mark.asyncio
+async def test_get_knowledge_graph_keeps_edges_whose_names_join_alike(tmp_path):
+    """("A", "B-C") and ("A-B", "C") are two edges, though both ids read "A-B-C"."""
+    initialize_share_data()
+    storage = NetworkXStorage(
+        namespace="test_graph_edge_ids",
+        workspace="ws",
+        global_config={"working_dir": str(tmp_path), "max_graph_nodes": 1000},
+        embedding_func=None,
+    )
+    await storage.initialize()
+    graph = nx.Graph()
+    graph.add_edge("A", "B-C", keywords="first")
+    graph.add_edge("A-B", "C", keywords="second")
+    storage._graph = graph
+
+    result = await storage.get_knowledge_graph("*")
+
+    edges = [(e.id, e.source, e.target, e.properties["keywords"]) for e in result.edges]
+    assert sorted(edges) == [
+        ("A-B-C", "A", "B-C", "first"),
+        ("A-B-C", "A-B", "C", "second"),
+    ]

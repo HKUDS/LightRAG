@@ -8465,6 +8465,11 @@ async def _rerank_documents(
     ``file_path``, ...), with the reranker's own fields winning. A text shared
     by several chunks, a rewritten text, or a ``chunk_id`` / ``file_path`` that
     disagrees with the chunk leaves the document as the reranker returned it.
+    A legacy ``rerank_score`` is optional because the row order is the ranking:
+    a missing or null score means unscored, and the document is kept without one.
+    Any other score follows the same finite-number rules as an indexed score.
+    Rows with an invalid score are discarded before the format is chosen and
+    before ``top_n`` is applied.
     """
     if not enable_rerank or not retrieved_docs:
         return retrieved_docs, False
@@ -8512,40 +8517,23 @@ async def _rerank_documents(
 
         # Process rerank results based on return format
         if rerank_results and len(rerank_results) > 0:
-            # A legacy document may carry its own index metadata. Only a
-            # usable index/score pair identifies an indexed reranker result.
+            # The first usable row selects the format. A legacy document
+            # may carry its own index metadata without a relevance_score.
+            best_by_index: dict[int, dict] = {}
+            reranked_docs: list[dict] = []
             for result in rerank_results:
                 if not isinstance(result, dict):
                     continue
                 if "index" in result and "relevance_score" in result:
-                    normalized, _ = normalize_rerank_result(result, len(retrieved_docs))
-                    if normalized is None:
+                    if reranked_docs:
                         continue
-                    indexed = True
-                    break
-                if isinstance(result.get("content"), str):
-                    indexed = False
-                    break
-            else:
-                logger.warning(
-                    "Rerank returned no usable results, using original chunks"
-                )
-                return retrieved_docs, False
-
-            if indexed:
-                # New format: [{"index": 0, "relevance_score": 0.85}, ...]
-                # One entry per document: a repeated index would otherwise
-                # take several chunk_top_k slots. Keep its highest score,
-                # as chunk score aggregation does, because provider order
-                # is not trusted (see the sort below).
-                best_by_index: dict[int, dict] = {}
-                for result in rerank_results:
                     normalized_result, _ = normalize_rerank_result(
                         result, len(retrieved_docs)
                     )
                     if normalized_result is None:
                         continue
 
+                    # Keep each index's highest score in a single top_n slot.
                     index = normalized_result["index"]
                     relevance_score = normalized_result["relevance_score"]
                     kept = best_by_index.get(index)
@@ -8557,13 +8545,26 @@ async def _rerank_documents(
                     doc["rerank_score"] = relevance_score
                     best_by_index[index] = doc
 
-                reranked_docs = list(best_by_index.values())
-                if not reranked_docs:
-                    logger.warning(
-                        "Rerank returned no usable results, using original chunks"
-                    )
-                    return retrieved_docs, False
+                elif not best_by_index and isinstance(result.get("content"), str):
+                    # Recover metadata before validating the score, since it
+                    # may come from either the reranker or the original chunk.
+                    source = source_by_text.get(result["content"])
+                    if source is not None and all(
+                        key not in result or result[key] == source.get(key)
+                        for key in ("chunk_id", "file_path")
+                    ):
+                        result = {**source, **result}
+                    raw_score = result.get("rerank_score")
+                    doc = {k: v for k, v in result.items() if k != "rerank_score"}
+                    if raw_score is not None:
+                        score, _ = _normalize_rerank_score(raw_score)
+                        if score is None:
+                            continue
+                        doc["rerank_score"] = score
+                    reranked_docs.append(doc)
 
+            if best_by_index:
+                reranked_docs = list(best_by_index.values())
                 # Sort by score instead of trusting the provider already
                 # returned results in relevance order: callers slice this
                 # list positionally (chunk_top_k truncation), so an
@@ -8574,26 +8575,13 @@ async def _rerank_documents(
                 logger.info(
                     f"Successfully reranked: {len(reranked_docs)} chunks from {len(retrieved_docs)} original chunks"
                 )
-            else:
-                # Legacy results carry document text directly, in rank order.
-                reranked_docs = [
-                    result
-                    for result in rerank_results
-                    if isinstance(result, dict)
-                    and isinstance(result.get("content"), str)
-                    and not ("index" in result and "relevance_score" in result)
-                ]
-                # Text-only adapters only saw document_texts. Recover the
-                # original chunk when the echoed text identifies exactly one.
-                for pos, row in enumerate(reranked_docs):
-                    source = source_by_text.get(row["content"])
-                    if source is not None and all(
-                        key not in row or row[key] == source.get(key)
-                        for key in ("chunk_id", "file_path")
-                    ):
-                        reranked_docs[pos] = {**source, **row}
-
+            elif reranked_docs:
                 logger.info(f"Using legacy rerank format: {len(reranked_docs)} chunks")
+            else:
+                logger.warning(
+                    "Rerank returned no usable results, using original chunks"
+                )
+                return retrieved_docs, False
 
             # A custom reranker may return every document despite top_n.
             # Limit only after deduplication and sorting for indexed results.
@@ -8630,7 +8618,13 @@ def normalize_rerank_result(
     if not 0 <= index < max_index:
         return None, "index out of range"
 
-    score_value = result.get("relevance_score")
+    score, reason = _normalize_rerank_score(result.get("relevance_score"))
+    if score is None:
+        return None, reason
+    return {"index": index, "relevance_score": score}, None
+
+
+def _normalize_rerank_score(score_value: Any) -> tuple[float | None, str | None]:
     if isinstance(score_value, bool):
         return None, "invalid relevance score"
 
@@ -8641,7 +8635,7 @@ def normalize_rerank_result(
     if not math.isfinite(score):
         return None, "non-finite relevance score"
 
-    return {"index": index, "relevance_score": score}, None
+    return score, None
 
 
 def record_chunk_stage(

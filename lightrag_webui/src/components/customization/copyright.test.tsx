@@ -4,6 +4,8 @@ import { MemoryRouter } from 'react-router-dom'
 
 import { renderWithProviders } from '@/test/render'
 import { useAuthStore } from '@/stores/state'
+import LoginPage from '@/features/LoginPage'
+import WorkspaceWelcome from '@/features/workspace/WorkspaceWelcome'
 import { resetCustomization, seedCustomization } from '@/test/customization'
 import CustomizedCopyright from './CustomizedCopyright'
 
@@ -11,14 +13,14 @@ const COPYRIGHT = '© 2025 ACME Inc.'
 
 /**
  * Both pre-login pages reconcile the session against `/auth-status` on
- * mount, through the axios-based API module. Import ORDER is what makes the
- * stub effective: `mock.module` only reaches importers that have not been
- * evaluated yet, so the pages are imported dynamically AFTER it. Restored in
- * afterAll so later test files get the real module.
+ * mount, through the axios-based API module. The pages are imported
+ * STATICALLY, like the store this file seeds: `mock.module` reaches them
+ * through their live import bindings, while a dynamic import after the mock can
+ * evaluate them against a second store instance (see
+ * docs/design/WebUITestingGuide.md). The API module is restored in afterAll so
+ * later test files get the real one.
  */
 let realApiModule: Record<string, unknown>
-let LoginPage: typeof import('@/features/LoginPage').default
-let WorkspaceWelcome: typeof import('@/features/workspace/WorkspaceWelcome').default
 
 beforeAll(async () => {
   realApiModule = { ...(await import('@/api/lightrag')) }
@@ -26,8 +28,6 @@ beforeAll(async () => {
     ...realApiModule,
     getAuthStatus: mock(async () => ({ auth_configured: true }))
   }))
-  LoginPage = (await import('@/features/LoginPage')).default
-  WorkspaceWelcome = (await import('@/features/workspace/WorkspaceWelcome')).default
 })
 
 afterAll(() => {

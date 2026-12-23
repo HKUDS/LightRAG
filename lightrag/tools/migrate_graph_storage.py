@@ -642,6 +642,17 @@ _DEFAULT_WORKSPACE: dict[str, str] = {
     "PGTableGraphStorage": "default",
 }
 
+# These keep a padded override in ``storage.workspace`` but strip it when they
+# build the node label, so the label is what two names have to agree on.
+_LABEL_STRIPPING_BACKENDS = frozenset({"Neo4JStorage", "MemgraphStorage"})
+
+
+def _same_workspace(backend_name: str, left: Any, right: Any) -> bool:
+    """Whether two workspace names address the same graph on this backend."""
+    if backend_name in _LABEL_STRIPPING_BACKENDS and left and right:
+        return left.strip() == right.strip()
+    return left == right
+
 
 class MigrationError(RuntimeError):
     """Base class for migration failures.
@@ -1091,14 +1102,15 @@ def _precheck_requested_workspace(requested: str) -> None:
     if env_workspace is not None:
         # An env var set to "" is what get_config passes on, and an empty
         # workspace is falsy to the backend, so the constructor argument still
-        # wins — and config.ini is never consulted. Mirror that exactly.
-        effective, origin = env_workspace, "POSTGRES_WORKSPACE"
+        # wins — and config.ini is never consulted. Mirror that exactly,
+        # stripped as validate_workspace_override does for the backend.
+        effective, origin = env_workspace.strip(), "POSTGRES_WORKSPACE"
     else:
         # Same read as PGPostgresDB.get_config: cwd-relative, and a missing
         # file makes ConfigParser.read a silent no-op.
         config = configparser.ConfigParser()
         config.read("config.ini", "utf-8")
-        effective = config.get("postgres", "workspace", fallback=None) or ""
+        effective = (config.get("postgres", "workspace", fallback=None) or "").strip()
         origin = "config.ini [postgres] workspace"
     if requested and effective and effective != requested:
         raise MigrationPreconditionError(
@@ -1122,7 +1134,7 @@ def _precheck_neo4j_workspace(requested: str) -> None:
         requested
         and env_workspace
         and env_workspace.strip()
-        and env_workspace != requested
+        and not _same_workspace("Neo4JStorage", env_workspace, requested)
     ):
         raise MigrationPreconditionError(
             f"requested workspace {requested!r} but NEO4J_WORKSPACE is set to "
@@ -1182,8 +1194,11 @@ def _run_side_prechecks(
 
 
 def _is_default_workspace(storage: Any) -> bool:
-    default = _DEFAULT_WORKSPACE.get(type(storage).__name__)
-    return default is not None and getattr(storage, "workspace", None) == default
+    name = type(storage).__name__
+    default = _DEFAULT_WORKSPACE.get(name)
+    return default is not None and _same_workspace(
+        name, getattr(storage, "workspace", None), default
+    )
 
 
 def _check_resolved_workspace(requested: str, source: Any, target: Any) -> None:
@@ -1205,18 +1220,22 @@ def _check_resolved_workspace(requested: str, source: Any, target: Any) -> None:
     """
     resolved_source = getattr(source, "workspace", None)
     resolved_target = getattr(target, "workspace", None)
-    if resolved_source != resolved_target and not (
-        _is_default_workspace(source) and _is_default_workspace(target)
+    target_name = type(target).__name__
+    if not (
+        _same_workspace(type(source).__name__, resolved_source, resolved_target)
+        or _same_workspace(target_name, resolved_source, resolved_target)
+        or (_is_default_workspace(source) and _is_default_workspace(target))
     ):
         raise MigrationPreconditionError(
             "source and target resolved to different workspaces "
             f"({resolved_source!r} vs {resolved_target!r}); refusing to migrate"
         )
-    if requested and resolved_target != requested:
+    if requested and not _same_workspace(target_name, resolved_target, requested):
         raise MigrationPreconditionError(
-            f"requested workspace {requested!r} but the backends resolved to "
-            f"{resolved_target!r} (POSTGRES_WORKSPACE overrides --workspace); "
-            "refusing to operate on a workspace that was not named"
+            f"requested workspace {requested!r} but the storage resolved to "
+            f"{resolved_target!r} (an environment or config.ini workspace "
+            "override outranks --workspace); refusing to operate on a "
+            "workspace that was not named"
         )
 
 
@@ -1243,16 +1262,17 @@ def _check_resolved_side_workspaces(
         ("source", source_requested, source),
         ("target", target_requested, target),
     ):
+        name = type(storage).__name__
         resolved = getattr(storage, "workspace", None)
-        if requested and resolved != requested:
+        if requested and not _same_workspace(name, resolved, requested):
             raise MigrationPreconditionError(
                 f"requested {side} workspace {requested!r} but the {side} "
                 f"backend resolved to {resolved!r} (an environment or config.ini "
                 "workspace outranks it); refusing to operate on a workspace "
                 "that was not named"
             )
-        default = _DEFAULT_WORKSPACE.get(type(storage).__name__)
-        if not requested and default is not None and resolved != default:
+        default = _DEFAULT_WORKSPACE.get(name)
+        if not requested and default is not None and not _is_default_workspace(storage):
             raise MigrationPreconditionError(
                 f"no {side} workspace was named (neither --{side}-workspace nor "
                 f"--workspace / WORKSPACE), so its default {default!r} was "

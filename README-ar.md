@@ -592,6 +592,7 @@ python examples/lightrag_openai_demo.py
 | [LLMProviderOptions.md](./docs/LLMProviderOptions.md) | مرجع شامل لخيارات توليد المزودين (`OPENAI_LLM_*`, `OLLAMA_LLM_*`, `GEMINI_LLM_*`, `BEDROCK_LLM_*`, `*_EMBEDDING_*`) |
 | [AsymmetricEmbedding.md](./docs/AsymmetricEmbedding.md) | التضمين غير المتماثل للاستعلام/المستند (`EMBEDDING_ASYMMETRIC`) والبادئات لكل نموذج |
 | [MilvusConfigurationGuide.md](./docs/MilvusConfigurationGuide.md) | ضبط معلمات فهرس Milvus عبر `vector_db_storage_cls_kwargs` |
+| [QdrantTuningGuide.md](./docs/QdrantTuningGuide.md) | تكميم Qdrant والمتجهات المخزنة على القرص وضبط البحث عبر متغيرات البيئة `QDRANT_*` |
 
 **حزمة SDK والتطوير**
 

@@ -887,17 +887,19 @@ class TestResolvedWorkspace:
         assert "fromfile" not in str(excinfo.value)
 
     @pytest.mark.parametrize(
-        "env_var, precheck",
+        "env_var, value, precheck",
         [
-            ("POSTGRES_WORKSPACE", _precheck_requested_workspace),
-            ("NEO4J_WORKSPACE", _precheck_neo4j_workspace),
+            # Padding does not redirect: the PostgreSQL client strips it from
+            # the workspace and Neo4JStorage from the node label.
+            ("POSTGRES_WORKSPACE", " production ", _precheck_requested_workspace),
+            ("NEO4J_WORKSPACE", " production ", _precheck_neo4j_workspace),
         ],
         ids=["postgres", "neo4j"],
     )
     def test_precheck_allows_matching_or_unnamed_workspace(
-        self, monkeypatch, env_var, precheck
+        self, monkeypatch, env_var, value, precheck
     ):
-        monkeypatch.setenv(env_var, "production")
+        monkeypatch.setenv(env_var, value)
         precheck("production")
         precheck("")  # operator named nothing
         monkeypatch.delenv(env_var, raising=False)
@@ -1008,10 +1010,17 @@ class TestResolvedWorkspace:
         [
             ("", "base", True),  # each backend's own default
             ("base", "base", True),  # same name on both sides
+            ("staging", " staging ", True),  # NEO4J_WORKSPACE padded, same label
             ("", "staging", False),
             ("staging", "base", False),  # NEO4J_WORKSPACE unset, NetworkX named
         ],
-        ids=["both-defaults", "same-name", "default-vs-named", "named-vs-default"],
+        ids=[
+            "both-defaults",
+            "same-name",
+            "padded-label",
+            "default-vs-named",
+            "named-vs-default",
+        ],
     )
     def test_backend_default_workspace_names_match(
         self, source_ws, target_ws, accepted
@@ -1024,7 +1033,8 @@ class TestResolvedWorkspace:
         source = NetworkXStorage([], [], workspace=source_ws)
         target = Neo4JStorage([], [], workspace=target_ws)
         if accepted:
-            _check_resolved_workspace("", source, target)
+            # Requesting the source's own name must be accepted as well.
+            _check_resolved_workspace(source_ws, source, target)
         else:
             with pytest.raises(
                 MigrationPreconditionError, match="different workspaces"
@@ -1034,7 +1044,8 @@ class TestResolvedWorkspace:
     @pytest.mark.parametrize(
         "requested, resolved, error",
         [
-            (("", "prod"), ("", "prod"), None),  # unnamed source on its default
+            # Unnamed source on its default; a padded target is the same label.
+            (("", "prod"), ("", " prod "), None),
             (("test", "prod"), ("test", "production"), "requested target"),
             (("test", "prod"), ("other", "prod"), "requested source"),
             # Unnamed target moved by an env override: with the same-workspace

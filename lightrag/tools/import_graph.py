@@ -60,6 +60,11 @@ from lightrag.tools.export_graph import (
     _build_graph_storage,
     _workspace_argument,
 )
+from lightrag.tools.migrate_graph_storage import (
+    PRECONDITION_HOOKS,
+    MigrationPreconditionError,
+    _check_resolved_workspace,
+)
 
 
 class ImportRefused(RuntimeError):
@@ -575,6 +580,21 @@ async def _async_main(args: argparse.Namespace) -> int:
         print(json.dumps({"error": f"input file not found: {args.input}"}))
         return 2
 
+    # A per-backend override (NEO4J_WORKSPACE, a config.ini setting, ...)
+    # outranks the workspace passed to the storage. Refuse it only when
+    # --workspace named another one: with WORKSPACE alone the override is how
+    # the server itself runs, and the graph it moves is the one it serves.
+    # Where the override can be predicted, refuse before connecting, because
+    # initializing a storage already touches the workspace it lands in.
+    named_workspace = args.workspace or ""
+    precheck = PRECONDITION_HOOKS.get(backend)
+    if precheck is not None:
+        try:
+            precheck(named_workspace)
+        except MigrationPreconditionError as exc:
+            print_json({"error": str(exc)})
+            return 2
+
     initialize_share_data(workers=1)
     try:
         storage = await _build_graph_storage(backend, workspace)
@@ -582,6 +602,8 @@ async def _async_main(args: argparse.Namespace) -> int:
         print(json.dumps({"error": f"graph storage initialization failed: {exc}"}))
         return 1
     try:
+        # Backstop for the overrides no precheck covers, before the first write.
+        _check_resolved_workspace(named_workspace, storage, storage)
         report = await import_graph(
             storage,
             args.input,
@@ -592,7 +614,7 @@ async def _async_main(args: argparse.Namespace) -> int:
             graph_storage_name=backend,
             workspace_name=workspace,
         )
-    except ImportRefused as exc:
+    except (ImportRefused, MigrationPreconditionError) as exc:
         print_json({"error": str(exc)})
         return 2
     finally:

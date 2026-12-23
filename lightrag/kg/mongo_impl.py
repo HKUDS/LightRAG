@@ -3184,6 +3184,11 @@ class MongoGraphStorage(MongoHealth, BaseGraphStorage):
         )
 
     def _construct_graph_edge(self, edge_id: str, edge: dict[str, str]):
+        """Build one result edge.
+
+        ``edge_id`` is for display: names may contain ``-``, so distinct pairs can
+        share one. Deduplicate on the endpoint pair, never on this id.
+        """
         return KnowledgeGraphEdge(
             id=edge_id,
             type=edge.get("relationship", ""),
@@ -3387,8 +3392,9 @@ class MongoGraphStorage(MongoHealth, BaseGraphStorage):
 
         async for edge in edge_cursor:
             edge_id = f"{edge['source_node_id']}-{edge['target_node_id']}"
-            if edge_id not in seen_edges:
-                seen_edges.add(edge_id)
+            edge_key = (edge["source_node_id"], edge["target_node_id"])
+            if edge_key not in seen_edges:
+                seen_edges.add(edge_key)
                 result.edges.append(self._construct_graph_edge(edge_id, edge))
 
         return result
@@ -3500,9 +3506,10 @@ class MongoGraphStorage(MongoHealth, BaseGraphStorage):
 
         async for edge in cursor:
             edge_id = f"{edge['source_node_id']}-{edge['target_node_id']}"
-            if edge_id not in seen_edges:
+            edge_key = (edge["source_node_id"], edge["target_node_id"])
+            if edge_key not in seen_edges:
                 result.edges.append(self._construct_graph_edge(edge_id, edge))
-                seen_edges.add(edge_id)
+                seen_edges.add(edge_key)
 
         return result
 
@@ -3636,9 +3643,10 @@ class MongoGraphStorage(MongoHealth, BaseGraphStorage):
                 continue
 
             edge_id = f"{edge['source_node_id']}-{edge['target_node_id']}"
-            if edge_id not in seen_edges:
+            edge_key = (edge["source_node_id"], edge["target_node_id"])
+            if edge_key not in seen_edges:
                 result.edges.append(self._construct_graph_edge(edge_id, edge))
-                seen_edges.add(edge_id)
+                seen_edges.add(edge_key)
 
         return result
 

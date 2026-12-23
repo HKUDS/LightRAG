@@ -180,7 +180,6 @@ const fetchGraph = async (label: string, maxDepth: number, maxNodes: number) => 
     // `map['constructor']` for a missing key returns an inherited function
     // instead of undefined.
     const nodeIdMap: Record<string, number> = Object.create(null)
-    const edgeIdMap: Record<string, number> = Object.create(null)
 
     for (let i = 0; i < rawData.nodes.length; i++) {
       const node = rawData.nodes[i]
@@ -192,7 +191,6 @@ const fetchGraph = async (label: string, maxDepth: number, maxNodes: number) => 
 
     for (let i = 0; i < rawData.edges.length; i++) {
       const edge = rawData.edges[i]
-      edgeIdMap[edge.id] = i
 
       const source = nodeIdMap[edge.source]
       const target = nodeIdMap[edge.target]
@@ -235,7 +233,6 @@ const fetchGraph = async (label: string, maxDepth: number, maxNodes: number) => 
     rawGraph.nodes = rawData.nodes
     rawGraph.edges = rawData.edges
     rawGraph.nodeIdMap = nodeIdMap
-    rawGraph.edgeIdMap = edgeIdMap
 
     console.log('Graph data loaded')
   }
@@ -351,8 +348,8 @@ const useLightrangeGraph = () => {
   )
 
   const getEdge = useCallback(
-    (edgeId: string, dynamicId: boolean = true) => {
-      return rawGraph?.getEdge(edgeId, dynamicId) || null
+    (dynamicId: string) => {
+      return rawGraph?.getEdge(dynamicId) || null
     },
     [rawGraph]
   )
@@ -747,10 +744,9 @@ const useLightrangeGraph = () => {
         }
 
         // O(1) lookup structures. The code below used to re-scan
-        // processedNodes/processedEdges with .find()/.some() inside loops,
+        // processedNodes with .find()/.some() inside loops,
         // making node expansion quadratic in the fetched subgraph size.
         const processedNodeById = new Map(processedNodes.map((n) => [n.id, n]))
-        const processedEdgeById = new Map(processedEdges.map((e) => [e.id, e]))
         const neighborsOfExpandedNode = new Set<string>()
         for (const edge of processedEdges) {
           if (edge.source === nodeId) neighborsOfExpandedNode.add(edge.target)
@@ -772,7 +768,7 @@ const useLightrangeGraph = () => {
 
         // Identify nodes and edges to keep
         const nodesToAdd = new Set<string>()
-        const edgesToAdd = new Set<string>()
+        const edgesToAdd: RawEdgeType[] = []
 
         // Get degree maxDegree from existing graph for size calculations
         const minDegree = 1
@@ -818,7 +814,7 @@ const useLightrangeGraph = () => {
           const targetExists = existingNodeIds.has(edge.target) || nodesToAdd.has(edge.target)
 
           if (sourceExists && targetExists) {
-            edgesToAdd.add(edge.id)
+            edgesToAdd.push(edge)
             // Add degrees for both new and existing nodes
             if (nodesToAdd.has(edge.source)) {
               nodeDegrees.set(edge.source, (nodeDegrees.get(edge.source) || 0) + 1)
@@ -998,9 +994,7 @@ const useLightrangeGraph = () => {
         }
 
         // Add new edges
-        for (const edgeId of edgesToAdd) {
-          const newEdge = processedEdgeById.get(edgeId)!
-
+        for (const newEdge of edgesToAdd) {
           // Skip if edge already exists (prototype-safe: see hasEdgeSafe)
           if (hasEdgeSafe(sigmaGraph, newEdge.source, newEdge.target)) {
             continue
@@ -1033,16 +1027,8 @@ const useLightrangeGraph = () => {
           newEdge.dynamicId = dynamicId
 
           // Add the edge to the raw graph
-          if (!rawGraph.getEdge(newEdge.id, false)) {
-            // Add to edges array
-            rawGraph.edges.push(newEdge)
-            // Update edgeIdMap
-            rawGraph.edgeIdMap[newEdge.id] = rawGraph.edges.length - 1
-            // Update dynamic edge map
-            rawGraph.edgeDynamicIdMap[newEdge.dynamicId] = rawGraph.edges.length - 1
-          } else {
-            console.error('Edge already exists in rawGraph:', newEdge.id)
-          }
+          rawGraph.edges.push(newEdge)
+          rawGraph.edgeDynamicIdMap[newEdge.dynamicId] = rawGraph.edges.length - 1
         }
 
         // Update the dynamic edge map and invalidate search cache
@@ -1150,11 +1136,6 @@ const useLightrangeGraph = () => {
         rawGraph.nodeIdMap = Object.create(null) as Record<string, number>
         for (let i = 0; i < rawGraph.nodes.length; i++) {
           rawGraph.nodeIdMap[rawGraph.nodes[i].id] = i
-        }
-
-        rawGraph.edgeIdMap = Object.create(null) as Record<string, number>
-        for (let i = 0; i < rawGraph.edges.length; i++) {
-          rawGraph.edgeIdMap[rawGraph.edges[i].id] = i
         }
 
         // Rebuild the dynamic edge map and invalidate search cache

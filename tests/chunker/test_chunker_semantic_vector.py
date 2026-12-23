@@ -6,6 +6,7 @@ import hashlib
 import logging
 import re
 import threading
+from unittest.mock import AsyncMock
 
 import numpy as np
 import pytest
@@ -154,7 +155,8 @@ def test_v_chunker_empty_input_returns_empty_list():
 
 
 @pytest.mark.offline
-def test_v_chunker_spans_repeated_sentences_and_number_of_chunks():
+@pytest.mark.parametrize("count", [0, 1, 2])
+def test_v_chunker_spans_repeated_sentences_and_number_of_chunks(count):
     body = (
         "Repeat sentence.\n"
         "Repeat sentence. "
@@ -162,17 +164,26 @@ def test_v_chunker_spans_repeated_sentences_and_number_of_chunks():
         "Another distant topic appears."
     )
 
+    embedding = _make_deterministic_embedding()
+    embed = AsyncMock(wraps=embedding.func)
+    embedding.func = embed
+
     async def _run():
         return await chunking_by_semantic_vector(
             _tok(),
             body,
             chunk_token_size=400,
-            embedding_func=_make_deterministic_embedding(),
-            number_of_chunks=2,
+            embedding_func=embedding,
+            number_of_chunks=count,
         )
 
     chunks = asyncio.run(_run())
 
+    if count <= 1:
+        embed.assert_not_called()
+        assert [chunk["content"] for chunk in chunks] == [body]
+    else:
+        embed.assert_awaited()
     assert chunks
     for chunk in chunks:
         span = chunk["_source_span"]
@@ -289,6 +300,15 @@ _TWELVE_SENTENCES = _greek_sentences(12)
             {"breakpoint_threshold_amount": 50.0},
             [(0, 5), (6, 25), (26, 72)],
             id="zero_vector",
+        ),
+        # 98 distances: the interpolation for one target group gives
+        # 99.99999999999999, not 100, so the threshold sits just under the
+        # dominant last distance and the no-embedding shortcut must not apply.
+        pytest.param(
+            " ".join(["Alpha sentence one."] * 98 + ["Zero."]),
+            {"buffer_size": 0, "number_of_chunks": 1},
+            [(0, 1959), (1960, 1965)],
+            id="number_of_chunks_one_percentile_below_100",
         ),
         # The default regex leaves an empty last sentence after a final "。";
         # the group it would end up in is dropped, not emitted as "".

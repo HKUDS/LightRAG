@@ -25,7 +25,6 @@ interface EditablePropertyRowProps {
   onClick?: () => void          // Optional click handler for the property value
   nodeId?: string               // ID of the node (for node type)
   entityId?: string             // ID of the entity (for node type)
-  edgeId?: string               // ID of the edge (for edge type)
   dynamicId?: string
   entityType?: 'node' | 'edge'  // Type of graph entity
   sourceId?: string            // Source node ID (for edge type)
@@ -45,7 +44,6 @@ const EditablePropertyRow = ({
   value: initialValue,
   onClick,
   nodeId,
-  edgeId,
   entityId,
   dynamicId,
   entityType,
@@ -241,11 +239,11 @@ const EditablePropertyRow = ({
           // Do not update currentValue or call onValueChange
           return
         }
-      } else if (entityType === 'edge' && sourceId && targetId && edgeId && dynamicId) {
+      } else if (entityType === 'edge' && sourceId && targetId && dynamicId) {
         const updatedData = { [name]: value }
         await updateRelation(sourceId, targetId, updatedData)
         try {
-          await useGraphStore.getState().updateEdgeAndSelect(edgeId, dynamicId, sourceId, targetId, name, value)
+          await useGraphStore.getState().updateEdgeAndSelect(dynamicId, sourceId, targetId, name, value)
         } catch (error) {
           console.error(`Error updating edge ${sourceId}->${targetId} in graph:`, error)
           throw createErrorWithCause('Failed to update edge in graph', error)

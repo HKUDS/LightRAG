@@ -1377,11 +1377,14 @@ class NetworkXStorage(BaseGraphStorage):
         # Add edges to result
         for edge in subgraph.edges():
             source, target = edge
-            # Esure unique edge_id for undirect graph
+            # One orientation per undirected edge
             if str(source) > str(target):
                 source, target = target, source
+            # The id is for display: names may contain "-", so distinct pairs can
+            # share one. Only the endpoint pair identifies an edge.
             edge_id = f"{source}-{target}"
-            if edge_id in seen_edges:
+            edge_key = (str(source), str(target))
+            if edge_key in seen_edges:
                 continue
 
             edge_data = dict(subgraph.edges[edge])
@@ -1396,7 +1399,7 @@ class NetworkXStorage(BaseGraphStorage):
                     properties=edge_data,
                 )
             )
-            seen_edges.add(edge_id)
+            seen_edges.add(edge_key)
 
         logger.info(
             f"[{self.workspace}] Subgraph query successful | Node count: {len(result.nodes)} | Edge count: {len(result.edges)}"

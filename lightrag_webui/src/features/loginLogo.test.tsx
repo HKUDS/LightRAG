@@ -5,21 +5,19 @@ import { MemoryRouter } from 'react-router-dom'
 import { renderWithProviders } from '@/test/render'
 import { useAuthStore } from '@/stores/state'
 import { resetCustomization, seedCustomization } from '@/test/customization'
+import LoginPage from './LoginPage'
 
 const BUNDLE_LOGO = 'https://cdn.example.test/acme-logo.png'
 
 /**
  * The page reconciles the session against `/auth-status` on mount, through
- * the axios-based API module. Import ORDER is what makes the stub effective:
- * `mock.module` only reaches importers that have not been evaluated yet, so
- * the page is imported dynamically AFTER it — a static `import LoginPage`
- * at the top of this file would bind the real module first and the request
- * would go out for real (`stores/documentTitleSync.test.ts` uses the same
- * ordering). The module is restored in afterAll so later test files get the
- * real one.
+ * the axios-based API module. The page is imported STATICALLY, like the store
+ * this file seeds: `mock.module` reaches it through its live import binding,
+ * while a dynamic import after the mock can evaluate the page against a second
+ * store instance (see docs/design/WebUITestingGuide.md).
+ * The API module is restored in afterAll so later test files get the real one.
  */
 let realApiModule: Record<string, unknown>
-let LoginPage: typeof import('./LoginPage').default
 
 /**
  * What `/auth-status` reports for the next render. Read INSIDE the mock so a
@@ -37,7 +35,6 @@ beforeAll(async () => {
     ...realApiModule,
     getAuthStatus: mock(async () => authStatus)
   }))
-  LoginPage = (await import('./LoginPage')).default
 })
 
 afterAll(() => {
