@@ -11,6 +11,7 @@ verification with ``asyncio.to_thread`` and still return the correct result.
 """
 
 import asyncio
+import json
 import sys
 from unittest.mock import AsyncMock
 
@@ -251,6 +252,34 @@ def test_login_lockout_returns_429_without_bcrypt(monkeypatch):
     resp = client.post("/login", data={"username": "admin", "password": "bad"})
     assert resp.status_code == 429
     assert len(verify_calls) == calls_before_lockout  # no bcrypt on the locked call
+
+
+@pytest.mark.parametrize("username", ["admin", "ghost"])
+def test_refused_logins_are_written_to_the_security_log(
+    monkeypatch, tmp_path, username
+):
+    """Known or not, the username is logged only as its keyed hash, and an
+    accepted login writes nothing."""
+    path = tmp_path / "security.log"
+    monkeypatch.setenv("SECURITY_LOG_FILE", str(path))
+    monkeypatch.setenv("LOGIN_MAX_FAILED_ATTEMPTS", "1")
+    server, client = _client_with_account(monkeypatch)
+    try:
+        client.post("/login", data={"username": "admin", "password": "s3cret-plain"})
+        for _ in range(2):
+            client.post("/login", data={"username": username, "password": "bad"})
+    finally:
+        server.configure_security_log(None)
+
+    text = path.read_text()
+    events = [json.loads(line) for line in text.splitlines()]
+    assert [(e["event"], e["status"], e["route"]) for e in events] == [
+        ("login_failed", 401, "/login"),
+        ("login_locked", 429, "/login"),
+    ]
+    principals = {event["principal"] for event in events}
+    assert principals == {server.auth_handler.security_principal(username)}
+    assert username not in text and "bad" not in text
 
 
 def test_login_success_resets_lockout(monkeypatch):

@@ -145,7 +145,7 @@ def test_fully_open_mode_accepts_anything(monkeypatch):
 
     assert (
         _utils_api.credentials_accepted(
-            token=None, api_key_header_value=None, api_key=None
+            token=None, api_key_header_value=None, api_key=None, scope={}
         )
         is True
     )
@@ -156,19 +156,19 @@ def test_api_key_mode_requires_the_key(monkeypatch):
 
     assert (
         _utils_api.credentials_accepted(
-            token=None, api_key_header_value=None, api_key="secret"
+            token=None, api_key_header_value=None, api_key="secret", scope={}
         )
         is False
     )
     assert (
         _utils_api.credentials_accepted(
-            token=None, api_key_header_value="wrong", api_key="secret"
+            token=None, api_key_header_value="wrong", api_key="secret", scope={}
         )
         is False
     )
     assert (
         _utils_api.credentials_accepted(
-            token=None, api_key_header_value="secret", api_key="secret"
+            token=None, api_key_header_value="secret", api_key="secret", scope={}
         )
         is True
     )
@@ -183,7 +183,7 @@ def test_guest_token_never_substitutes_for_the_api_key(monkeypatch):
 
     assert (
         _utils_api.credentials_accepted(
-            token=guest, api_key_header_value=None, api_key="secret"
+            token=guest, api_key_header_value=None, api_key="secret", scope={}
         )
         is False
     )
@@ -196,14 +196,14 @@ def test_password_mode_accepts_a_non_guest_token(monkeypatch):
 
     assert (
         _utils_api.credentials_accepted(
-            token=user, api_key_header_value=None, api_key=None
+            token=user, api_key_header_value=None, api_key=None, scope={}
         )
         is True
     )
     # A guest token is not a login.
     assert (
         _utils_api.credentials_accepted(
-            token=guest, api_key_header_value=None, api_key=None
+            token=guest, api_key_header_value=None, api_key=None, scope={}
         )
         is False
     )
@@ -214,7 +214,7 @@ def test_garbage_token_is_rejected_not_raised(monkeypatch):
 
     assert (
         _utils_api.credentials_accepted(
-            token="not-a-jwt", api_key_header_value=None, api_key=None
+            token="not-a-jwt", api_key_header_value=None, api_key=None, scope={}
         )
         is False
     )
