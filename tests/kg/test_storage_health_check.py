@@ -10,6 +10,21 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+
+# The storage modules install a missing driver on import, so check first.
+for _driver in (
+    "asyncpg",
+    "neo4j",
+    "opensearchpy",
+    "pymilvus",
+    "pymongo",
+    "qdrant_client",
+    "redis",
+):
+    pytest.importorskip(
+        _driver, reason=f"{_driver} is required for storage health check tests"
+    )
+
 from qdrant_client.http.api_client import SyncApis
 
 from lightrag.exceptions import StorageNotInitializedError
