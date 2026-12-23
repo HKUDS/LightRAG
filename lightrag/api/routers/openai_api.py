@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from lightrag import LightRAG, QueryParam
 from lightrag.base import OllamaServerInfos
+from lightrag.api.free_text import FREE_TEXT
 from lightrag.api.input_limits import count_conversation_input_chars
 from lightrag.api.routers.ollama_api import (
     SearchMode,
@@ -52,7 +53,7 @@ class StreamOptions(BaseModel):
 
 class OpenAIMessage(BaseModel):
     role: str = Field(max_length=MAX_ROLE_CHARS)
-    content: str = Field(max_length=MAX_MESSAGE_CHARS)
+    content: str = Field(max_length=MAX_MESSAGE_CHARS, json_schema_extra=FREE_TEXT)
 
     @field_validator("content", mode="before")
     @classmethod

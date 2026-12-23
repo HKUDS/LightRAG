@@ -1,0 +1,22 @@
+# Expired and revoked tokens are left out on purpose: a browser tab left open
+# produces both. See docs/ReverseProxySecurity.md.
+type: leaky
+name: lightrag/credential-bf
+description: "Detect credential guessing against LightRAG"
+filter: >-
+  evt.Meta.service == 'lightrag' && (
+    evt.Meta.log_type in ['login_failed', 'login_locked', 'api_key_invalid'] ||
+    (evt.Meta.log_type == 'token_invalid' && evt.Meta.http_status == '401' &&
+     evt.Meta.reason in ['signature', 'malformed'])
+  )
+groupby: evt.Meta.source_ip
+capacity: 9
+leakspeed: 1m
+blackhole: 5m
+labels:
+  remediation: true
+  service: lightrag
+  confidence: 3
+  spoofable: 0
+  behavior: "http:bruteforce"
+  label: "LightRAG credential guessing"

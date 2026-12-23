@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
 from lightrag.base import QueryParam
 from lightrag.exceptions import QueryDocFilterError
+from lightrag.api.free_text import FREE_TEXT
 from lightrag.api.input_limits import count_conversation_input_chars
 from lightrag.api.utils_api import (
     ManagedStreamingResponse,
@@ -46,6 +47,7 @@ class QueryRequest(BaseModel):
             "an English-equivalent length of at least 3; each Chinese, "
             "Japanese or Korean character counts as 2."
         ),
+        json_schema_extra=FREE_TEXT,
     )
 
     mode: Literal["local", "global", "hybrid", "naive", "mix", "bypass"] = Field(
@@ -72,6 +74,7 @@ class QueryRequest(BaseModel):
             "'Single Paragraph', 'Bullet Points'. Omit or pass null for the "
             "default; supplied text must contain a non-whitespace character."
         ),
+        json_schema_extra=FREE_TEXT,
     )
 
     top_k: Optional[int] = Field(
@@ -113,17 +116,20 @@ class QueryRequest(BaseModel):
         default_factory=list,
         max_length=MAX_KEYWORDS_PER_LIST,
         description="List of high-level keywords to prioritize in retrieval. Each keyword is trimmed and blank ones are ignored. Leave both keyword lists empty to use the LLM to generate the keywords.",
+        json_schema_extra=FREE_TEXT,
     )
 
     ll_keywords: list[str] = Field(
         default_factory=list,
         max_length=MAX_KEYWORDS_PER_LIST,
         description="List of low-level keywords to refine retrieval focus. Each keyword is trimmed and blank ones are ignored. Leave both keyword lists empty to use the LLM to generate the keywords.",
+        json_schema_extra=FREE_TEXT,
     )
 
     conversation_history: Optional[List[Dict[str, Any]]] = Field(
         default=None,
         description="History messages are only sent to LLM for context, not used for retrieval. Format: [{'role': 'user/assistant', 'content': 'message'}].",
+        json_schema_extra=FREE_TEXT,
     )
 
     user_prompt: Optional[str] = Field(
@@ -137,6 +143,7 @@ class QueryRequest(BaseModel):
             "instructions sent to the LLM. Set disable_user_prompt_prefix to "
             "opt out of the prefix."
         ),
+        json_schema_extra=FREE_TEXT,
     )
 
     disable_user_prompt_prefix: Optional[bool] = Field(

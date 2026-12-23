@@ -1,0 +1,21 @@
+# Parses the LightRAG security event log (SECURITY_LOG_FILE).
+# See docs/ReverseProxySecurity.md.
+name: lightrag/security-events
+description: "Parse LightRAG security events"
+filter: "evt.Parsed.program == 'lightrag'"
+onsuccess: next_stage
+statics:
+  - parsed: security_event_json
+    expression: UnmarshalJSON(evt.Line.Raw, evt.Unmarshaled, 'lightrag')
+  - meta: service
+    value: lightrag
+  - meta: log_type
+    expression: evt.Unmarshaled.lightrag.event
+  - meta: reason
+    expression: evt.Unmarshaled.lightrag.reason
+  - meta: http_status
+    expression: string(int(evt.Unmarshaled.lightrag.status))
+  - meta: source_ip
+    expression: "evt.Unmarshaled.lightrag.client_ip ?? ''"
+  - target: evt.StrTime
+    expression: evt.Unmarshaled.lightrag.ts

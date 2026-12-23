@@ -67,6 +67,7 @@ from pydantic import (
 )
 
 from lightrag import LightRAG
+from lightrag.api.free_text import FREE_TEXT
 from lightrag.api.utils_api import internal_server_error, new_error_id
 from lightrag.base import (
     BaseVectorStorage,
@@ -529,7 +530,9 @@ class SourceConflictRepairRequest(BaseModel):
     fails the commit instead of being silently overwritten."""
 
     canonical_source_key: str = Field(
-        min_length=1, description="Canonical source key to repair"
+        min_length=1,
+        description="Canonical source key to repair",
+        json_schema_extra=FREE_TEXT,
     )
     primary_doc_id: str = Field(
         min_length=1, description="Document ID to keep as the single primary"
@@ -848,7 +851,7 @@ class TextChunkingConfig(BaseModel):
         default="fixed_token",
         description="custom invokes the constructor callback selected at Server startup by CUSTOM_CHUNKER; it accepts fixed-token parameters, never an implementation name or import path",
     )
-    params: Dict[str, Any] = Field(default_factory=dict)
+    params: Dict[str, Any] = Field(default_factory=dict, json_schema_extra=FREE_TEXT)
 
     @model_validator(mode="after")
     def _validate_params(self) -> "TextChunkingConfig":
@@ -877,9 +880,13 @@ class InsertTextRequest(BaseModel):
     text: str = Field(
         min_length=1,
         description="The text to insert",
+        json_schema_extra=FREE_TEXT,
     )
     file_source: Optional[str] = Field(
-        default=None, min_length=0, description="File Source"
+        default=None,
+        min_length=0,
+        description="File Source",
+        json_schema_extra=FREE_TEXT,
     )
     chunking: Optional[TextChunkingConfig] = Field(
         default=None,
@@ -935,9 +942,13 @@ class InsertTextsRequest(BaseModel):
     texts: list[str] = Field(
         min_length=1,
         description="The texts to insert",
+        json_schema_extra=FREE_TEXT,
     )
     file_sources: Optional[list[str]] = Field(
-        default=None, min_length=0, description="Sources of the texts"
+        default=None,
+        min_length=0,
+        description="Sources of the texts",
+        json_schema_extra=FREE_TEXT,
     )
     chunking: Optional[TextChunkingConfig] = Field(
         default=None,
@@ -1432,7 +1443,8 @@ class SourceCheckFile(BaseModel):
         description=(
             "File basename as it would be uploaded, parser hint included. "
             "A path or an unsafe name is refused with 400, as on upload."
-        )
+        ),
+        json_schema_extra=FREE_TEXT,
     )
     sha256: str = Field(
         pattern=r"^[0-9a-fA-F]{64}$",
@@ -5802,7 +5814,7 @@ def create_document_routes(
     )
     async def upload_to_input_dir(
         managed_tasks: set = Depends(get_managed_background_tasks),
-        file: UploadFile = File(...),
+        file: UploadFile = File(..., json_schema_extra=FREE_TEXT),
         http_request: Request = None,
     ):
         """

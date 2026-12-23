@@ -1,0 +1,46 @@
+# Rate limits per route cost, keyed by client IP. See docs/ReverseProxySecurity.md.
+# Dynamic configuration for the file provider. The entry point here is "web".
+
+http:
+  routers:
+    lightrag-auth:
+      entryPoints: [web]
+      rule: "Host(`your-domain.com`) && Path(`/login`)"
+      priority: 300
+      middlewares: [lightrag-auth]
+      service: lightrag
+    lightrag-expensive:
+      entryPoints: [web]
+      rule: >-
+        Host(`your-domain.com`) && (
+        PathRegexp(`^/query(/stream|/data)?$`) ||
+        PathRegexp(`^/api/(chat|generate)$`) ||
+        Path(`/v1/chat/completions`) ||
+        PathRegexp(`^/documents/(upload|text|texts|scan|reprocess_failed)$`) ||
+        PathRegexp(`^/graph/(entity|relation)/(create|edit|delete)$`) ||
+        Path(`/graph/entities/merge`))
+      priority: 200
+      middlewares: [lightrag-expensive]
+      service: lightrag
+    lightrag:
+      entryPoints: [web]
+      rule: "Host(`your-domain.com`)"
+      priority: 100
+      middlewares: [lightrag-all]
+      service: lightrag
+
+  middlewares:
+    # Without sourceCriterion the limit is per remote address. Behind another
+    # proxy, set sourceCriterion.ipStrategy.depth.
+    lightrag-auth:
+      rateLimit: {average: 10, period: 1m, burst: 5}
+    lightrag-expensive:
+      rateLimit: {average: 30, period: 1m, burst: 20}
+    lightrag-all:
+      rateLimit: {average: 20, period: 1s, burst: 100}
+
+  services:
+    lightrag:
+      loadBalancer:
+        servers:
+          - url: "http://127.0.0.1:9621"
