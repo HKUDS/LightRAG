@@ -1009,6 +1009,25 @@ def _starts_with_record_keyword(record: str) -> bool:
     return record.lower().startswith(("entity", "relation"))
 
 
+def _is_complete_text_record(record: str, tuple_delimiter: str) -> bool:
+    """Whether a text-mode line is one whole record, by type and field count.
+
+    Any field may read ``entity`` or ``relation``, so such a line must not go
+    through the inline splitters. The exception is a relation whose source reads
+    ``entity``: that is also what an entity record with a stray ``relation``
+    prefix looks like, and it is left to the splitters.
+    """
+    fields = [field.strip() for field in record.split(tuple_delimiter)]
+    record_type = fields[0].lower()
+    if record_type == "entity":
+        return len(fields) == 4
+    return (
+        record_type in ("relation", "relationship")
+        and len(fields) == 5
+        and fields[1] != "entity"
+    )
+
+
 def _normalize_text_extraction_record_attributes(
     record_attributes: list[str], chunk_key: str
 ) -> list[str]:
@@ -2076,6 +2095,10 @@ async def _process_extraction_result(
     for i, record in enumerate(records, start=1):
         record = record.strip()
         if record is None:
+            continue
+        if _is_complete_text_record(record, tuple_delimiter):
+            fixed_records.append(record)
+            await _cooperative_yield(i, every=8)
             continue
         entity_marker = f"{tuple_delimiter}entity{tuple_delimiter}"
         entity_records = split_string_by_multi_markers(record, [entity_marker])
