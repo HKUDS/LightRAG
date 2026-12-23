@@ -35,7 +35,7 @@ _NODES = {
 }
 _EDGES = [
     ("한국", "alice", {"weight": 1.5, "description": "unicode endpoint"}),
-    ("bob", "alice", {"weight": 2.0, "keywords": "k1,k2"}),
+    ("bob", "alice", dict(weight=2.0, keywords="k1,k2", source="ERP", target="98%")),
 ]
 
 
@@ -72,8 +72,8 @@ async def _graph(storage) -> tuple[dict, dict]:
     }
     edges = {}
     for e in await storage.get_all_edges():
-        props = {k: v for k, v in e.items() if k not in ("source", "target")}
-        edges[tuple(sorted((e["source"], e["target"])))] = props
+        pair = _pair(e["source"], e["target"])
+        edges[pair] = await storage.get_edge(*pair)
     return nodes, edges
 
 

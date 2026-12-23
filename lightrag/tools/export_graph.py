@@ -289,9 +289,9 @@ def split_node(label: str, props: dict[str, Any]) -> tuple[dict[str, Any], dict]
 
 
 def split_edge(edge: dict[str, Any]) -> tuple[dict[str, Any], dict]:
-    props = dict(edge)
-    fixed = {name: props.pop(name) for name in EDGE_FIELDS if name in props}
-    return fixed, props
+    props = dict(edge["properties"])
+    fixed = {name: props.pop(name) for name in EDGE_FIELDS[2:] if name in props}
+    return {"source": edge["source"], "target": edge["target"], **fixed}, props
 
 
 # --------------------------------------------------------------------------
@@ -337,19 +337,7 @@ class JsonlWriter(_Writer):
         )
 
     def edges(self, rows: list[dict]) -> None:
-        for edge in rows:
-            props = dict(edge)
-            source, target = props.pop("source"), props.pop("target")
-            self._out.write(
-                self._json_line(
-                    {
-                        "type": "edge",
-                        "source": source,
-                        "target": target,
-                        "properties": props,
-                    }
-                )
-            )
+        self._out.writelines(self._json_line({"type": "edge", **edge}) for edge in rows)
 
     def close(self) -> None:
         pass
@@ -527,6 +515,23 @@ async def _drain(batches: AsyncIterator[Any]):
         yield batch
 
 
+async def _edge_batches(storage: Any, batch_size: int) -> AsyncIterator[list[dict]]:
+    """Keep endpoint IDs separate from properties when the backend supports it."""
+    iter_records = getattr(storage, "iter_edge_records", None)
+    if iter_records is not None:
+        async for batch in iter_records(batch_size):
+            yield [dict(source=s, target=t, properties=props) for s, t, props in batch]
+        return
+
+    async for batch in storage.iter_edges(batch_size):
+        rows = []
+        for edge in batch:
+            props = dict(edge)
+            source, target = props.pop("source"), props.pop("target")
+            rows.append(dict(source=source, target=target, properties=props))
+        yield rows
+
+
 def _output_paths(output_dir: str, fmt: str) -> list[str]:
     return [os.path.join(output_dir, name) for name in OUTPUT_FILES[fmt]]
 
@@ -668,7 +673,7 @@ async def _export_claimed(
             report.nodes += len(rows)
 
         # Phase 3: edges, complete rows, checked against the exported nodes.
-        async for edges in _drain(storage.iter_edges(batch_size)):
+        async for edges in _drain(_edge_batches(storage, batch_size)):
             writer.edges(edges)
             report.edges += len(edges)
             report.duplicate_edge_pairs += spool.add_pairs(edges)

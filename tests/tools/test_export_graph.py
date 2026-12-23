@@ -144,28 +144,38 @@ async def test_jsonl_keeps_every_property(tmp_path):
     assert _outputs(out) == ["graph.jsonl"]
 
 
-async def test_csv_fixed_columns_and_extra(tmp_path):
+@pytest.mark.parametrize("fmt", ["csv", "graphml"])
+async def test_fixed_fields_and_extra(tmp_path, fmt):
     nodes = dict(_NODES)
     # A stored entity_id that differs from the label must survive in extra.
     nodes["renamed"] = {"entity_id": "old-name", "entity_type": "thing"}
     storage = await _networkx(tmp_path, nodes=nodes)
+    props = {"source": "ERP", "target": "98%"}
+    await storage.upsert_edge("한국", "alice", props)
     out = tmp_path / "out"
 
-    await eg.export_graph(storage, str(out), fmt="csv", batch_size=2)
+    await eg.export_graph(storage, str(out), fmt=fmt, batch_size=2)
+
+    if fmt == "graphml":
+        graph = nx.read_graphml(out / "graph.graphml")
+        assert graph.has_edge("한국", "alice")
+        assert json.loads(graph.edges["한국", "alice"]["extra"]) == props
+        return
 
     with open(out / "nodes.csv", newline="", encoding="utf-8") as f:
         node_rows = {r["entity_id"]: r for r in csv.DictReader(f)}
     with open(out / "edges.csv", newline="", encoding="utf-8") as f:
-        edge_rows = list(csv.DictReader(f))
+        edge_rows = {_pair(r["source"], r["target"]): r for r in csv.DictReader(f)}
     assert list(node_rows["alice"]) == [*eg.NODE_FIELDS, "extra"]
     assert node_rows["alice"]["description"] == "plain, with a comma"
     assert json.loads(node_rows["alice"]["extra"]) == {"rank_hint": "7"}
     assert node_rows["isolated"]["extra"] == ""
     assert json.loads(node_rows["renamed"]["extra"]) == {"entity_id": "old-name"}
-    assert {_pair(r["source"], r["target"]): r["keywords"] for r in edge_rows} == {
+    assert {pair: r["keywords"] for pair, r in edge_rows.items()} == {
         _pair("한국", "alice"): "",
         _pair('He said "hi"', "alice"): "k1,k2",
     }
+    assert json.loads(edge_rows[_pair("한국", "alice")]["extra"]) == props
 
 
 async def test_graphml_reads_back_and_reports_replaced_chars(tmp_path):
