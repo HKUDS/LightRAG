@@ -377,8 +377,10 @@ class _ForwardFinder:
         return None
 
 
-def _replace_inline_images(line: str, replace: Callable[[str], str]) -> str:
+def _replace_inline_images(line: str, replace: Callable[[str, str], str]) -> str:
     """Replace supported inline images without retrying a regex at each ``![``.
+
+    ``replace`` gets the source and the alt text of an image, both as written.
 
     The native Markdown subset accepts ``![alt](src "optional title")`` with
     either an angle-bracketed or whitespace-free source; as in CommonMark, a
@@ -732,8 +734,9 @@ def _replace_inline_images(line: str, replace: Callable[[str], str]) -> str:
             cursor = start + 2
             continue
         end, src = matched
+        alt = line[start + 2 : close_bracket.find(start + 2)]
         parts.append(line[position:start])
-        parts.append(replace(src))
+        parts.append(replace(src, alt))
         position = cursor = end
     parts.append(line[position:])
     return "".join(parts)
@@ -800,7 +803,7 @@ def extract_markdown(
             if ref not in source_refs:
                 return ref
 
-    def _resolve_image(src: str) -> str:
+    def _resolve_image(src: str, alt: str) -> str:
         src = src.strip()
         if src.startswith("<") and src.endswith(">"):
             # Strip only a well-formed angle destination: the first unescaped
@@ -826,6 +829,7 @@ def extract_markdown(
         # bloat the sidecar (the bytes are already materialized as an asset),
         # so it is not echoed into ``src``.
         display_src = "" if src.lower().startswith("data:") else src
+        caption = unescapeAll(alt).strip()
         ref = _next_ref("d")
         if resolved.kind == "local":
             asset_ref = resolved.asset_ref
@@ -840,6 +844,7 @@ def extract_markdown(
                 "asset_ref": asset_ref,
                 "fmt": resolved.fmt,
                 "src": display_src,
+                "caption": caption,
             }
         else:  # external
             out.drawings[ref] = {
@@ -847,6 +852,7 @@ def extract_markdown(
                 "url": resolved.url or src,
                 "fmt": resolved.fmt,
                 "src": display_src,
+                "caption": caption,
             }
         return drawing_marker(ref)
 
