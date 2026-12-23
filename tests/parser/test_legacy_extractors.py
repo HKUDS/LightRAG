@@ -1621,11 +1621,26 @@ def test_extract_text_rtf_rejects_input_without_text(file_bytes, message):
 )
 def test_extract_text_ipynb_fence_language(metadata, expected_fence):
     file_bytes = _notebook_bytes(
-        [{"cell_type": "code", "metadata": {}, "source": "pass", "outputs": []}],
+        [
+            {
+                "cell_type": "code",
+                "metadata": {"vscode": {"languageId": "sql"}},
+                "source": "SELECT 1",
+            },
+            {"cell_type": "code", "metadata": {}, "source": "pass", "outputs": []},
+            {
+                "cell_type": "code",
+                "metadata": {"vscode": {"languageId": "bad\nlabel"}},
+                "source": "x",
+            },
+        ],
         metadata=metadata,
     )
 
-    assert extract_text(file_bytes, "ipynb") == f"{expected_fence}\npass\n```"
+    assert extract_text(file_bytes, "ipynb") == (
+        "```sql\nSELECT 1\n```\n\n"
+        f"{expected_fence}\npass\n```\n\n{expected_fence}\nx\n```"
+    )
 
 
 @pytest.mark.offline

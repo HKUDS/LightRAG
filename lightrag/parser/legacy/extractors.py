@@ -1094,6 +1094,17 @@ def _ipynb_code_language(notebook: dict) -> str:
     return "python"
 
 
+def _ipynb_cell_language(cell: dict, default: str) -> str:
+    """VS Code saves a language override on individual code cells."""
+    metadata = cell.get("metadata")
+    vscode = metadata.get("vscode") if isinstance(metadata, dict) else None
+    language = vscode.get("languageId") if isinstance(vscode, dict) else None
+    # Keep the fence opener on one line and free of backticks.
+    if isinstance(language, str) and re.fullmatch(r"[^`\s]+", language.strip()):
+        return language.strip()
+    return default
+
+
 _BACKTICK_RUN = re.compile(r"`+")
 
 
@@ -1150,7 +1161,8 @@ def _extract_ipynb(file_bytes: bytes) -> str:
             continue
         if isinstance(cell, dict) and cell.get("cell_type") == "code":
             fence = _ipynb_code_fence(source)
-            parts.append(f"{fence}{language}\n{source}\n{fence}")
+            cell_language = _ipynb_cell_language(cell, language)
+            parts.append(f"{fence}{cell_language}\n{source}\n{fence}")
         else:
             parts.append(source)
     return "\n\n".join(parts)
