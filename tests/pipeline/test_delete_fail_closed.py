@@ -24,6 +24,7 @@ from uuid import uuid4
 import numpy as np
 import pytest
 
+import lightrag.lightrag as lightrag_module
 import lightrag.pipeline as pipeline_module
 from lightrag import LightRAG
 from lightrag.base import DocStatus
@@ -1216,6 +1217,73 @@ async def test_reprocess_clears_stale_chunk_list_after_purge(tmp_path):
         # purge's operation id.
         assert observed["journal"] is None
         assert first_chunks
+    finally:
+        await rag.finalize_storages()
+
+
+@pytest.mark.asyncio
+async def test_resume_purge_keeps_a_concurrent_document_merge(tmp_path, monkeypatch):
+    """A document merged while another one's resume purge runs stays in the graph.
+
+    The purge rebuilds the shared entity from the chunk list it read earlier, so
+    a merge landing in between was overwritten although its document ended up
+    PROCESSED.
+    """
+    rag = await _build_rag(tmp_path, f"dfc-{uuid4().hex[:8]}")
+    rag.max_parallel_insert = 2
+    purging, extracted = asyncio.Event(), asyncio.Event()
+    merging, merged = asyncio.Event(), asyncio.Event()
+    try:
+        await _ingest(rag, "kept.txt", "kept")
+        resumed_id = await _ingest(rag, "resumed.txt", "resumed")
+        new_id = compute_mdhash_id("new.txt", prefix="doc-")
+
+        fake_extract = rag._process_extract_entities
+
+        async def extract(chunks, *args, **kwargs):
+            if any(c["full_doc_id"] == new_id for c in chunks.values()):
+                await purging.wait()
+                extracted.set()
+            return await fake_extract(chunks, *args, **kwargs)
+
+        original_merge = pipeline_module.merge_nodes_and_edges
+
+        async def merge(*args, **kwargs):
+            if kwargs["doc_id"] == new_id:
+                merging.set()
+            await original_merge(*args, **kwargs)
+            if kwargs["doc_id"] == new_id:
+                merged.set()
+
+        original_rebuild = lightrag_module.rebuild_knowledge_from_chunks
+
+        async def rebuild(*args, **kwargs):
+            purging.set()
+            await extracted.wait()
+            # Let the merge start if nothing keeps it out, then land in full.
+            for _ in range(200):
+                await asyncio.sleep(0)
+            if merging.is_set():
+                await merged.wait()
+            return await original_rebuild(*args, **kwargs)
+
+        rag._process_extract_entities = extract
+        monkeypatch.setattr(pipeline_module, "merge_nodes_and_edges", merge)
+        monkeypatch.setattr(lightrag_module, "rebuild_knowledge_from_chunks", rebuild)
+
+        await rag.doc_status.update_doc_status_fields(
+            resumed_id, {"status": DocStatus.PENDING}
+        )
+        await _ingest(rag, "new.txt", "new")
+
+        assert purging.is_set()
+        documents = (compute_mdhash_id("kept.txt", prefix="doc-"), resumed_id, new_id)
+        expected = {c for d in documents for c in await _chunk_ids(rag, d)}
+        node = await rag.chunk_entity_relation_graph.get_node("ALICE")
+        edge = await rag.chunk_entity_relation_graph.get_edge("ALICE", "ACME")
+        assert len(expected) == 3
+        assert set(node["source_id"].split(GRAPH_FIELD_SEP)) == expected
+        assert set(edge["source_id"].split(GRAPH_FIELD_SEP)) == expected
     finally:
         await rag.finalize_storages()
 

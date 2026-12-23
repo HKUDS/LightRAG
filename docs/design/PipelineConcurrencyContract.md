@@ -18,6 +18,8 @@ The document ingestion pipeline coordinates concurrent writers through `pipeline
 
 **FAILED retry semantics**: automatic runs resume only `_AUTO_RESUME_DOC_STATUSES` (PENDING + PROCESSING/PARSING/ANALYZING dead-process orphans). A FAILED document re-enters the pipeline exclusively through a sticky manual retry request published by `/documents/scan` (after its reservation is granted) or `/documents/reprocess_failed` (publish-first; pure storage-driven, no filesystem scan, no custom-chunk rollback). Each request grants at most ONE retry attempt (`_MANUAL_RETRY_DOC_STATUSES`, initial scan only) and is ACKed only after the FAILED→PENDING resets persist — a crash re-executes the request or leaves the docs PENDING for automatic recovery; a doc failing again stays FAILED until the next explicit request. All scheduling-control-plane `doc_status` queries use `get_docs_by_statuses(..., strict=True)` (complete-or-raise), and scheduler `full_docs` reads distinguish confirmed-absent (`None`) from backend errors (raise). Manual-intent endpoints start their work through `start_committed_background_task` (fence recheck + publish in one critical section; a post-commit cancellation never cancels the child).
 
+**Resume purge vs. merges in the same batch**: `_purge_stale_extraction_if_resuming` runs inside a process worker, so other documents may be merging. It reads each shared object's chunk list and later deletes or rebuilds the object from that list; the per-entity keyed locks do not cover the read. `_BatchRunContext.exclusive_graph` therefore keeps every graph merge of the batch out while the purge runs. Merges still run in parallel with each other.
+
 Mutual-exclusion rules (all checked atomically inside the lock):
 
 | Operation | Refuses if | Writes |
