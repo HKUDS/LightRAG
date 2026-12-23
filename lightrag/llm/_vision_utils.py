@@ -97,6 +97,9 @@ _MIME_ALIASES = {
 
 def _decode_base64(data: str) -> bytes:
     cleaned = re.sub(r"\s+", "", data)
+    # Data URLs may omit the trailing '=' padding; restore it so a valid
+    # payload is not rejected as "Incorrect padding" by the strict decoder.
+    cleaned += "=" * (-len(cleaned) % 4)
     try:
         return base64.b64decode(cleaned, validate=True)
     except (base64.binascii.Error, ValueError) as exc:
