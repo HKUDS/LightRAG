@@ -4722,6 +4722,112 @@ def _inject_multimodal_records(
                 )
 
 
+def build_entity_extraction_prompt_context(
+    global_config: dict[str, Any],
+) -> tuple[dict[str, Any], str, bool]:
+    """Build shared entity-extraction prompt context and rendered system prompt.
+
+    Returns ``(context_base, system_prompt, use_json_extraction)`` matching
+    :func:`extract_entities` so dry-run cost estimation and live extraction
+    render byte-identical prompts.
+    """
+    use_json_extraction = bool(global_config.get("entity_extraction_use_json", False))
+    addon_params = global_config.get("addon_params") or {}
+    language = global_config.get("_resolved_summary_language")
+    if language is None:
+        language = addon_params.get("language", DEFAULT_SUMMARY_LANGUAGE)
+    prompt_profile = global_config.get("_entity_extraction_prompt_profile")
+    if prompt_profile is None:
+        # Fallback for callers that construct global_config directly (e.g. tests
+        # or custom wiring). Re-run the resolver so behavior matches the cached
+        # path that LightRAG.__post_init__ populates, instead of duplicating
+        # guidance/override logic here.
+        prompt_profile = resolve_entity_extraction_prompt_profile(
+            addon_params, use_json_extraction
+        )
+    entity_types_guidance = prompt_profile["entity_types_guidance"]
+
+    max_total_records = global_config["entity_extract_max_records"]
+    max_entity_records = global_config["entity_extract_max_entities"]
+
+    if use_json_extraction:
+        # JSON mode: use JSON-specific prompts without delimiters
+        examples = "\n".join(prompt_profile["entity_extraction_json_examples"])
+        context_base: dict[str, Any] = dict(
+            entity_types_guidance=entity_types_guidance,
+            examples=examples,
+            language=language,
+            max_total_records=max_total_records,
+            max_entity_records=max_entity_records,
+        )
+        system_prompt = PROMPTS["entity_extraction_json_system_prompt"].format(
+            **context_base
+        )
+    else:
+        # Text mode: use traditional delimiter-based prompts
+        examples = "\n".join(prompt_profile["entity_extraction_examples"])
+        example_context_base = dict(
+            tuple_delimiter=PROMPTS["DEFAULT_TUPLE_DELIMITER"],
+            completion_delimiter=PROMPTS["DEFAULT_COMPLETION_DELIMITER"],
+            entity_types_guidance=entity_types_guidance,
+            language=language,
+        )
+        examples = examples.format(**example_context_base)
+
+        context_base = dict(
+            tuple_delimiter=PROMPTS["DEFAULT_TUPLE_DELIMITER"],
+            completion_delimiter=PROMPTS["DEFAULT_COMPLETION_DELIMITER"],
+            entity_types_guidance=entity_types_guidance,
+            examples=examples,
+            language=language,
+            max_total_records=max_total_records,
+            max_entity_records=max_entity_records,
+        )
+        system_prompt = PROMPTS["entity_extraction_system_prompt"].format(
+            **context_base
+        )
+
+    return context_base, system_prompt, use_json_extraction
+
+
+def render_entity_extraction_user_prompt(
+    chunk_dp: dict[str, Any],
+    context_base: dict[str, Any],
+    *,
+    use_json_extraction: bool,
+    tokenizer: Tokenizer | None = None,
+) -> tuple[str, str]:
+    """Render the initial entity-extraction user prompt for a single chunk.
+
+    Returns ``(user_prompt, cleaned_chunk_content)`` using the same markup
+    stripping and section-context truncation logic as :func:`extract_entities`.
+    """
+    content = strip_internal_multimodal_markup_for_extraction(chunk_dp["content"])
+    heading_path = _truncate_section_context(
+        format_heading_context(chunk_dp),
+        tokenizer,
+        DEFAULT_MAX_SECTION_CONTEXT_TOKENS,
+    )
+    heading_context_block = (
+        PROMPTS["entity_extraction_section_context"].format(heading_path=heading_path)
+        if heading_path
+        else ""
+    )
+    template_key = (
+        "entity_extraction_json_user_prompt"
+        if use_json_extraction
+        else "entity_extraction_user_prompt"
+    )
+    user_prompt = PROMPTS[template_key].format(
+        **{
+            **context_base,
+            "input_text": content,
+            "heading_context_block": heading_context_block,
+        }
+    )
+    return user_prompt, content
+
+
 async def extract_entities(
     chunks: dict[str, TextChunkSchema],
     global_config: dict[str, str],
@@ -4779,62 +4885,13 @@ async def extract_entities(
     )
     extract_tokenizer: Tokenizer | None = global_config.get("tokenizer")
 
-    # Check if JSON structured output mode is enabled
-    use_json_extraction = global_config.get("entity_extraction_use_json", False)
-
     ordered_chunks = list(chunks.items())
     if not ordered_chunks:
         return []
-    # add language and example number params to prompt
-    addon_params = global_config.get("addon_params") or {}
-    language = global_config.get("_resolved_summary_language")
-    if language is None:
-        language = addon_params.get("language", DEFAULT_SUMMARY_LANGUAGE)
-    prompt_profile = global_config.get("_entity_extraction_prompt_profile")
-    if prompt_profile is None:
-        # Fallback for callers that construct global_config directly (e.g. tests
-        # or custom wiring). Re-run the resolver so behavior matches the cached
-        # path that LightRAG.__post_init__ populates, instead of duplicating
-        # guidance/override logic here.
-        prompt_profile = resolve_entity_extraction_prompt_profile(
-            addon_params, use_json_extraction
-        )
-    entity_types_guidance = prompt_profile["entity_types_guidance"]
 
-    max_total_records = global_config["entity_extract_max_records"]
-    max_entity_records = global_config["entity_extract_max_entities"]
-
-    if use_json_extraction:
-        # JSON mode: use JSON-specific prompts without delimiters
-        examples = "\n".join(prompt_profile["entity_extraction_json_examples"])
-        context_base = dict(
-            entity_types_guidance=entity_types_guidance,
-            examples=examples,
-            language=language,
-            max_total_records=max_total_records,
-            max_entity_records=max_entity_records,
-        )
-    else:
-        # Text mode: use traditional delimiter-based prompts
-        examples = "\n".join(prompt_profile["entity_extraction_examples"])
-        example_context_base = dict(
-            tuple_delimiter=PROMPTS["DEFAULT_TUPLE_DELIMITER"],
-            completion_delimiter=PROMPTS["DEFAULT_COMPLETION_DELIMITER"],
-            entity_types_guidance=entity_types_guidance,
-            language=language,
-        )
-        # add example's format
-        examples = examples.format(**example_context_base)
-
-        context_base = dict(
-            tuple_delimiter=PROMPTS["DEFAULT_TUPLE_DELIMITER"],
-            completion_delimiter=PROMPTS["DEFAULT_COMPLETION_DELIMITER"],
-            entity_types_guidance=entity_types_guidance,
-            examples=examples,
-            language=language,
-            max_total_records=max_total_records,
-            max_entity_records=max_entity_records,
-        )
+    context_base, entity_extraction_system_prompt, use_json_extraction = (
+        build_entity_extraction_prompt_context(global_config)
+    )
 
     # The system prompt (and, in JSON mode, the continue prompt) is built
     # solely from context_base, which is fixed for the whole extraction run.
@@ -4848,9 +4905,6 @@ async def extract_entities(
         and max_extract_input_tokens > 0
     )
     if use_json_extraction:
-        entity_extraction_system_prompt = PROMPTS[
-            "entity_extraction_json_system_prompt"
-        ].format(**context_base)
         json_continue_extraction_user_prompt = PROMPTS[
             "entity_continue_extraction_json_user_prompt"
         ].format(**context_base)
@@ -4861,9 +4915,6 @@ async def extract_entities(
             else 0
         )
     else:
-        entity_extraction_system_prompt = PROMPTS[
-            "entity_extraction_system_prompt"
-        ].format(**context_base)
         gleaning_invariant_tokens = (
             len(extract_tokenizer.encode(entity_extraction_system_prompt))
             if gleaning_precheck
@@ -4884,32 +4935,14 @@ async def extract_entities(
         nonlocal processed_chunks
         chunk_key = chunk_key_dp[0]
         chunk_dp = chunk_key_dp[1]
-        # Strip parser-internal markup (<cite refid>, <drawing id/path/src>,
-        # <equation id>) before building the extraction prompt. The stored
-        # chunk content is left intact so query-time citations still resolve.
-        content = strip_internal_multimodal_markup_for_extraction(chunk_dp["content"])
         # Get file path from chunk data or use default
         file_path = chunk_dp.get("file_path", "unknown_source")
 
-        # Build the optional `---Section Context---` block from the chunk's
-        # heading breadcrumb. The marker/wrapping lives entirely in the prompt
-        # template; here we only produce the data and decide whether to inject
-        # it. Each level is char-capped inside format_heading_context, and the
-        # joined path is token-budgeted here so heading metadata can never push
-        # an otherwise-valid chunk past the provider context window. When the
-        # chunk carries no heading, the block is an empty string so the user
-        # prompt stays byte-identical to the no-context form.
-        heading_path = _truncate_section_context(
-            format_heading_context(chunk_dp),
-            extract_tokenizer,
-            DEFAULT_MAX_SECTION_CONTEXT_TOKENS,
-        )
-        heading_context_block = (
-            PROMPTS["entity_extraction_section_context"].format(
-                heading_path=heading_path
-            )
-            if heading_path
-            else ""
+        entity_extraction_user_prompt, content = render_entity_extraction_user_prompt(
+            chunk_dp,
+            context_base,
+            use_json_extraction=use_json_extraction,
+            tokenizer=extract_tokenizer,
         )
 
         def _report_truncation(result: str, stage: str) -> None:
@@ -4965,31 +4998,11 @@ async def extract_entities(
             entity_continue_extraction_user_prompt = (
                 json_continue_extraction_user_prompt
             )
-            entity_extraction_user_prompt = PROMPTS[
-                "entity_extraction_json_user_prompt"
-            ].format(
-                **{
-                    **context_base,
-                    "input_text": content,
-                    "heading_context_block": heading_context_block,
-                }
-            )
         else:
-            # Text mode: use traditional delimiter-based prompts. The
-            # chunk-invariant system prompt is built once in the enclosing
-            # scope. The continue prompt stays per chunk because a custom
+            # Text mode: the continue prompt stays per chunk because a custom
             # prompt file may reference {input_text}; the default template's
             # placeholders do not include it, but the call site keeps passing
             # the kwarg for that override case.
-            entity_extraction_user_prompt = PROMPTS[
-                "entity_extraction_user_prompt"
-            ].format(
-                **{
-                    **context_base,
-                    "input_text": content,
-                    "heading_context_block": heading_context_block,
-                }
-            )
             entity_continue_extraction_user_prompt = PROMPTS[
                 "entity_continue_extraction_user_prompt"
             ].format(**{**context_base, "input_text": content})
