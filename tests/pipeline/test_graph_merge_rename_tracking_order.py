@@ -96,17 +96,29 @@ class _KVStorage:
 
 
 class _VectorStorage:
-    def __init__(self, global_config):
+    def __init__(self, global_config, tag: str = "vdb"):
         self.global_config = global_config
+        self.tag = tag
         self.delete_error: BaseException | None = None
+        self.upsert_error: BaseException | None = None
         self.flush_error: BaseException | None = None
+        self.deleted_ids: list[list[str]] = []
+        self.upserted_ids: list[list[str]] = []
+        self.timeline: list = []
 
     async def upsert(self, data):
-        pass
+        keys = sorted(data)
+        self.upserted_ids.append(keys)
+        self.timeline.append(("vdb-upsert", self.tag, keys))
+        if self.upsert_error is not None:
+            raise self.upsert_error
 
     async def delete(self, ids):
         # A real vector store round-trips here; the yield makes this a genuine
         # await between the graph work around it.
+        keys = sorted(ids)
+        self.deleted_ids.append(list(ids))
+        self.timeline.append(("vdb-delete", self.tag, keys))
         await asyncio.sleep(0)
         if self.delete_error is not None:
             raise self.delete_error
@@ -196,8 +208,10 @@ class _Fixture:
             embedding_func=None,
         )
         self.graph = _ImmediateWriteGraph(graph) if immediate else graph
-        self.entities_vdb = _VectorStorage(self.global_config)
-        self.relationships_vdb = _VectorStorage(self.global_config)
+        self.entities_vdb = _VectorStorage(self.global_config, tag="entities_vdb")
+        self.relationships_vdb = _VectorStorage(
+            self.global_config, tag="relationships_vdb"
+        )
         self.entity_chunks = _KVStorage("entity_chunks")
         self.relation_chunks = _KVStorage("relation_chunks")
         self.timeline: list = []
@@ -224,10 +238,13 @@ class _Fixture:
             }
         )
         await self.graph.index_done_callback()
-        # One shared timeline so graph commits and KV writes can be ordered
-        # against each other; per-store logs cannot show that interleaving.
+        # One shared timeline so graph commits, KV writes, and VDB mutations
+        # can be ordered against each other; per-store logs cannot show that
+        # interleaving.
         self.entity_chunks.timeline = self.timeline
         self.relation_chunks.timeline = self.timeline
+        self.entities_vdb.timeline = self.timeline
+        self.relationships_vdb.timeline = self.timeline
         return self
 
     def persisted_graph(self):
@@ -440,6 +457,10 @@ class TestDeclinedCommitIsNotSuccess:
 
         assert rag.persisted_graph().has_node(SOURCE)
         assert _live_objects_without_rows(rag) == []
+        assert rag.entities_vdb.deleted_ids == []
+        assert rag.entities_vdb.upserted_ids == []
+        assert rag.relationships_vdb.deleted_ids == []
+        assert rag.relationships_vdb.upserted_ids == []
 
     @pytest.mark.asyncio
     async def test_rename_raises_and_keeps_every_row(self, rag, monkeypatch):
@@ -450,10 +471,32 @@ class TestDeclinedCommitIsNotSuccess:
 
         assert rag.persisted_graph().has_node(SOURCE)
         assert _live_objects_without_rows(rag) == []
+        assert rag.entities_vdb.deleted_ids == []
+        assert rag.entities_vdb.upserted_ids == []
+        assert rag.relationships_vdb.deleted_ids == []
+        assert rag.relationships_vdb.upserted_ids == []
 
 
 class TestFailedCommitKeepsProvenance:
     """A failing commit leaves the old objects live, so their rows must live too."""
+
+    @pytest.mark.asyncio
+    async def test_merge_first_commit_failure_leaves_vectors_untouched(
+        self, rag, monkeypatch
+    ):
+        # Fail the first graph commit (before merged target / redirected edges
+        # become durable): neither vector store may be touched.
+        rag.fail_graph_commit(monkeypatch, after=0)
+
+        with pytest.raises(_Boom):
+            await rag.merge()
+
+        assert rag.persisted_graph().has_node(SOURCE)
+        assert _live_objects_without_rows(rag) == []
+        assert rag.entities_vdb.deleted_ids == []
+        assert rag.entities_vdb.upserted_ids == []
+        assert rag.relationships_vdb.deleted_ids == []
+        assert rag.relationships_vdb.upserted_ids == []
 
     @pytest.mark.asyncio
     async def test_merge_source_removal_failure_keeps_rows(self, rag, monkeypatch):
@@ -480,6 +523,10 @@ class TestFailedCommitKeepsProvenance:
 
         assert rag.persisted_graph().has_node(SOURCE)
         assert _live_objects_without_rows(rag) == []
+        assert rag.entities_vdb.deleted_ids == []
+        assert rag.entities_vdb.upserted_ids == []
+        assert rag.relationships_vdb.deleted_ids == []
+        assert rag.relationships_vdb.upserted_ids == []
 
 
 class TestRowsAreRetiredOnlyAfterTheCommit:
@@ -512,6 +559,29 @@ class TestRowsAreRetiredOnlyAfterTheCommit:
         assert _live_objects_without_rows(rag) == []
         assert SOURCE not in rag.entity_chunks.records
 
+        # Vector mutations for redirected relations and the merged target must
+        # follow Commit 1; Step 11's source-entity vector delete remains the
+        # documented exception between Commit 1 and Commit 2.
+        commit_indices = [
+            idx for idx, event in enumerate(rag.timeline) if event[0] == "graph-commit"
+        ]
+        assert len(commit_indices) == 2, f"expected two commits: {rag.timeline}"
+        first_commit, second_commit = commit_indices
+        vdb_indices = [
+            (idx, event)
+            for idx, event in enumerate(rag.timeline)
+            if event[0] in {"vdb-delete", "vdb-upsert"}
+        ]
+        assert vdb_indices, f"expected vector mutations in timeline: {rag.timeline}"
+        for idx, event in vdb_indices:
+            assert idx > first_commit, (
+                f"vector event {event} ran before commit 1; timeline={rag.timeline}"
+            )
+            assert idx < second_commit, (
+                f"expected merge vector event {event} before commit 2; "
+                f"timeline={rag.timeline}"
+            )
+
     @pytest.mark.asyncio
     async def test_rename_retires_rows_after_the_old_name_is_gone(
         self, rag, monkeypatch
@@ -524,6 +594,29 @@ class TestRowsAreRetiredOnlyAfterTheCommit:
         assert _live_objects_without_rows(rag) == []
         assert SOURCE not in rag.entity_chunks.records
         assert rag.entity_chunks.records[RENAMED] == CHUNKS
+
+        # Every rename vector delete and upsert (both entity and relations)
+        # must run strictly after the graph commit and tracking retirement.
+        commit_idx = next(
+            idx for idx, event in enumerate(rag.timeline) if event[0] == "graph-commit"
+        )
+        last_tracking_delete_idx = max(
+            idx for idx, event in enumerate(rag.timeline) if event[0] == "delete"
+        )
+        vdb_events = [
+            (idx, event)
+            for idx, event in enumerate(rag.timeline)
+            if event[0] in {"vdb-delete", "vdb-upsert"}
+        ]
+        assert len(vdb_events) >= 4, f"expected entity + relation VDB ops: {vdb_events}"
+        for idx, event in vdb_events:
+            assert idx > commit_idx, (
+                f"vector event {event} ran before graph commit; timeline={rag.timeline}"
+            )
+            assert idx > last_tracking_delete_idx, (
+                f"vector event {event} ran before tracking retirement; "
+                f"timeline={rag.timeline}"
+            )
 
 
 class TestUpsertStillPrecedesDelete:
@@ -685,17 +778,22 @@ class TestImmediateWriteBackendsRemoveTheNodeInsideTheRegion:
         assert _live_objects_without_rows(immediate_rag) == []
 
     @pytest.mark.asyncio
-    async def test_rename_keeps_the_old_name_when_the_vector_delete_fails(
-        self, immediate_rag
+    async def test_rename_keeps_the_old_name_when_pre_region_tracking_write_fails(
+        self, immediate_rag, monkeypatch
     ):
-        immediate_rag.entities_vdb.delete_error = _Boom("vector store down")
+        async def _fail_upsert(_data):
+            raise _Boom("tracking store down")
 
-        with pytest.raises(Exception):
+        monkeypatch.setattr(immediate_rag.entity_chunks, "upsert", _fail_upsert)
+
+        with pytest.raises(_Boom):
             await immediate_rag.rename()
 
         assert SOURCE in immediate_rag.persisted_graph().nodes()
         assert immediate_rag.entity_chunks.records[SOURCE] == CHUNKS
         assert _rows_without_live_objects(immediate_rag) == []
+        assert immediate_rag.entities_vdb.deleted_ids == []
+        assert immediate_rag.relationships_vdb.deleted_ids == []
 
     @pytest.mark.asyncio
     async def test_merge_retires_rows_when_cancelled_during_the_node_removal(
@@ -826,6 +924,31 @@ class TestADurableRenameIsNeverReportedAsNotHavingHappened:
         assert f"`{SOURCE}` to `{RENAMED}`" in message
         assert "lightrag-rebuild-vdb" in message
         # The rename really did land, rows included: the report has to match.
+        persisted = rag.persisted_graph()
+        assert RENAMED in persisted.nodes()
+        assert SOURCE not in persisted.nodes()
+        assert rag.entity_chunks.records[RENAMED] == CHUNKS
+        assert SOURCE not in rag.entity_chunks.records
+        assert _rows_without_live_objects(rag) == []
+        assert _live_objects_without_rows(rag) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("store_attr", ["entities_vdb", "relationships_vdb"])
+    async def test_a_failed_vector_delete_after_the_rename_is_typed(
+        self, rag, store_attr
+    ):
+        boom = _Boom("vector store down")
+        getattr(rag, store_attr).delete_error = boom
+
+        with pytest.raises(VectorStorageConsistencyError) as excinfo:
+            await rag.rename()
+
+        assert excinfo.value.__cause__ is boom
+        message = str(excinfo.value)
+        assert f"`{SOURCE}`" in message
+        assert f"`{RENAMED}`" in message
+        assert "lightrag-rebuild-vdb" in message
+        # The rename and its tracking retirement already landed cleanly.
         persisted = rag.persisted_graph()
         assert RENAMED in persisted.nodes()
         assert SOURCE not in persisted.nodes()
