@@ -327,9 +327,19 @@ async def test_explicit_candidates_bypass_recovery_rows():
 @pytest.mark.asyncio
 async def test_absent_candidates_are_idempotent_noops():
     """A candidate that never reached the graph (prewritten superset, or a
-    previous partial purge already removed it) must be skipped silently."""
+    previous partial purge already removed it) must be skipped silently.
+
+    Only its tracking row, which a merge writes first, can have landed. The
+    purged chunk leaves it: kept, the next merge of that name would take the
+    deleted chunk for a live source, and no later deletion could remove it."""
     graph = _Graph()  # empty graph — nothing exists
     rag = _make_rag(graph=graph)
+    edge_key = make_relation_chunk_key("GHOST", "PHANTOM")
+    # GHOST is shared with another document whose merge failed the same way.
+    await rag.entity_chunks.upsert({"GHOST": {"chunk_ids": ["c1", "c2"], "count": 2}})
+    await rag.relation_chunks.upsert(
+        {edge_key: {"chunk_ids": ["manual_creation", "c1"], "count": 2}}
+    )
     status, lock = _status()
 
     await rag._purge_kg_contributions(
@@ -343,6 +353,9 @@ async def test_absent_candidates_are_idempotent_noops():
 
     assert graph.removed_nodes == []
     assert graph.removed_edges == []
+    assert rag.entity_chunks.data["GHOST"]["chunk_ids"] == ["c2"]
+    assert rag.entity_chunks.data["GHOST"]["count"] == 1
+    assert rag.relation_chunks.data == {}
     # Chunks are still deleted (they are the doc's own data)...
     assert rag.chunks_vdb.deleted == ["c1"]
     # ...and whole-doc mode still clears the recovery rows.
