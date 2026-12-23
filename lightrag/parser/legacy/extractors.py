@@ -1218,6 +1218,8 @@ class _HtmlTextExtractor(HTMLParser):
         self._separator = ""
         self._tabs = 0
         self._skipped_depth = 0
+        self._ruby_depth = 0
+        self._annotation_at = 0  # depth of the ruby whose reading we are in
         self._pre_depth = 0
         self._pre_opened = False
         self._in_rcdata = False
@@ -1271,6 +1273,12 @@ class _HtmlTextExtractor(HTMLParser):
             return
         if self._skipped_depth:
             return
+        if tag == "ruby":
+            self._ruby_depth += 1
+        elif tag in ("rt", "rp") and not self._annotation_at:
+            self._annotation_at = self._ruby_depth
+        if self._annotation_at:
+            return
         self._in_rcdata = tag in _HTML_RCDATA_TAGS
         if tag in ("td", "th"):
             self._start_cell(attrs)
@@ -1307,6 +1315,14 @@ class _HtmlTextExtractor(HTMLParser):
             return
         if self._skipped_depth:
             return
+        # rt and rp may omit their end tags. A nested ruby inside a reading
+        # must not end the outer reading when it closes.
+        if tag in ("rt", "rp", "ruby") and self._ruby_depth == self._annotation_at:
+            self._annotation_at = 0
+        if tag == "ruby" and self._ruby_depth:
+            self._ruby_depth -= 1
+        if self._annotation_at:
+            return
         if tag in _HTML_RCDATA_TAGS:
             self._in_rcdata = False
         if tag in _HTML_BLOCK_TAGS:
@@ -1334,7 +1350,7 @@ class _HtmlTextExtractor(HTMLParser):
                 self._pre_depth = max(self._pre_depth - 1, 0)
 
     def handle_data(self, data: str) -> None:
-        if self._skipped_depth:
+        if self._skipped_depth or self._annotation_at:
             return
         if self._in_rcdata:
             data = unescape(data)
@@ -1370,6 +1386,7 @@ def _extract_html(file_bytes: bytes) -> str:
     escaped like a DOCX cell: pages laid out with tables hold whole documents
     in a cell.
 
+    Ruby text keeps the base word without its reading or fallback parentheses.
     Character references are decoded, in <title> and <textarea> too. The first
     line keeps its indentation when it comes from a ``<pre>``.
 
