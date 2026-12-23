@@ -479,11 +479,24 @@ async def _ollama_model_if_cache(
                     logger.error(f"Error in stream response: {str(e)}")
                     raise
                 finally:
+                    # The SDK generator owns the HTTP response. On disconnect
+                    # it is suspended at a yield, even if we close its client.
                     try:
-                        await ollama_client._client.aclose()
-                        logger.debug("Successfully closed Ollama client for streaming")
+                        aclose = getattr(response, "aclose", None)
+                        if aclose is not None:
+                            await aclose()
                     except Exception as close_error:
-                        logger.warning(f"Failed to close Ollama client: {close_error}")
+                        logger.warning(f"Failed to close Ollama stream: {close_error}")
+                    finally:
+                        try:
+                            await ollama_client._client.aclose()
+                            logger.debug(
+                                "Successfully closed Ollama client for streaming"
+                            )
+                        except Exception as close_error:
+                            logger.warning(
+                                f"Failed to close Ollama client: {close_error}"
+                            )
 
             stream_owns_client = True
             return inner()

@@ -91,11 +91,15 @@ async def test_a_response_without_counters_records_nothing():
 class _FakeStream:
     def __init__(self, chunks):
         self._chunks = chunks
+        self.closed = False
 
     def __aiter__(self):
         async def gen():
-            for chunk in self._chunks:
-                yield chunk
+            try:
+                for chunk in self._chunks:
+                    yield chunk
+            finally:
+                self.closed = True
 
         return gen()
 
@@ -163,6 +167,7 @@ async def test_a_disconnected_stream_is_not_billed():
     assert await agen.__anext__() == "hel"
     await agen.aclose()
 
+    assert stream.closed, "the Ollama response was left open on disconnect"
     assert tracker.get_usage()["call_count"] == 0, (
         "a stream the consumer abandoned was billed"
     )
