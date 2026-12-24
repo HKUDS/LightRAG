@@ -188,13 +188,11 @@ async def test_direct_rerank():
         )
 
         print("\n✅ Rerank Results:")
-        i = 0
-        for result in reranked_results:
+        for rank, result in enumerate(reranked_results, start=1):
             index = result["index"]
             score = result["relevance_score"]
             content = documents[index]
-            print(f"  {index}. Score: {score:.4f} | {content}...")
-            i += 1
+            print(f"  {rank}. Score: {score:.4f} | documents[{index}]: {content}")
 
     except Exception as e:
         print(f"❌ Rerank failed: {e}")
