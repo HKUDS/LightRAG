@@ -323,6 +323,71 @@ def test_lvl_restart_selects_which_higher_levels_reset(
     assert labels == expected
 
 
+def _lvl(ilvl: int, num_fmt: str, text: str) -> str:
+    return (
+        f'<w:lvl w:ilvl="{ilvl}"><w:start w:val="1"/><w:numFmt w:val="{num_fmt}"/>'
+        f'<w:lvlText w:val="{text}"/></w:lvl>'
+    )
+
+
+_LISTS = _lvl(0, "decimal", "Article %1.") + _lvl(1, "decimal", "%1.%2")
+
+
+@pytest.mark.parametrize(
+    ("link", "override", "expected"),
+    [
+        pytest.param(
+            "<w:numStyleLink w:val='Outline'/>",
+            "",
+            ("Article 1.", "1.1", "Article 2."),
+            id="linked-list-style",
+        ),
+        pytest.param(
+            "<w:numStyleLink w:val='Missing'/>", "", ("", "", ""), id="unknown-style"
+        ),
+        pytest.param(
+            _LISTS,
+            _lvl(0, "upperLetter", "Appendix %1:"),
+            ("Appendix A:", "A.1", "Appendix B:"),
+            id="level-redefined-by-num",
+        ),
+        pytest.param(
+            "<w:numStyleLink w:val='Outline'/>",
+            _lvl(0, "upperLetter", "Appendix %1:"),
+            ("Appendix A:", "A.1", "Appendix B:"),
+            id="linked-list-style-with-redefined-level",
+        ),
+    ],
+)
+def test_levels_defined_outside_the_abstract_num(
+    tmp_path, link, override, expected
+) -> None:
+    # numId 1 is the list style "Outline"; numId 2 is the list under test.
+    if override:
+        override = f'<w:lvlOverride w:ilvl="0">{override}</w:lvlOverride>'
+    path = tmp_path / "levels.docx"
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr(
+            "word/numbering.xml",
+            f'<w:numbering xmlns:w="{W}"><w:abstractNum w:abstractNumId="1">'
+            f'<w:styleLink w:val="Outline"/>{_LISTS}</w:abstractNum>'
+            f'<w:abstractNum w:abstractNumId="2">{link}</w:abstractNum>'
+            '<w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num>'
+            f'<w:num w:numId="2"><w:abstractNumId w:val="2"/>{override}</w:num>'
+            "</w:numbering>",
+        )
+        zf.writestr(
+            "word/styles.xml",
+            f'<w:styles xmlns:w="{W}"><w:style w:type="numbering" w:styleId="Outline">'
+            '<w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr></w:style></w:styles>',
+        )
+    r = NumberingResolver(str(path))
+
+    labels = tuple(r.get_label(_para(num_id="2", ilvl=i)) for i in (0, 1, 0))
+
+    assert labels == expected
+
+
 # ---------------------------------------------------------------------------
 # numFmt rendering
 # ---------------------------------------------------------------------------
