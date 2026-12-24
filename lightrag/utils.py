@@ -7188,9 +7188,8 @@ def normalize_entity_name(input_text: str, *, final_space_pass: bool = True) -> 
     :func:`remove_quotes_next_to_hangul`,
     :func:`remove_exposed_outer_quotes`, :func:`remove_arabic_tatweel`,
     :func:`compose_unicode`, :func:`remove_invisible_format_characters` and
-    :func:`remove_cjk_outer_quotes`, on the capped result, as the extraction parsers in ``lightrag.operate``
-    do (see
-    :func:`normalize_extracted_info`).
+    :func:`remove_cjk_outer_quotes`, on the capped result, as the extraction
+    parsers in ``lightrag.operate`` do (see :func:`normalize_extracted_info`).
     """
     return sanitize_and_normalize_extracted_text(
         input_text, remove_inner_quotes=True, final_space_pass=final_space_pass
@@ -7251,9 +7250,8 @@ def normalize_extracted_info(
         - Then, in a single-line value: remove the invisible format
           characters (bidirectional marks, zero width space, soft hyphen,
           byte order mark); see :func:`remove_invisible_format_characters`
-        - Finally, in a single-line value: remove the corner brackets
-          ``「」`` and ``『』`` around the whole value (``「東京タワー」`` gives
-          ``東京タワー``); see :func:`remove_cjk_outer_quotes`
+        - Finally, in a single-line value: remove ``「」`` or ``『』`` around
+          the whole value; see :func:`remove_cjk_outer_quotes`
 
     Args:
         name: Entity name to normalize
@@ -7264,19 +7262,16 @@ def normalize_extracted_info(
         multiline: whether the value is free text whose line breaks are
             kept (descriptions) or a single-line value (the default).
         final_space_pass: ``False`` leaves out the last eight rules above
-            (the second run of the space rules, the interpunct rule, the
-            Hangul quote rule, the second outer quote pass, the tatweel rule,
-            NFC, the invisible character rule and the corner bracket rule).
-            A caller that cuts the value to a length limit passes ``False``
-            and runs, on the cut value, :func:`remove_spaces_next_to_chinese`,
+            (from the second space pass to the corner bracket rule). A caller
+            that cuts the value to a length limit passes ``False`` and runs,
+            on the cut value, :func:`remove_spaces_next_to_chinese`,
             :func:`replace_araea_with_middle_dot`,
             :func:`remove_quotes_next_to_hangul`,
             :func:`remove_exposed_outer_quotes`, :func:`remove_arabic_tatweel`,
-            :func:`compose_unicode`,
-            :func:`remove_invisible_format_characters` and
-            :func:`remove_cjk_outer_quotes`, in that order: each
-            can change a value's length (NFC can lengthen it), so run before
-            the cut they let two spellings cut to one key get different ones.
+            :func:`compose_unicode`, :func:`remove_invisible_format_characters`
+            and :func:`remove_cjk_outer_quotes`, in that order: each can
+            change a value's length (NFC can lengthen it), so run before the
+            cut they let two spellings cut to one key get different ones.
 
     Returns:
         Normalized entity name
