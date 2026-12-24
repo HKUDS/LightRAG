@@ -241,8 +241,12 @@ async def _repair(repairer, *, allow_missing_rows: bool = False):
         plan.close(remove=True)
 
 
-def _two_chunk_corpus():
-    """ALICE in both chunks, BOB only in c2, ALICE--BOB only in c2."""
+def _two_chunk_corpus(c2_entities=("ALICE", "BOB")):
+    """ALICE in both chunks, BOB only in c2, ALICE--BOB only in c2.
+
+    ``c2_entities=()`` makes c2 state the relation without declaring its
+    endpoints, which an LLM often does.
+    """
     chunks = {
         "c1": {"content": "one", "llm_cache_list": ["cache-1"]},
         "c2": {"content": "two", "llm_cache_list": ["cache-2"]},
@@ -258,7 +262,7 @@ def _two_chunk_corpus():
             "cache_type": "extract",
             "chunk_id": "c2",
             "return": _extraction_payload(
-                entities=["ALICE", "BOB"], relationships=[("ALICE", "BOB")]
+                entities=c2_entities, relationships=[("ALICE", "BOB")]
             ),
             "create_time": 2,
         },
@@ -531,18 +535,25 @@ async def test_authoritative_empty_rows_from_manual_creation_survive():
     assert relation_chunks.data[relation_key] == {"chunk_ids": [], "count": 0}
 
 
-async def test_attribution_is_chunk_granular_not_document_granular():
+@pytest.mark.parametrize(
+    "c2_entities", [("ALICE", "BOB"), ()], ids=["declared", "endpoints-only"]
+)
+async def test_attribution_is_chunk_granular_not_document_granular(c2_entities):
     """BOB is named only by c2, so its row must not inherit the doc's other chunks.
+
+    A chunk that names an entity only as a relation endpoint supports it too,
+    as it does on ingestion (``_merge_edges_then_upsert``).
 
     Document-granularity seeding is explicitly forbidden: those rows feed
     ``existing_full_source_ids`` in ``_merge_edges_then_upsert``, breaking the
     relation weight contract and misclassifying chunk-subset purges.
     """
-    docs, chunks, cache, graph = _two_chunk_corpus()
+    docs, chunks, cache, graph = _two_chunk_corpus(c2_entities)
     repairer = _Repairer(docs=docs, chunks=chunks, cache=cache, graph=graph)
 
     await _repair(repairer)
 
+    assert repairer.entity_chunks.data["ALICE"]["chunk_ids"] == ["c1", "c2"]
     assert repairer.entity_chunks.data["BOB"]["chunk_ids"] == ["c2"]
     assert repairer.relation_chunks.data[make_relation_chunk_key("ALICE", "BOB")][
         "chunk_ids"

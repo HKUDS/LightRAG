@@ -883,7 +883,14 @@ async def _accumulate_cached_attribution(
                 parsed_any = True
                 if entities or relationships:
                     attributed_any = True
-                for entity_name in entities:
+                # A relation's chunk supports both endpoints, declared or not
+                # (*Endpoints kept by their edges* in
+                # docs/design/PurgeRecoveryContract.md).
+                entity_names = dict.fromkeys(entities)
+                entity_names.update(
+                    (name, None) for pair in relationships for name in pair
+                )
+                for entity_name in entity_names:
                     if disk.object_exists("entity_chunks", entity_name):
                         disk.add_row("entity_chunks", entity_name, [chunk_id])
                 for src, tgt in relationships:
