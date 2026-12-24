@@ -3,15 +3,10 @@ import asyncio
 import nest_asyncio
 
 from lightrag import LightRAG, QueryParam
-from lightrag.llm import (
-    openai_complete_if_cache,
-    nvidia_openai_embed,
-)
+from lightrag.llm.openai import openai_complete_if_cache
+from lightrag.llm.nvidia_openai import nvidia_openai_embed
 from lightrag.utils import EmbeddingFunc
 import numpy as np
-
-# for custom llm_model_func
-from lightrag.utils import locate_json_string_body_from_string
 
 nest_asyncio.apply()
 
@@ -32,7 +27,7 @@ NVIDIA_OPENAI_API_KEY = "nvapi-xxxx"  # your api key
 async def llm_model_func(
     prompt, system_prompt=None, history_messages=[], keyword_extraction=False, **kwargs
 ) -> str:
-    result = await openai_complete_if_cache(
+    return await openai_complete_if_cache(
         "nvidia/llama-3.1-nemotron-70b-instruct",
         prompt,
         system_prompt=system_prompt,
@@ -41,9 +36,6 @@ async def llm_model_func(
         base_url="https://integrate.api.nvidia.com/v1",
         **kwargs,
     )
-    if keyword_extraction:
-        return locate_json_string_body_from_string(result)
-    return result
 
 
 # custom embedding
