@@ -177,6 +177,44 @@ async def test_get_vectors_reads_matrix_for_rows_without_compressed_copy(tmp_pat
     )
 
 
+class _ComparedId(str):
+    """A requested id that counts how often a stored id is compared with it."""
+
+    comparisons = 0
+
+    def __eq__(self, other):
+        type(self).comparisons += 1
+        return str.__eq__(self, other)
+
+    __hash__ = str.__hash__
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["get_by_ids", "get_vectors_by_ids"])
+async def test_batch_lookup_does_not_compare_every_row_with_every_id(
+    tmp_path, monkeypatch, method
+):
+    """The query path asks for up to 1024 chunk vectors at once, on the event
+    loop: the lookup must hash the ids, not scan them once per stored row."""
+    storage = _make_storage(tmp_path, _CountingEmbed())
+    await storage.initialize()
+    stored = [f"id{i}" for i in range(50)]
+    await storage.upsert({doc_id: {"content": doc_id} for doc_id in stored})
+    await storage.index_done_callback()
+
+    monkeypatch.setattr(_ComparedId, "comparisons", 0)
+    requested = [_ComparedId(doc_id) for doc_id in reversed(stored)]
+    found = await getattr(storage, method)(requested)
+    comparisons = _ComparedId.comparisons
+
+    if method == "get_by_ids":
+        assert [row["content"] for row in found] == stored[::-1]
+    else:
+        assert sorted(found) == sorted(stored)
+    assert comparisons <= len(stored)
+
+
 @pytest.mark.offline
 @pytest.mark.asyncio
 async def test_reupsert_after_get_vectors_clears_cached_vector(tmp_path):
