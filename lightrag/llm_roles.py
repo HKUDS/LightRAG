@@ -189,9 +189,10 @@ def _role_cache_system_prompt_seed(spec: RoleSpec) -> bool | None:
     """Construction-time ``cache_system_prompt`` seed for one role, read from
     ``{ROLE}_LLM_CACHE_SYSTEM_PROMPT`` alone; ``None`` when unset or blank.
 
-    Turn it on for the ``extract`` role only: the query roles put the
-    retrieved context into the system prompt, so there every call would pay
-    for a cache write that is almost never read.
+    Use it for the ``extract`` role only: the query roles put the retrieved
+    context into the system prompt, so there every call would pay for a cache
+    write that is almost never read. On Anthropic that role caches by default
+    (:func:`_caches_system_prompt_by_default`), so ``false`` turns it off.
     """
     return _optional_env_bool(_cache_system_prompt_env_key(spec))
 
@@ -208,6 +209,22 @@ def _supports_cache_system_prompt(func: Callable[..., object]) -> bool:
         return "cache_system_prompt" in inspect.signature(func).parameters
     except (TypeError, ValueError):
         return False
+
+
+def _caches_system_prompt_by_default(role: str, func: Callable[..., object]) -> bool:
+    """Whether ``role`` caches its system prompt when no setting decides it.
+
+    Only ``extract`` does: every chunk of an extraction run sends the same
+    system prompt. ``func`` must agree by declaring ``cache_system_prompt``
+    with a default of ``None``, as the Anthropic functions do.
+    ``bedrock_complete`` declares ``False``, because not every Bedrock model
+    accepts a cache point.
+    """
+    return (
+        role == "extract"
+        and _supports_cache_system_prompt(func)
+        and inspect.signature(func).parameters["cache_system_prompt"].default is None
+    )
 
 
 class _RoleLLMMixin:
@@ -292,22 +309,26 @@ class _RoleLLMMixin:
         return self.llm_model_kwargs
 
     def _get_effective_role_llm_kwargs(self, role: str) -> dict[str, Any]:
-        state = self._role_llm_states[self._normalize_llm_role(role)]
+        role = self._normalize_llm_role(role)
+        state = self._role_llm_states[role]
         return self._apply_cache_system_prompt_seed(
-            state, self._get_role_llm_kwargs_before_seed(state)
+            role, state, self._get_role_llm_kwargs_before_seed(state)
         )
 
     @staticmethod
     def _apply_cache_system_prompt_seed(
-        state: _RoleLLMState, kwargs: dict[str, Any]
+        role: str, state: _RoleLLMState, kwargs: dict[str, Any]
     ) -> dict[str, Any]:
-        """Return ``kwargs`` with the role's env seed added, without mutating it.
+        """Return ``kwargs`` with the role's env seed, or without one the
+        role's default, added. Never mutates ``kwargs``.
 
         An explicit ``cache_system_prompt`` already in ``kwargs`` wins, and a
         role function that does not declare the parameter never receives the
         seed (:func:`_supports_cache_system_prompt`).
         """
         seed = state.cache_system_prompt_seed
+        if seed is None and _caches_system_prompt_by_default(role, state.raw_func):
+            seed = True
         if seed is None or "cache_system_prompt" in kwargs:
             return kwargs
         if not _supports_cache_system_prompt(state.raw_func):
