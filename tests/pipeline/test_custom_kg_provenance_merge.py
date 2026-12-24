@@ -31,6 +31,8 @@ DOC_ID = "doc-v3"
 DOC_CHUNK = "doc-v3-chunk-000"
 CURATED_TEXT = "Curated note about Foo."
 CURATED_CHUNK = compute_mdhash_id(CURATED_TEXT, prefix="chunk-")
+SECOND_TEXT = "Second chunk of the curated note."
+SECOND_CHUNK = compute_mdhash_id(SECOND_TEXT, prefix="chunk-")
 
 
 class _Characters:
@@ -80,14 +82,18 @@ async def _insert_doc(rag: LightRAG) -> None:
     assert node["source_id"] == DOC_CHUNK
 
 
-def _custom_kg(*, entities=True, relationships=True, weight=1.0) -> dict:
+def _custom_kg(
+    *, entities=True, relationships=True, weight=1.0, texts=(CURATED_TEXT,)
+) -> dict:
     return {
         "chunks": [
             {
-                "content": CURATED_TEXT,
+                "content": text,
                 "source_id": "curated",
+                "chunk_order_index": index,
                 "file_path": "curated.md",
             }
+            for index, text in enumerate(texts)
         ],
         "entities": [
             {
@@ -215,36 +221,65 @@ async def test_empty_tracking_row_is_not_reseeded_from_stale_source_id(rag):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("stored_weight", "curated_weight", "expected"),
+    ("stored_weight", "curated_weight", "texts", "expected"),
     [
-        (1.0, 1.0, 2.0),  # raised to the merged evidence count
-        (5.0, 1.0, 5.0),  # an accumulated weight is not lowered
-        (1.0, 7.5, 7.5),  # a curated boost still applies
+        (1.0, 1.0, [CURATED_TEXT], 2.0),  # raised to the merged evidence count
+        (5.0, 1.0, [CURATED_TEXT], 5.0),  # an accumulated weight is not lowered
+        (1.0, 7.5, [CURATED_TEXT], 7.5),  # a curated boost still applies
+        (1.0, 1.0, [CURATED_TEXT, SECOND_TEXT], 3.0),  # both chunks are evidence
     ],
 )
-async def test_merged_relation_weight(rag, stored_weight, curated_weight, expected):
+async def test_merged_relation_weight(
+    rag, stored_weight, curated_weight, texts, expected
+):
     await _insert_doc(rag)
     graph = rag.chunk_entity_relation_graph
     edge = await graph.get_edge("Foo", "Bar")
     await graph.upsert_edge("Foo", "Bar", {**edge, "weight": stored_weight})
 
-    await rag.ainsert_custom_kg(_custom_kg(weight=curated_weight))
+    await rag.ainsert_custom_kg(_custom_kg(weight=curated_weight, texts=texts))
 
     assert (await graph.get_edge("Foo", "Bar"))["weight"] == expected
 
 
 @pytest.mark.asyncio
-async def test_new_objects_get_tracking_rows(rag):
-    await rag.ainsert_custom_kg(_custom_kg())
+@pytest.mark.parametrize(
+    ("texts", "source_limit", "tracked", "cited"),
+    [
+        ([CURATED_TEXT], None, [CURATED_CHUNK], [CURATED_CHUNK]),
+        # Chunks sharing a source_id all belong to the objects naming it.
+        (
+            [CURATED_TEXT, SECOND_TEXT],
+            None,
+            [CURATED_CHUNK, SECOND_CHUNK],
+            [CURATED_CHUNK, SECOND_CHUNK],
+        ),
+        # A new edge applies its source limit as a new node does.
+        (
+            [CURATED_TEXT, SECOND_TEXT],
+            1,
+            [CURATED_CHUNK, SECOND_CHUNK],
+            [CURATED_CHUNK],
+        ),
+    ],
+    ids=["one-chunk", "shared-source-id", "shared-source-id-over-limit"],
+)
+async def test_new_objects_get_tracking_rows(rag, texts, source_limit, tracked, cited):
+    if source_limit is not None:
+        rag.max_source_ids_per_entity = source_limit
+        rag.max_source_ids_per_relation = source_limit
+    await rag.ainsert_custom_kg(_custom_kg(texts=texts))
 
     graph = rag.chunk_entity_relation_graph
     foo = await graph.get_node("Foo")
-    assert foo["source_id"] == CURATED_CHUNK
+    assert _ids(foo["source_id"]) == cited
     assert foo["file_path"] == "curated.md"
     # Bar is created as a placeholder endpoint from the relationship.
     bar = await graph.get_node("Bar")
-    assert (bar["description"], bar["source_id"]) == ("UNKNOWN", CURATED_CHUNK)
-    assert await _tracking(rag) == ([CURATED_CHUNK],) * 3
+    assert (bar["description"], _ids(bar["source_id"])) == ("UNKNOWN", cited)
+    edge = await graph.get_edge("Foo", "Bar")
+    assert (_ids(edge["source_id"]), edge["weight"]) == (cited, len(cited))
+    assert await _tracking(rag) == (tracked,) * 3
 
 
 @pytest.mark.asyncio

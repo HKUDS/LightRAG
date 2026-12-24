@@ -1763,6 +1763,10 @@ applies to the stored edge and the custom one:
 weight = max(custom weight, stored weight, distinct merged real source IDs)
 ```
 
+The `source_id` of an `insert_custom_kg` relationship is one source when its
+weight is validated, even when several chunks share it. The stored edge lists
+each of those chunks, and its weight is raised to their number.
+
 ### Chunk tracking across a rename or merge
 
 A rename and a merge do not drop chunk tracking, they migrate it: the row moves
@@ -1873,6 +1877,10 @@ provenance: the custom chunk is added to the chunk tracking rows
 an existing relationship endpoint gains the relationship's chunk, as a document
 merge does. Deleting a document that contributed to the object therefore keeps
 it, attributed to the custom chunk.
+
+`source_id` names the chunk an entity or a relationship comes from. Several
+chunks may share one, for example the chunks of one document: the entity or
+relationship is then attributed to all of them.
 
 * Other Entity and Relation Operations
   - **create_entity**: Creates a new entity with specified attributes
