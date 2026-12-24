@@ -57,9 +57,8 @@ def _union_ids(tracked: list[str] | None, graph_sources: list[str]) -> list[str]
 
     Both inputs are already flat id lists — the graph half was just split on
     ``GRAPH_FIELD_SEP`` by :func:`_split_sources`, the tracking half is a
-    stored list — so this does not re-run the write-path normalization
-    (``merge_source_ids``), which re-splits every element with a regex and
-    costs several times the whole audit on a large graph. A joined element is
+    stored list — so this does not go through the write-path normalization
+    (``merge_source_ids``) and its upstream-bug logging. A joined element is
     still split, so a legacy or hand-written row cannot smuggle one in, and a
     non-string element is coerced rather than dropped, as ``merge_source_ids``
     does: dropping it would narrow the provenance this audit certifies.

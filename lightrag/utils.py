@@ -8874,10 +8874,15 @@ def merge_source_ids(
                     f"merge_source_ids splitting a GRAPH_FIELD_SEP-joined value "
                     f"{source_id!r}; callers are expected to pass individual ids"
                 )
-            # split_string_by_multi_markers already strips each fragment and
-            # drops the empty ones, so a whitespace-only element yields nothing.
-            for sid in split_string_by_multi_markers(source_id, [GRAPH_FIELD_SEP]):
-                if sid not in seen:
+                fragments = source_id.split(GRAPH_FIELD_SEP)
+            else:
+                # The normal case. A relation merge re-merges the whole chunk
+                # list of each endpoint, so an entity found in thousands of
+                # chunks brings every one of them here once per relation.
+                fragments = (source_id,)
+            for sid in fragments:
+                sid = sid.strip()
+                if sid and sid not in seen:
                     seen.add(sid)
                     merged.append(sid)
 
