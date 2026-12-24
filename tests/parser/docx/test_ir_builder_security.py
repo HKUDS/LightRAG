@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from lightrag.parser.docx.ir_builder import NativeDocxIRBuilder
+from lightrag.sidecar.writer import write_sidecar
 
 
 def _build_ir(content: str):
@@ -102,3 +105,45 @@ def test_native_docx_ir_drops_non_asset_path_without_salvage() -> None:
     assert drawing.asset_ref == ""
     assert drawing.src == ""
     assert ir.assets == []
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("token", "markup", "collection", "key"),
+    [
+        ("{{TBL:tb1}}", '<table>[["A", "B"]]</table>', "tables", "tb1"),
+        ("{{EQ:eq1}}", "<equation>x^2</equation>", "equations", "eq1"),
+        ("{{EQI:eq1}}", "inline <equation>x^2</equation> end", "equations", "eq1"),
+        (
+            "{{IMG:im1}}",
+            '<drawing id="1" name="fig" format="png" src="https://example.com/a.png" />',
+            "drawings",
+            "im1",
+        ),
+    ],
+)
+def test_native_docx_ir_reserves_source_placeholder_tokens(
+    tmp_path: Path, token: str, markup: str, collection: str, key: str
+) -> None:
+    ir = NativeDocxIRBuilder().normalize(
+        [
+            {"uuid": "p1", "uuid_end": "p1", "content": f"Literal {token}.\n{markup}"},
+            {"uuid": "p2", "uuid_end": "p2", "content": f"Later {token} example."},
+        ],
+        document_name="doc.docx",
+        asset_dir_name="doc.blocks.assets",
+    )
+    (item,) = getattr(ir.blocks[0], collection)
+    assert item.placeholder_key != key
+    assert ir.blocks[0].content_template.startswith(f"Literal {token}.\n")
+    assert ir.blocks[1].content_template == f"Later {token} example."
+
+    out = write_sidecar(
+        ir,
+        parsed_dir=tmp_path / "doc.parsed",
+        doc_id="doc-1234",
+        engine="native",
+    )
+    assert f"Literal {token}." in out["content"]
+    assert f"Later {token} example." in out["content"]
+    assert out["content"].count(token) == 2

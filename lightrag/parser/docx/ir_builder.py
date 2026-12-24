@@ -51,6 +51,7 @@ from lightrag.sidecar.ir import (
     IRPosition,
     IRTable,
 )
+from lightrag.sidecar.placeholders import PLACEHOLDER_TOKEN_RE
 
 
 # The parser emits each table as a line of its own holding the JSON rows,
@@ -69,10 +70,18 @@ def _normalize_dimension(rows_value: Any) -> tuple[int, int]:
     return num_rows, num_cols
 
 
-def _placeholder_keyspace() -> Callable[[str], str]:
+def _placeholder_keyspace(reserved: set[str] | None = None) -> Callable[[str], str]:
     """Return a fresh counter producing ``{prefix}{N}`` keys (1-indexed)."""
     counter = itertools.count(1)
-    return lambda prefix: f"{prefix}{next(counter)}"
+    blocked = reserved or set()
+
+    def next_key(prefix: str) -> str:
+        while True:
+            key = f"{prefix}{next(counter)}"
+            if key not in blocked:
+                return key
+
+    return next_key
 
 
 def _safe_asset_ref_from_path(path_val: str, asset_prefix: str) -> str | None:
@@ -259,7 +268,13 @@ class NativeDocxIRBuilder:
         asset_dir_name: str,
         parse_metadata: dict[str, Any] | None = None,
     ) -> IRDoc:
-        next_key = _placeholder_keyspace()
+        # Reserve author-written IR token examples across the whole document.
+        source_keys = {
+            match.group(2)
+            for block in blocks
+            for match in PLACEHOLDER_TOKEN_RE.finditer(block.get("content") or "")
+        }
+        next_key = _placeholder_keyspace(source_keys)
         ir_blocks: list[IRBlock] = []
         assets: list[AssetSpec] = []
         seen_asset_refs: set[str] = set()
