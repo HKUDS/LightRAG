@@ -6904,6 +6904,10 @@ _OUTER_QUOTE_PAIRS = (('"', '"'), ("'", "'"), ("“", "”"), ("‘", "’"), ("
 # previous result, so a new pair there can only merge names.
 _EXPOSED_OUTER_QUOTE_PAIRS = (*_OUTER_QUOTE_PAIRS, ("«", "»"))
 
+# The pairs the last rule removes: the ones above, then the corner brackets
+# 「」 and 『』 that Japanese and traditional Chinese quote with.
+_CJK_OUTER_QUOTE_PAIRS = (*_EXPOSED_OUTER_QUOTE_PAIRS, ("「", "」"), ("『", "』"))
+
 
 def _remove_outer_quote_pairs(
     text: str, pairs: tuple[tuple[str, str], ...] = _OUTER_QUOTE_PAIRS
@@ -7109,6 +7113,29 @@ def remove_invisible_format_characters(text: str) -> str:
     return cleaned
 
 
+def remove_cjk_outer_quotes(text: str) -> str:
+    """Remove the corner brackets ``「」`` and ``『』`` around a whole name.
+
+    Japanese and traditional Chinese quote with them, and an LLM keeps them
+    around a name in some chunks and drops them in others, so
+    ``「東京タワー」`` and ``東京タワー`` were two names for one entity.
+    Brackets inside a name stay (``小説『雪国』``), as book title marks do.
+    The pairs of :func:`remove_exposed_outer_quotes` that removing a bracket
+    exposes go too (``「"東京"」``), with the same exceptions: a pair stays
+    when nothing would be left without it (``「」``), or only what the
+    numeric filters reject (``「12」``).
+
+    This is the last rule of :func:`normalize_extracted_info`, on the final
+    value, after :func:`remove_invisible_format_characters`, so it is a
+    function of the previous result and can only merge names. Run before
+    that rule or :func:`compose_unicode`, it would split: ``「A」`` and
+    ``「A」`` followed by a zero width space were one name, and the bracket
+    rule would see the pair in the first only. It makes a name shorter, so a
+    caller that cuts a name to a length limit runs it on the cut name, last.
+    """
+    return _remove_exposed_pairs(text, _CJK_OUTER_QUOTE_PAIRS)
+
+
 def sanitize_and_normalize_extracted_text(
     input_text: str,
     remove_inner_quotes=False,
@@ -7160,8 +7187,8 @@ def normalize_entity_name(input_text: str, *, final_space_pass: bool = True) -> 
     then :func:`replace_araea_with_middle_dot`,
     :func:`remove_quotes_next_to_hangul`,
     :func:`remove_exposed_outer_quotes`, :func:`remove_arabic_tatweel`,
-    :func:`compose_unicode` and :func:`remove_invisible_format_characters`,
-    on the capped result, as the extraction parsers in ``lightrag.operate``
+    :func:`compose_unicode`, :func:`remove_invisible_format_characters` and
+    :func:`remove_cjk_outer_quotes`, on the capped result, as the extraction parsers in ``lightrag.operate``
     do (see
     :func:`normalize_extracted_info`).
     """
@@ -7221,9 +7248,12 @@ def normalize_extracted_info(
         - Then, in a single-line value: write the value in Unicode NFC, so
           a letter written with a combining mark is the same name as the
           precomposed letter; see :func:`compose_unicode`
-        - Finally, in a single-line value: remove the invisible format
+        - Then, in a single-line value: remove the invisible format
           characters (bidirectional marks, zero width space, soft hyphen,
           byte order mark); see :func:`remove_invisible_format_characters`
+        - Finally, in a single-line value: remove the corner brackets
+          ``「」`` and ``『』`` around the whole value (``「東京タワー」`` gives
+          ``東京タワー``); see :func:`remove_cjk_outer_quotes`
 
     Args:
         name: Entity name to normalize
@@ -7233,17 +7263,18 @@ def normalize_extracted_info(
             contains no corresponding quote characters.
         multiline: whether the value is free text whose line breaks are
             kept (descriptions) or a single-line value (the default).
-        final_space_pass: ``False`` leaves out the last seven rules above
+        final_space_pass: ``False`` leaves out the last eight rules above
             (the second run of the space rules, the interpunct rule, the
             Hangul quote rule, the second outer quote pass, the tatweel rule,
-            NFC and the invisible character rule). A caller that cuts the
-            value to a length limit passes ``False`` and runs, on the cut
-            value, :func:`remove_spaces_next_to_chinese`,
+            NFC, the invisible character rule and the corner bracket rule).
+            A caller that cuts the value to a length limit passes ``False``
+            and runs, on the cut value, :func:`remove_spaces_next_to_chinese`,
             :func:`replace_araea_with_middle_dot`,
             :func:`remove_quotes_next_to_hangul`,
             :func:`remove_exposed_outer_quotes`, :func:`remove_arabic_tatweel`,
-            :func:`compose_unicode` and
-            :func:`remove_invisible_format_characters`, in that order: each
+            :func:`compose_unicode`,
+            :func:`remove_invisible_format_characters` and
+            :func:`remove_cjk_outer_quotes`, in that order: each
             can change a value's length (NFC can lengthen it), so run before
             the cut they let two spellings cut to one key get different ones.
 
@@ -7382,6 +7413,9 @@ def normalize_extracted_info(
         # which the rules above no longer see: accepted, it only leaves names
         # apart. Last, so it only merges.
         name = remove_invisible_format_characters(name)
+        # The corner brackets come after it, so a bracket pair it exposes
+        # goes too, and they take only the previous name.
+        name = remove_cjk_outer_quotes(name)
 
     return name
 

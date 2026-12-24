@@ -31,6 +31,7 @@ from lightrag.utils import (
     compose_unicode,
     remove_arabic_tatweel,
     remove_invisible_format_characters,
+    remove_cjk_outer_quotes,
     remove_exposed_outer_quotes,
     remove_spaces_next_to_chinese,
     remove_quotes_next_to_hangul,
@@ -290,10 +291,10 @@ def _finalize_extracted_identifier(
     ``identifier`` must come from ``normalize_entity_name(...,
     final_space_pass=False)``. The passes (the second space pass, the
     interpunct rule, the Hangul quote rule, the second outer quote pass, the
-    tatweel rule, NFC and, last, the invisible character rule) run after the
-    cap, never before it: each can make a name shorter (the interpunct rule in
-    bytes), so cutting its output can
-    give two spellings different keys where the cut of the previous rules gave
+    tatweel rule, NFC, the invisible character rule and, last, the corner
+    bracket rule) run after the cap, never before it: each can make a name
+    shorter (the interpunct rule in bytes), so cutting its output can give
+    two spellings different keys where the cut of the previous rules gave
     them one, which breaks the merge-only rule of
     :func:`normalize_extracted_info`.
     Running them on the capped key keeps the new key a function of the stored
@@ -310,14 +311,17 @@ def _finalize_extracted_identifier(
         )
     )
     # NFC can lengthen a few characters (U+0958 becomes two code points), so
-    # the composed key is cut again. The invisible character rule only
-    # shortens, so it runs on that cut. Each step takes only the previous key.
-    return remove_invisible_format_characters(
-        _truncate_entity_identifier(
-            compose_unicode(finalized),
-            DEFAULT_ENTITY_NAME_MAX_LENGTH,
-            chunk_key,
-            identifier_role,
+    # the composed key is cut again. The invisible character rule and the
+    # corner bracket rule only shorten, so they run on that cut, in that
+    # order. Each step takes only the previous key.
+    return remove_cjk_outer_quotes(
+        remove_invisible_format_characters(
+            _truncate_entity_identifier(
+                compose_unicode(finalized),
+                DEFAULT_ENTITY_NAME_MAX_LENGTH,
+                chunk_key,
+                identifier_role,
+            )
         )
     )
 

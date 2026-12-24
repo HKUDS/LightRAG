@@ -16,8 +16,9 @@ guillemets ``« »``, runs behind the Hangul quote rule.
 
 The Arabic tatweel rule shortens a name too, so it runs after the cap.
 
-NFC runs after it, last of all. It can lengthen a few characters (U+0958
-becomes two code points), so the composed key is cut again.
+NFC runs after it. It can lengthen a few characters (U+0958 becomes two
+code points), so the composed key is cut again. The invisible character rule
+and, last of all, the corner bracket rule (``「」``, ``『』``) run on that cut.
 
 The merge-only rule is in "Entity name normalization changes",
 docs/design/PurgeRecoveryContract.md.
@@ -104,17 +105,30 @@ _PATHS = pytest.mark.parametrize(
 )
 
 
+_BRACKETED = "「" + "A" * (DEFAULT_ENTITY_NAME_MAX_LENGTH - 3) + "」"
+
+
 @pytest.mark.asyncio
 @_PATHS
-async def test_spellings_cut_to_one_key_still_share_it(parse):
-    spellings = [_PREFIX + " B", _PREFIX + ' "苹果"']
-    old_key = _stored_key_before_the_second_pass(spellings[0])
-    assert {_stored_key_before_the_second_pass(raw) for raw in spellings} == {old_key}
-
+@pytest.mark.parametrize(
+    "spellings, key",
+    [
+        (
+            [_PREFIX + " B", _PREFIX + ' "苹果"'],
+            _stored_key_before_the_second_pass(_PREFIX + " B"),
+        ),
+        # The cut keeps the zero width space and drops X, and the invisible
+        # character rule removes it: both were stored as _BRACKETED, so the
+        # corner bracket rule, behind it, takes both brackets off both.
+        ([_BRACKETED, _BRACKETED + "\u200bX"], _BRACKETED[1:-1]),
+    ],
+    ids=["second_space_pass", "corner_brackets"],
+)
+async def test_spellings_cut_to_one_key_still_share_it(parse, spellings, key):
     nodes, _edges = await parse(entities=spellings)
 
-    assert list(nodes) == [old_key]
-    assert len(nodes[old_key]) == 2
+    assert list(nodes) == [key]
+    assert len(nodes[key]) == 2
 
 
 @pytest.mark.asyncio
@@ -133,6 +147,15 @@ async def test_spellings_cut_to_one_key_still_share_it(parse):
         (['"삼성"전자', "삼성전자", "“삼성”전자"], "삼성전자"),
         (["《三体》", "《三体》”", "“《三体》"], "三体"),
         (["«الأم»", "الأم", '"«الأم»"'], "الأم"),
+        (
+            [
+                "「東京タワー」",
+                "東京タワー",
+                '"「東京タワー」"',
+                "「東京タワー」\u200b",
+            ],
+            "東京タワー",
+        ),
         # The outer quote pass runs behind the Hangul rule: in front of it, it
         # would take the first spelling's pair and split these two.
         (['".삼"‘', '".삼'], '".삼'),
@@ -150,6 +173,7 @@ async def test_spellings_cut_to_one_key_still_share_it(parse):
         "hangul_quotes",
         "exposed_outer_quotes",
         "guillemets",
+        "cjk_quotes",
         "outer_quotes_after_hangul_rule",
         "outer_quotes_around_nothing",
         "outer_quotes_around_filtered_number",

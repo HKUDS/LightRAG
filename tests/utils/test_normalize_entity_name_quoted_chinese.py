@@ -12,7 +12,9 @@ The outer quote rule ran before the inner quote removal and the strip too, so
 ``'"Hamlet"'`` kept its double quotes while ``"'Hamlet'"`` lost both pairs. It
 now runs once more on the final single-line result as well, and that run also
 removes the guillemets ``« »``, which the first run does not know: ``«الأم»``
-and ``الأم`` were two names for one entity.
+and ``الأم`` were two names for one entity. The CJK corner brackets ``「」``
+and ``『』`` go in a rule of their own, last of all: ``「東京タワー」`` and
+``東京タワー`` were two names too.
 
 Korean statutes write the interpunct as the letter ``ㆍ`` (U+318D), and an LLM
 writes ``·`` (U+00B7) in some chunks, so ``일ㆍ가정`` and ``일·가정`` were two
@@ -92,6 +94,19 @@ pytestmark = pytest.mark.offline
         # one loop for all would keep both pairs here, since removing them
         # leaves nothing, while the name was stored as «».
         ('"«»"”', "«»"),
+        # The CJK corner brackets go in the last rule, at the edges only.
+        ("「東京タワー」", "東京タワー"),
+        ("『三体』", "三体"),
+        ("「삼성전자」", "삼성전자"),
+        ('"「東京タワー」"', "東京タワー"),
+        ('「"東京"」', "東京"),
+        ("小説『雪国』", "小説『雪国』"),
+        ("「」", "「」"),
+        ("«「」»", "「」"),
+        ("「12」", "「12」"),
+        # ...behind the invisible character rule, which was the last one: the
+        # name was stored as 「東京タワー」, like the spelling without it.
+        ("「東京タワー」\u200b", "東京タワー"),
         # ...but only behind the Hangul rule, which removes this closing quote
         # first: the name was stored as '".삼', like the spelling without it.
         ('".삼"‘', '".삼'),
@@ -240,6 +255,10 @@ _COMBINING_PIECES = ["A", "e", "\u0301", "é", "\u0627", "\u0653", "\u0622", " "
 # (the strip of the exposed edges) and the quotes of the first pass.
 _GUILLEMET_PIECES = ["A", "1", ".", " ", '"', "“", "《", "«", "»"]
 
+# The corner brackets next to the same pieces, the guillemets and an invisible
+# character, which the rules before theirs remove.
+_CJK_QUOTE_PIECES = ["A", "1", ".", " ", '"', "«", "»", "「", "」", "『", "\u200b"]
+
 # Invisible format characters next to text, a digit and a dot (the numeric
 # filters), a space, a quote and a Chinese character.
 _INVISIBLE_PIECES = ["A", "1", ".", " ", '"', "苹", "\u200b", "\u200f", "\u00ad"]
@@ -259,6 +278,7 @@ def _generated_names(pieces):
         _HANGUL_PIECES,
         _ARABIC_PIECES,
         _GUILLEMET_PIECES,
+        _CJK_QUOTE_PIECES,
         _COMBINING_PIECES,
         _INVISIBLE_PIECES,
     ],
@@ -268,6 +288,7 @@ def _generated_names(pieces):
         "hangul",
         "arabic",
         "guillemets",
+        "cjk_quotes",
         "combining",
         "invisible",
     ],
