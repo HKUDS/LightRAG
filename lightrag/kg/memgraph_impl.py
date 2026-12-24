@@ -1608,9 +1608,12 @@ class MemgraphStorage(BaseGraphStorage):
                     )
 
             except Exception as e:
-                logger.warning(
+                # Same reasoning as get_popular_labels: an empty graph and a
+                # failed query must not share a return value.
+                logger.error(
                     f"[{self.workspace}] Memgraph error during subgraph query: {str(e)}"
                 )
+                raise
 
         return result
 

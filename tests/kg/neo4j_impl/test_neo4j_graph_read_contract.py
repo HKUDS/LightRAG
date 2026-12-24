@@ -1,12 +1,16 @@
-"""Read-path contract Neo4JStorage shares with the other graph backends.
+"""Read-path contracts Neo4JStorage shares with the other graph backends.
 
 ``get_node_edges`` must return None for a node that does not exist and ``[]``
 for one that exists with no relations. Answering ``[]`` for both makes a
 deleted entity indistinguishable from an isolated one, which is the whole point
 of the ``list | None`` return type in BaseGraphStorage.
+
+``get_knowledge_graph("*")`` must raise when its query fails: an empty result
+means the graph holds no entities.
 """
 
 import pytest
+from neo4j import exceptions as neo4j_exceptions
 
 from lightrag.kg.neo4j_impl import Neo4JStorage
 
@@ -266,3 +270,18 @@ async def test_get_edges_batch_returns_existing_edges_with_defaults():
     query, _ = calls[0]
     assert "collect(properties(r)) AS edges" in query
     assert "RETURN collect([src_id, tgt_id, edges]) AS rows" in query
+
+
+@pytest.mark.asyncio
+async def test_get_knowledge_graph_star_raises_on_client_error():
+    """A transaction timeout is a ClientError, and "*" has no APOC fallback."""
+    storage, _ = _make_storage([])
+
+    class _FailingSession(_FakeSession):
+        async def run(self, query, parameters=None, **params):
+            raise neo4j_exceptions.ClientError("transaction timed out")
+
+    storage._driver.session = lambda **kwargs: _FailingSession(None, [])
+
+    with pytest.raises(neo4j_exceptions.ClientError, match="transaction timed out"):
+        await storage.get_knowledge_graph("*")

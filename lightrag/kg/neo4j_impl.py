@@ -1717,16 +1717,20 @@ class Neo4JStorage(BaseGraphStorage):
                     )
 
             except neo4jExceptions.ClientError as e:
+                if node_label == "*":
+                    # The wildcard query uses no APOC, so there is nothing to
+                    # fall back to: this is a real failure, such as a
+                    # transaction timeout. An empty result would report it as
+                    # a graph with no entities.
+                    logger.error(
+                        f"[{self.workspace}] Neo4j error during graph query: {str(e)}"
+                    )
+                    raise
                 logger.warning(f"[{self.workspace}] APOC plugin error: {str(e)}")
-                if node_label != "*":
-                    logger.warning(
-                        f"[{self.workspace}] Neo4j: falling back to basic Cypher recursive search..."
-                    )
-                    return await self._robust_fallback(node_label, max_depth, max_nodes)
-                else:
-                    logger.warning(
-                        f"[{self.workspace}] Neo4j: APOC plugin error with wildcard query, returning empty result"
-                    )
+                logger.warning(
+                    f"[{self.workspace}] Neo4j: falling back to basic Cypher recursive search..."
+                )
+                return await self._robust_fallback(node_label, max_depth, max_nodes)
 
         return result
 

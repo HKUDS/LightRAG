@@ -1584,9 +1584,9 @@ class TestMongoGraphReadContract:
 
 
 class TestMongoLabelHelpersFailLoud:
-    """A database error in the label helpers must propagate.
+    """A database error in the label helpers and the graph view must propagate.
 
-    Returning [] reports a dead database as "this graph has no entities" --
+    Returning an empty result reports a dead database as "this graph has no entities" --
     and /graph/label/popular already turns an exception into a 500, so the
     swallow was the only thing standing between the user and an accurate error.
     """
@@ -1632,6 +1632,25 @@ class TestMongoLabelHelpersFailLoud:
 
         with pytest.raises(PyMongoError, match="scan failed"):
             await s.search_labels("alpha")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "query_error, expected",
+        [("connection reset", "connection reset"), ("memory limit", "find failed")],
+        ids=["query", "memory-limit-fallback"],
+    )
+    async def test_get_knowledge_graph_raises_when_no_query_answers(
+        self, query_error, expected
+    ):
+        """A failed graph view is not an empty graph. The memory-limit error has
+        a simpler query to fall back to; if that fails too, its error is raised."""
+        s = self._make_storage()
+        s.global_config = {"max_graph_nodes": 1000}
+        s.collection.count_documents = AsyncMock(side_effect=PyMongoError(query_error))
+        s.collection.find = Mock(side_effect=PyMongoError("find failed"))
+
+        with pytest.raises(PyMongoError, match=expected):
+            await s.get_knowledge_graph("*")
 
     @pytest.mark.asyncio
     async def test_search_labels_still_returns_empty_for_an_empty_graph(self):

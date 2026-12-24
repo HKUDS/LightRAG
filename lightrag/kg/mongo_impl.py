@@ -3737,8 +3737,12 @@ class MongoGraphStorage(BaseGraphStorage):
                     logger.error(
                         f"[{self.workspace}] Fallback query also failed: {str(fallback_error)}"
                     )
+                    raise
             else:
+                # Raise, never return an empty graph: the caller could not
+                # tell it from a graph with no entities.
                 logger.error(f"[{self.workspace}] MongoDB query failed: {str(e)}")
+                raise
 
         return result
 
