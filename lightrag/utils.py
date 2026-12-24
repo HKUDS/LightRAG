@@ -5652,6 +5652,10 @@ def _markdown_table_cell(value: Any) -> str:
     return re.sub(r"\r\n|\r|\n", "<br>", text)
 
 
+# Entities or relations read from the graph storage per call by the export.
+_EXPORT_GRAPH_BATCH_SIZE = 500
+
+
 async def aexport_data(
     chunk_entity_relation_graph,
     entities_vdb,
@@ -5714,19 +5718,35 @@ async def aexport_data(
         entities_data.append(entity_row)
 
     # --- Relations ---
-    # Relations are undirected: has_edge(a, b) and has_edge(b, a) answer for
-    # the same edge, so probe each unordered pair once. Probing ordered pairs
-    # exported every relation twice, once per orientation.
-    for src_index, src_entity in enumerate(all_entities):
-        for tgt_entity in all_entities[src_index + 1 :]:
-            edge_exists = await chunk_entity_relation_graph.has_edge(
-                src_entity, tgt_entity
+    # Relations are undirected, so each one is listed under both endpoints and
+    # exported once, from the endpoint that comes first in all_entities. The
+    # listing only names the pairs: get_all_edges() and iter_edges() would
+    # overwrite stored "source"/"target" properties with the endpoint names.
+    entity_index = {name: index for index, name in enumerate(all_entities)}
+    for start in range(0, len(all_entities), _EXPORT_GRAPH_BATCH_SIZE):
+        entity_batch = all_entities[start : start + _EXPORT_GRAPH_BATCH_SIZE]
+        incident = await chunk_entity_relation_graph.get_nodes_edges_batch(entity_batch)
+        pairs: list[tuple[str, str]] = []
+        for src_index, src_entity in enumerate(entity_batch, start):
+            # The queried entity may be on either side of a listed edge. An
+            # endpoint with no node of its own is not in all_entities.
+            tgt_indexes = {
+                entity_index.get(tgt if src == src_entity else src, -1)
+                for src, tgt in incident.get(src_entity) or []
+            }
+            pairs.extend(
+                (src_entity, all_entities[tgt_index])
+                for tgt_index in sorted(tgt_indexes)
+                if tgt_index > src_index
             )
-            if edge_exists:
-                # Get edge information from graph
-                edge_data = await chunk_entity_relation_graph.get_edge(
-                    src_entity, tgt_entity
-                )
+
+        for pair_start in range(0, len(pairs), _EXPORT_GRAPH_BATCH_SIZE):
+            pair_batch = pairs[pair_start : pair_start + _EXPORT_GRAPH_BATCH_SIZE]
+            edges = await chunk_entity_relation_graph.get_edges_batch(
+                [{"src": src, "tgt": tgt} for src, tgt in pair_batch]
+            )
+            for src_entity, tgt_entity in pair_batch:
+                edge_data = edges.get((src_entity, tgt_entity))
                 source_id = edge_data.get("source_id") if edge_data else None
 
                 relation_info = {

@@ -32,11 +32,18 @@ class _FakeGraph:
     async def get_node(self, entity_name: str) -> Any:
         return self._nodes.get(entity_name)
 
-    async def has_edge(self, src: str, tgt: str) -> bool:
-        return (src, tgt) in self._edges
+    async def get_nodes_edges_batch(
+        self, node_ids: list[str]
+    ) -> dict[str, list[tuple[str, str]]]:
+        return {n: [edge for edge in self._edges if n in edge] for n in node_ids}
 
-    async def get_edge(self, src: str, tgt: str) -> Any:
-        return self._edges.get((src, tgt))
+    async def get_edges_batch(
+        self, pairs: list[dict[str, str]]
+    ) -> dict[tuple[str, str], Any]:
+        requested = [(p["src"], p["tgt"]) for p in pairs]
+        return {
+            pair: self._edges.get(pair) or self._edges[pair[::-1]] for pair in requested
+        }
 
 
 class _FakeVdb:
@@ -76,7 +83,9 @@ async def test_excel_export_writes_one_sheet_per_non_empty_section(
         },
         edges={
             ("ALICE", "internal:ALICE"): {"weight": 1.0, "source_id": "chunk-1"},
-            ("internal:ALICE", "=> arrow"): {"weight": 1.0, "source_id": "chunk-3"},
+            # Stored, and so listed, later entity first, as MongoDB, Memgraph and
+            # OpenSearch may; the row still starts with the earlier entity.
+            ("=> arrow", "internal:ALICE"): {"weight": 1.0, "source_id": "chunk-3"},
         },
     )
     relationships_vdb = _FakeVdb([{"__id__": "rel-1", "src_id": "ALICE"}])
