@@ -31,6 +31,8 @@ DOC_ID = "doc-v3"
 DOC_CHUNK = "doc-v3-chunk-000"
 CURATED_TEXT = "Curated note about Foo."
 CURATED_CHUNK = compute_mdhash_id(CURATED_TEXT, prefix="chunk-")
+LATER_TEXT = "A later note about Foo and Bar."
+LATER_CHUNK = compute_mdhash_id(LATER_TEXT, prefix="chunk-")
 
 
 class _Characters:
@@ -116,6 +118,23 @@ def _custom_kg(*, entities=True, relationships=True, weight=1.0) -> dict:
     }
 
 
+def _add_later_relation(custom_kg: dict, src_id: str, tgt_id: str) -> None:
+    """Relate two entities from a second chunk, taken from another file."""
+    custom_kg["chunks"].append(
+        {"content": LATER_TEXT, "source_id": "later", "file_path": "later.md"}
+    )
+    custom_kg["relationships"].append(
+        {
+            "src_id": src_id,
+            "tgt_id": tgt_id,
+            "description": "Later link",
+            "keywords": "later",
+            "source_id": "later",
+            "file_path": "later.md",
+        }
+    )
+
+
 def _ids(value: str) -> list[str]:
     return value.split(GRAPH_FIELD_SEP)
 
@@ -186,15 +205,36 @@ async def test_missing_relation_field_leaves_stores_unchanged(rag, field):
 
 
 @pytest.mark.asyncio
-async def test_endpoint_entity_vector_carries_merged_source(rag):
+@pytest.mark.parametrize(
+    ("source_limit", "source_ids", "file_paths"),
+    [
+        (
+            None,
+            [DOC_CHUNK, CURATED_CHUNK, LATER_CHUNK],
+            ["doc-v3.txt", "curated.md", "later.md"],
+        ),
+        # The chunk past the entity's cap stays out of source_id, so its file
+        # stays out of file_path.
+        (2, [DOC_CHUNK, CURATED_CHUNK], ["doc-v3.txt", "curated.md"]),
+    ],
+)
+async def test_endpoint_entity_vector_carries_merged_source(
+    rag, source_limit, source_ids, file_paths
+):
+    if source_limit is not None:
+        rag.max_source_ids_per_entity = source_limit
     await _insert_doc(rag)
-    await rag.ainsert_custom_kg(_custom_kg(entities=False))
+    custom_kg = _custom_kg(entities=False)
+    _add_later_relation(custom_kg, "Newcomer", "Bar")
+    await rag.ainsert_custom_kg(custom_kg)
 
     (bar_vector,) = await rag.entities_vdb.get_by_ids(
         [compute_mdhash_id("Bar", prefix="ent-")]
     )
-    assert _ids(bar_vector["source_id"]) == [DOC_CHUNK, CURATED_CHUNK]
     bar = await rag.chunk_entity_relation_graph.get_node("Bar")
+    for stored in (bar_vector, bar):
+        assert _ids(stored["source_id"]) == source_ids
+        assert _ids(stored["file_path"]) == file_paths
     # Not declared by the custom KG, so its own fields are untouched.
     assert bar["description"] == "Bar fact from v3"
 
@@ -235,16 +275,39 @@ async def test_merged_relation_weight(rag, stored_weight, curated_weight, expect
 
 @pytest.mark.asyncio
 async def test_new_objects_get_tracking_rows(rag):
-    await rag.ainsert_custom_kg(_custom_kg())
+    custom_kg = _custom_kg()
+    # Without a path of its own the relationship is stored under the default.
+    del custom_kg["relationships"][0]["file_path"]
+    _add_later_relation(custom_kg, "Foo", "Bar2")
+    custom_kg["relationships"].append(
+        {**_custom_kg()["relationships"][0], "src_id": "Baz", "tgt_id": "Bar2"}
+    )
+    await rag.ainsert_custom_kg(custom_kg)
 
     graph = rag.chunk_entity_relation_graph
     foo = await graph.get_node("Foo")
-    assert foo["source_id"] == CURATED_CHUNK
-    assert foo["file_path"] == "curated.md"
+    assert _ids(foo["source_id"]) == [CURATED_CHUNK, LATER_CHUNK]
+    # Foo gains the file of the later chunk. Its own chunk, which the first
+    # relationship also cites, does not bring that relationship's default path.
+    assert _ids(foo["file_path"]) == ["curated.md", "later.md"]
     # Bar is created as a placeholder endpoint from the relationship.
     bar = await graph.get_node("Bar")
     assert (bar["description"], bar["source_id"]) == ("UNKNOWN", CURATED_CHUNK)
-    assert await _tracking(rag) == ([CURATED_CHUNK],) * 3
+    assert bar["file_path"] == "custom_kg"
+    # A placeholder two relationships name is attributed to both.
+    bar2 = await graph.get_node("Bar2")
+    assert _ids(bar2["source_id"]) == [LATER_CHUNK, CURATED_CHUNK]
+    assert _ids(bar2["file_path"]) == ["later.md", "curated.md"]
+    for name, node in (("Foo", foo), ("Bar2", bar2)):
+        vector = await rag.entities_vdb.get_by_id(
+            compute_mdhash_id(name, prefix="ent-")
+        )
+        assert vector["file_path"] == node["file_path"]
+    assert await _tracking(rag) == (
+        [CURATED_CHUNK, LATER_CHUNK],
+        [CURATED_CHUNK],
+        [CURATED_CHUNK],
+    )
 
 
 @pytest.mark.asyncio
