@@ -1319,3 +1319,41 @@ def test_docling_adapter_kv_form_items_audit_in_split_option(tmp_path: Path) -> 
     ir = DoclingIRBuilder().normalize_from_workdir(raw_dir, document_name="demo.pdf")
     extras = ir.split_option["docling_extras"]
     assert extras == {"key_value_items": 2, "form_items": 1}
+
+
+# ---------------------------------------------------------------------------
+# 13. Checkbox state
+# ---------------------------------------------------------------------------
+
+
+def test_docling_adapter_checkbox_state_kept(tmp_path: Path) -> None:
+    """Docling strips the box from the text and keeps its state in the label
+    only. A box without text (an HTML ``<input>`` after its question) is still
+    an answer. A Word line with several boxes keeps the glyphs in its text under
+    a single label, which must not be written over them."""
+    texts = [
+        _text_item(label="section_header", text="Audit", level=1, self_ref="#/texts/0"),
+        _text_item(label="checkbox_selected", text="Encrypted", self_ref="#/texts/1"),
+        _text_item(label="checkbox_unselected", text="Tested", self_ref="#/texts/2"),
+        _text_item(label="text", text="I accept the terms", self_ref="#/texts/3"),
+        _text_item(label="checkbox_selected", text="", self_ref="#/texts/4", page_no=2),
+        _text_item(
+            label="checkbox_unselected", text="Region: ☐ EU ☒ US", self_ref="#/texts/5"
+        ),
+    ]
+    raw_dir = _write_doc(
+        tmp_path,
+        _doc(body_children=[t["self_ref"] for t in texts], texts=texts),
+    )
+
+    ir = DoclingIRBuilder().normalize_from_workdir(raw_dir, document_name="demo.docx")
+
+    assert [b.content_template for b in ir.blocks] == [
+        "## Audit\n"
+        "- [x] Encrypted\n"
+        "- [ ] Tested\n"
+        "I accept the terms\n"
+        "- [x]\n"
+        "Region: ☐ EU ☒ US"
+    ]
+    assert [p.anchor for p in ir.blocks[0].positions] == ["1", "1", "1", "1", "2", "1"]
