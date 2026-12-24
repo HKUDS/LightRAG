@@ -9,7 +9,7 @@ import json
 import logging
 import re
 import json_repair
-from typing import Any, AsyncIterator, overload, Literal, Callable, Awaitable
+from typing import Any, Literal, Callable, Awaitable
 from collections import Counter, defaultdict
 
 from lightrag import query_doc_scope
@@ -8475,36 +8475,6 @@ def _fit_naive_chunks_to_total_budget(
     if not fits:
         result = _fit_prefix(len(chunks) - 1, render)
     return result if result[1] else None
-
-
-@overload
-async def naive_query(
-    query: str,
-    chunks_vdb: BaseVectorStorage,
-    query_param: QueryParam,
-    global_config: dict[str, str],
-    hashing_kv: BaseKVStorage | None = None,
-    system_prompt: str | None = None,
-    text_chunks_db: BaseKVStorage | None = None,
-    return_raw_data: Literal[True] = True,
-    *,
-    diagnostics: dict | None = None,
-) -> dict[str, Any]: ...
-
-
-@overload
-async def naive_query(
-    query: str,
-    chunks_vdb: BaseVectorStorage,
-    query_param: QueryParam,
-    global_config: dict[str, str],
-    hashing_kv: BaseKVStorage | None = None,
-    system_prompt: str | None = None,
-    text_chunks_db: BaseKVStorage | None = None,
-    return_raw_data: Literal[False] = False,
-    *,
-    diagnostics: dict | None = None,
-) -> str | AsyncIterator[str]: ...
 
 
 async def naive_query(
