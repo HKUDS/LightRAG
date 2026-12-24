@@ -292,10 +292,16 @@ def _is_pipe_table_delimiter(header_line: str, delim_line: str) -> bool:
 
 # Lenient bare image sources end in an image file extension the resolver can
 # turn into an asset, followed by the tail the strict grammar requires
-# (optional ``"title"``, then ``)``). The two are matched separately so that
+# (optional title, then ``)``). The two are matched separately so that
 # one candidate's tail can never hide the extension of another.
 _LENIENT_IMAGE_EXTENSION_RE = re.compile(r"\.(?:png|jpe?g|gif|webp|svg)", re.IGNORECASE)
-_IMAGE_TAIL_RE = re.compile(r'\s*\)|\s+"[^"]*"\s*\)')
+_IMAGE_TAIL_RE = re.compile(
+    r"""\s*\)|\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\))\s*\)"""
+)
+
+# A link title is delimited by double quotes, single quotes or parentheses
+# (CommonMark, link title); a backslash escapes the closing delimiter.
+_TITLE_CLOSERS = {'"': '"', "'": "'", "(": ")"}
 
 _PAREN_RE = re.compile(r"[()]")
 
@@ -377,10 +383,22 @@ class _ForwardFinder:
         return None
 
 
+def _title_closer_finders(line: str) -> dict[str, _ForwardCharFinder]:
+    """Closing-delimiter searches for each title opener, plus an unescaped
+    ``(`` search (keyed ``"("``) that rejects nesting in a ``(...)`` title."""
+    return {
+        '"': _ForwardCharFinder(line, '"', skip_escaped=True),
+        "'": _ForwardCharFinder(line, "'", skip_escaped=True),
+        ")": _ForwardCharFinder(line, ")", skip_escaped=True),
+        "(": _ForwardCharFinder(line, "(", skip_escaped=True),
+    }
+
+
 def _replace_inline_images(line: str, replace: Callable[[str], str]) -> str:
     """Replace supported inline images without retrying a regex at each ``![``.
 
-    The native Markdown subset accepts ``![alt](src "optional title")`` with
+    The native Markdown subset accepts ``![alt](src "optional title")`` (the
+    title may also be ``'single-quoted'`` or ``(parenthesized)``) with
     either an angle-bracketed or whitespace-free source; as in CommonMark, a
     whitespace-free source may contain balanced parentheses.  A global regular
     expression replacement tried the complete expression at every ``![``.
@@ -428,12 +446,12 @@ def _replace_inline_images(line: str, replace: Callable[[str], str]) -> str:
     angle_after_title_non_whitespace = _ForwardFinder(
         line, lambda char: not char.isspace()
     )
-    angle_quote = _ForwardFinder(line, lambda char: char == '"')
+    angle_title_closers = _title_closer_finders(line)
     bare_tail_non_whitespace = _ForwardFinder(line, lambda char: not char.isspace())
     bare_after_title_non_whitespace = _ForwardFinder(
         line, lambda char: not char.isspace()
     )
-    bare_quote = _ForwardFinder(line, lambda char: char == '"')
+    bare_title_closers = _title_closer_finders(line)
 
     open_paren = _ForwardCharFinder(line, "(", skip_escaped=True)
     close_paren = _ForwardCharFinder(line, ")", skip_escaped=True)
@@ -498,7 +516,7 @@ def _replace_inline_images(line: str, replace: Callable[[str], str]) -> str:
         *,
         tail_non_whitespace: _ForwardFinder,
         after_title_non_whitespace: _ForwardFinder,
-        quote: _ForwardFinder,
+        title_closers: dict[str, _ForwardCharFinder],
     ) -> int | None:
         """Return the end of an optional title plus the required ``)``."""
 
@@ -509,12 +527,17 @@ def _replace_inline_images(line: str, replace: Callable[[str], str]) -> str:
             return next_char + 1
 
         # The title is optional, but when present it needs at least one
-        # whitespace character before its opening quote.
-        if next_char == source_end or line[next_char] != '"':
+        # whitespace character before its opening delimiter.
+        if next_char == source_end or line[next_char] not in _TITLE_CLOSERS:
             return None
-        title_end = quote.find(next_char + 1)
+        title_end = title_closers[_TITLE_CLOSERS[line[next_char]]].find(next_char + 1)
         if title_end is None:
             return None
+        if line[next_char] == "(":
+            # A parenthesized title may hold only escaped parentheses.
+            inner_open = title_closers["("].find(next_char + 1)
+            if inner_open is not None and inner_open < title_end:
+                return None
         closing_paren = after_title_non_whitespace.find(title_end + 1)
         if closing_paren is not None and line[closing_paren] == ")":
             return closing_paren + 1
@@ -537,7 +560,7 @@ def _replace_inline_images(line: str, replace: Callable[[str], str]) -> str:
                     angle_end + 1,
                     tail_non_whitespace=angle_tail_non_whitespace,
                     after_title_non_whitespace=angle_after_title_non_whitespace,
-                    quote=angle_quote,
+                    title_closers=angle_title_closers,
                 )
                 if end is not None:
                     return end, line[source_start : angle_end + 1]
@@ -581,7 +604,7 @@ def _replace_inline_images(line: str, replace: Callable[[str], str]) -> str:
             whitespace_end,
             tail_non_whitespace=bare_tail_non_whitespace,
             after_title_non_whitespace=bare_after_title_non_whitespace,
-            quote=bare_quote,
+            title_closers=bare_title_closers,
         )
         if end is not None:
             return end, line[source_start:whitespace_end]

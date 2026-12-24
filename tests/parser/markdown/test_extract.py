@@ -39,10 +39,18 @@ def _reference_tail_end(line: str, source_end: int) -> int | None:
         index += 1
     if index < len(line) and line[index] == ")":
         return index + 1
-    if index == source_end or index >= len(line) or line[index] != '"':
+    if index == source_end or index >= len(line) or line[index] not in "\"'(":
         return None
-    index = line.find('"', index + 1)
-    if index < 0:
+    opener = line[index]
+    closer = ")" if opener == "(" else opener
+    index += 1
+    while index < len(line) and (
+        line[index] != closer or _reference_escaped(line, index)
+    ):
+        if opener == "(" and line[index] == "(" and not _reference_escaped(line, index):
+            return None
+        index += 1
+    if index >= len(line):
         return None
     index += 1
     while index < len(line) and line[index].isspace():
@@ -1170,6 +1178,14 @@ def test_reference_style_image_not_recognized():
         ('![alt](<a b.png> "caption")', "<<a b.png>>"),
         ("![](<a>suffix)", "<<a>suffix>"),
         ("![broken ![nested](ok.png)", "<ok.png>"),
+        # CommonMark titles: single quotes, parentheses, escaped closers.
+        ("![alt](image.png 'caption')", "<image.png>"),
+        ("![alt](<a b.png> (caption))", "<<a b.png>>"),
+        (r'![alt](image.png "a \" quote")', "<image.png>"),
+        (r"![alt](image.png 'it\'s')", "<image.png>"),
+        (r"![alt](image.png (a \(b\)))", "<image.png>"),
+        ("![alt](image.png (a (b)))", "![alt](image.png (a (b)))"),
+        ("![alt](image.png 'open)", "![alt](image.png 'open)"),
     ],
 )
 def test_inline_image_scanner_preserves_supported_image_grammar(line, expected):
@@ -1183,6 +1199,8 @@ def test_inline_image_scanner_preserves_supported_image_grammar(line, expected):
         ("![alt](./my doc.assets/a.png)", "<./my doc.assets/a.png>"),
         ("a ![x](my doc/a b.JPG) b", "a <my doc/a b.JPG> b"),
         ('![x](my doc/a.png "the caption")', "<my doc/a.png>"),
+        ("![x](my doc/a.png 'the caption')", "<my doc/a.png>"),
+        ("![x](my doc/a.png (the caption))", "<my doc/a.png>"),
         ("![x](  my doc/a.webp  )", "<my doc/a.webp>"),
         # Balanced parentheses inside such a path.
         ("![x](shots/shot (1).png)", "<shots/shot (1).png>"),
@@ -1518,7 +1536,7 @@ def test_inline_image_scanner_matches_reference_grammar_for_short_inputs():
         '![a](<a b> "title") ![b](<c>d)',
         '![a](x(y)z) ![b]((x) "t") ![c](a(b c)',
     )
-    pieces = ("![a](", "![", "]", "(", ")", "<", ">", " ", '"', "title", "src")
+    pieces = ("![a](", "![", "]", "(", ")", "<", ">", " ", '"', "'", "title", "src")
     paren_pieces = ("![a](", "(", ")", " ", "x", '"')
     corpus = itertools.chain(
         lines,
