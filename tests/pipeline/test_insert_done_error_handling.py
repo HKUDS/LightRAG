@@ -457,9 +457,16 @@ async def test_insert_done_with_cleanup_success_no_discard(tmp_path, monkeypatch
         await rag.finalize_storages()
 
 
+@pytest.mark.parametrize(
+    ("call_kwargs", "expected_skip_enqueue_owned"),
+    [
+        pytest.param({}, False, id="default-false"),
+        pytest.param({"skip_enqueue_owned": True}, True, id="skip-enqueue-owned-true"),
+    ],
+)
 @pytest.mark.asyncio
 async def test_insert_done_with_cleanup_index_flush_error_discards_and_reraises(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, call_kwargs, expected_skip_enqueue_owned
 ):
     rag = await _make_rag(tmp_path)
     try:
@@ -473,16 +480,22 @@ async def test_insert_done_with_cleanup_index_flush_error_discards_and_reraises(
         monkeypatch.setattr(rag, "_discard_pending_index_ops", spy_discard)
 
         with pytest.raises(IndexFlushError):
-            await rag._insert_done_with_cleanup()
-        # Direct callers clear full_docs too.
-        assert seen_kwargs == {"skip_enqueue_owned": False}
+            await rag._insert_done_with_cleanup(**call_kwargs)
+        assert seen_kwargs == {"skip_enqueue_owned": expected_skip_enqueue_owned}
     finally:
         await rag.finalize_storages()
 
 
+@pytest.mark.parametrize(
+    ("call_kwargs", "expected_skip_enqueue_owned"),
+    [
+        pytest.param({}, False, id="default-false"),
+        pytest.param({"skip_enqueue_owned": True}, True, id="skip-enqueue-owned-true"),
+    ],
+)
 @pytest.mark.asyncio
 async def test_insert_done_with_cleanup_cancelled_discards_and_reraises(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, call_kwargs, expected_skip_enqueue_owned
 ):
     import lightrag.lightrag as lightrag_module
 
@@ -519,7 +532,7 @@ async def test_insert_done_with_cleanup_cancelled_discards_and_reraises(
 
         monkeypatch.setattr(lightrag_module, "run_to_completion", spy_run_to_completion)
 
-        task = asyncio.create_task(rag._insert_done_with_cleanup())
+        task = asyncio.create_task(rag._insert_done_with_cleanup(**call_kwargs))
         await asyncio.wait_for(insert_started.wait(), timeout=5.0)
         task.cancel()
         await asyncio.wait_for(cleanup_started.wait(), timeout=5.0)
@@ -534,7 +547,7 @@ async def test_insert_done_with_cleanup_cancelled_discards_and_reraises(
             await task
 
         assert cleanup_finished.is_set()
-        assert seen_kwargs == {"skip_enqueue_owned": False}
+        assert seen_kwargs == {"skip_enqueue_owned": expected_skip_enqueue_owned}
         assert rtc_calls == 1
     finally:
         await rag.finalize_storages()

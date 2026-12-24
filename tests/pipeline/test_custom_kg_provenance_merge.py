@@ -369,21 +369,66 @@ async def test_tracking_rows_are_committed_before_the_graph_is_written(
 @pytest.mark.asyncio
 async def test_custom_kg_uses_cleanup_flush_when_admin_gate_required(rag, monkeypatch):
     assert rag._admin_write_gate_required() is True
-    calls: list[str] = []
+    calls: list[tuple[str, bool | None]] = []
 
-    async def cleanup_flush():
-        calls.append("cleanup")
+    async def cleanup_flush(*, skip_enqueue_owned: bool = False):
+        calls.append(("cleanup", skip_enqueue_owned))
 
     async def plain_flush(*args, **kwargs):
-        calls.append("plain")
+        calls.append(("plain", None))
 
     monkeypatch.setattr(rag, "_insert_done_with_cleanup", cleanup_flush)
     monkeypatch.setattr(rag, "_insert_done", plain_flush)
 
     await rag.ainsert_custom_kg(_custom_kg())
 
-    assert calls == ["cleanup"]
+    assert calls == [("cleanup", True)]
     assert await rag.chunk_entity_relation_graph.get_node("Foo") is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "flush_error",
+    [
+        pytest.param(
+            IndexFlushError("MilvusVectorDBStorage", "entities", RuntimeError("boom")),
+            id="index-flush-error",
+        ),
+        pytest.param(asyncio.CancelledError("cancelled"), id="cancelled"),
+    ],
+)
+async def test_custom_kg_gate_failure_preserves_enqueue_owned_buffers(
+    rag, monkeypatch, flush_error
+):
+    assert rag._admin_write_gate_required() is True
+    dropped: list[str] = []
+
+    async def failing_insert_done(*args, **kwargs):
+        raise flush_error
+
+    def _record_drop(name: str):
+        async def _drop():
+            dropped.append(name)
+
+        return _drop
+
+    monkeypatch.setattr(rag, "_insert_done", failing_insert_done)
+    monkeypatch.setattr(
+        rag.full_docs, "drop_pending_index_ops", _record_drop("full_docs")
+    )
+    monkeypatch.setattr(
+        rag.doc_status, "drop_pending_index_ops", _record_drop("doc_status")
+    )
+    monkeypatch.setattr(
+        rag.entities_vdb, "drop_pending_index_ops", _record_drop("entities_vdb")
+    )
+
+    with pytest.raises(type(flush_error)):
+        await rag.ainsert_custom_kg(_custom_kg())
+
+    assert "entities_vdb" in dropped
+    assert "full_docs" not in dropped
+    assert "doc_status" not in dropped
 
 
 @pytest.mark.asyncio
@@ -404,7 +449,7 @@ async def test_custom_kg_without_admin_gate_uses_plain_flush_only(
     monkeypatch.setattr(rag, "_admin_write_gate_required", lambda: False)
     calls: list[str] = []
 
-    async def tripwire_cleanup():
+    async def tripwire_cleanup(*, skip_enqueue_owned: bool = False):
         calls.append("cleanup")
         raise AssertionError("_insert_done_with_cleanup must not run without the gate")
 

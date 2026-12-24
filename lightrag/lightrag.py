@@ -5281,7 +5281,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         ``skip_enqueue_owned`` controls whether ``full_docs`` / ``doc_status``
         are cleared:
 
-        * ``True`` (the file pipeline) — skip them. They are written by the
+        * ``True`` (the file pipeline, ``ainsert_custom_kg``) — skip them. They are written by the
           concurrent ``apipeline_enqueue_documents`` path (under
           ``enqueue_serialize_lock``, which this cleanup does not hold), as
           ``full_docs.upsert -> index_done_callback -> doc_status.upsert``.
@@ -5874,7 +5874,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     ):
                         raise
 
-    async def _insert_done_with_cleanup(self) -> None:
+    async def _insert_done_with_cleanup(
+        self, *, skip_enqueue_owned: bool = False
+    ) -> None:
         """``_insert_done`` for UPSERT-oriented direct (non-pipeline) callers,
         discarding the pending buffers on any flush failure or cancellation.
 
@@ -5892,6 +5894,13 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         interrupt it, then re-raises the original exception so the failure
         still surfaces to the caller.
 
+        ``skip_enqueue_owned`` defaults to ``False`` for callers that write
+        ``full_docs`` (``ainsert_custom_chunks``). Callers that never write
+        ``full_docs`` while concurrent enqueue remains allowed (such as
+        ``ainsert_custom_kg`` under ``_admin_write_gate``) must pass
+        ``skip_enqueue_owned=True`` so an in-flight upload's body is not
+        dropped ahead of its PENDING ``doc_status`` row.
+
         WARNING: do NOT use this on deletion paths. ``_discard_pending_index_ops``
         drops pending DELETES too, but deletes are not regenerable by
         reprocessing (the document is being removed, nothing re-issues them).
@@ -5902,13 +5911,15 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         try:
             await self._insert_done()
         except BaseException:
-            # Direct callers have no concurrent-enqueue contract, so clear
-            # full_docs too (skip_enqueue_owned=False) — otherwise a permanent
-            # full_docs bulk failure stays buffered and replays on every later
-            # _insert_done().
+            # Callers that write full_docs pass skip_enqueue_owned=False so a
+            # permanent full_docs bulk failure does not stay buffered and
+            # replay; callers that never touch full_docs while enqueue stays
+            # allowed pass True so concurrent uploads keep their buffered body.
             try:
                 await run_to_completion(
-                    lambda: self._discard_pending_index_ops(skip_enqueue_owned=False)
+                    lambda: self._discard_pending_index_ops(
+                        skip_enqueue_owned=skip_enqueue_owned
+                    )
                 )
             except Exception as cleanup_exc:
                 logger.error(
@@ -6762,8 +6773,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     if self._admin_write_gate_required():
                         # Inside the admin gate a failed or cancelled write's
                         # buffered ops must not outlive the reservation for a
-                        # later flush to replay over newer data.
-                        await self._insert_done_with_cleanup()
+                        # later flush to replay over newer data. _admin_write_gate
+                        # holds busy without destructive_busy, so concurrent
+                        # enqueue stays allowed and ainsert_custom_kg never
+                        # writes full_docs — skip enqueue-owned buffers.
+                        await self._insert_done_with_cleanup(skip_enqueue_owned=True)
                     else:
                         # Outside the admin gate this write may share the
                         # process with a live pipeline or an in-flight enqueue.
