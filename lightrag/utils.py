@@ -5652,6 +5652,9 @@ def _markdown_table_cell(value: Any) -> str:
     return re.sub(r"\r\n|\r|\n", "<br>", text)
 
 
+_EXCEL_MAX_ROWS = 1_048_576
+
+
 async def aexport_data(
     chunk_entity_relation_graph,
     entities_vdb,
@@ -5868,6 +5871,13 @@ async def aexport_data(
         # Check every sheet before ExcelWriter opens and truncates the target.
         max_cell_length = 32_767
         for sheet_name, rows in sheets.items():
+            # pandas checks the DataFrame height alone. The header also takes
+            # a row, so XlsxWriter can silently drop the final record.
+            if len(rows) + 1 > _EXCEL_MAX_ROWS:
+                raise ValueError(
+                    f"Excel sheet '{sheet_name}' has {len(rows)} data rows plus "
+                    f"a header (limit {_EXCEL_MAX_ROWS}). Use CSV to export the full data."
+                )
             for row_num, row in enumerate(rows, start=2):
                 for column, value in row.items():
                     if not isinstance(value, str):
