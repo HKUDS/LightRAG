@@ -1634,22 +1634,16 @@ class TestMongoLabelHelpersFailLoud:
             await s.search_labels("alpha")
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "query_error, expected",
-        [("connection reset", "connection reset"), ("memory limit", "find failed")],
-        ids=["query", "memory-limit-fallback"],
-    )
-    async def test_get_knowledge_graph_raises_when_no_query_answers(
-        self, query_error, expected
-    ):
-        """A failed graph view is not an empty graph. The memory-limit error has
-        a simpler query to fall back to; if that fails too, its error is raised."""
+    @pytest.mark.parametrize("error", ["connection reset", "Exceeded memory limit"])
+    async def test_get_knowledge_graph_raises_on_query_error(self, error):
+        """A failed graph view is not an empty graph, nor a handful of arbitrary
+        nodes without edges, even if a plain find would still answer."""
         s = self._make_storage()
         s.global_config = {"max_graph_nodes": 1000}
-        s.collection.count_documents = AsyncMock(side_effect=PyMongoError(query_error))
-        s.collection.find = Mock(side_effect=PyMongoError("find failed"))
+        s.collection.count_documents = AsyncMock(side_effect=PyMongoError(error))
+        s.collection.find = Mock(return_value=_AsyncCursor([{"_id": "Alpha"}]))
 
-        with pytest.raises(PyMongoError, match=expected):
+        with pytest.raises(PyMongoError, match=error):
             await s.get_knowledge_graph("*")
 
     @pytest.mark.asyncio

@@ -3717,32 +3717,10 @@ class MongoGraphStorage(BaseGraphStorage):
             )
 
         except PyMongoError as e:
-            # Handle memory limit errors specifically
-            if "memory limit" in str(e).lower() or "sort exceeded" in str(e).lower():
-                logger.warning(
-                    f"[{self.workspace}] MongoDB memory limit exceeded, falling back to simple query: {str(e)}"
-                )
-                # Fallback to a simple query without complex aggregation
-                try:
-                    simple_cursor = self.collection.find({}).limit(max_nodes)
-                    async for doc in simple_cursor:
-                        result.nodes.append(
-                            self._construct_graph_node(str(doc["_id"]), doc)
-                        )
-                    result.is_truncated = True
-                    logger.info(
-                        f"[{self.workspace}] Fallback query completed | Node count: {len(result.nodes)}"
-                    )
-                except PyMongoError as fallback_error:
-                    logger.error(
-                        f"[{self.workspace}] Fallback query also failed: {str(fallback_error)}"
-                    )
-                    raise
-            else:
-                # Raise, never return an empty graph: the caller could not
-                # tell it from a graph with no entities.
-                logger.error(f"[{self.workspace}] MongoDB query failed: {str(e)}")
-                raise
+            # Raise, never return an empty or partial graph: the caller could not
+            # tell it from the real answer.
+            logger.error(f"[{self.workspace}] MongoDB query failed: {str(e)}")
+            raise
 
         return result
 
