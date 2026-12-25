@@ -1311,30 +1311,77 @@ async def test_gemini_embed_sends_declared_dimension_only_through_the_wrapper(
     assert direct.shape == (1, 3072)
 
 
-def _vertex_embedding(token_count):
+def _vertex_embedding(values, token_count):
     statistics = (
         None
         if token_count is None
         else SimpleNamespace(token_count=token_count, truncated=False)
     )
-    return SimpleNamespace(values=[1.0] * 1536, statistics=statistics)
+    return SimpleNamespace(values=values, statistics=statistics)
 
 
 @pytest.mark.offline
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("token_counts", "expected_tokens"),
+    ("vertex", "model", "token_counts", "expected_requests", "expected_reports"),
     [
         # Vertex AI reports a float per embedding; the batch total is reported.
-        pytest.param([7.0, 5.0], 12, id="vertex-statistics"),
+        pytest.param(
+            True,
+            "text-embedding-005",
+            [7.0, 5.0],
+            [["hello", "world"]],
+            [12],
+            id="vertex-statistics",
+        ),
+        # Gemini and MaaS models on Vertex AI take one text per request, and
+        # each request reports its own tokens.
+        pytest.param(
+            True,
+            "gemini-embedding-001",
+            [7.0, 5.0],
+            [["hello"], ["world"]],
+            [7, 5],
+            id="vertex-gemini-embedding-001",
+        ),
+        pytest.param(
+            True,
+            "gemini-embedding-2",
+            [7.0, 5.0],
+            [["hello"], ["world"]],
+            [7, 5],
+            id="vertex-gemini-embedding-2",
+        ),
+        pytest.param(
+            True,
+            "multilingual-e5-large-instruct-maas",
+            [7.0, 5.0],
+            [["hello"], ["world"]],
+            [7, 5],
+            id="vertex-maas",
+        ),
         # A partial sum would under-count, so the batch is not reported. This
         # also covers the Gemini Developer API, which reports no count at all.
-        pytest.param([7.0, None], None, id="row-without-statistics"),
+        pytest.param(
+            False,
+            "gemini-embedding-001",
+            [7.0, None],
+            [["hello", "world"]],
+            [],
+            id="row-without-statistics",
+        ),
     ],
 )
 async def test_gemini_embed_reports_vertex_token_count_to_monitor_and_tracker(
-    monkeypatch, request, token_counts, expected_tokens
+    monkeypatch,
+    request,
+    vertex,
+    model,
+    token_counts,
+    expected_requests,
+    expected_reports,
 ):
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true" if vertex else "false")
     gemini_module = _load_gemini_module(monkeypatch, request)
     for request_type in ("EmbedContentConfig", "Content", "Part"):
         monkeypatch.setattr(
@@ -1347,10 +1394,18 @@ async def test_gemini_embed_reports_vertex_token_count_to_monitor_and_tracker(
     reported: list[int] = []
     monkeypatch.setattr(gemini_module, "report_embedding_usage", reported.append)
 
+    rows = {
+        "hello": _vertex_embedding([1.0, 0.0], token_counts[0]),
+        "world": _vertex_embedding([0.0, 1.0], token_counts[1]),
+    }
+    requests: list[list[str]] = []
+
     async def _embed_content(**kwargs):
-        return SimpleNamespace(
-            embeddings=[_vertex_embedding(count) for count in token_counts]
-        )
+        batch = [content.parts[0].text for content in kwargs["contents"]]
+        requests.append(batch)
+        if vertex and model != "text-embedding-005" and len(batch) > 1:
+            raise ValueError("this model takes one content per request")
+        return SimpleNamespace(embeddings=[rows[text] for text in batch])
 
     fake_client = SimpleNamespace(
         aio=SimpleNamespace(models=SimpleNamespace(embed_content=_embed_content))
@@ -1361,14 +1416,56 @@ async def test_gemini_embed_reports_vertex_token_count_to_monitor_and_tracker(
     tracker = SimpleNamespace(add_usage=tracker_calls.append)
 
     embeddings = await gemini_module.gemini_embed.func(
-        ["hello", "world"], api_key="test-key", token_tracker=tracker
+        ["hello", "world"], model=model, api_key="test-key", token_tracker=tracker
     )
 
-    assert embeddings.shape == (2, 1536)
-    if expected_tokens is None:
-        assert (reported, tracker_calls) == ([], [])
-    else:
-        assert reported == [expected_tokens]
-        assert tracker_calls == [
-            {"prompt_tokens": expected_tokens, "total_tokens": expected_tokens}
-        ]
+    assert requests == expected_requests
+    assert embeddings.tolist() == [[1.0, 0.0], [0.0, 1.0]]
+    assert reported == expected_reports
+    assert tracker_calls == [
+        {"prompt_tokens": tokens, "total_tokens": tokens} for tokens in expected_reports
+    ]
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [429, 503])
+async def test_gemini_embed_retries_a_vertex_request_without_resending_the_batch(
+    monkeypatch, request, code
+):
+    """A transient failure on a later text resends only that text."""
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
+    gemini_module = _load_gemini_module(monkeypatch, request)
+    slept, sent, failures = [], [], [code]
+
+    async def sleep(seconds):
+        slept.append(seconds)
+
+    monkeypatch.setattr(gemini_module.gemini_embed.func.retry, "sleep", sleep)
+    for request_type in ("EmbedContentConfig", "Content", "Part"):
+        monkeypatch.setattr(
+            gemini_module.types,
+            request_type,
+            lambda **kwargs: SimpleNamespace(**kwargs),
+            raising=False,
+        )
+
+    async def _embed_content(**kwargs):
+        text = kwargs["contents"][0].parts[0].text
+        sent.append(text)
+        if text == "b" and failures:
+            code = failures.pop()
+            error = _FakeGeminiServerError if code >= 500 else _FakeGeminiClientError
+            raise error(code)
+        return SimpleNamespace(embeddings=[_vertex_embedding([1.0, 0.0], 1.0)])
+
+    client = SimpleNamespace(
+        aio=SimpleNamespace(models=SimpleNamespace(embed_content=_embed_content))
+    )
+    monkeypatch.setattr(gemini_module, "_get_gemini_client", lambda *_a, **_k: client)
+
+    result = await gemini_module.gemini_embed.func(["a", "b", "c"], api_key="k")
+
+    assert sent == ["a", "b", "b", "c"]
+    assert slept == [4]
+    assert result.shape == (3, 2)

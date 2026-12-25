@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 import os
+import time
 import warnings
 from collections.abc import AsyncIterator
 from functools import lru_cache
@@ -152,12 +153,23 @@ _COMPLETE_RETRY = RateLimitAwareRetry(
     is_rate_limit=_is_gemini_rate_limit_error,
     retry_after=_gemini_retry_after,
 )
-_EMBED_RETRY = RateLimitAwareRetry(
-    wait_exponential(multiplier=1, min=4, max=60),
-    embedding_rate_limit_budget,
-    is_rate_limit=_is_gemini_rate_limit_error,
-    retry_after=_gemini_retry_after,
-)
+
+
+def _embed_retry(budget: Any) -> RateLimitAwareRetry:
+    return RateLimitAwareRetry(
+        wait_exponential(multiplier=1, min=4, max=60),
+        budget,
+        is_rate_limit=_is_gemini_rate_limit_error,
+        retry_after=_gemini_retry_after,
+    )
+
+
+_EMBED_RETRY = _embed_retry(embedding_rate_limit_budget)
+
+
+def _embed_retry_unspent(exc: BaseException) -> bool:
+    """False for an error whose request ``gemini_embed`` already retried."""
+    return not getattr(exc, "_gemini_retries_spent", False)
 
 
 _DEFAULT_GEMINI_BASE_URLS = {
@@ -1027,7 +1039,8 @@ async def gemini_model_complete(
 @retry(
     stop=_EMBED_RETRY.stop,
     wait=_EMBED_RETRY.wait,
-    retry=(
+    retry=retry_if_exception(_embed_retry_unspent)
+    & (
         retry_if_exception_type(google_api_exceptions.InternalServerError)
         | retry_if_exception_type(google_api_exceptions.ServiceUnavailable)
         | retry_if_exception_type(google_api_exceptions.ResourceExhausted)
@@ -1109,6 +1122,7 @@ async def gemini_embed(
         - For dimensions < 3072: Embeddings are L2-normalized after retrieval
         - Normalization ensures accurate semantic similarity via cosine distance
         - Gemini API automatically truncates texts exceeding max_token_size (autoTruncate=True)
+        - On Vertex AI, Gemini and MaaS embedding models get one request per text
     """
     # Note: max_token_size is received but not used for client-side truncation.
     # Gemini API handles truncation automatically with autoTruncate=True (default).
@@ -1145,24 +1159,52 @@ async def gemini_embed(
     # vector per string only on the older models: ``gemini-embedding-2`` reads
     # it as the parts of a single content and returns one aggregated vector.
     # Separate ``Content`` objects mean one vector each on every model.
-    request_kwargs: dict[str, Any] = {
-        "model": model,
-        "contents": [types.Content(parts=[types.Part(text=text)]) for text in texts],
-    }
+    contents = [types.Content(parts=[types.Part(text=text)]) for text in texts]
+    request_kwargs: dict[str, Any] = {"model": model}
     if config_obj is not None:
         request_kwargs["config"] = config_obj
 
-    # Use native async client for embedding
-    response = await client.aio.models.embed_content(**request_kwargs)
+    # On Vertex AI the Gemini and MaaS embedding models take one text per
+    # request. Google's other text models there, and every model on the
+    # Developer API, take the whole batch.
+    batches = [contents]
+    if contents and _use_vertexai() and ("gemini" in model or "maas" in model):
+        batches = [[content] for content in contents]
 
-    # Extract embeddings from response
-    if not hasattr(response, "embeddings") or not response.embeddings:
-        raise RuntimeError("Gemini response did not contain embeddings.")
+    # Each request is retried on its own with this function's policy: retrying
+    # the batch would resend the texts already embedded. The 429 budget is the
+    # batch's, so each request gets what the earlier ones left of it.
+    batch_start = time.monotonic()
+    waited = 0.0
+    vectors = []
+    for batch in batches:
+        spent = max(time.monotonic() - batch_start, waited)
+        policy = _embed_retry(
+            lambda state, spent=spent: embedding_rate_limit_budget(state) - spent
+        )
+        retrying = gemini_embed.func.retry.copy(stop=policy.stop, wait=policy.wait)
+        try:
+            # Use native async client for embedding
+            response = await retrying(
+                client.aio.models.embed_content, contents=batch, **request_kwargs
+            )
+        except Exception as e:
+            e._gemini_retries_spent = True
+            raise
+        finally:
+            waited += retrying.statistics.get("idle_for", 0.0)
+
+        # Extract embeddings from response
+        if not hasattr(response, "embeddings") or not response.embeddings:
+            raise RuntimeError("Gemini response did not contain embeddings.")
+
+        vectors.extend(
+            np.array(e.values, dtype=np.float32) for e in response.embeddings
+        )
+        _report_embedding_tokens(response, token_tracker)
 
     # Convert embeddings to numpy array
-    embeddings = np.array(
-        [np.array(e.values, dtype=np.float32) for e in response.embeddings]
-    )
+    embeddings = np.array(vectors)
 
     # Apply L2 normalization for dimensions < 3072
     # The 3072 dimension embedding is already normalized by Gemini API
@@ -1175,8 +1217,6 @@ async def gemini_embed(
         logger.debug(
             f"Applied L2 normalization to {len(embeddings)} embeddings of dimension {embedding_dim}"
         )
-
-    _report_embedding_tokens(response, token_tracker)
 
     logger.debug(
         f"Generated {len(embeddings)} Gemini embeddings with dimension {embeddings.shape[1]}"
