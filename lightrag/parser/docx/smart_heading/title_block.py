@@ -578,7 +578,7 @@ def find_title_block_candidates(
         i
         for i, r in enumerate(records)
         if r.kind == "para"
-        and bool((r.text or "").strip())
+        and bool(_cover_semantic_text(r))
         and i not in skip_indices
         and not r.is_toc_field
         and not r.is_toc_link
@@ -711,7 +711,7 @@ def find_title_block_candidates(
 
     def _is_strong(idx: int) -> bool:
         if idx not in strong_cache:
-            strong_cache[idx] = strong_body(records[idx].text)
+            strong_cache[idx] = strong_body(_cover_semantic_text(records[idx]))
         return strong_cache[idx] is not None
 
     real_heading_cache: dict[int, bool] = {}
@@ -740,11 +740,13 @@ def find_title_block_candidates(
 
     def _is_title_line(rec: Any) -> bool:
         size = effective_font_size_pt(rec)
+        semantic = _cover_semantic_text(rec)
         return (
             fs_base_pt is not None
             and size is not None
             and size >= fs_base_pt + MULTI_WINDOW_TITLE_DELTA_PT
-            and guardrails.weighted_char_length(rec.text.strip())
+            and bool(semantic)
+            and guardrails.weighted_char_length(semantic)
             <= TITLE_LINE_MAX_WEIGHTED_CHARS
             and not rec.is_toc_field
             and not rec.is_toc_link
@@ -1086,7 +1088,7 @@ def find_title_block_candidates(
             idx not in covered
             and not _is_strong(idx)
             and idx not in imprint_excluded
-            and guardrails.weighted_char_length(rec.text.strip())
+            and guardrails.weighted_char_length(_cover_semantic_text(rec))
             <= TITLE_LINE_MAX_WEIGHTED_CHARS
             and not _is_real_heading(idx)
             and fs_base_pt is not None
