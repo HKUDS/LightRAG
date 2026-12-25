@@ -30,6 +30,12 @@ pytestmark = pytest.mark.offline
     ("kwargs", "message"),
     [
         pytest.param({"top_n": -1}, "top_n", id="negative-top-n"),
+        pytest.param({"top_n": True}, "top_n", id="boolean-top-n"),
+        pytest.param(
+            {"top_n": 1.5, "enable_chunking": True},
+            "top_n",
+            id="fractional-top-n-with-chunking",
+        ),
         pytest.param(
             {"top_n": 2, "enable_chunking": True, "extra_body": {"top_n": -1}},
             r"extra_body\['top_n'\]",
@@ -91,8 +97,7 @@ async def test_negative_top_n_via_cohere_rerank_with_chunking_raises():
 
 @pytest.mark.asyncio
 async def test_top_n_none_and_zero_are_unaffected():
-    """The validation only rejects negative values; None (no limit) and 0
-    (a degenerate but non-negative request) still reach the provider."""
+    """None omits the limit and zero reaches the provider unchanged."""
     session, captured = mock_rerank_session({"results": []})
 
     with patch("lightrag.rerank.aiohttp.ClientSession", return_value=session):

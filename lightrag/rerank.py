@@ -21,6 +21,7 @@ from .llm._rate_limit_retry import RateLimitAwareRetry, rerank_rate_limit_budget
 from .utils import (
     logger,
     normalize_rerank_result,
+    normalize_rerank_top_n,
     rerank_timeout,
     run_in_tokenizer_executor,
 )
@@ -316,16 +317,14 @@ async def generic_rerank_api(
             attempt's exception is raised as-is, never wrapped in
             ``tenacity.RetryError``.
         TimeoutError: If an attempt exceeds ``timeout``; retried the same way.
-        ValueError: If ``top_n`` is negative, ``extra_body["top_n"]`` is not a
-            non-negative integer with chunking enabled, or ``response_format``
-            is unsupported.
+        ValueError: If ``top_n`` is neither None nor a non-negative integer,
+            ``extra_body["top_n"]`` is invalid with chunking enabled, or
+            ``response_format`` is unsupported.
     """
     if not base_url:
         raise ValueError("Base URL is required")
 
-    if top_n is not None and top_n < 0:
-        # A negative slice stop would silently drop the last |top_n| results.
-        raise ValueError(f"top_n must be non-negative, got {top_n}")
+    top_n = normalize_rerank_top_n(top_n)
 
     if response_format not in ("aliyun", "standard"):
         raise ValueError(f"Unsupported response format: {response_format}")
