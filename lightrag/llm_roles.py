@@ -20,6 +20,7 @@ from functools import partial
 from typing import Any, Callable, Mapping
 
 from lightrag.utils import (
+    get_active_token_tracker,
     get_env_value,
     logger,
     priority_limit_async_func_call,
@@ -196,18 +197,26 @@ def _role_cache_system_prompt_seed(spec: RoleSpec) -> bool | None:
     return _optional_env_bool(_cache_system_prompt_env_key(spec))
 
 
+def _declares_parameter(func: Callable[..., object], name: str) -> bool:
+    """Whether ``func`` names ``name`` as a parameter itself.
+
+    A function that only takes ``**kwargs`` may forward an unknown keyword
+    into its provider SDK call (the OpenAI functions do), so an injected
+    keyword is applied only where the parameter is declared. A signature
+    that cannot be inspected counts as unsupported.
+    """
+    try:
+        return name in inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def _supports_cache_system_prompt(func: Callable[..., object]) -> bool:
     """Whether ``func`` names a ``cache_system_prompt`` parameter itself.
 
-    The gate for the env seed: a function that only takes ``**kwargs`` may
-    forward an unknown keyword into its provider SDK call (the OpenAI
-    functions do), so the seed is applied only where the parameter is
-    declared. A signature that cannot be inspected counts as unsupported.
+    The gate for the env seed; see :func:`_declares_parameter`.
     """
-    try:
-        return "cache_system_prompt" in inspect.signature(func).parameters
-    except (TypeError, ValueError):
-        return False
+    return _declares_parameter(func, "cache_system_prompt")
 
 
 class _RoleLLMMixin:
@@ -370,8 +379,18 @@ class _RoleLLMMixin:
             )
         spec = ROLES_BY_NAME[role_name]
         bound = partial(raw_func, hashing_kv=self.llm_response_cache, **model_kwargs)
+        # A tracker entered with ``with TokenTracker():`` around the caller
+        # collects this role's calls. An explicit ``token_tracker`` (per
+        # call, or bound in ``model_kwargs``) always wins, and a function
+        # that does not declare the parameter never receives it.
+        accepts_tracker = _declares_parameter(raw_func, "token_tracker")
 
         async def call_with_role_timeout(*args: Any, **kwargs: Any) -> object:
+            if accepts_tracker and "token_tracker" not in kwargs:
+                if "token_tracker" not in model_kwargs:
+                    active_tracker = get_active_token_tracker()
+                    if active_tracker is not None:
+                        kwargs["token_tracker"] = active_tracker
             # Set inside the executing task, so apply_llm_timeout sees this
             # role's timeout however deep the provider wrapper sits.
             token = _ROLE_LLM_TIMEOUT.set(timeout)

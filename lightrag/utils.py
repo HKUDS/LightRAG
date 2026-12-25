@@ -8334,17 +8334,80 @@ async def pick_by_vector_similarity(
         return all_chunk_ids[:num_of_chunks]
 
 
+# The tracker entered with ``with TokenTracker() as tracker:`` in the
+# current context, if any. Role LLM wrappers read it at call time and pass
+# it to bindings that declare a ``token_tracker`` parameter, and the
+# bindings themselves fall back to it (see ``resolve_token_tracker``), so
+# the context manager form actually collects the calls made inside the
+# block even when a ``**kwargs`` wrapper in between never names the
+# parameter. A context variable (not a module global) keeps concurrent
+# tasks apart, and the priority queue runs each call in a copy of the
+# caller's context, so the copy still refers to the same tracker object.
+_ACTIVE_TOKEN_TRACKER: contextvars.ContextVar["TokenTracker | None"] = (
+    contextvars.ContextVar("lightrag_active_token_tracker", default=None)
+)
+
+# The reset tokens for the ``with`` blocks open in this context, innermost
+# last. They live here rather than on the tracker instance: a tracker in
+# ``llm_model_kwargs`` is deep-copied by ``_build_global_config`` (via
+# ``asdict``) while its block is open, and a ``contextvars.Token`` cannot
+# be pickled, so holding one on the instance made every document fail for
+# the documented explicit-plus-``with`` combination.
+_TOKEN_TRACKER_STACK: contextvars.ContextVar[
+    "tuple[tuple[TokenTracker, contextvars.Token], ...]"
+] = contextvars.ContextVar("lightrag_token_tracker_stack", default=())
+
+
+def get_active_token_tracker() -> "TokenTracker | None":
+    """Return the tracker whose ``with`` block encloses this context."""
+    return _ACTIVE_TOKEN_TRACKER.get()
+
+
+def resolve_token_tracker(token_tracker):
+    """Return the tracker a binding should record usage on.
+
+    An explicit ``token_tracker`` always wins. When none was passed, the
+    tracker whose ``with`` block encloses the call collects it instead, so
+    a wrapper that only forwards ``**kwargs`` (the default bindings, a
+    custom ``llm_model_func``) does not silently drop the counts, and no
+    unknown keyword is injected into such a function.
+    """
+    if token_tracker is not None:
+        return token_tracker
+    return get_active_token_tracker()
+
+
 class TokenTracker:
-    """Track token usage for LLM calls."""
+    """Track token usage for LLM calls.
+
+    Used as a context manager, the tracker becomes the active one for the
+    block: role LLM calls made inside it report their usage here unless a
+    ``token_tracker`` was passed explicitly for that call or role. Entering
+    resets the counts; exiting prints them and restores any outer tracker.
+    """
 
     def __init__(self):
         self.reset()
 
     def __enter__(self):
         self.reset()
+        token = _ACTIVE_TOKEN_TRACKER.set(self)
+        _TOKEN_TRACKER_STACK.set(_TOKEN_TRACKER_STACK.get() + ((self, token),))
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
+        stack = _TOKEN_TRACKER_STACK.get()
+        for index in range(len(stack) - 1, -1, -1):
+            tracker, token = stack[index]
+            if tracker is self:
+                _TOKEN_TRACKER_STACK.set(stack[:index] + stack[index + 1 :])
+                try:
+                    _ACTIVE_TOKEN_TRACKER.reset(token)
+                except ValueError:
+                    # Entered in a different context than it is exited in;
+                    # the counts are still this tracker's to report.
+                    pass
+                break
         print(self)
 
     def reset(self):

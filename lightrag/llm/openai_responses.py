@@ -80,6 +80,7 @@ from lightrag.utils import (
     safe_unicode_decode,
     StreamingUnicodeDecoder,
     verbose_debug,
+    resolve_token_tracker,
 )
 
 # The retry predicates are shared with the Chat Completions driver on purpose:
@@ -494,6 +495,7 @@ async def openai_responses_complete_if_cache(
     ``enable_cot`` is on; without it the API returns none, so ``<think>``
     output stays empty. Models without reasoning reject it, hence opt-in.
     """
+    token_tracker = resolve_token_tracker(token_tracker)
     if history_messages is None:
         history_messages = []
 

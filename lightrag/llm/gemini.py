@@ -44,6 +44,7 @@ from lightrag.utils import (
     safe_unicode_decode,
     StreamingUnicodeDecoder,
     wrap_embedding_func_with_attrs,
+    resolve_token_tracker,
 )
 
 import pipmaster as pm
@@ -652,6 +653,7 @@ async def gemini_complete_if_cache(
         same way and raised by the await; a later failure comes from the
         iterator and is not retried.
     """
+    token_tracker = resolve_token_tracker(token_tracker)
     key = _ensure_api_key(api_key)
     # Convert timeout from seconds to milliseconds for Gemini API; <= 0 or
     # unset leaves the SDK default in place.

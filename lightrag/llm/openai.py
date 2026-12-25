@@ -44,6 +44,7 @@ from lightrag.utils import (
     empty_length_truncated_hint,
     logger,
     TruncatedResponse,
+    resolve_token_tracker,
 )
 
 from lightrag.api import __api_version__
@@ -618,6 +619,7 @@ async def openai_complete_if_cache(
             fails fast.
         APITimeoutError: If the OpenAI API request times out.
     """
+    token_tracker = resolve_token_tracker(token_tracker)
     if history_messages is None:
         history_messages = []
 

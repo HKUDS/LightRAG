@@ -13,7 +13,12 @@ from lightrag import LightRAG, ROLES, RoleLLMConfig
 from lightrag.base import StoragesStatus
 from lightrag.llm.binding_options import OpenAILLMOptions
 from lightrag.llm_roles import apply_llm_timeout
-from lightrag.utils import EmbeddingFunc, TokenTracker, Tokenizer
+from lightrag.utils import (
+    EmbeddingFunc,
+    TokenTracker,
+    Tokenizer,
+    resolve_token_tracker,
+)
 
 
 pytestmark = pytest.mark.offline
@@ -391,6 +396,71 @@ async def test_role_kwargs_replace_base_kwargs_and_unset_ones_inherit(tmp_path):
     assert calls["extract"]["shared"] == "extract"
     assert "token_tracker" not in calls["extract"]
     assert "hashing_kv" in calls["extract"]
+
+
+@pytest.mark.asyncio
+async def test_active_token_tracker_reaches_role_calls(tmp_path):
+    """``with tracker:`` collects role calls made inside the block.
+
+    The wrapper injects the active tracker only into functions that
+    declare ``token_tracker``; an explicit tracker bound in the role
+    kwargs wins over the active one, and a function taking only
+    ``**kwargs`` never receives the keyword -- but when it forwards to
+    a binding, the binding resolves the active tracker itself, which
+    is how the default ``**kwargs`` wrappers collect.
+    """
+    seen: dict[str, object] = {}
+
+    def declaring(role: str):
+        async def func(prompt, hashing_kv=None, token_tracker=None):
+            seen[role] = token_tracker
+            if token_tracker is not None:
+                token_tracker.add_usage(
+                    {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+                )
+            return role
+
+        return func
+
+    async def binding(prompt, token_tracker=None):
+        # Stands in for a ``*_complete_if_cache`` binding.
+        tracker = resolve_token_tracker(token_tracker)
+        if tracker is not None:
+            tracker.add_usage(
+                {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+            )
+        return "extract"
+
+    async def opaque(prompt, hashing_kv=None, **kwargs):
+        seen["extract"] = kwargs
+        return await binding(prompt, **kwargs)
+
+    explicit = TokenTracker()
+    rag = _make_rag(
+        tmp_path,
+        extract_llm_model_func=opaque,
+        keyword_llm_model_func=declaring("keyword"),
+        query_llm_model_func=declaring("query"),
+        query_llm_model_kwargs={"token_tracker": explicit},
+    )
+
+    await rag.role_llm_funcs["keyword"]("outside")
+    assert seen["keyword"] is None
+
+    active = TokenTracker()
+    with active:
+        await rag.role_llm_funcs["keyword"]("inside")
+        await rag.role_llm_funcs["query"]("inside")
+        await rag.role_llm_funcs["extract"]("inside")
+
+    assert seen["keyword"] is active
+    # The declaring keyword call and the opaque extract call both land
+    # on the active tracker, once each.
+    assert active.call_count == 2
+    assert active.total_tokens == 10
+    assert seen["query"] is explicit
+    assert explicit.call_count == 1
+    assert "token_tracker" not in seen["extract"]
 
 
 @pytest.mark.asyncio

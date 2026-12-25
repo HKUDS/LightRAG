@@ -43,6 +43,7 @@ from lightrag.utils import (
     format_response_diagnostics,
     wrap_embedding_func_with_attrs,
     logger,
+    resolve_token_tracker,
 )
 
 
@@ -328,6 +329,7 @@ async def _ollama_model_if_cache(
       compatibility shims; when no explicit ``response_format`` is supplied,
       they are mapped to ``{"type": "json_object"}``.
     """
+    token_tracker = resolve_token_tracker(token_tracker)
     if enable_cot:
         logger.debug("enable_cot=True is not supported for ollama and will be ignored.")
     stream = True if kwargs.get("stream") else False
