@@ -22,7 +22,7 @@ import time
 import traceback
 import unicodedata
 import uuid
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -644,6 +644,34 @@ class _BatchRunContext:
     # ``None`` disables the check and exists only for call paths that construct
     # a context outside a reservation (tests).
     run_owner_token: str | None = None
+    # A graph merge holds one slot; a resume purge holds all of them (see
+    # ``exclusive_graph``). Sized to the process workers, so merges never wait
+    # for each other here.
+    merge_slot_count: int = 1
+    merge_slots: asyncio.Semaphore = field(init=False)
+    purge_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    def __post_init__(self) -> None:
+        self.merge_slots = asyncio.Semaphore(self.merge_slot_count)
+
+    @asynccontextmanager
+    async def exclusive_graph(self):
+        """Keep the batch's graph merges out while a resume purge runs.
+
+        A purge reads each object's chunk list, then deletes or rebuilds the
+        object from that list. A merge landing in between would be overwritten,
+        and its document would still end up PROCESSED.
+        """
+        async with self.purge_lock:
+            held = 0
+            try:
+                for _ in range(self.merge_slot_count):
+                    await self.merge_slots.acquire()
+                    held += 1
+                yield
+            finally:
+                for _ in range(held):
+                    self.merge_slots.release()
 
 
 class _PipelineMixin:
@@ -2686,6 +2714,7 @@ class _PipelineMixin:
             pipeline_status=pipeline_status,
             pipeline_status_lock=pipeline_status_lock,
             semaphore=asyncio.Semaphore(self.max_parallel_insert),
+            merge_slot_count=self.max_parallel_insert,
             total_files=total_files,
             parse_queues=parse_queues,
             parser_specs=parser_specs,
@@ -5213,8 +5242,7 @@ class _PipelineMixin:
                     status_doc=status_doc,
                     file_path=file_path,
                     content_data=content_data,
-                    pipeline_status=ctx.pipeline_status,
-                    pipeline_status_lock=ctx.pipeline_status_lock,
+                    ctx=ctx,
                 )
 
                 # Chunker dispatch is driven by whether ``process_options``
@@ -5895,30 +5923,33 @@ class _PipelineMixin:
                     # chunks_vdb / text_chunks writes (already done above)
                     # and reach PROCESSED.
                     if not doc_process_opts.skip_kg:
-                        await merge_nodes_and_edges(
-                            chunk_results=chunk_results,
-                            knowledge_graph_inst=self.chunk_entity_relation_graph,
-                            entity_vdb=self.entities_vdb,
-                            relationships_vdb=self.relationships_vdb,
-                            global_config=self._build_global_config(),
-                            full_entities_storage=self.full_entities,
-                            full_relations_storage=self.full_relations,
-                            doc_id=doc_id,
-                            pipeline_status=ctx.pipeline_status,
-                            pipeline_status_lock=ctx.pipeline_status_lock,
-                            llm_response_cache=self.llm_response_cache,
-                            entity_chunks_storage=self.entity_chunks,
-                            relation_chunks_storage=self.relation_chunks,
-                            chunk_ids=list(chunks),
-                            chunk_kg_refs_storage=self.chunk_kg_refs,
-                            current_file_number=current_file_number,
-                            total_files=ctx.total_files,
-                            file_path=file_path,
-                            on_anchors_durable=partial(
-                                self._mark_graph_mutation_started, doc_id, status_doc
-                            ),
-                            truncation_tally=truncation_tally,
-                        )
+                        async with ctx.merge_slots:
+                            await merge_nodes_and_edges(
+                                chunk_results=chunk_results,
+                                knowledge_graph_inst=self.chunk_entity_relation_graph,
+                                entity_vdb=self.entities_vdb,
+                                relationships_vdb=self.relationships_vdb,
+                                global_config=self._build_global_config(),
+                                full_entities_storage=self.full_entities,
+                                full_relations_storage=self.full_relations,
+                                doc_id=doc_id,
+                                pipeline_status=ctx.pipeline_status,
+                                pipeline_status_lock=ctx.pipeline_status_lock,
+                                llm_response_cache=self.llm_response_cache,
+                                entity_chunks_storage=self.entity_chunks,
+                                relation_chunks_storage=self.relation_chunks,
+                                chunk_ids=list(chunks),
+                                chunk_kg_refs_storage=self.chunk_kg_refs,
+                                current_file_number=current_file_number,
+                                total_files=ctx.total_files,
+                                file_path=file_path,
+                                on_anchors_durable=partial(
+                                    self._mark_graph_mutation_started,
+                                    doc_id,
+                                    status_doc,
+                                ),
+                                truncation_tally=truncation_tally,
+                            )
                     else:
                         # Nothing was extracted, so every chunk gets an empty
                         # forward-index row, as from the merge: a missing row
@@ -6056,8 +6087,7 @@ class _PipelineMixin:
         status_doc: DocProcessingStatus,
         file_path: str,
         content_data: dict[str, Any] | None,
-        pipeline_status: dict,
-        pipeline_status_lock,
+        ctx: _BatchRunContext,
     ) -> None:
         """If the document already has extracted content, purge stale chunks
         and KG contributions before re-running chunking + entity extraction
@@ -6081,6 +6111,9 @@ class _PipelineMixin:
         )
         if not content_already_extracted:
             return
+
+        pipeline_status = ctx.pipeline_status
+        pipeline_status_lock = ctx.pipeline_status_lock
 
         from lightrag.parser.routing import normalize_parser_engine
 
@@ -6125,12 +6158,13 @@ class _PipelineMixin:
         async with pipeline_status_lock:
             pipeline_status["latest_message"] = log_message
             append_pipeline_history(pipeline_status, log_message)
-        await self._purge_doc_chunks_and_kg(
-            doc_id,
-            stored_chunk_ids,
-            pipeline_status=pipeline_status,
-            pipeline_status_lock=pipeline_status_lock,
-        )
+        async with ctx.exclusive_graph():
+            await self._purge_doc_chunks_and_kg(
+                doc_id,
+                stored_chunk_ids,
+                pipeline_status=pipeline_status,
+                pipeline_status_lock=pipeline_status_lock,
+            )
         # The status_doc carries chunks_list / chunks_count from the prior
         # run; clear them so subsequent state-machine upserts don't write
         # back stale IDs.
