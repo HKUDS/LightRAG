@@ -114,7 +114,8 @@ def _span_value(name: str, match: re.Match[str]) -> int:
     raw = raw.strip(_WS)
     if not (raw.isascii() and raw.isdecimal()):
         raise _Unsupported(f"{name} is not a positive integer")
-    # Compare the digit count first: ``int`` refuses a very long digit string.
+    # Bound significant digits before int() without rejecting padded spans.
+    raw = raw.lstrip("0") or "0"
     limit = _SPAN_LIMITS[name]
     value = int(raw) if len(raw) <= len(str(limit)) else limit + 1
     if not 1 <= value <= limit:
