@@ -1445,9 +1445,10 @@ def _consume_pipe_table(
     ``lines[start+1]``. Returns ``(consumed, body_rows, header_grid)``.
 
     A body row is a following line containing a ``|`` unless it starts an ATX
-    heading or code fence recognized by ``extract_markdown``, or is one of the
-    block parser's confirmed indented-code lines (``code_lines``): an indented
-    table example after a real table is code, not more body rows. An escaped
+    heading, code fence or HTML ``<table>`` recognized by ``extract_markdown``,
+    or is one of the block parser's confirmed indented-code lines
+    (``code_lines``): an indented table example after a real table is code, not
+    more body rows. An escaped
     pipe counts as cell content once the table is established. This subset
     still requires a pipe in each body row and does not detect all GFM block
     types. Rows keep the cell count they were written with, shorter or longer
@@ -1463,6 +1464,7 @@ def _consume_pipe_table(
             or "|" not in line
             or _HEADING_RE.match(line)
             or _FENCE_RE.match(line.rstrip())
+            or starts_with_html_tag(line.strip().lower(), "table")
         ):
             break
         body.append(_split_pipe_row(line))
