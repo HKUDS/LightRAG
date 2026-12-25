@@ -22,27 +22,13 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import networkx as nx
 import pytest
 
 from lightrag.utils import aexport_data
+from tests.utils._export_fakes import make_networkx_storage
 
 pytestmark = pytest.mark.offline
-
-
-class _FakeGraphStorage:
-    """Minimal graph with one edge, enough to exercise entities + relations."""
-
-    async def get_all_labels(self) -> list[str]:
-        return ["ALICE", "BOB"]
-
-    async def get_node(self, entity_name: str) -> dict[str, str]:
-        return {"description": f"{entity_name} node", "source_id": "chunk-1"}
-
-    async def has_edge(self, src: str, tgt: str) -> bool:
-        return (src, tgt) == ("ALICE", "BOB")
-
-    async def get_edge(self, src: str, tgt: str) -> dict[str, str]:
-        return {"description": "knows", "source_id": "chunk-1"}
 
 
 class _VdbWithoutClientStorage:
@@ -120,9 +106,11 @@ async def _run_export(
     *,
     include_vector_data: bool = False,
 ) -> str:
+    graph = nx.Graph()
+    graph.add_edge("ALICE", "BOB", description="knows", source_id="chunk-1")
     output_path = tmp_path / "export.csv"
     await aexport_data(
-        _FakeGraphStorage(),
+        make_networkx_storage(graph),
         _VdbWithoutClientStorage(),
         relationships_vdb,
         str(output_path),
