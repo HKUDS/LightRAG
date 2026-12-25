@@ -480,6 +480,9 @@ the invalid case by its position in the list.
 }
 ```
 
+Both the JSON and CSV exports keep each case's `project` even if generation or
+scoring fails. Cases without a `project` use `unknown`.
+
 **Optional source-document coverage:**
 
 When a question has known supporting documents, add `expected_sources` with
