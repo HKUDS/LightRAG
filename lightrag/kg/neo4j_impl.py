@@ -2117,6 +2117,33 @@ class Neo4JStorage(BaseGraphStorage):
             await result.consume()
             return edges
 
+    async def iter_nodes(self, batch_size: int):
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive")
+        workspace_label = self._get_workspace_label()
+        async with self._driver.session(
+            database=self._DATABASE, default_access_mode="READ"
+        ) as session:
+            result = await session.run(
+                f"""
+                MATCH (n:`{workspace_label}`)
+                RETURN properties(n) AS properties
+                """
+            )
+            batch: list[dict] = []
+            try:
+                async for record in result:
+                    node = dict(record["properties"])
+                    node["id"] = node.get("entity_id")
+                    batch.append(node)
+                    if len(batch) == batch_size:
+                        yield batch
+                        batch = []
+                if batch:
+                    yield batch
+            finally:
+                await result.consume()
+
     async def iter_edges(self, batch_size: int):
         if batch_size <= 0:
             raise ValueError("batch_size must be positive")

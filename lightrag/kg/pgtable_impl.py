@@ -1112,6 +1112,27 @@ class PGTableGraphStorage(BaseGraphStorage):
         ]
         return sorted(edges, key=lambda edge: (edge["source"], edge["target"]))
 
+    async def iter_nodes(self, batch_size: int):
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive")
+        after = ""
+        while True:
+            rows = await self._fetch(
+                """
+                SELECT id, properties FROM lightrag_graph_nodes
+                WHERE workspace = $1 AND namespace = $2 AND id COLLATE "C" > $3
+                ORDER BY id COLLATE "C" ASC LIMIT $4
+                """,
+                self.workspace,
+                self.namespace,
+                after,
+                batch_size,
+            )
+            if not rows:
+                break
+            yield [self._node_output(row["id"], row["properties"]) for row in rows]
+            after = rows[-1]["id"]
+
     async def iter_edges(self, batch_size: int):
         if batch_size <= 0:
             raise ValueError("batch_size must be positive")

@@ -63,6 +63,42 @@ async def test_get_all_nodes_returns_every_parsable_row():
 
 
 @pytest.mark.asyncio
+async def test_iter_nodes_raises_on_corrupt_properties():
+    storage = make_graph_storage()
+    storage._query = AsyncMock(
+        return_value=[
+            {"properties": '{"entity_id": "ALICE", "source_id": "chunk-1"}'},
+            {"properties": '{"entity_id": "ACME", not-json'},
+        ]
+    )
+
+    with pytest.raises(PGGraphQueryException) as excinfo:
+        [batch async for batch in storage.iter_nodes(batch_size=10)]
+
+    assert "Corrupt node properties" in excinfo.value.get_message()
+
+
+@pytest.mark.asyncio
+async def test_iter_nodes_keeps_duplicate_entity_ids_across_pages():
+    storage = make_graph_storage()
+    storage._query = AsyncMock(
+        side_effect=[
+            [{"properties": '{"entity_id": "Dana", "source_id": "chunk-a"}'}],
+            [{"properties": {"entity_id": "Dana", "source_id": "chunk-b"}}],
+            [],
+        ]
+    )
+
+    rows = [node async for batch in storage.iter_nodes(batch_size=1) for node in batch]
+
+    assert [(r["id"], r["source_id"]) for r in rows] == [
+        ("Dana", "chunk-a"),
+        ("Dana", "chunk-b"),
+    ]
+    assert storage._query.await_count == 3
+
+
+@pytest.mark.asyncio
 async def test_get_all_edges_raises_on_corrupt_properties():
     storage = make_graph_storage()
     storage._query = AsyncMock(

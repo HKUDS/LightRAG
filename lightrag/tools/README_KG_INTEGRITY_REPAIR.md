@@ -20,6 +20,9 @@ caps) → `text_chunks` → `full_doc_id`, and:
 - reports per-document anchor gaps;
 - reports irrecoverable orphans (contributions whose source chunks no longer
   exist) — these are never modified automatically;
+- reports structural anomalies (`dangling_edges` whose endpoint is absent from
+  the node pass, and `self_loops` with `source == target`) as report-only
+  findings — these are never auto-repaired;
 - with `--apply`, unions the missing entries into the anchor rows.
 
 ## Usage
@@ -120,8 +123,15 @@ loudly instead of certifying on a partial view**:
 - the `doc_status` enumeration uses `strict=True`, so a transport or
   deserialization failure raises rather than silently narrowing the set of
   documents being certified;
-- the graph scan relies on `get_all_nodes()` / `get_all_edges()` never
-  silently truncating. All shipped graph backends satisfy this (errors
+- the graph scan uses bounded iteration (preferring `iter_nodes()` so
+  duplicate physical vertex rows on backends without a unique `entity_id`
+  index keep all `source_id` provenance, falling back to `iter_labels()` /
+  `get_nodes_batch()` for custom backends that implement only those, plus
+  `iter_edges()`), spooling labels and intermediate provenance to a private
+  temporary SQLite file so client-side memory does not grow with the graph.
+  Backends without bounded iteration fail closed with `StorageCapabilityError`
+  rather than falling back to `get_all_nodes()` / `get_all_edges()`. All
+  shipped graph backends satisfy the complete-or-raise contract (errors
   propagate; there is no result cap). Corrupt AGE properties raise a
   `PGGraphQueryException` rather than dropping the node or blanking the
   edge's `source_id` — a dropped node is an attribution the scan never sees,
@@ -146,4 +156,6 @@ Note that `--apply` reports what it found under `missing_entity_anchors` /
 Anything listed under `orphan_entities` / `orphan_relations` cannot be
 repaired by this tool: its source chunks are already gone, so no owning
 document is determinable. Those need external provenance, a re-ingest, or
-manual deletion.
+manual deletion. Likewise, `dangling_edges` and `self_loops` are report-only
+findings (healthy write paths rule both out, so they surface backend bugs or
+hand-edited data) and are never modified by `--apply`.
