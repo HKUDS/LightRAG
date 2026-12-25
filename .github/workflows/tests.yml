@@ -94,9 +94,18 @@ jobs:
       # pytest/pytest-asyncio/httpx2. Without them importorskip silently skips.
       # The evaluation extra is deliberately NOT installed here; it has its
       # own path-filtered workflow, evaluation-tests.yml.
+      #
+      # fast-chunker (the R chunker's optional C++ split loop) is installed in
+      # the parser shard only, because tests/chunker lives there and
+      # test_installed_fast_backend_matches_the_mirror would otherwise be
+      # skipped and nothing would pin that backend against the Python mirror.
+      # Chunk output is identical either way, so no other shard needs it.
+      env:
+        EXTRA_FAST_CHUNKER: ${{ matrix.shard == 'parser' && '--extra fast-chunker' || '' }}
       run: >-
         uv sync --locked --python ${{ matrix.python-version }}
         --extra api --extra offline-storage --extra offline-llm --extra pytest
+        $EXTRA_FAST_CHUNKER
 
     - name: Run offline tests (${{ matrix.shard }})
       # Run only tests marked as 'offline' (no external dependencies);
