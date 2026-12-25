@@ -3,15 +3,10 @@ import asyncio
 import nest_asyncio
 
 from lightrag import LightRAG, QueryParam
-from lightrag.llm import (
-    openai_complete_if_cache,
-    nvidia_openai_embed,
-)
+from lightrag.llm.openai import openai_complete_if_cache
+from lightrag.llm.nvidia_openai import nvidia_openai_embed
 from lightrag.utils import EmbeddingFunc
 import numpy as np
-
-# for custom llm_model_func
-from lightrag.utils import locate_json_string_body_from_string
 
 nest_asyncio.apply()
 
@@ -32,7 +27,7 @@ NVIDIA_OPENAI_API_KEY = "nvapi-xxxx"  # your api key
 async def llm_model_func(
     prompt, system_prompt=None, history_messages=[], keyword_extraction=False, **kwargs
 ) -> str:
-    result = await openai_complete_if_cache(
+    return await openai_complete_if_cache(
         "nvidia/llama-3.1-nemotron-70b-instruct",
         prompt,
         system_prompt=system_prompt,
@@ -41,45 +36,30 @@ async def llm_model_func(
         base_url="https://integrate.api.nvidia.com/v1",
         **kwargs,
     )
-    if keyword_extraction:
-        return locate_json_string_body_from_string(result)
-    return result
 
 
 # custom embedding
 nvidia_embed_model = "nvidia/nv-embedqa-e5-v5"
 
 
-async def indexing_embedding_func(texts: list[str]) -> np.ndarray:
-    return await nvidia_openai_embed(
+async def embedding_func(texts: list[str], context: str = "document") -> np.ndarray:
+    # No input_type: the binding maps LightRAG's context ("document" / "query")
+    # onto NVIDIA's "passage" / "query".
+    return await nvidia_openai_embed.func(
         texts,
         model=nvidia_embed_model,  # maximum 512 token
         # model="nvidia/llama-3.2-nv-embedqa-1b-v1",
         api_key=NVIDIA_OPENAI_API_KEY,
         base_url="https://integrate.api.nvidia.com/v1",
-        input_type="passage",
         trunc="END",  # handling on server side if input token is longer than maximum token
         encode="float",
+        context=context,
     )
 
 
-async def query_embedding_func(texts: list[str]) -> np.ndarray:
-    return await nvidia_openai_embed(
-        texts,
-        model=nvidia_embed_model,  # maximum 512 token
-        # model="nvidia/llama-3.2-nv-embedqa-1b-v1",
-        api_key=NVIDIA_OPENAI_API_KEY,
-        base_url="https://integrate.api.nvidia.com/v1",
-        input_type="query",
-        trunc="END",  # handling on server side if input token is longer than maximum token
-        encode="float",
-    )
-
-
-# dimension are same
 async def get_embedding_dim():
     test_text = ["This is a test sentence."]
-    embedding = await indexing_embedding_func(test_text)
+    embedding = await embedding_func(test_text)
     embedding_dim = embedding.shape[1]
     return embedding_dim
 
@@ -89,7 +69,7 @@ async def test_funcs():
     result = await llm_model_func("How are you?")
     print("llm_model_func: ", result)
 
-    result = await indexing_embedding_func(["How are you?"])
+    result = await embedding_func(["How are you?"])
     print("embedding_func: ", result)
 
 
@@ -110,7 +90,8 @@ async def initialize_rag():
             max_token_size=512,  # maximum token size, somehow it's still exceed maximum number of token
             # so truncate (trunc) parameter on embedding_func will handle it and try to examine the tokenizer used in LightRAG
             # so you can adjust to be able to fit the NVIDIA model (future work)
-            func=indexing_embedding_func,
+            supports_asymmetric=True,
+            func=embedding_func,
         ),
     )
 
