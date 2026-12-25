@@ -343,6 +343,12 @@ _LISTS = _lvl(0, "decimal", "Article %1.") + _lvl(1, "decimal", "%1.%2")
             id="linked-list-style",
         ),
         pytest.param(
+            "<w:numStyleLink w:val='Derived'/>",
+            "",
+            ("Article 1.", "1.1", "Article 2."),
+            id="linked-list-style-inherits-num",
+        ),
+        pytest.param(
             "<w:numStyleLink w:val='Missing'/>", "", ("", "", ""), id="unknown-style"
         ),
         pytest.param(
@@ -362,7 +368,8 @@ _LISTS = _lvl(0, "decimal", "Article %1.") + _lvl(1, "decimal", "%1.%2")
 def test_levels_defined_outside_the_abstract_num(
     tmp_path, link, override, expected
 ) -> None:
-    # numId 1 is the list style "Outline"; numId 2 is the list under test.
+    # numId 1 is the list style "Outline", which "Derived" is based on; numId 2
+    # is the list under test.
     if override:
         override = f'<w:lvlOverride w:ilvl="0">{override}</w:lvlOverride>'
     path = tmp_path / "levels.docx"
@@ -379,7 +386,9 @@ def test_levels_defined_outside_the_abstract_num(
         zf.writestr(
             "word/styles.xml",
             f'<w:styles xmlns:w="{W}"><w:style w:type="numbering" w:styleId="Outline">'
-            '<w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr></w:style></w:styles>',
+            '<w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr></w:style>'
+            '<w:style w:type="numbering" w:styleId="Derived">'
+            '<w:basedOn w:val="Outline"/></w:style></w:styles>',
         )
     r = NumberingResolver(str(path))
 
