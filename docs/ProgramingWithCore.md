@@ -2375,7 +2375,7 @@ rag.merge_entities(
     source_entities=["John Smith", "Dr. Smith", "J. Smith"],
     target_entity="John Smith",
     merge_strategy={
-        "description": "concatenate",  # Combine all descriptions
+        "description": "concatenate",  # Combine all descriptions, keeping repeated fragments once
         "entity_type": "keep_first",   # Keep the type from the first entity
         "source_id": "join_unique"     # Combine all unique source IDs
     }

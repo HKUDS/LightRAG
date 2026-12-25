@@ -3979,7 +3979,8 @@ def _merge_attributes(
     Args:
         data_list: List of dictionaries containing entity or relationship data
         merge_strategy: Merge strategy for each field. Supported strategies:
-            - "concatenate": Join all values with GRAPH_FIELD_SEP
+            - "concatenate": Join all values with GRAPH_FIELD_SEP, each
+              GRAPH_FIELD_SEP fragment once (as "join_unique")
             - "keep_first": Keep the first non-empty value
             - "keep_last": Keep the last non-empty value
             - "join_unique": Join unique items separated by GRAPH_FIELD_SEP
@@ -4012,14 +4013,11 @@ def _merge_attributes(
         # Merge values according to strategy
         strategy = merge_strategy.get(key, "keep_first")
 
-        if strategy == "concatenate":
-            # Convert all values to strings and join non-empty parts with GRAPH_FIELD_SEP
-            merged_data[key] = GRAPH_FIELD_SEP.join(s for s in map(str, values) if s)
-        elif strategy == "keep_first":
+        if strategy == "keep_first":
             merged_data[key] = values[0]
         elif strategy == "keep_last":
             merged_data[key] = values[-1]
-        elif strategy == "join_unique":
+        elif strategy in ("join_unique", "concatenate"):
             # Handle fields separated by GRAPH_FIELD_SEP.
             # Deduplicate while preserving first-seen order. Both fields merged
             # with this strategy are truncated POSITIONALLY downstream (FIFO
@@ -4030,6 +4028,10 @@ def _merge_attributes(
             # chunk-tracking row to restore an order from, so this string is the
             # only one it ever has. A set here made both caps drop arbitrary
             # entries, and differently in every process.
+            # "concatenate" (descriptions) deduplicates too: a merge retried
+            # after a failure reads back the target it already wrote, and
+            # entities sharing a description gave the fragment twice, so every
+            # retry appended the sources' descriptions once more.
             unique_items = []
             for value in values:
                 unique_items.extend(

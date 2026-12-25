@@ -10742,7 +10742,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             target_entity: Name of the target entity after merging
             merge_strategy: Merge strategy configuration, e.g. {"description": "concatenate", "entity_type": "keep_first"}
                 Supported strategies:
-                - "concatenate": Concatenate all values (for text fields)
+                - "concatenate": Concatenate all values, keeping repeated fragments once (for text fields)
                 - "keep_first": Keep the first non-empty value
                 - "keep_last": Keep the last non-empty value
                 - "join_unique": Join all unique values (for fields separated by delimiter)
