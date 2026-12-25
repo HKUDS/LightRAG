@@ -220,6 +220,39 @@ def test_extract_text_xlsx_handles_multiple_sheets_and_string_results():
     assert '=A1&"bar"' not in text
 
 
+@pytest.mark.offline
+def test_extract_text_xlsx_column_names_survive_recursive_chunking():
+    """A long sheet keeps its leading row (column names) in every R chunk.
+
+    Regression for the default ``legacy`` parser + ``R`` chunking route: the
+    extractor emitted a sheet as plain tab-separated text, so every chunk after
+    the first held bare values with no column names.
+    """
+    from lightrag.chunker import chunking_by_recursive_character
+    from lightrag.utils import TiktokenTokenizer
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.append(["Employee", "Department", "Salary", "Bonus"])
+    for index in range(400):
+        sheet.append([f"Person {index}", "Sales", 50000 + index, 1000 + index])
+    buffer = BytesIO()
+    workbook.save(buffer)
+
+    text = extract_text(buffer.getvalue(), "xlsx")
+    chunks = chunking_by_recursive_character(
+        TiktokenTokenizer(), text, chunk_token_size=1200
+    )
+
+    assert len(chunks) > 1, "expected the sheet to span several chunks"
+    assert all("Salary" in chunk["content"] for chunk in chunks)
+    assert all(chunk["tokens"] <= 1200 for chunk in chunks)
+    # The first chunk is an exact source slice; a chunk whose header was
+    # prepended is not contiguous source text, so it carries no private span.
+    assert chunks[0]["_source_span"] == {"start": 0, "end": len(chunks[0]["content"])}
+    assert all("_source_span" not in chunk for chunk in chunks[1:])
+
+
 def _make_ragged_rows_xlsx_bytes() -> bytes:
     """Rows of unequal width, a row holding no cell, and an uncached formula."""
     bio = BytesIO()

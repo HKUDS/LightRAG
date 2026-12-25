@@ -287,11 +287,12 @@ LightRAG caches the parsing results of the `mineru` and `docling` engines locall
 
 ### 3.2 Using the legacy Content Extractor
 
-`legacy` is the fallback engine for every extension except `.textpack`, which the routing layer always sends to `native`. It is also what you get with `LIGHTRAG_PARSER` unset. It extracts plain text only, which has four consequences worth knowing before you route anything to it:
+`legacy` is the fallback engine for every extension except `.textpack`, which the routing layer always sends to `native`. It is also what you get with `LIGHTRAG_PARSER` unset. It extracts plain text only, which has five consequences worth knowing before you route anything to it:
 
 - **It never writes sidecars.** Its output is `parse_format=raw`, so there is no `drawings.json` / `tables.json` / `equations.json` for the analyze stage to read. The `i` / `t` / `e` options therefore do nothing on a legacy-parsed document, and `P` degrades to `R` because there is no heading structure to split on (§2.7).
 - **It has no raw cache directory**, so `LIGHTRAG_FORCE_REPARSE_*` does not apply to it (§3.7).
 - **Its only configuration knob is `PDF_DECRYPT_PASSWORD`**, the password used to open protected PDFs.
+- **A split Excel sheet repeats its leading row as the header.** The legacy XLSX extractor emits each sheet as tab-separated rows; when `R` chunking splits a long sheet, every chunk after the first gets that sheet's first non-empty row prepended, so its column names travel with the values. A sheet with only one row is left as is.
 - **A scanned PDF with no text layer fails hard** rather than producing an empty document. Route such files to `mineru` or `docling`, which can OCR them.
 
 ### 3.3 Using the Native File Parsing Engine
