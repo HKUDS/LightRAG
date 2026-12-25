@@ -93,8 +93,8 @@ async def test_stream_closed_on_early_close_while_cot_open():
 
     assert first == "<think>"
     assert second == "Let me think"
-    stream.aclose.assert_awaited()
-    fake_client.close.assert_awaited()
+    stream.aclose.assert_awaited_once()
+    fake_client.close.assert_awaited_once()
 
 
 @pytest.mark.offline
@@ -135,10 +135,11 @@ async def test_stream_closed_after_full_consumption_with_cot(first_answer_chunk)
             api_key="test-key",
         )
         chunks = [chunk async for chunk in gen]
+        await gen.aclose()
 
     assert chunks == ["<think>", "thinking", "</think>", "answer"]
-    stream.aclose.assert_awaited()
-    fake_client.close.assert_awaited()
+    stream.aclose.assert_awaited_once()
+    fake_client.close.assert_awaited_once()
 
 
 class _FailingOpenAIStream(_FakeOpenAIStream):
@@ -197,8 +198,8 @@ async def test_stream_closed_on_disconnect_during_error_path_cot_close():
         await gen.aclose()
 
     assert yielded == ["<think>", "thinking...", "</think>"]
-    stream.aclose.assert_awaited()
-    fake_client.close.assert_awaited()
+    stream.aclose.assert_awaited_once()
+    fake_client.close.assert_awaited_once()
 
 
 class _StallingOpenAIStream(_FakeOpenAIStream):
@@ -243,5 +244,94 @@ async def test_cancelled_read_mid_cot_propagates_and_cleans_up():
         with pytest.raises(asyncio.CancelledError):
             await pending
 
-    stream.aclose.assert_awaited()
-    fake_client.close.assert_awaited()
+    stream.aclose.assert_awaited_once()
+    fake_client.close.assert_awaited_once()
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("client_configs", "client_closed"),
+    [
+        pytest.param({}, True, id="sdk-owned"),
+        pytest.param({"http_client": object()}, False, id="caller-http-client"),
+    ],
+)
+async def test_unstarted_aclose_closes_resources_once(client_configs, client_closed):
+    """Closing before iteration still releases the stream and owned client."""
+    stream = _FakeOpenAIStream([_make_chunk(content="never read")])
+    fake_client = _make_stream_client(stream)
+
+    with patch(
+        "lightrag.llm.openai.create_openai_async_client", return_value=fake_client
+    ):
+        gen = await openai_complete_if_cache.__wrapped__(
+            model="test-model",
+            prompt="hello",
+            stream=True,
+            api_key="test-key",
+            openai_client_configs=client_configs,
+        )
+        assert stream.aclose.await_count == 0
+        assert fake_client.close.await_count == 0
+
+        await gen.aclose()
+        await gen.aclose()
+        with pytest.raises(StopAsyncIteration):
+            await gen.__anext__()
+
+    stream.aclose.assert_awaited_once()
+    if client_closed:
+        fake_client.close.assert_awaited_once()
+    else:
+        fake_client.close.assert_not_awaited()
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_client_closed_when_stream_response_close_cancelled():
+    """CancelledError during stream close still closes the client and propagates."""
+    stream = _FakeOpenAIStream([_make_chunk(content="hi")])
+    stream.aclose = AsyncMock(side_effect=asyncio.CancelledError())
+    fake_client = _make_stream_client(stream)
+
+    with patch(
+        "lightrag.llm.openai.create_openai_async_client", return_value=fake_client
+    ):
+        gen = await openai_complete_if_cache.__wrapped__(
+            model="test-model",
+            prompt="hello",
+            stream=True,
+            api_key="test-key",
+        )
+        with pytest.raises(asyncio.CancelledError):
+            [chunk async for chunk in gen]
+
+    stream.aclose.assert_awaited_once()
+    fake_client.close.assert_awaited_once()
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_mid_stream_exception_closes_stream_and_client_once():
+    """The error path relies on the finally cleanup, not a second close."""
+    stream = _FailingOpenAIStream(
+        [_make_chunk(content="partial")], RuntimeError("upstream 500")
+    )
+    fake_client = _make_stream_client(stream)
+
+    with patch(
+        "lightrag.llm.openai.create_openai_async_client", return_value=fake_client
+    ):
+        gen = await openai_complete_if_cache.__wrapped__(
+            model="test-model",
+            prompt="hello",
+            stream=True,
+            api_key="test-key",
+        )
+        with pytest.raises(RuntimeError, match="upstream 500"):
+            [chunk async for chunk in gen]
+        await gen.aclose()
+
+    stream.aclose.assert_awaited_once()
+    fake_client.close.assert_awaited_once()

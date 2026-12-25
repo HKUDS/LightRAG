@@ -4,8 +4,10 @@ The driver is exercised against a fake client so the whole file runs in the
 offline CI job with no network and no API key.
 """
 
+import asyncio
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -20,6 +22,7 @@ from lightrag.llm.openai_responses import (
 )
 from tests.llm.openai_impl.test_openai_stream_generatorexit_cot_cleanup import (
     _FailingOpenAIStream,
+    _StallingOpenAIStream,
 )
 from lightrag.utils import TruncatedResponse, is_truncated_response
 
@@ -54,8 +57,10 @@ class _FakeClient:
     def __init__(self, payload: Any):
         self.responses = _FakeResponses(payload)
         self.closed = False
+        self.close_count = 0
 
     async def close(self) -> None:
+        self.close_count += 1
         self.closed = True
 
 
@@ -434,6 +439,7 @@ class _FakeStream:
     def __init__(self, events: list[Any]):
         self._events = events
         self.aclosed = False
+        self.close_count = 0
 
     def __aiter__(self):
         async def gen():
@@ -443,6 +449,7 @@ class _FakeStream:
         return gen()
 
     async def aclose(self) -> None:
+        self.close_count += 1
         self.aclosed = True
 
 
@@ -452,6 +459,7 @@ class _CloseOnlyStream(_FakeStream):
     aclose = None
 
     async def close(self) -> None:
+        self.close_count += 1
         self.aclosed = True
 
 
@@ -638,13 +646,16 @@ async def test_streaming_yields_body_text(
         openai_client_configs=client_configs,
     )
     chunks = [chunk async for chunk in result]
+    await result.aclose()
 
     assert chunks == expected
     assert [i for i, c in enumerate(chunks) if is_truncated_response(c)] == (
         [len(chunks) - 1] if truncated else []
     )
     assert stream.aclosed
+    assert stream.close_count == 1
     assert client.closed is ("http_client" not in client_configs)
+    assert client.close_count == (0 if "http_client" in client_configs else 1)
 
 
 async def test_streaming_wraps_reasoning_in_think_tags(monkeypatch):
@@ -1391,5 +1402,90 @@ async def test_streaming_mid_stream_policy_apierror_raises(monkeypatch):
 
     assert "".join(chunks) == "par"
     assert "inappropriate content" in str(excinfo.value)
-    stream.aclose.assert_awaited()
+    await result.aclose()
+    stream.aclose.assert_awaited_once()
+    assert client.closed
+
+
+@pytest.mark.parametrize(
+    ("client_configs", "client_closed"),
+    [
+        pytest.param({}, True, id="sdk-owned"),
+        pytest.param({"http_client": object()}, False, id="caller-http-client"),
+    ],
+)
+async def test_streaming_unstarted_aclose_closes_resources_once(
+    monkeypatch, client_configs, client_closed
+):
+    """Closing before iteration releases the stream and owned client once."""
+    stream_cls = _CloseOnlyStream if "http_client" in client_configs else _FakeStream
+    stream = stream_cls(_DELTAS)
+    client = _patch_client(monkeypatch, stream)
+
+    result = await openai_responses_complete_if_cache(
+        "gpt-5.6",
+        "hi",
+        stream=True,
+        openai_client_configs=client_configs,
+    )
+    assert stream.close_count == 0
+    assert not client.closed
+
+    await result.aclose()
+    await result.aclose()
+    with pytest.raises(StopAsyncIteration):
+        await result.__anext__()
+
+    assert stream.close_count == 1
+    assert client.closed is client_closed
+    assert client.close_count == (1 if client_closed else 0)
+
+
+async def test_streaming_early_aclose_closes_stream_and_client(monkeypatch):
+    """GeneratorExit from an early aclose still releases stream and client."""
+    stream = _FakeStream(
+        [
+            _delta("response.output_text.delta", "par"),
+            _delta("response.output_text.delta", "tial"),
+        ]
+    )
+    client = _patch_client(monkeypatch, stream)
+
+    result = await openai_responses_complete_if_cache("gpt-5.6", "hi", stream=True)
+    assert await result.__anext__() == "par"
+    await result.aclose()
+
+    assert stream.close_count == 1
+    assert client.closed
+
+
+async def test_streaming_cancelled_read_closes_stream_and_client(monkeypatch):
+    """CancelledError during a read closes resources and propagates."""
+    stream = _StallingOpenAIStream([_delta("response.output_text.delta", "par")])
+    client = _patch_client(monkeypatch, stream)
+
+    result = await openai_responses_complete_if_cache("gpt-5.6", "hi", stream=True)
+    assert await result.__anext__() == "par"
+
+    pending = asyncio.ensure_future(result.__anext__())
+    await asyncio.sleep(0)
+    pending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+
+    stream.aclose.assert_awaited_once()
+    assert client.closed
+
+
+async def test_streaming_client_closed_when_response_close_cancelled(monkeypatch):
+    """CancelledError while closing the response still closes the client."""
+    stream = _FakeStream(_DELTAS)
+    stream.aclose = AsyncMock(side_effect=asyncio.CancelledError())
+    client = _patch_client(monkeypatch, stream)
+
+    result = await openai_responses_complete_if_cache("gpt-5.6", "hi", stream=True)
+    with pytest.raises(asyncio.CancelledError):
+        [chunk async for chunk in result]
+
+    stream.aclose.assert_awaited_once()
     assert client.closed

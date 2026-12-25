@@ -60,6 +60,7 @@ from lightrag.llm._rate_limit_retry import (
     embedding_rate_limit_budget,
     retry_after_from_headers,
 )
+from lightrag.llm._stream_utils import ManagedAsyncStream, make_once_async_closer
 
 import numpy as np
 import base64
@@ -810,9 +811,17 @@ async def openai_complete_if_cache(
 
     if hasattr(response, "__aiter__"):
 
-        async def inner():
-            # Track if we've started iterating
-            iteration_started = False
+        async def _cleanup() -> None:
+            try:
+                await _close_openai_stream_response(response)
+            finally:
+                await _close_openai_client_if_unowned(
+                    openai_async_client, caller_supplied_http_client
+                )
+
+        close_resources = make_once_async_closer(_cleanup)
+
+        async def inner() -> AsyncIterator[str]:
             final_chunk_usage = None
             # A moderation stop seen mid-stream. The stream is drained, without
             # yielding anything more, so a trailing usage-only chunk is still
@@ -834,7 +843,6 @@ async def openai_complete_if_cache(
             closing_without_yield = False
 
             try:
-                iteration_started = True
                 async for chunk in response:
                     # Check if this chunk has usage information (final chunk)
                     if hasattr(chunk, "usage") and chunk.usage:
@@ -922,7 +930,7 @@ async def openai_complete_if_cache(
 
                 if policy_finish_reason is not None:
                     # The request is billed: count it, then raise in place of
-                    # the normal end of stream. The except branch closes the
+                    # the normal end of stream. The finally block closes the
                     # stream and client.
                     if token_tracker and final_chunk_usage:
                         token_tracker.add_usage(_chat_usage_counts(final_chunk_usage))
@@ -973,15 +981,16 @@ async def openai_complete_if_cache(
                     try:
                         yield "</think>"
                         cot_active = False
-                    except GeneratorExit:
-                        # Consumer disconnect while closing COT on the error
-                        # path. GeneratorExit is a BaseException, so neither
-                        # the handler below nor the co-sibling ``except
-                        # GeneratorExit`` above sees it. Without this clause
-                        # the finally block yields into a closing generator,
-                        # aclose() raises "async generator ignored
-                        # GeneratorExit", and the frame is abandoned before
-                        # the stream and the client are ever closed.
+                    except (GeneratorExit, asyncio.CancelledError):
+                        # Consumer disconnect or cancellation while closing COT
+                        # on the error path. GeneratorExit and CancelledError
+                        # are BaseExceptions, so neither the handler below nor
+                        # the co-sibling error handlers above see them. Without
+                        # this clause the finally block yields into a closing
+                        # or cancelled generator, aclose() raises "async
+                        # generator ignored GeneratorExit" (or the cancellation
+                        # is swallowed), and the frame is abandoned before the
+                        # stream and the client are ever closed.
                         closing_without_yield = True
                         raise
                     except Exception as close_error:
@@ -990,15 +999,11 @@ async def openai_complete_if_cache(
                         )
 
                 logger.error(f"Error in stream response: {str(e)}")
-                if iteration_started:
-                    await _close_openai_stream_response(response)
-                await _close_openai_client_if_unowned(
-                    openai_async_client, caller_supplied_http_client
-                )
                 # DashScope streaming moderation arrives as HTTP 200 + an SSE
                 # error chunk (possibly after partial content), which the SDK
                 # raises as APIError here -- not as a create() BadRequestError.
-                # Classify it after cleanup so the verdict still fails fast.
+                # Classify it so the verdict still fails fast; the finally
+                # block closes the stream and client.
                 if is_content_policy_error(e):
                     raise ContentPolicyViolationError(
                         "Content policy violation (provider moderation rejected "
@@ -1006,28 +1011,26 @@ async def openai_complete_if_cache(
                     ) from e
                 raise
             finally:
-                # Final safety check for unclosed COT tags, skipped while
-                # closing via GeneratorExit or CancelledError (see above).
-                if enable_cot and cot_active and not closing_without_yield:
-                    try:
-                        yield "</think>"
-                        cot_active = False
-                    except Exception as final_close_error:
-                        logger.warning(
-                            f"Failed to close COT tag in finally block: {final_close_error}"
-                        )
+                try:
+                    # Final safety check for unclosed COT tags, skipped while
+                    # closing via GeneratorExit or CancelledError (see above).
+                    if enable_cot and cot_active and not closing_without_yield:
+                        try:
+                            yield "</think>"
+                            cot_active = False
+                        except Exception as final_close_error:
+                            logger.warning(
+                                f"Failed to close COT tag in finally block: {final_close_error}"
+                            )
+                finally:
+                    # Stream cleanup is independent of HTTP-client ownership:
+                    # openai 2.x AsyncStream.close() must still run so an
+                    # early-stopped response does not pin the connection. The
+                    # outer finally keeps close_resources running even when
+                    # closing the COT tag raises a BaseException.
+                    await close_resources()
 
-                # Stream cleanup is independent of HTTP-client ownership:
-                # openai 2.x AsyncStream.close() must still run so an
-                # early-stopped response does not pin the connection.
-                if iteration_started:
-                    await _close_openai_stream_response(response)
-
-                await _close_openai_client_if_unowned(
-                    openai_async_client, caller_supplied_http_client
-                )
-
-        return inner()
+        return ManagedAsyncStream(inner(), close_resources)
 
     else:
         try:

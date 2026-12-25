@@ -44,7 +44,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from json import JSONDecodeError
 from typing import Any, Union
 
@@ -70,6 +70,7 @@ from tenacity import (
 
 from lightrag.exceptions import ContentPolicyViolationError, EmptyTruncatedResponseError
 from lightrag.llm._error_utils import is_content_policy_error
+from lightrag.llm._stream_utils import ManagedAsyncStream, make_once_async_closer
 from lightrag.llm_roles import apply_llm_timeout
 from lightrag.utils import (
     provider_timeout,
@@ -641,12 +642,33 @@ async def openai_responses_complete_if_cache(
     )
 
 
-async def _stream_response(
+def _stream_response(
     response: Any,
     client: Any,
     enable_cot: bool,
     token_tracker: Any | None,
     caller_supplied_http_client: bool,
+) -> AsyncIterator[str]:
+    """Wrap ``_stream_response_iter`` so unstarted ``aclose()`` still cleans up."""
+
+    async def _cleanup() -> None:
+        try:
+            await _close_openai_stream_response(response)
+        finally:
+            await _close_openai_client_if_unowned(client, caller_supplied_http_client)
+
+    close_resources = make_once_async_closer(_cleanup)
+    return ManagedAsyncStream(
+        _stream_response_iter(response, enable_cot, token_tracker, close_resources),
+        close_resources,
+    )
+
+
+async def _stream_response_iter(
+    response: Any,
+    enable_cot: bool,
+    token_tracker: Any | None,
+    close_resources: Callable[[], Awaitable[None]],
 ) -> AsyncIterator[str]:
     """Yield text chunks from a Responses event stream.
 
@@ -994,13 +1016,15 @@ async def _stream_response(
             try:
                 yield "</think>"
                 cot_active = False
-            except GeneratorExit:
-                # The consumer disconnected while the closing tag was being
-                # delivered. GeneratorExit is a BaseException, so it escapes
-                # the handler below; without recording it the finally block
-                # would yield into a closing generator, aclose() would raise
-                # "async generator ignored GeneratorExit", and the frame would
-                # be abandoned before the stream and the client were closed.
+            except (GeneratorExit, asyncio.CancelledError):
+                # The consumer disconnected or the read was cancelled while
+                # the closing tag was being delivered. Both are BaseExceptions,
+                # so they escape the handler below; without recording this the
+                # finally block would yield into a closing or cancelled
+                # generator, aclose() would raise "async generator ignored
+                # GeneratorExit" (or the cancellation would be swallowed), and
+                # the frame would be abandoned before the stream and the client
+                # were closed.
                 closing_without_yield = True
                 raise
             except Exception as close_error:  # noqa: BLE001 - cleanup only
@@ -1016,16 +1040,19 @@ async def _stream_response(
             ) from e
         raise
     finally:
-        if cot_active and not closing_without_yield:
-            try:
-                yield "</think>"
-            except Exception as final_error:  # noqa: BLE001 - cleanup only
-                logger.warning(f"Failed to close COT tag in finally: {final_error}")
-        # openai 2.x AsyncStream has close() only. A caller-supplied
-        # http_client is left open below, so an unreleased stream would hold
-        # its pooled connection.
-        await _close_openai_stream_response(response)
-        await _close_openai_client_if_unowned(client, caller_supplied_http_client)
+        try:
+            if cot_active and not closing_without_yield:
+                try:
+                    yield "</think>"
+                except Exception as final_error:  # noqa: BLE001 - cleanup only
+                    logger.warning(f"Failed to close COT tag in finally: {final_error}")
+        finally:
+            # openai 2.x AsyncStream has close() only. A caller-supplied
+            # http_client is left open below, so an unreleased stream would
+            # hold its pooled connection. The outer finally keeps
+            # close_resources running even when closing the COT tag raises
+            # a BaseException.
+            await close_resources()
 
 
 async def _handle_non_streaming(
