@@ -1738,6 +1738,21 @@ _HTML_CASES = {
         "<title>&#x0b;</title><p>Body</p>",
         "Body",
     ),
+    "ruby_keeps_the_word_together": (
+        "html",
+        "<ruby>東<rt>とう</rt>京<rp>(<rt>きょう<rp>)</ruby>駅",
+        "東京駅",
+    ),
+    "ruby_in_a_reading_stays_in_the_reading": (
+        "html",
+        "<ruby>首都<rt><ruby>東<rt>とう</rt>京</ruby>都</rt></ruby>圏",
+        "首都圏",
+    ),
+    "unclosed_ruby_in_a_reading_keeps_the_rest_of_the_page": (
+        "html",
+        "<ruby>首都<rt><ruby>東<rt>とう</rt>京</rt></ruby>圏<p>Next</p>",
+        "首都圏\nNext",
+    ),
     "page_without_text": ("html", "<body><script>app()</script></body>", ""),
 }
 

@@ -1218,6 +1218,8 @@ class _HtmlTextExtractor(HTMLParser):
         self._separator = ""
         self._tabs = 0
         self._skipped_depth = 0
+        self._ruby_depth = 0
+        self._annotations: list[int] = []  # ruby depth of each open reading
         self._pre_depth = 0
         self._pre_opened = False
         self._in_rcdata = False
@@ -1271,6 +1273,14 @@ class _HtmlTextExtractor(HTMLParser):
             return
         if self._skipped_depth:
             return
+        if tag == "ruby":
+            self._ruby_depth += 1
+        elif tag in ("rt", "rp") and self._ruby_depth:
+            # A new rt or rp at the same depth implicitly ends the previous one.
+            if not self._annotations or self._annotations[-1] < self._ruby_depth:
+                self._annotations.append(self._ruby_depth)
+        if self._annotations:
+            return
         self._in_rcdata = tag in _HTML_RCDATA_TAGS
         if tag in ("td", "th"):
             self._start_cell(attrs)
@@ -1307,6 +1317,15 @@ class _HtmlTextExtractor(HTMLParser):
             return
         if self._skipped_depth:
             return
+        if tag in ("rt", "rp") and self._annotations:
+            # An explicit end also closes any unclosed ruby inside this reading.
+            self._ruby_depth = self._annotations.pop()
+        elif tag == "ruby" and self._ruby_depth:
+            if self._annotations and self._annotations[-1] == self._ruby_depth:
+                self._annotations.pop()
+            self._ruby_depth -= 1
+        if self._annotations:
+            return
         if tag in _HTML_RCDATA_TAGS:
             self._in_rcdata = False
         if tag in _HTML_BLOCK_TAGS:
@@ -1334,7 +1353,7 @@ class _HtmlTextExtractor(HTMLParser):
                 self._pre_depth = max(self._pre_depth - 1, 0)
 
     def handle_data(self, data: str) -> None:
-        if self._skipped_depth:
+        if self._skipped_depth or self._annotations:
             return
         if self._in_rcdata:
             data = unescape(data)
@@ -1370,6 +1389,7 @@ def _extract_html(file_bytes: bytes) -> str:
     escaped like a DOCX cell: pages laid out with tables hold whole documents
     in a cell.
 
+    Ruby text keeps the base word without its reading or fallback parentheses.
     Character references are decoded, in <title> and <textarea> too. The first
     line keeps its indentation when it comes from a ``<pre>``.
 
