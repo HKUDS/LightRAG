@@ -340,20 +340,6 @@ const useLightrangeGraph = () => {
   // Use ref to track if empty data has been handled
   const emptyDataHandledRef = useRef(false)
 
-  const getNode = useCallback(
-    (nodeId: string) => {
-      return rawGraph?.getNode(nodeId) || null
-    },
-    [rawGraph]
-  )
-
-  const getEdge = useCallback(
-    (dynamicId: string) => {
-      return rawGraph?.getEdge(dynamicId) || null
-    },
-    [rawGraph]
-  )
-
   // Track if a fetch is in progress to prevent multiple simultaneous fetches
   const fetchInProgressRef = useRef(false)
 
@@ -1181,7 +1167,7 @@ const useLightrangeGraph = () => {
     return graph as Graph<NodeType, EdgeType>
   }, [sigmaGraph])
 
-  return { lightrageGraph, getNode, getEdge }
+  return { lightrageGraph }
 }
 
 export default useLightrangeGraph

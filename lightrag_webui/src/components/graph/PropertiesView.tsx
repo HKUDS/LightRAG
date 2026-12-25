@@ -3,7 +3,6 @@ import { useGraphStore, RawNodeType, RawEdgeType } from '@/stores/graph'
 import { useBackendState } from '@/stores/state'
 import Text from '@/components/ui/Text'
 import Button from '@/components/ui/Button'
-import useLightragGraph from '@/hooks/useLightragGraph'
 import { useTranslation } from 'react-i18next'
 import { GitBranchPlus, Scissors, Lock } from 'lucide-react'
 import EditablePropertyRow from './EditablePropertyRow'
@@ -13,7 +12,7 @@ import { getPropertyNameTranslation } from './propertyNames'
  * Component that view properties of elements in graph.
  */
 const PropertiesView = () => {
-  const { getNode, getEdge } = useLightragGraph()
+  const rawGraph = useGraphStore.use.rawGraph()
   const selectedNode = useGraphStore.use.selectedNode()
   const focusedNode = useGraphStore.use.focusedNode()
   const selectedEdge = useGraphStore.use.selectedEdge()
@@ -26,16 +25,16 @@ const PropertiesView = () => {
     let element: RawNodeType | RawEdgeType | null = null
     if (focusedNode) {
       type = 'node'
-      element = getNode(focusedNode)
+      element = rawGraph?.getNode(focusedNode) || null
     } else if (selectedNode) {
       type = 'node'
-      element = getNode(selectedNode)
+      element = rawGraph?.getNode(selectedNode) || null
     } else if (focusedEdge) {
       type = 'edge'
-      element = getEdge(focusedEdge)
+      element = rawGraph?.getEdge(focusedEdge) || null
     } else if (selectedEdge) {
       type = 'edge'
-      element = getEdge(selectedEdge)
+      element = rawGraph?.getEdge(selectedEdge) || null
     }
 
     if (element) {
@@ -48,7 +47,7 @@ const PropertiesView = () => {
     }
     return { currentElement: null, currentType: null }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [focusedNode, selectedNode, focusedEdge, selectedEdge, graphDataVersion, getNode, getEdge])
+  }, [focusedNode, selectedNode, focusedEdge, selectedEdge, graphDataVersion, rawGraph])
 
   if (!currentElement) {
     return <></>

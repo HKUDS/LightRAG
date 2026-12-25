@@ -29,6 +29,7 @@ import LegendButton from '@/components/graph/LegendButton'
 
 import { useSettingsStore } from '@/stores/settings'
 import { useGraphStore } from '@/stores/graph'
+import useLightragGraph from '@/hooks/useLightragGraph'
 import useIsDarkMode from '@/hooks/useIsDarkMode'
 import { labelColorDarkTheme, labelColorLightTheme, edgeColorDarkTheme, EDGE_PERF_LIMIT } from '@/lib/constants'
 
@@ -139,6 +140,14 @@ const GraphEvents = () => {
     })
   }, [registerEvents, sigma, draggedNode])
 
+  return null
+}
+
+// Fetches the graph and applies expand/prune. It has its own component so that it
+// stays mounted when the property panel is hidden, and so that graph updates do
+// not re-render GraphViewer.
+const GraphDataLoader = () => {
+  useLightragGraph()
   return null
 }
 
@@ -283,6 +292,8 @@ const GraphViewer = () => {
           <Settings />
           {/* <ThemeToggle /> */}
         </div>
+
+        <GraphDataLoader />
 
         {showPropertyPanel && (
           <div className="absolute top-2 right-2 z-10">
