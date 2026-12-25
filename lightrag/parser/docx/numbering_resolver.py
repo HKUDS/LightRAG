@@ -374,7 +374,7 @@ class NumberingResolver:
         of its levels. The style's numPr names the numId that has them.
         """
         for abstract_id, style_id in self.num_style_links.items():
-            entry = self.style_numpr.get(style_id) or {}
+            entry = self._get_numbering_from_style(style_id) or {}
             target = self.num_to_abstract.get(entry.get("numId"))
             if target in self.abstract_nums:
                 self.abstract_nums[abstract_id] = self.abstract_nums[target]
