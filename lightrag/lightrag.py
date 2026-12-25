@@ -267,7 +267,7 @@ from lightrag.utils import (
     merge_truncation_metadata,
     reject_reasoning_only_answer,
 )
-from lightrag.types import DocumentGraph, KnowledgeGraph
+from lightrag.types import DocumentChunks, DocumentGraph, KnowledgeGraph
 from dotenv import load_dotenv
 from lightrag.pipeline import _PipelineMixin
 from lightrag.kg.factory import get_storage_class
@@ -3320,6 +3320,52 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         return await self.chunk_entity_relation_graph.get_knowledge_graph(
             node_label, max_depth, max_nodes
+        )
+
+    async def aget_document_chunks(
+        self, doc_id: str, offset: int = 0, limit: int = 50
+    ) -> DocumentChunks | None:
+        """Get one page of a document's chunks and what each one extracted.
+
+        Read-only, in the document's ``chunks_list`` order. Each chunk carries
+        its content, token count, heading breadcrumb and the entity names and
+        relation pairs recorded for it in ``chunk_kg_refs``. Those two fields
+        are ``None`` (not empty) when the chunk has no ``chunk_kg_refs`` row,
+        so a caller must not read them as "nothing extracted". A chunk listed
+        in ``chunks_list`` but absent from ``text_chunks`` is returned with
+        ``missing=True`` rather than skipped.
+
+        Args:
+            doc_id: Document id, as listed by ``doc_status``.
+            offset: Number of chunks to skip; must be >= 0.
+            limit: Page size, 1 to ``DOCUMENT_CHUNKS_MAX_LIMIT`` (200).
+
+        Returns:
+            A :class:`DocumentChunks` page, or ``None`` when ``doc_id`` is unknown.
+
+        Raises:
+            ValueError: ``offset`` or ``limit`` is out of range.
+        """
+        from lightrag.utils_pipeline import get_document_chunks
+
+        return await get_document_chunks(
+            doc_id=doc_id,
+            doc_status_storage=self.doc_status,
+            text_chunks_storage=self.text_chunks,
+            chunk_kg_refs_storage=self.chunk_kg_refs,
+            offset=offset,
+            limit=limit,
+        )
+
+    def get_document_chunks(
+        self, doc_id: str, offset: int = 0, limit: int = 50
+    ) -> DocumentChunks | None:
+        """Sync wrapper of :meth:`aget_document_chunks`."""
+        return _run_sync(
+            lambda: self.aget_document_chunks(doc_id, offset, limit),
+            sync_name="get_document_chunks",
+            async_name="aget_document_chunks",
+            owning_loop=self._owning_loop,
         )
 
     async def aget_document_graph(self, doc_id: str) -> DocumentGraph | None:

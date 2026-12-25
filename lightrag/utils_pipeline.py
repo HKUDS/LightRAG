@@ -9,6 +9,7 @@ text/token utilities.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -50,12 +51,14 @@ from lightrag.constants import (
     PROCESS_OPTION_CHUNK_FIXED,
 )
 from lightrag import pipeline_metrics
+from lightrag.chunk_schema import format_heading_context
 from lightrag.exceptions import (
     PendingEmbeddingError,
     StorageCapabilityError,
     StorageRecordNotFoundError,
 )
 from lightrag.llm._error_utils import is_permanent_rate_limit_error
+from lightrag.types import DocumentChunk, DocumentChunks
 from lightrag.parser.routing import (
     canonicalize_parser_hinted_basename,
     default_chunker_config,
@@ -1911,3 +1914,116 @@ def is_replayable_flush_failure(error: BaseException) -> bool:
         if not all(is_transient_flush_failure(cause) for cause in causes):
             return False
     return True
+
+
+DOCUMENT_CHUNKS_MAX_LIMIT = 200
+"""Largest page :func:`get_document_chunks` serves; bounds one request's reads."""
+
+
+def _int_or_none(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _document_chunk_from_rows(
+    chunk_id: str, chunk_row: dict[str, Any] | None, refs_row: dict[str, Any] | None
+) -> DocumentChunk:
+    entity_names: list[str] | None = None
+    relation_pairs: list[list[str]] | None = None
+    if refs_row is not None:
+        entity_names = [
+            str(name) for name in refs_row.get("entity_names") or [] if name
+        ]
+        relation_pairs = [
+            [str(pair[0]), str(pair[1])]
+            for pair in refs_row.get("relation_pairs") or []
+            if isinstance(pair, (list, tuple)) and len(pair) == 2
+        ]
+    if chunk_row is None:
+        return DocumentChunk(
+            chunk_id=chunk_id,
+            missing=True,
+            entity_names=entity_names,
+            relation_pairs=relation_pairs,
+        )
+    content = chunk_row.get("content")
+    return DocumentChunk(
+        chunk_id=chunk_id,
+        chunk_order_index=_int_or_none(chunk_row.get("chunk_order_index")),
+        tokens=_int_or_none(chunk_row.get("tokens")),
+        content=content if isinstance(content, str) else None,
+        heading=format_heading_context(chunk_row),
+        entity_names=entity_names,
+        relation_pairs=relation_pairs,
+    )
+
+
+async def get_document_chunks(
+    *,
+    doc_id: str,
+    doc_status_storage: Any,
+    text_chunks_storage: Any,
+    chunk_kg_refs_storage: Any,
+    offset: int = 0,
+    limit: int = 50,
+) -> DocumentChunks | None:
+    """Read one page of a document's chunks and what each one extracted.
+
+    Read-only. The order is the document's ``chunks_list``, which is reading
+    order for chunks the pipeline wrote. Only the page's ids are read: one
+    ``doc_status`` point read plus one ``get_by_ids`` each on ``text_chunks``
+    and ``chunk_kg_refs``.
+
+    Callers must not read a ``None`` KG field as "nothing extracted": it means
+    the chunk has no ``chunk_kg_refs`` row (indexed before that index existed,
+    or extraction not finished). ``missing`` only reports that ``text_chunks``
+    returned no row; a backend whose ``get_by_ids`` turns a read error into a
+    miss reports such a chunk as missing too.
+
+    Returns ``None`` for an unknown ``doc_id``. Raises ``ValueError`` for a
+    negative ``offset`` or a ``limit`` outside 1..``DOCUMENT_CHUNKS_MAX_LIMIT``.
+    """
+    if offset < 0:
+        raise ValueError(f"offset must be >= 0, got {offset}")
+    if not 1 <= limit <= DOCUMENT_CHUNKS_MAX_LIMIT:
+        raise ValueError(
+            f"limit must be between 1 and {DOCUMENT_CHUNKS_MAX_LIMIT}, got {limit}"
+        )
+
+    status_doc = await doc_status_storage.get_by_id(doc_id)
+    if status_doc is None:
+        return None
+
+    raw_chunks_list = doc_status_field(status_doc, "chunks_list", None)
+    chunk_ids = list(
+        dict.fromkeys(
+            chunk_id
+            for chunk_id in (
+                raw_chunks_list if isinstance(raw_chunks_list, list) else []
+            )
+            if isinstance(chunk_id, str) and chunk_id
+        )
+    )
+    page_ids = chunk_ids[offset : offset + limit]
+
+    chunks: list[DocumentChunk] = []
+    if page_ids:
+        chunk_rows, refs_rows = await asyncio.gather(
+            text_chunks_storage.get_by_ids(page_ids),
+            chunk_kg_refs_storage.get_by_ids(page_ids),
+        )
+        chunks = [
+            _document_chunk_from_rows(chunk_id, chunk_row, refs_row)
+            for chunk_id, chunk_row, refs_row in zip(page_ids, chunk_rows, refs_rows)
+        ]
+
+    file_path = doc_status_field(status_doc, "file_path", "")
+    return DocumentChunks(
+        doc_id=doc_id,
+        status=doc_status_value(status_doc),
+        file_path=file_path if isinstance(file_path, str) else "",
+        chunks_count=_int_or_none(doc_status_field(status_doc, "chunks_count", None)),
+        total=len(chunk_ids),
+        offset=offset,
+        limit=limit,
+        chunks=chunks,
+    )

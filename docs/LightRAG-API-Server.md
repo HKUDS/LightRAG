@@ -1651,6 +1651,26 @@ This endpoint provides comprehensive status information including:
 * Error messages if processing failed
 * Timestamps for creation and updates
 
+## Inspecting a Document's Chunks
+
+`GET /documents/{doc_id}/chunks` lists how a document was split into chunks and what extraction recorded for each chunk. It is read-only and paginated: `offset` (default `0`) and `limit` (default `50`, at most `200`). A larger `limit` or a negative `offset` returns 422. An unknown `doc_id` returns 404.
+
+```bash
+curl -H "X-API-Key: <key>" \
+  'http://localhost:9621/documents/doc-1234/chunks?offset=0&limit=20'
+```
+
+The response carries the document's `status`, `file_path`, `chunks_count` and `total` (the number of chunk ids the document lists), plus one entry per chunk in `chunks_list` order:
+
+| Field | Meaning |
+|---|---|
+| `chunk_id`, `chunk_order_index`, `tokens`, `content` | The stored chunk. |
+| `heading` | The heading breadcrumb (`Guide → Scope`), or `""` when the chunk has no heading. |
+| `entity_names`, `relation_pairs` | What extraction recorded for this chunk. An empty list means extraction found nothing. `null` means there is no record for the chunk: extraction has not finished, or the data was indexed before these records existed (`lightrag-rebuild-chunk-kg-refs` backfills them). |
+| `missing` | `true` when the document lists the chunk id but the chunk store returned no row. |
+
+Each request reads one doc-status row, deduplicates the document's full list of chunk IDs, and fetches chunk content and extraction records only for the requested page. The core equivalent is `LightRAG.aget_document_chunks` (see [Programming With LightRAG Core](./ProgramingWithCore.md#inspect-a-documents-chunks)).
+
 ## Detecting Changed Source Files
 
 A same-name upload is always refused with 409, so keeping a workspace in step with a folder of edited files means finding the changed files, deleting their documents and uploading them again. The server supports the first step.
