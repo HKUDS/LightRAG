@@ -699,6 +699,20 @@ def test_table_cell_converts_inline_equation() -> None:
 
 
 @pytest.mark.offline
+def test_table_cell_keeps_equation_with_an_empty_math_run() -> None:
+    para = _pm(
+        "<w:r><w:t>before </w:t></w:r>"
+        "<m:oMath><m:r><m:t>x</m:t></m:r><m:t/>"
+        "<m:r><m:t>+1</m:t></m:r></m:oMath>"
+        "<w:r><w:t> after</w:t></w:r>"
+    )
+
+    content = extract_paragraph_content_table(para, qn)
+    assert "<equation>" in content
+    assert "x" in content and "+1" in content
+
+
+@pytest.mark.offline
 def test_table_cell_converts_block_equation() -> None:
     para = _pm(
         "<m:oMathPara><m:oMath><m:r><m:t>E=mc^2</m:t></m:r></m:oMath></m:oMathPara>"
