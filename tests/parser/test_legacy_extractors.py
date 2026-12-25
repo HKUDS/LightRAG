@@ -1447,6 +1447,21 @@ _RTF_CASES = {
         rb"{\rtf1\trowd a{\v x\cell}b{\v y\nestcell}c\cell{\v z\row}d\cell\row}",
         "a\tb\tc\nd",
     ),
+    "nested_table_rows": (
+        rb"{\rtf1 a\nestcell b\nestcell \nestrow c\nestcell d\nestcell \nestrow}",
+        "a\tb\nc\td",
+    ),
+    "nested_table_enclosing_marks_do_not_add_a_row": (
+        # textutil writes \nestrow\cell (and sometimes \row) right after the
+        # last nested row; those marks close the enclosing container and must
+        # not become a leading tab / blank row.
+        rb"{\rtf1 a\nestcell b\nestcell \nestrow\cell c\cell \row}",
+        "a\tb\nc",
+    ),
+    "hidden_text_keeps_nested_row_mark": (
+        rb"{\rtf1 a\nestcell b\nestcell \v\nestrow\v0 c\nestcell d\nestcell \nestrow}",
+        "a\tb\nc\td",
+    ),
     "destination_word_as_unicode_fallback": (
         rb"{\rtf1 A\deleted\u66\shptxt\deleted0 B\deleted\u67\footnote\deleted0 C"
         rb"\u68\footnote E}",
