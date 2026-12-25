@@ -28,6 +28,10 @@ looks the same as the precomposed letter: ``São Paulo`` and ``São Paulo``, or
 ``آ`` as ``ا`` and U+0653, were two names. A last rule now writes the name in
 Unicode NFC.
 
+The straight quotes next to a Chinese character or a Hangul syllable were
+removed, those next to an Arabic letter were not, so ``شركة "أرامكو"`` and
+``شركة أرامكو`` were two names. A last rule now removes them as well.
+
 A change to what a name normalizes to may only merge names that used to
 differ, never split names that used to be equal (see "Entity name normalization
 changes" in docs/design/PurgeRecoveryContract.md).
@@ -123,7 +127,19 @@ pytestmark = pytest.mark.offline
         # Nothing, or a number the filters reject, would be left: it stays.
         ("\u200e", "\u200e"),
         ("12\u200b", "12\u200b"),
-        # One standing alone, or between spaces, stays: nothing joins it.
+        # Straight quotes next to an Arabic letter or mark go, as next to
+        # Chinese and Hangul, and the space stays.
+        ('شركة "أرامكو" السعودية', "شركة أرامكو السعودية"),
+        ("شركة 'أرامكو' السعودية", "شركة أرامكو السعودية"),
+        ('"الأهرام" المصرية', "الأهرام المصرية"),
+        ('ال"مُحَمَّدُ"ون', "المُحَمَّدُون"),
+        ('روزنامه "کیهان"', "روزنامه کیهان"),
+        # ...also when an invisible mark stood between the two.
+        ('شركة "\u200fأرامكو\u200f"', "شركة أرامكو"),
+        # A quote next to Latin text or an Arabic-Indic digit stays.
+        ('شركة "Apple" مصر', 'شركة "Apple" مصر'),
+        ('شاشة ٥٥"', 'شاشة ٥٥"'),
+        # A tatweel alone, or between spaces, stays: nothing joins it.
         ("ـ", "ـ"),
         ("ابن ـ سينا", "ابن ـ سينا"),
     ],
@@ -230,7 +246,7 @@ _WHITESPACE_PIECES = ["A", "1", "苹", " ", "\t", "\u00a0", "\u202f", "\u3000", 
 _HANGUL_PIECES = ["A", "가", "苹", " ", "ㆍ", *"\"'“”"]
 
 # Arabic letters and a harakah next to the tatweel, a space, digits and quotes.
-_ARABIC_PIECES = ["A", "ب", "\u0640", "\u064e", " ", "1", '"', "“"]
+_ARABIC_PIECES = ["A", "ب", "\u0640", "\u064e", " ", "1", *"\"'“"]
 
 # Precomposed letters next to the base letter and combining mark they
 # decompose to, Latin and Arabic, with a space and a quote.

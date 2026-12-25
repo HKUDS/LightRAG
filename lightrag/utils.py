@@ -6954,7 +6954,8 @@ def remove_exposed_outer_quotes(text: str) -> str:
     runs it itself on the final value, so it is a function of the previous
     result and can only merge names; only :func:`remove_arabic_tatweel`,
     :func:`compose_unicode` and :func:`remove_invisible_format_characters`,
-    which remove no mark, run after it. It makes a name shorter, so a caller
+    which remove no mark, and :func:`remove_quotes_next_to_arabic` run after
+    it. It makes a name shorter, so a caller
     that cuts a name to a length limit runs it on the cut name, after
     :func:`remove_quotes_next_to_hangul`. Do not move it in front of the other
     quote passes: they remove marks too, and a pair removed before them
@@ -7046,6 +7047,32 @@ def remove_arabic_tatweel(text: str) -> str:
     return _TATWEEL_NEXT_TO_ARABIC.sub("", text)
 
 
+_QUOTE_NEXT_TO_ARABIC = re.compile(
+    rf"(?<=[{_ARABIC_LETTER_OR_MARK}])['\"]+|['\"]+(?=[{_ARABIC_LETTER_OR_MARK}])"
+)
+
+
+def remove_quotes_next_to_arabic(text: str) -> str:
+    """Remove the straight quotes ``"`` and ``'`` next to an Arabic letter.
+
+    The straight quotes next to a Chinese character or a Hangul syllable were
+    removed, those next to an Arabic letter were not, so ``شركة "أرامكو"``
+    kept its quotes while ``شركة أرامكو`` and ``شركة “أرامكو”`` (curly quotes
+    are always removed) did not: one entity, two names. Arabic separates words
+    with spaces, so no space is removed.
+
+    Only a quote next to an Arabic letter or mark goes, so a name keeps at
+    least that letter and never becomes empty or a number.
+
+    This is the last rule of :func:`normalize_extracted_info`, which runs it
+    itself on the final value, so it is a function of the previous result and
+    can only merge names. It makes a name shorter, so a caller that cuts a name
+    to a length limit runs it on the cut name, after
+    :func:`remove_invisible_format_characters`.
+    """
+    return _QUOTE_NEXT_TO_ARABIC.sub("", text)
+
+
 def compose_unicode(text: str) -> str:
     """Write a name in Unicode Normalization Form C (NFC).
 
@@ -7091,10 +7118,10 @@ def remove_invisible_format_characters(text: str) -> str:
     as it is when nothing would be left, or only what the numeric filters
     reject, because the parsers check for an empty name before this rule runs.
 
-    This is the last rule of :func:`normalize_extracted_info`, on the final
-    value, so it is a function of the previous result and can only merge
-    names. It makes a name shorter, so a caller that cuts a name to a length
-    limit runs it on the cut name, after :func:`compose_unicode`.
+    This is a rule of :func:`normalize_extracted_info`, on the final value,
+    so it is a function of the previous result and can only merge names. It
+    makes a name shorter, so a caller that cuts a name to a length limit runs
+    it on the cut name, after :func:`compose_unicode`.
     """
     cleaned = _INVISIBLE_FORMAT_CHARACTERS.sub("", text)
     if cleaned == text:
@@ -7160,8 +7187,8 @@ def normalize_entity_name(input_text: str, *, final_space_pass: bool = True) -> 
     then :func:`replace_araea_with_middle_dot`,
     :func:`remove_quotes_next_to_hangul`,
     :func:`remove_exposed_outer_quotes`, :func:`remove_arabic_tatweel`,
-    :func:`compose_unicode` and :func:`remove_invisible_format_characters`,
-    on the capped result, as the extraction parsers in ``lightrag.operate``
+    :func:`compose_unicode`, :func:`remove_invisible_format_characters` and
+    :func:`remove_quotes_next_to_arabic`, on the capped result, as the extraction parsers in ``lightrag.operate``
     do (see
     :func:`normalize_extracted_info`).
     """
@@ -7221,9 +7248,12 @@ def normalize_extracted_info(
         - Then, in a single-line value: write the value in Unicode NFC, so
           a letter written with a combining mark is the same name as the
           precomposed letter; see :func:`compose_unicode`
-        - Finally, in a single-line value: remove the invisible format
+        - Then, in a single-line value: remove the invisible format
           characters (bidirectional marks, zero width space, soft hyphen,
           byte order mark); see :func:`remove_invisible_format_characters`
+        - Finally, in a single-line value: remove the English quotation marks
+          next to an Arabic letter (``شركة "أرامكو"`` gives ``شركة أرامكو``);
+          see :func:`remove_quotes_next_to_arabic`
 
     Args:
         name: Entity name to normalize
@@ -7233,19 +7263,13 @@ def normalize_extracted_info(
             contains no corresponding quote characters.
         multiline: whether the value is free text whose line breaks are
             kept (descriptions) or a single-line value (the default).
-        final_space_pass: ``False`` leaves out the last seven rules above
-            (the second run of the space rules, the interpunct rule, the
-            Hangul quote rule, the second outer quote pass, the tatweel rule,
-            NFC and the invisible character rule). A caller that cuts the
-            value to a length limit passes ``False`` and runs, on the cut
-            value, :func:`remove_spaces_next_to_chinese`,
-            :func:`replace_araea_with_middle_dot`,
-            :func:`remove_quotes_next_to_hangul`,
-            :func:`remove_exposed_outer_quotes`, :func:`remove_arabic_tatweel`,
-            :func:`compose_unicode` and
-            :func:`remove_invisible_format_characters`, in that order: each
-            can change a value's length (NFC can lengthen it), so run before
-            the cut they let two spellings cut to one key get different ones.
+        final_space_pass: ``False`` leaves out the last eight rules above
+            (the second run of the space rules and every rule after it). A
+            caller that cuts the value to a length limit passes ``False`` and
+            runs them on the cut value, in the order that
+            :func:`normalize_entity_name` lists: each can change a value's
+            length (NFC can lengthen it), so run before the cut they let two
+            spellings cut to one key get different ones.
 
     Returns:
         Normalized entity name
@@ -7380,8 +7404,12 @@ def normalize_extracted_info(
         # Removing an invisible character can expose a quote pair, a space
         # next to Chinese or a combining mark that NFC would have composed,
         # which the rules above no longer see: accepted, it only leaves names
-        # apart. Last, so it only merges.
+        # apart. It takes only the previous result, so it only merges.
         name = remove_invisible_format_characters(name)
+        # Same reasoning, for the straight quotes next to an Arabic letter,
+        # also one that an invisible mark stood in front of. Last, so it only
+        # merges.
+        name = remove_quotes_next_to_arabic(name)
 
     return name
 

@@ -33,6 +33,7 @@ from lightrag.utils import (
     remove_invisible_format_characters,
     remove_exposed_outer_quotes,
     remove_spaces_next_to_chinese,
+    remove_quotes_next_to_arabic,
     remove_quotes_next_to_hangul,
     replace_araea_with_middle_dot,
     sanitize_and_normalize_extracted_text,
@@ -290,8 +291,8 @@ def _finalize_extracted_identifier(
     ``identifier`` must come from ``normalize_entity_name(...,
     final_space_pass=False)``. The passes (the second space pass, the
     interpunct rule, the Hangul quote rule, the second outer quote pass, the
-    tatweel rule, NFC and, last, the invisible character rule) run after the
-    cap, never before it: each can make a name shorter (the interpunct rule in
+    tatweel rule, NFC, the invisible character rule and, last, the Arabic
+    quote rule) run after the cap, never before it: each can make a name shorter (the interpunct rule in
     bytes), so cutting its output can
     give two spellings different keys where the cut of the previous rules gave
     them one, which breaks the merge-only rule of
@@ -310,14 +311,17 @@ def _finalize_extracted_identifier(
         )
     )
     # NFC can lengthen a few characters (U+0958 becomes two code points), so
-    # the composed key is cut again. The invisible character rule only
-    # shortens, so it runs on that cut. Each step takes only the previous key.
-    return remove_invisible_format_characters(
-        _truncate_entity_identifier(
-            compose_unicode(finalized),
-            DEFAULT_ENTITY_NAME_MAX_LENGTH,
-            chunk_key,
-            identifier_role,
+    # the composed key is cut again. The invisible character and Arabic quote
+    # rules only shorten, so they run on that cut. Each step takes only the
+    # previous key.
+    return remove_quotes_next_to_arabic(
+        remove_invisible_format_characters(
+            _truncate_entity_identifier(
+                compose_unicode(finalized),
+                DEFAULT_ENTITY_NAME_MAX_LENGTH,
+                chunk_key,
+                identifier_role,
+            )
         )
     )
 

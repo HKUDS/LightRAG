@@ -16,8 +16,9 @@ guillemets ``« »``, runs behind the Hangul quote rule.
 
 The Arabic tatweel rule shortens a name too, so it runs after the cap.
 
-NFC runs after it, last of all. It can lengthen a few characters (U+0958
-becomes two code points), so the composed key is cut again.
+NFC runs after it. It can lengthen a few characters (U+0958 becomes two code
+points), so the composed key is cut again. The invisible character rule and,
+last of all, the Arabic quote rule run on that cut.
 
 The merge-only rule is in "Entity name normalization changes",
 docs/design/PurgeRecoveryContract.md.
@@ -141,6 +142,10 @@ async def test_spellings_cut_to_one_key_still_share_it(parse):
         (["'\"\"'", '“""'], '""'),
         (["'\"12\"'", '“"12"'], '"12"'),
         (["مكتبة الكتـاب", "مكتبة الكتاب", '"مكتبة الكتـاب"'], "مكتبة الكتاب"),
+        (
+            ['شركة "أرامكو"', "شركة أرامكو", "شركة “أرامكو”", "شركة 'أرامكو'"],
+            "شركة أرامكو",
+        ),
         (["Sa\u0303o Paulo", "São Paulo", '"Sa\u0303o Paulo"'], "São Paulo"),
         (["Open\u200bAI", "OpenAI", '"Open\u200bAI"', "\ufeffOpenAI\u200e"], "OpenAI"),
     ],
@@ -154,6 +159,7 @@ async def test_spellings_cut_to_one_key_still_share_it(parse):
         "outer_quotes_around_nothing",
         "outer_quotes_around_filtered_number",
         "arabic_tatweel",
+        "arabic_quotes",
         "nfc",
         "invisible_characters",
     ],
@@ -194,7 +200,7 @@ _PREFIXES = [
     *("苹" * n for n in range(167, 172)),
 ]
 _TAIL_PIECES = ["A", "苹", " ", '"', "“", "ㆍ", "가", "ب", "\u0640"]
-# NFC runs last on the previous key, so its own sweep needs no other rule's
+# NFC runs on the previous key, so its own sweep needs no other rule's
 # pieces: a combining mark (composes, shorter), a letter it composes with and
 # the letter that gives, and U+0958 (composes to two code points, longer).
 _NFC_TAIL_PIECES = ["e", "é", "\u0301", "\u0958"]
