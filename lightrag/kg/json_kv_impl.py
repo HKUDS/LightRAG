@@ -350,7 +350,7 @@ class JsonKVStorage(BaseKVStorage):
             raise StorageNotInitializedError("JsonKVStorage")
         async with self._storage_lock:
             result = self._as_row(id, self._data.get(id))
-            if result:
+            if result is not None:
                 # Deep-copy so nested mutable fields (e.g. text_chunks'
                 # llm_cache_list) don't alias the live storage row — a
                 # shallow copy here only protects top-level keys, letting a
@@ -392,7 +392,7 @@ class JsonKVStorage(BaseKVStorage):
             results = []
             for id in ids:
                 data = self._as_row(id, self._data.get(id, None))
-                if data:
+                if data is not None:
                     # Deep-copy — see get_by_id for why a shallow copy isn't
                     # enough to protect nested mutable fields.
                     result = copy.deepcopy(data)
