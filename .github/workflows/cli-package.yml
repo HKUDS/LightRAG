@@ -76,3 +76,21 @@ jobs:
           set -e
           test "$status" -eq 2
           echo "$msg" | grep -q "lightrag-cli\[mcp\]"
+
+      - name: Check the installed MCP extra with and without write access
+        working-directory: ${{ runner.temp }}
+        run: |
+          wheel=( "$GITHUB_WORKSPACE"/dist/cli/*.whl )
+          cli-only/bin/pip install "${wheel[0]}[mcp]"
+          # Keep the client out of the environment under test.
+          python -m pip install mcp-statecheck==0.2.0
+          mcp-statecheck check --timeout 30 --output default.json --stdio -- cli-only/bin/lightrag-mcp
+          mcp-statecheck check --timeout 30 --output write.json --stdio -- cli-only/bin/lightrag-mcp --allow-write
+          jq -e '[.normalized_events[].payload.tools[]?.name] | index("lightrag_retrieve") != null' default.json
+          # A difference exits 1. Only the two opt-in tools may be added.
+          status=0
+          mcp-statecheck compare default.json write.json > tools.json || status=$?
+          cat tools.json
+          test "$status" -eq 1
+          jq -e '.added == ["lightrag_documents_insert_text", "lightrag_documents_upload"]
+                 and .removed == [] and .changed == {} and .tools_capability_changed == false' tools.json
