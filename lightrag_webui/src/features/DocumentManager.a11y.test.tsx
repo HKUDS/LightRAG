@@ -27,6 +27,10 @@ import { renderWithProviders } from '@/test/render'
 import { useSettingsStore } from '@/stores/settings'
 import { useBackendState } from '@/stores/state'
 
+// The last visible character occupies two UTF-16 code units.
+const longStem = 'a'.repeat(29) + '𠀀'
+const longPath = `notes/${longStem}.txt`
+
 const makeDoc = (id: string, status: DocStatusResponse['status'], day: number): DocStatusResponse => ({
   id,
   content_summary: `summary of ${id}`,
@@ -35,7 +39,7 @@ const makeDoc = (id: string, status: DocStatusResponse['status'], day: number): 
   created_at: `2026-01-${String(day).padStart(2, '0')}T00:00:00Z`,
   updated_at: `2026-02-${String(day).padStart(2, '0')}T00:00:00Z`,
   chunks_count: 1,
-  file_path: `${id}.txt`
+  file_path: id === 'doc-p14' ? longPath : `${id}.txt`
 })
 
 const processedDocs = Array.from({ length: 15 }, (_, i) =>
@@ -208,6 +212,8 @@ describe('DocumentManager row selection labels', () => {
     await waitForRows()
 
     expect(screen.queryAllByRole('checkbox', { name: 'Select document doc-p15.txt' })).toHaveLength(1)
+    expect(screen.queryAllByRole('checkbox', { name: `Select document ${longPath}` })).toHaveLength(1)
+    expect(screen.queryAllByText(`${longStem}...`)).toHaveLength(1)
   })
 })
 

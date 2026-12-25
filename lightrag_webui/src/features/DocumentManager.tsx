@@ -106,9 +106,10 @@ const getDisplayFileName = (doc: DocStatusResponse, maxLength: number = 20): str
     return doc.id;
   }
 
-  // If filename is longer than maxLength, truncate it and add ellipsis
-  return fileName.length > maxLength
-    ? fileName.slice(0, maxLength) + '...'
+  // Count code points so truncation never splits a UTF-16 surrogate pair.
+  const characters = Array.from(fileName);
+  return characters.length > maxLength
+    ? characters.slice(0, maxLength).join('') + '...'
     : fileName;
 };
 
