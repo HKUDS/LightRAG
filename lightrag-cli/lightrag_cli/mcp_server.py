@@ -7,13 +7,16 @@ are disabled by default (opt in with ``--allow-write``) and destructive tools
 are never exposed.
 """
 
-from __future__ import annotations
+# No ``from __future__ import annotations``: the SDK reads a parameter's
+# ``Annotated`` description with ``inspect.signature(eval_str=True)``, which
+# cannot resolve ``Field`` (imported lazily in ``create_mcp_server``) from a
+# string annotation.
 
 import argparse
 from contextlib import asynccontextmanager
 import os
 import sys
-from typing import Any, Awaitable, Literal, Mapping, Sequence
+from typing import Annotated, Any, Awaitable, Literal, Mapping, Sequence
 
 from lightrag_cli._version import __version__
 from lightrag_cli.cli import resolve_client_config
@@ -56,6 +59,19 @@ SERVER_INSTRUCTIONS = (
     "specific entities, and 'global' for high-level themes."
 )
 
+# Descriptions for the parameters a model misreads from their names alone: in
+# an agent evaluation it asked for page_size=3 (the server accepts 10-200), set
+# top_k when it meant chunks, and put "bullet points" into user_prompt instead
+# of response_type. Each restates the server's own request-field docs.
+_TOP_K = (
+    "Knowledge-graph items to retrieve: entities in 'local' mode, "
+    "relationships in 'global' mode (1-1000)."
+)
+_CHUNK_TOP_K = (
+    "Text chunks to retrieve from vector search and keep after reranking (1-1000)."
+)
+_PAGE_SIZE = "Documents per page, 10-200 (default 20)."
+
 
 def _omit_none(**kwargs: Any) -> dict[str, Any]:
     return {key: value for key, value in kwargs.items() if value is not None}
@@ -93,6 +109,9 @@ def create_mcp_server(
 ) -> Any:
     """Create a configured ``mcp.server.mcpserver.MCPServer`` over ``lightrag_cli``."""
     MCPServer, ToolError, types = _import_mcp()
+    # pydantic ships with the mcp SDK; imported here, like mcp itself, so this
+    # module still imports where the extra is not installed.
+    from pydantic import Field
 
     active_client: LightRAGClient | None = client
 
@@ -209,9 +228,17 @@ def create_mcp_server(
     async def lightrag_query(
         query: str,
         mode: QueryMode | None = None,
-        top_k: int | None = None,
-        chunk_top_k: int | None = None,
-        response_type: str | None = None,
+        top_k: Annotated[int | None, Field(description=_TOP_K)] = None,
+        chunk_top_k: Annotated[int | None, Field(description=_CHUNK_TOP_K)] = None,
+        response_type: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Answer format, such as 'Multiple Paragraphs', "
+                    "'Single Paragraph' or 'Bullet Points'."
+                )
+            ),
+        ] = None,
         hl_keywords: list[str] | None = None,
         ll_keywords: list[str] | None = None,
         user_prompt: str | None = None,
@@ -248,8 +275,8 @@ def create_mcp_server(
     async def lightrag_retrieve(
         query: str,
         mode: RetrieveMode | None = None,
-        top_k: int | None = None,
-        chunk_top_k: int | None = None,
+        top_k: Annotated[int | None, Field(description=_TOP_K)] = None,
+        chunk_top_k: Annotated[int | None, Field(description=_CHUNK_TOP_K)] = None,
         hl_keywords: list[str] | None = None,
         ll_keywords: list[str] | None = None,
         enable_rerank: bool | None = None,
@@ -312,7 +339,7 @@ def create_mcp_server(
     )
     async def lightrag_documents_list(
         page: int | None = None,
-        page_size: int | None = None,
+        page_size: Annotated[int | None, Field(description=_PAGE_SIZE)] = None,
         status_filters: list[DocStatusValue] | None = None,
         sort_field: SortField | None = None,
         sort_direction: SortDirection | None = None,
@@ -352,7 +379,7 @@ def create_mcp_server(
     )
     async def lightrag_documents_failed(
         page: int | None = None,
-        page_size: int | None = None,
+        page_size: Annotated[int | None, Field(description=_PAGE_SIZE)] = None,
         full: bool = False,
     ) -> dict[str, Any]:
         kwargs = _omit_none(page=page, page_size=page_size)
