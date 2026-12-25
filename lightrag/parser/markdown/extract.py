@@ -44,6 +44,7 @@ see ``_front_matter_length``.
 
 from __future__ import annotations
 
+import math
 import re
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterable, Iterator
@@ -888,6 +889,7 @@ def extract_markdown(
     code_lines = _indented_code_lines(text, lines, i, block_parse)
     html_block_ends = _html_block_ends(text, lines, i, block_parse)
     html_block_end = 0  # the line after the raw-text HTML block being read
+    unclosed = _UnclosedScans()
     while i < n:
         line = lines[i]
         stripped = line.strip()
@@ -973,7 +975,7 @@ def extract_markdown(
 
         # --- block equation ($$ … $$) --------------------------------------
         if i not in code_lines and stripped.startswith("$$"):
-            consumed, latex = _consume_block_equation(lines, i)
+            consumed, latex = _consume_block_equation(lines, i, unclosed)
             if consumed > 0:
                 if i + consumed <= html_block_end:
                     cur_lines.extend(lines[i : i + consumed])
@@ -987,7 +989,7 @@ def extract_markdown(
 
         # --- HTML <table> block --------------------------------------------
         if i not in code_lines and starts_with_html_tag(stripped.lower(), "table"):
-            consumed, html, trailing = _consume_html_table(lines, i)
+            consumed, html, trailing = _consume_html_table(lines, i, unclosed)
             if consumed > 0:
                 # Source of the lines overwritten below, for a table that
                 # stays verbatim in a raw-text HTML block.
@@ -1009,7 +1011,7 @@ def extract_markdown(
                     source.setdefault(last_idx, lines[last_idx])
                     lines[last_idx] = trailing
                     sub_consumed, sub_html, sub_trailing = _consume_html_table(
-                        lines, last_idx
+                        lines, last_idx, unclosed
                     )
                     if sub_consumed == 0:
                         # Not actually closed -- `trailing` keeps its
@@ -1281,7 +1283,25 @@ def _indented_code_lines(
 _FENCE_MAX_INDENT = 3
 
 
-def _consume_block_equation(lines: list[str], start: int) -> tuple[int, str]:
+@dataclass
+class _UnclosedScans:
+    """What scans that found no close learned about the lines they read.
+
+    Without it every opener that is never closed would read to the end of the
+    document again. It is valid only while scans start at ever later lines and
+    no line after the current one changes.
+    """
+
+    # No line between the last unclosed ``$$`` and this index closes one.
+    equation_end: int = 0
+    # Line index -> the lowest table depth any later end tag leaves, relative
+    # to the depth in front of that line (``inf`` without a later end tag).
+    table_floors: dict[int, float] = field(default_factory=dict)
+
+
+def _consume_block_equation(
+    lines: list[str], start: int, unclosed: _UnclosedScans
+) -> tuple[int, str]:
     """Parse a ``$$``-delimited block equation starting at ``lines[start]``.
 
     Returns ``(lines_consumed, latex)``, or ``(0, "")`` when the line does not
@@ -1307,6 +1327,8 @@ def _consume_block_equation(lines: list[str], start: int) -> tuple[int, str]:
     # ``$$ … $$`` followed by prose closes on its own line: not a block.
     if "$$" in inner_first:
         return 0, ""
+    if start < unclosed.equation_end:
+        return 0, ""
     # Multi-line: collect until a line whose stripped text ends with ``$$``.
     body: list[str] = []
     if inner_first.strip():
@@ -1323,7 +1345,7 @@ def _consume_block_equation(lines: list[str], start: int) -> tuple[int, str]:
         # followed by a ``~~~`` fence that contains ``$$`` still swallows it.
         fence_match = _FENCE_RE.match(lines[j].rstrip())
         if fence_match and fence_match.group(2)[0] == "`":
-            return 0, ""
+            break
         s = lines[j].strip()
         if s.endswith("$$"):
             tail = s[:-2].strip()
@@ -1332,6 +1354,7 @@ def _consume_block_equation(lines: list[str], start: int) -> tuple[int, str]:
             return (j - start + 1), "\n".join(body).strip()
         body.append(lines[j])
         j += 1
+    unclosed.equation_end = j
     return 0, ""
 
 
@@ -1356,9 +1379,19 @@ class _HTMLTableBoundaryFinder(HTMLParser):
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=False)
-        self._depth = 0
+        self.depth = 0
+        # Lowest depth an end tag has left; the caller may reset it.
+        self.floor = math.inf
         self._template_depth = 0
         self.end_pos: tuple[int, int] | None = None
+
+    def between_tokens(self) -> bool:
+        """Whether only ``depth`` tells this parser from a new one.
+
+        No token is half read, and no raw-text element or template is open, so
+        both report the same tags for the same further input.
+        """
+        return not (self.rawdata or self.cdata_elem or self._template_depth)
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag == "template":
@@ -1367,7 +1400,7 @@ class _HTMLTableBoundaryFinder(HTMLParser):
         if self._template_depth:
             return
         if self.end_pos is None and tag == "table":
-            self._depth += 1
+            self.depth += 1
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         # A self-closing "<table/>": open then immediately close, same as a
@@ -1382,12 +1415,15 @@ class _HTMLTableBoundaryFinder(HTMLParser):
         if self._template_depth:
             return
         if self.end_pos is None and tag == "table":
-            self._depth -= 1
-            if self._depth == 0:
+            self.depth -= 1
+            self.floor = min(self.floor, self.depth)
+            if self.depth == 0:
                 self.end_pos = self.getpos()
 
 
-def _consume_html_table(lines: list[str], start: int) -> tuple[int, str, str]:
+def _consume_html_table(
+    lines: list[str], start: int, unclosed: _UnclosedScans
+) -> tuple[int, str, str]:
     """Collect a ``<table>…</table>`` block (line-spanning).
 
     Returns ``(consumed, html, trailing)`` or ``(0, "", "")`` when no closing
@@ -1398,16 +1434,31 @@ def _consume_html_table(lines: list[str], start: int) -> tuple[int, str, str]:
     original casing, whitespace and attribute quoting survive untouched. The
     parser is fed one line at a time and stops as soon as the boundary is
     found, so a table that closes early in a large document costs only the
-    lines actually consumed rather than the whole remaining text.
+    lines actually consumed rather than the whole remaining text. A table that
+    never closes is read only up to a line from which ``unclosed`` shows that no
+    later end tag brings the depth back to zero.
     """
     finder = _HTMLTableBoundaryFinder()
+    # (line, depth in front of it, lowest depth since the previous entry)
+    passed: list[tuple[int, int, float]] = []
     for idx in range(start, len(lines)):
         if idx > start:
             finder.feed("\n")
+            if finder.between_tokens():
+                floor = finder.depth + unclosed.table_floors.get(idx, -math.inf)
+                if floor > 0:
+                    finder.floor = min(finder.floor, floor)
+                    break
+                passed.append((idx, finder.depth, finder.floor))
+                finder.floor = math.inf
         finder.feed(lines[idx])
         if finder.end_pos is not None:
             break
     if finder.end_pos is None:
+        floor = finder.floor
+        for idx, depth, floor_before in reversed(passed):
+            unclosed.table_floors[idx] = floor - depth
+            floor = min(floor, floor_before)
         return 0, "", ""
 
     line, col = finder.end_pos  # 1-indexed line relative to what was fed

@@ -1125,6 +1125,54 @@ def test_unclosed_block_equation_is_plain_text(md):
     assert ex.blocks[0]["content"] == md.strip()
 
 
+@pytest.mark.parametrize(
+    ("md", "payloads"),
+    [
+        pytest.param("<table><tr><td>a</td></tr>\n\n" * 200, 0, id="tables"),
+        # Only the last opener is closed; the others stay text.
+        pytest.param("<table>\n<tr>\n" * 200 + "</table>", 1, id="late-close"),
+        pytest.param("<table>a</table><table>\n" * 200, 200, id="same-line-suffix"),
+        # The first scan reads these tables as inert template content. Their
+        # own scans must not take its word that nothing closes them.
+        pytest.param(
+            "<table><template>\n" + "<table>a\n</table>\n" * 200, 200, id="template"
+        ),
+        pytest.param("$$ x\n" * 400, 0, id="equations"),
+        # The scan ends at the fence, so it says nothing about the last equation.
+        pytest.param(
+            "$$ x\n" * 400 + "```\n$$\n```\n$$\ny\n$$", 1, id="equations-then-fence"
+        ),
+    ],
+)
+def test_unclosed_openers_do_not_rescan_the_document(monkeypatch, md, payloads):
+    """Each unclosed opener used to read every line up to the end again."""
+    reads = 0
+    finder = extract_module._HTMLTableBoundaryFinder
+    feed, fence_re = finder.feed, extract_module._FENCE_RE
+
+    def _counting_feed(self, data):
+        nonlocal reads
+        reads += 1
+        feed(self, data)
+
+    class _CountingFenceRe:
+        """Counts the lines the main loop and the equation scan look at."""
+
+        def match(self, line):
+            nonlocal reads
+            reads += 1
+            return fence_re.match(line)
+
+    monkeypatch.setattr(finder, "feed", _counting_feed)
+    monkeypatch.setattr(extract_module, "_FENCE_RE", _CountingFenceRe())
+
+    ex = _extract(md)
+
+    assert len(ex.tables) + len(ex.equations) == payloads
+    lines = len(md.splitlines())
+    assert lines <= reads <= 8 * lines
+
+
 def test_inline_image_local_and_external_and_dedup():
     md = "![a](one.png) and ![b](one.png) and ![c](http://x/y.png)"
     resolver = _StubResolver()
