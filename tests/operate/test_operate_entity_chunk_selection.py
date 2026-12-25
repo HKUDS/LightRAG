@@ -47,25 +47,34 @@ def _text_chunks_db(
     return text_chunks_db
 
 
-def _duplicate_entities() -> list[dict]:
-    """Entities that all carry the same chunks, so one group survives dedup."""
+def _duplicate_entities(extra_source_ids: tuple[str, ...] = ()) -> list[dict]:
+    """Entities that all carry the same chunks, so one group survives dedup.
+
+    Each of ``extra_source_ids`` adds one more entity with that ``source_id``.
+    """
     return [
-        {"entity_name": f"entity-{index}", "source_id": SOURCE_ID}
-        for index in range(DUPLICATE_GROUPS)
+        {"entity_name": f"entity-{index}", "source_id": source_id}
+        for index, source_id in enumerate(
+            [SOURCE_ID] * DUPLICATE_GROUPS + list(extra_source_ids)
+        )
     ]
 
 
-def _duplicate_relations() -> list[dict]:
+def _duplicate_relations(extra_source_ids: tuple[str, ...] = ()) -> list[dict]:
     """The relation-path twin of :func:`_duplicate_entities`."""
     return [
-        {"src_tgt": (f"src-{index}", f"tgt-{index}"), "source_id": SOURCE_ID}
-        for index in range(DUPLICATE_GROUPS)
+        {"src_tgt": (f"src-{index}", f"tgt-{index}"), "source_id": source_id}
+        for index, source_id in enumerate(
+            [SOURCE_ID] * DUPLICATE_GROUPS + list(extra_source_ids)
+        )
     ]
 
 
-async def _select_from_entities(text_chunks_db: AsyncMock, **kwargs) -> list[dict]:
+async def _select_from_entities(
+    text_chunks_db: AsyncMock, extra_source_ids: tuple[str, ...] = (), **kwargs
+) -> list[dict]:
     return await _find_related_text_unit_from_entities(
-        _duplicate_entities(),
+        _duplicate_entities(extra_source_ids),
         QueryParam(),
         text_chunks_db,
         AsyncMock(),
@@ -73,9 +82,11 @@ async def _select_from_entities(text_chunks_db: AsyncMock, **kwargs) -> list[dic
     )
 
 
-async def _select_from_relations(text_chunks_db: AsyncMock, **kwargs) -> list[dict]:
+async def _select_from_relations(
+    text_chunks_db: AsyncMock, extra_source_ids: tuple[str, ...] = (), **kwargs
+) -> list[dict]:
     return await _find_related_text_unit_from_relations(
-        _duplicate_relations(),
+        _duplicate_relations(extra_source_ids),
         QueryParam(),
         text_chunks_db,
         entity_chunks=[],
@@ -112,7 +123,12 @@ async def test_weight_path_honours_the_configured_budget(select):
     [_select_from_entities, _select_from_relations],
     ids=["entities", "relations"],
 )
-async def test_vector_budget_counts_only_surviving_groups(select):
+@pytest.mark.parametrize(
+    "extra_source_ids",
+    [(), ("manual_creation", f"UNKNOWN{GRAPH_FIELD_SEP}manual_creation")],
+    ids=["duplicates", "placeholder-groups"],
+)
+async def test_vector_budget_counts_only_surviving_groups(select, extra_source_ids):
     """``related_chunk_number=1`` pins both the dedup and the quota floor.
 
     With the phantom groups still counted the picker would get
@@ -120,6 +136,10 @@ async def test_vector_budget_counts_only_surviving_groups(select):
     without the floor added with ``_vector_chunk_quota``, ``int(1 * 1 / 2)``
     truncates to 0; ``pick_by_vector_similarity`` reads that as "no chunks" and
     the call site silently downgrades to WEIGHT. Only ``(1, 1)`` has both.
+
+    The no-source placeholders (``manual_creation``, ``UNKNOWN``) name no
+    chunk: a record holding only them is no group, and none reaches the
+    picker, whose missing vector would turn VECTOR off for the whole query.
     """
     text_chunks_db = _text_chunks_db("VECTOR", related_chunk_number=1)
     text_chunks_db.embedding_func = AsyncMock()
@@ -128,9 +148,18 @@ async def test_vector_budget_counts_only_surviving_groups(select):
         "lightrag.operate.pick_by_vector_similarity",
         new=AsyncMock(return_value=[]),
     ) as vector_picker:
-        await select(text_chunks_db, query="question", chunks_vdb=AsyncMock())
+        await select(
+            text_chunks_db,
+            extra_source_ids,
+            query="question",
+            chunks_vdb=AsyncMock(),
+        )
 
     assert _vector_call_args(vector_picker) == (1, 1)
+    assert [
+        group["sorted_chunks"]
+        for group in vector_picker.call_args.kwargs["entity_info"]
+    ] == [CHUNK_IDS]
 
 
 @pytest.mark.parametrize(

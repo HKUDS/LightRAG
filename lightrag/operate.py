@@ -7947,9 +7947,10 @@ async def _find_related_text_unit_from_entities(
     entities_with_chunks = []
     for entity in node_datas:
         if entity.get("source_id"):
-            chunks = split_string_by_multi_markers(
-                entity["source_id"], [GRAPH_FIELD_SEP]
-            )
+            # Without the no-source placeholders (manual_creation, UNKNOWN):
+            # they name no chunk, and VECTOR selection reads a missing vector
+            # as a storage mismatch and falls back to WEIGHT for every entity.
+            chunks = query_doc_scope.source_chunk_ids(entity)
             if chunks:
                 entities_with_chunks.append(
                     {
@@ -8251,9 +8252,8 @@ async def _find_related_text_unit_from_relations(
     relations_with_chunks = []
     for relation in edge_datas:
         if relation.get("source_id"):
-            chunks = split_string_by_multi_markers(
-                relation["source_id"], [GRAPH_FIELD_SEP]
-            )
+            # Without the no-source placeholders, as for entities above.
+            chunks = query_doc_scope.source_chunk_ids(relation)
             if chunks:
                 # Build relation identifier
                 if "src_tgt" in relation:
