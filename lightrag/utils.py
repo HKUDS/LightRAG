@@ -4717,11 +4717,14 @@ class TiktokenTokenizer(Tokenizer):
         if total_tokens <= max_tokens:
             return TokenSpan(0, len(content), total_tokens)
 
+        # The search below only asks for boundaries 0..max_tokens, so offsets
+        # for the leading max_tokens + 1 tokens are enough; decode_with_offsets
+        # is pure Python per token and dominates on a long overflow.
         try:
-            decoded_text, offsets = self.tokenizer.decode_with_offsets(tokens)
+            offsets = self._leading_token_offsets(tokens, content, max_tokens + 1)
         except Exception:
             return super().truncate_by_token_limit(content, max_tokens)
-        if decoded_text != content:
+        if offsets is None:
             # Lossy roundtrip (shouldn't normally happen once special tokens
             # are handled via self.encode's fallback) — fall back to the
             # generic, alignment-safe implementation rather than risk an
@@ -4735,6 +4738,27 @@ class TiktokenTokenizer(Tokenizer):
             content, 0, 0, max_tokens, total_tokens, boundary
         )
         return span
+
+    def _leading_token_offsets(
+        self, tokens: List[int], content: str, count: int
+    ) -> Optional[List[int]]:
+        """Character offsets of the first ``count`` tokens of ``tokens``.
+
+        ``None`` when ``tokens`` do not decode back to ``content``. An offset
+        depends only on the tokens before it, so a leading slice yields the
+        same offsets as the full sequence. ``decode_with_offsets`` decodes
+        strictly: a slice ending inside a multi-byte character raises, and the
+        few tokens that complete the character are added until it decodes.
+        """
+        if self.tokenizer.decode(tokens) != content:
+            return None
+        total = len(tokens)
+        for end in range(min(count, total), min(count + 4, total) + 1):
+            try:
+                return self.tokenizer.decode_with_offsets(tokens[:end])[1]
+            except UnicodeDecodeError:
+                continue
+        return self.tokenizer.decode_with_offsets(tokens)[1]
 
     def split_by_token_limit(
         self, content: str, max_tokens: int, overlap_tokens: int = 0
@@ -4929,6 +4953,12 @@ def truncate_list_by_token_size(
         safe_span = tokenizer.truncate_by_token_limit(full_text, max_token_size)
     except TokenBudgetError:
         return []
+
+    if safe_span.end == len(full_text) and safe_span.token_count <= max_token_size:
+        # The whole text fits, and the span's own token count is the verified
+        # encode of exactly that text (the TokenSpan contract): re-encoding the
+        # same string below would only repeat it.
+        return list_data[:]
 
     k = _rendered_prefix_item_count(rendered, separator, safe_span.end)
 
