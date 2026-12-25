@@ -149,6 +149,12 @@ CLI flags override environment variables.
 The base URL can include a path prefix. Omit query and fragment delimiters
 (`?` and `#`), even when the component is empty.
 
+Redirects are not followed, so the API key and your documents only go to the
+base URL. If the server or a proxy in front of it answers with one, for example
+from `http://` to `https://` or to a login page, the command exits `1` and the
+error names the target. If the target is your server, use its address as the
+base URL.
+
 | CLI Flag | Environment Variable | Default | Description |
 |---|---|---|---|
 | `--url` | `LIGHTRAG_URL` | `http://127.0.0.1:9621` | Base URL of `lightrag-server` (supports `API_PREFIX`) |

@@ -271,6 +271,9 @@ class LightRAGClient:
     requests, without changing the session. A ``raise_for_status`` callback
     still runs; an exception it raises surfaces as
     ``LightRAGConnectionError``, not ``LightRAGAPIError``.
+
+    Redirects are not followed: the API key and the request body only go to
+    ``base_url``, and a redirect raises ``LightRAGAPIError`` naming its target.
     """
 
     def __init__(
@@ -344,7 +347,19 @@ class LightRAGClient:
                 data=data,
                 timeout=aiohttp.ClientTimeout(total=limit),
                 raise_for_status=False if uses_builtin_status_check else None,
+                # On a redirect to another origin aiohttp drops Authorization,
+                # but repeats X-API-Key and, on 307/308, the body.
+                allow_redirects=False,
             ) as resp:
+                location = resp.headers.get("Location")
+                if 300 <= resp.status < 400 and location:
+                    target = location[:_ERROR_BODY_PREVIEW_CHARS]
+                    raise LightRAGAPIError(
+                        resp.status,
+                        f"not following the redirect to {target!r}; if that is"
+                        " your server, use its address as the base URL",
+                        path,
+                    )
                 # The diagnostic preview can contain undecodable bytes. JSON
                 # below is still decoded strictly from the original body.
                 raw_text = await resp.text(errors="replace")
