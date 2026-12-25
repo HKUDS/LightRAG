@@ -1108,6 +1108,15 @@ def test_display_math_followed_by_prose_does_not_open_a_block(line):
     assert ex.blocks[0]["content"] == f"# A\n{line}"
 
 
+@pytest.mark.parametrize("trailing", ["{#eq-energy}", "relates mass and energy."])
+def test_text_after_closing_dollars_does_not_extend_the_equation(trailing):
+    md = f"# A\n$$\nE = mc^2\n$$ {trailing}\n\ntext\n\n## B\n$$\np = mv\n$$\n"
+    ex = _extract(md)
+    assert [b["heading"] for b in ex.blocks] == ["A", "B"]
+    assert list(ex.equations.values()) == ["E = mc^2", "p = mv"]
+    assert ex.blocks[0]["content"].endswith(f"\n{trailing}\n\ntext")
+
+
 @pytest.mark.parametrize(
     "md",
     [
