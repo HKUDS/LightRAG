@@ -72,7 +72,12 @@ pre-created client and response: the cleanup lived only in the iterator's
   has an `aclose` method and then runs `on_close` directly, so resources
   acquired before the generator body runs are still released. Once closed,
   later `__anext__()` calls raise `StopAsyncIteration` and extra `aclose()`
-  calls are no-ops.
+  calls are no-ops. Because `ManagedAsyncStream` subclasses
+  `collections.abc.AsyncIterator` rather than Python's non-subclassable
+  `AsyncGeneratorType` (matching `LightRAG.aquery`'s `str | AsyncIterator[str]`
+  return contract), callers branching on streaming responses should check
+  `isinstance(resp, AsyncIterator)` (or `isinstance(resp, str)`) rather than
+  `inspect.isasyncgen(resp)`.
 
 Each affected binding builds `_cleanup` and
 `close_resources = make_once_async_closer(_cleanup)` before returning

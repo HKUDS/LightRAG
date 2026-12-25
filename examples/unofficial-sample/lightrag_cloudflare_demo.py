@@ -1,6 +1,6 @@
 import asyncio
 import os
-import inspect
+from collections.abc import AsyncIterator
 import logging
 import logging.config
 from lightrag import LightRAG, QueryParam
@@ -279,7 +279,7 @@ async def main():
             "What are the top themes in this story?",
             param=QueryParam(mode="naive", stream=True),
         )
-        if inspect.isasyncgen(resp):
+        if isinstance(resp, AsyncIterator):
             await print_stream(resp)
         else:
             print(resp)
@@ -292,7 +292,7 @@ async def main():
             "What are the top themes in this story?",
             param=QueryParam(mode="local", stream=True),
         )
-        if inspect.isasyncgen(resp):
+        if isinstance(resp, AsyncIterator):
             await print_stream(resp)
         else:
             print(resp)
@@ -305,7 +305,7 @@ async def main():
             "What are the top themes in this story?",
             param=QueryParam(mode="global", stream=True),
         )
-        if inspect.isasyncgen(resp):
+        if isinstance(resp, AsyncIterator):
             await print_stream(resp)
         else:
             print(resp)
@@ -318,7 +318,7 @@ async def main():
             "What are the top themes in this story?",
             param=QueryParam(mode="hybrid", stream=True),
         )
-        if inspect.isasyncgen(resp):
+        if isinstance(resp, AsyncIterator):
             await print_stream(resp)
         else:
             print(resp)

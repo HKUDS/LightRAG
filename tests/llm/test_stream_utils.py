@@ -1,6 +1,7 @@
 """Offline tests for the LLM streaming teardown helpers."""
 
 import asyncio
+from collections.abc import AsyncIterator
 from unittest.mock import AsyncMock
 
 import pytest
@@ -88,6 +89,7 @@ async def test_managed_stream_exhaustion_runs_on_close_once():
     on_close = AsyncMock()
     stream = ManagedAsyncStream(raw, on_close)
 
+    assert isinstance(stream, AsyncIterator)
     assert [item async for item in stream] == ["a"]
     on_close.assert_awaited_once()
 
