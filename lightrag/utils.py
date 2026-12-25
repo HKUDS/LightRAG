@@ -9123,8 +9123,17 @@ def fix_tuple_delimiter_corruption(
     )
 
     # Fix: <X|#|> -> <|#|>, <|#|Y> -> <|#|>, <X|#|Y> -> <|#|>, <||#||> -> <|#|> (one extra characters outside pipes)
+    # Exception: in "<|#|>>100 staff" the second ">" is not an extra character
+    # but the start of a comparison, and dropping it changes the fact. It is
+    # kept in the last field (the description) only: a name must keep parsing
+    # as it did when it was stored, see "Entity name normalization changes" in
+    # docs/design/PurgeRecoveryContract.md.
+    leading_comparison = (
+        r">>=?\s*[^\w\s|<>]?\d"
+        rf"(?!.*?(?:(?<=\S)<\|\|(?!>)|[<|]{escaped_delimiter_core}|{escaped_delimiter_core}\|))"
+    )
     record = re.sub(
-        rf"<.?\|{escaped_delimiter_core}\|.?>",
+        rf"<.?\|{escaped_delimiter_core}\|(?:(?!{leading_comparison}).)?>",
         tuple_delimiter,
         record,
     )
