@@ -9,6 +9,9 @@ describe('normalizeEntityName', () => {
   test('mirrors extraction cleanup for HTML, full-width characters, quotes and CJK spaces', () => {
     expect(normalizeEntityName('  <p>“Ａ 公 司”</p>  ')).toBe('A公司')
     expect(normalizeEntityName('《北 京》')).toBe('北京')
+    expect(normalizeEntityName('Cafe\u0301')).toBe('Café')
+    expect(normalizeEntityName('\u1100\u1161')).toBe('가')
+    expect(normalizeEntityName('Section ①')).toBe('Section ①')
     expect(normalizeEntityName('"《Ａ 公 司》"')).toBe('A公司')
     expect(normalizeEntityName('项 目（Ａ－１）')).toBe('项目(A-1)')
   })

@@ -123,5 +123,6 @@ export const normalizeEntityName = (input: string): string => {
   if (name.length < 3 && /^[0-9]+$/.test(name)) return ''
   if (name.length < 6 && name.includes('.') && /^[0-9.]+$/.test(name)) return ''
 
-  return name
+  // Match the backend's compose_unicode before the rename and duplicate checks.
+  return name.normalize('NFC')
 }
