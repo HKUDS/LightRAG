@@ -5938,6 +5938,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         evidence sources. Explicit weights may boost that baseline; omit the
         relationship ``source_id`` to use a fractional source-less weight.
 
+        Several chunks may share one ``source_id``: an entity or relationship
+        naming it is attributed to all of them. The name counts as one source
+        when an explicit weight is checked, and the stored weight is raised to
+        the number of chunks.
+
         Writing an entity or relation that already exists replaces its
         description, type and keywords but MERGES its provenance: the custom
         chunk joins the ``entity_chunks`` / ``relation_chunks`` row, the graph
@@ -6091,7 +6096,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
                 # Insert chunks into vector storage
                 all_chunks_data: dict[str, dict[str, str]] = {}
-                chunk_to_source_map: dict[str, str] = {}
+                # Alias -> its chunk ids in input order (dict keys, so a repeated
+                # chunk counts once). Chunks of one document share an alias.
+                chunk_ids_by_source: dict[str, dict[str, None]] = {}
 
                 def _build_custom_kg_chunks() -> None:
                     """Encode and assemble every custom-KG chunk in one hop.
@@ -6134,9 +6141,13 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                             "status": DocStatus.PROCESSED,
                         }
                         all_chunks_data[chunk_id] = chunk_entry
-                        chunk_to_source_map[source_id] = chunk_id
+                        chunk_ids_by_source.setdefault(source_id, {})[chunk_id] = None
 
                 await run_in_chunking_executor(_build_custom_kg_chunks)
+                chunk_to_source_map = {
+                    source_id: GRAPH_FIELD_SEP.join(chunk_ids)
+                    for source_id, chunk_ids in chunk_ids_by_source.items()
+                }
 
                 # Validate the source IDs that will actually be persisted. Custom
                 # KG relationships refer to chunk aliases, and even a historical
@@ -6151,9 +6162,12 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                         else ""
                     )
                     relationship_data["source_id"] = source_id
+                    # The caller named one source, however many chunks carry it,
+                    # so the weight is checked against one; the edge build below
+                    # raises it to the evidence count of what is stored.
                     relationship_data["weight"] = validate_relation_weight(
                         relationship_data["weight"],
-                        source_id,
+                        source_id.split(GRAPH_FIELD_SEP)[0],
                         context=f"Custom KG relationships[{index}]",
                     )
 
@@ -6397,8 +6411,6 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                                 "chunk_ids": full,
                                 "count": len(full),
                             }
-                        if stored_edge is None:
-                            continue
                         limited = apply_source_ids_limit(
                             full,
                             global_config["max_source_ids_per_relation"],
@@ -6414,23 +6426,25 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                         # the stored edge, and an existing weight (accumulated
                         # by earlier merges) is not lowered by a curated one.
                         try:
-                            stored_weight = float(stored_edge.get("weight"))
+                            stored_weight = float((stored_edge or {}).get("weight"))
                         except (TypeError, ValueError):
                             stored_weight = 0.0
                         if not math.isfinite(stored_weight) or stored_weight < 0:
                             stored_weight = 0.0
+                        file_path = normalize_document_file_path(
+                            relationship_data.get("file_path", "custom_kg")
+                        )
+                        if stored_edge is not None:
+                            file_path = _merge_paths(
+                                stored_edge.get("file_path"), file_path
+                            )
                         merged_edges[pair] = {
                             "source_id": source_id,
                             "weight": apply_relation_weight_floor(
                                 max(relationship_data["weight"], stored_weight),
                                 source_id,
                             ),
-                            "file_path": _merge_paths(
-                                stored_edge.get("file_path"),
-                                normalize_document_file_path(
-                                    relationship_data.get("file_path", "custom_kg")
-                                ),
-                            ),
+                            "file_path": file_path,
                         }
                     return {
                         "entity_tracking": entity_tracking,
@@ -6560,20 +6574,12 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                         file_path = normalize_document_file_path(
                             relationship_data.get("file_path", "custom_kg")
                         )
-                        # An existing edge keeps the provenance merged above;
+                        # The edge takes the provenance merged above;
                         # placeholder endpoints still get this call's source.
-                        merged_edge = merged_edges.get(tuple(sorted((src_id, tgt_id))))
-                        edge_source_id = (
-                            merged_edge["source_id"] if merged_edge else source_id
-                        )
-                        edge_file_path = (
-                            merged_edge["file_path"] if merged_edge else file_path
-                        )
-                        edge_weight = (
-                            merged_edge["weight"]
-                            if merged_edge
-                            else relationship_data["weight"]
-                        )
+                        merged_edge = merged_edges[tuple(sorted((src_id, tgt_id)))]
+                        edge_source_id = merged_edge["source_id"]
+                        edge_file_path = merged_edge["file_path"]
+                        edge_weight = merged_edge["weight"]
 
                         if source_id == "UNKNOWN":
                             logger.warning(
