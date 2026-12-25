@@ -19,13 +19,16 @@ async def _parse(text: str):
 
 @pytest.mark.offline
 @pytest.mark.asyncio
-async def test_entities_on_one_line_are_all_kept():
+@pytest.mark.parametrize(
+    "records",
+    [[ALICE, BOB, CAROL, REL], [REL, ALICE, BOB, CAROL]],
+    ids=["entity-first", "relation-first"],
+)
+async def test_entities_on_one_line_are_all_kept(records):
     multi_line_nodes, multi_line_edges = await _parse(
-        "\n".join([ALICE, BOB, CAROL, REL]) + "\n<|COMPLETE|>"
+        "\n".join(records) + "\n<|COMPLETE|>"
     )
-    one_line_nodes, one_line_edges = await _parse(
-        D.join([ALICE, BOB, CAROL, REL]) + "\n<|COMPLETE|>"
-    )
+    one_line_nodes, one_line_edges = await _parse(D.join(records) + "\n<|COMPLETE|>")
 
     assert set(multi_line_nodes) == {"Alice", "Bob", "Carol"}
     assert set(one_line_nodes) == set(multi_line_nodes)
@@ -97,3 +100,39 @@ async def test_record_keyword_case_does_not_drop_records(entity_kw, relation_kw)
     assert set(nodes) == {"Alice", "Bob"}
     assert set(edges) == {("Alice", "Bob")}
     assert edges[("Alice", "Bob")][0]["description"] == "Alice reports to Bob."
+
+
+MARRIED = f"relation{D}Alice{D}Bob{D}relationship{D}Alice is married to Bob."
+TABLES = f"entity{D}relation{D}concept{D}A link between two tables."
+ACME = f"entity{D}Acme{D}entity{D}Acme is a company."
+DEFINES = f"relation{D}Alice{D}entity{D}defines{D}Alice defines an entity."
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("line", "record"),
+    [
+        (TABLES, TABLES),
+        (ACME, ACME),
+        (DEFINES, DEFINES),
+        (MARRIED, MARRIED),
+        (MARRIED.replace("relation", "Relation", 1), MARRIED),
+        # Five fields, but an entity behind a stray prefix, not a relation.
+        (f"relation{D}{BOB}", BOB),
+    ],
+    ids=["name", "type", "target", "keywords", "capitalized", "stray-prefix"],
+)
+async def test_field_value_equal_to_a_record_keyword_keeps_the_record(line, record):
+    nodes, edges = await _parse(f"{line}\n<|COMPLETE|>")
+
+    parsed = [
+        ("entity", name, node["entity_type"], node["description"])
+        for name, group in nodes.items()
+        for node in group
+    ] + [
+        ("relation", *pair, edge["keywords"], edge["description"])
+        for pair, group in edges.items()
+        for edge in group
+    ]
+    assert parsed == [tuple(record.split(D))]
