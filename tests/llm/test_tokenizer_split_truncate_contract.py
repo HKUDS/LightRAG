@@ -440,6 +440,21 @@ def test_list_truncation_reverifies_after_mapping_to_item_boundary():
     assert len(tok.encode("".join(result))) <= 4
 
 
+def test_list_truncation_encodes_a_fitting_list_once():
+    """When everything fits, the verified count of the whole text is the
+    answer; the re-verification pass must not encode the same text again."""
+    counting = _CountingTokenizer(_CharTokenizer())
+    tok = Tokenizer("counting", counting)
+    items = ["aaaa", "bbbb", "cccc"]
+    assert (
+        truncate_list_by_token_size(
+            items, key=lambda x: x, separator="\n", max_token_size=14, tokenizer=tok
+        )
+        == items
+    )
+    assert counting.encode_calls == 1
+
+
 def test_list_truncation_non_positive_budget_or_empty_list_returns_empty():
     tok = _char_tok()
     assert (
@@ -763,3 +778,46 @@ def test_real_tokenizer_dense_head_keeps_the_budget():
     assert span.token_count <= 512
     assert len(tokenizer.encode(content[: span.end])) == span.token_count
     assert span.token_count >= 500, "budget largely unspent on a dense head"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("supply chain forecast " * 3000, id="ascii"),
+        pytest.param(
+            "\u4f9b\u5e94\u94fe\U00020000\ud55c\U0001f600" * 4000, id="split-multibyte"
+        ),
+    ],
+)
+def test_tiktoken_truncate_offsets_cover_only_the_leading_tokens(text):
+    """Offsets come from a leading slice of the tokens, and the span is the
+    one the full-sequence offsets give. Decoding every token of a long
+    overflow made ``decode_with_offsets`` the dominant cost of truncation."""
+    tok = _tiktoken_tok()
+    budget = 777
+    tokens = tok.encode(text)
+    assert len(tokens) > 10 * budget
+    decoded_lengths = []
+    inner = tok.tokenizer
+    real = inner.decode_with_offsets
+
+    class _Spy:
+        def __getattr__(self, name):
+            return getattr(inner, name)
+
+        def decode_with_offsets(self, toks):
+            decoded_lengths.append(len(toks))
+            return real(toks)
+
+    tok.tokenizer = _Spy()
+    try:
+        span = tok.truncate_by_token_limit(text, budget)
+    finally:
+        tok.tokenizer = inner
+
+    _, offsets = real(tokens)
+    expected, _ = tok._prefix_span_via_boundary(
+        text, 0, 0, budget, len(tokens), lambda k: offsets[k]
+    )
+    assert span == expected
+    assert 0 < max(decoded_lengths) <= budget + 4
