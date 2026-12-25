@@ -6043,10 +6043,13 @@ async def aexport_data(
         raise ValueError(
             f"Unsupported file format: {file_format}. Choose from: csv, excel, md, txt"
         )
-    if file_format is not None:
-        print(f"Data exported to: {output_path} with format: {file_format}")
-    else:
-        print("Data displayed as table format")
+
+    message = f"Data exported to: {output_path} with format: {file_format}"
+    try:
+        print(message)
+    except UnicodeEncodeError:
+        # The file is already written. Redirected stdout may not support its path.
+        print(message.encode("ascii", errors="backslashreplace").decode("ascii"))
 
 
 def export_data(
