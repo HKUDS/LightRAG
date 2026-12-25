@@ -73,6 +73,7 @@ from lightrag.constants import (
     DEFAULT_COMPACT_BATCH_LIMIT,
     DEFAULT_QUEUE_STATS_MIN_PUBLISH_INTERVAL,
 )
+from lightrag.kg.write_seq import WRITE_SEQ_FIELD
 
 # Precompile regex pattern for JSON sanitization (module-level, compiled once)
 _SURROGATE_PATTERN = re.compile(r"[\uD800-\uDFFF\uFFFE\uFFFF]")
@@ -5799,11 +5800,13 @@ async def aexport_data(
         for rel in client_storage["data"]:
             # Faiss stores the embedding in __vector__. NanoVectorDB keeps a
             # compressed copy in vector alongside its separate search matrix.
+            # The write-order token is storage bookkeeping, never payload, so it
+            # is dropped whatever the flag says.
             # Filter a copy because these rows are live backend metadata.
+            omitted = {WRITE_SEQ_FIELD}
             if not include_vector_data:
-                rel = {
-                    k: v for k, v in rel.items() if k not in ("__vector__", "vector")
-                }
+                omitted |= {"__vector__", "vector"}
+            rel = {k: v for k, v in rel.items() if k not in omitted}
             relationships_data.append(
                 {
                     "relationship_id": rel["__id__"],

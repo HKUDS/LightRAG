@@ -56,7 +56,12 @@ class _VdbWithAsyncClientStorage(_VdbWithoutClientStorage):
     """Stands in for NanoVectorDBStorage: client_storage is an async property."""
 
     def __init__(self) -> None:
-        self.row = {"__id__": "rel-1", "weight": 1.0, "vector": "compressed-embedding"}
+        self.row = {
+            "__id__": "rel-1",
+            "__write_seq__": 1,
+            "weight": 1.0,
+            "vector": "compressed-embedding",
+        }
 
     @property
     async def client_storage(self) -> dict[str, Any]:
@@ -164,6 +169,10 @@ async def test_export_includes_relationships_dump_for_async_client_storage(
     # Filtering the live row in place would lose the vector on the next export.
     with_vectors = await _run_export(tmp_path, vdb, include_vector_data=True)
     assert "compressed-embedding" in with_vectors
+    # The write-order token is bookkeeping, not payload, with or without vectors.
+    assert "__write_seq__" not in content
+    assert "__write_seq__" not in with_vectors
+    assert "__write_seq__" in vdb.row
     # The async shape awaits a reload-if-stale path: nothing to warn about.
     assert not [
         record
