@@ -6630,9 +6630,12 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                                 node_source_id = placeholder_source_ids.get(
                                     need_insert_id, source_id
                                 )
+                                # This relationship's own file only when no
+                                # real chunk made it into source_id.
                                 node_file_path = _append_file_paths(
-                                    file_path,
-                                    placeholder_file_paths.get(need_insert_id, []),
+                                    None,
+                                    placeholder_file_paths.get(need_insert_id)
+                                    or [file_path],
                                     global_config,
                                 )
                                 missing_nodes.append(

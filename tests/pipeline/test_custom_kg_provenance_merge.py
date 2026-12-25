@@ -206,35 +206,62 @@ async def test_missing_relation_field_leaves_stores_unchanged(rag, field):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("source_limit", "source_ids", "file_paths"),
+    ("source_limit", "limit_method", "bar_provenance", "newcomer_provenance"),
     [
         (
             None,
-            [DOC_CHUNK, CURATED_CHUNK, LATER_CHUNK],
-            ["doc-v3.txt", "curated.md", "later.md"],
+            "KEEP",
+            (
+                [DOC_CHUNK, CURATED_CHUNK, LATER_CHUNK],
+                ["doc-v3.txt", "curated.md", "later.md"],
+            ),
+            ([CURATED_CHUNK, LATER_CHUNK], ["curated.md", "later.md"]),
         ),
         # The chunk past the entity's cap stays out of source_id, so its file
         # stays out of file_path.
-        (2, [DOC_CHUNK, CURATED_CHUNK], ["doc-v3.txt", "curated.md"]),
+        (
+            2,
+            "KEEP",
+            ([DOC_CHUNK, CURATED_CHUNK], ["doc-v3.txt", "curated.md"]),
+            ([CURATED_CHUNK, LATER_CHUNK], ["curated.md", "later.md"]),
+        ),
+        # FIFO drops the first relationship's chunk, so a new endpoint does not
+        # name that relationship's file either.
+        (
+            1,
+            "FIFO",
+            ([LATER_CHUNK], ["doc-v3.txt", "later.md"]),
+            ([LATER_CHUNK], ["later.md"]),
+        ),
     ],
 )
 async def test_endpoint_entity_vector_carries_merged_source(
-    rag, source_limit, source_ids, file_paths
+    rag, source_limit, limit_method, bar_provenance, newcomer_provenance
 ):
+    rag.source_ids_limit_method = limit_method
     if source_limit is not None:
         rag.max_source_ids_per_entity = source_limit
     await _insert_doc(rag)
     custom_kg = _custom_kg(entities=False)
+    # Newcomer is a new endpoint that both relationships' chunks name.
+    custom_kg["relationships"].append(
+        {**custom_kg["relationships"][0], "src_id": "Newcomer", "tgt_id": "Foo"}
+    )
     _add_later_relation(custom_kg, "Newcomer", "Bar")
     await rag.ainsert_custom_kg(custom_kg)
 
-    (bar_vector,) = await rag.entities_vdb.get_by_ids(
-        [compute_mdhash_id("Bar", prefix="ent-")]
-    )
-    bar = await rag.chunk_entity_relation_graph.get_node("Bar")
-    for stored in (bar_vector, bar):
-        assert _ids(stored["source_id"]) == source_ids
-        assert _ids(stored["file_path"]) == file_paths
+    graph = rag.chunk_entity_relation_graph
+    for name, (source_ids, file_paths) in (
+        ("Bar", bar_provenance),
+        ("Newcomer", newcomer_provenance),
+    ):
+        vector = await rag.entities_vdb.get_by_id(
+            compute_mdhash_id(name, prefix="ent-")
+        )
+        for stored in (vector, await graph.get_node(name)):
+            assert _ids(stored["source_id"]) == source_ids
+            assert _ids(stored["file_path"]) == file_paths
+    bar = await graph.get_node("Bar")
     # Not declared by the custom KG, so its own fields are untouched.
     assert bar["description"] == "Bar fact from v3"
 
