@@ -4,9 +4,17 @@ This module contains all graph-related routes for the LightRAG API.
 
 from typing import Optional, Dict, Any
 import traceback
-from fastapi import APIRouter, Depends, Query, HTTPException
+from fastapi import APIRouter, Depends, Query, HTTPException, Request
+from fastapi import params  # noqa: F401 — isinstance target for direct-call fallback
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from lightrag.api.workspace_registry import (
+    WORKSPACE_HEADER,
+    InvalidWorkspaceError,
+    WorkspaceRegistry,
+    resolve_workspace,
+    workspace_rejection,
+)
 from lightrag.base import DeletionResult
 from lightrag.exceptions import (
     AdminWriteHoldExceededError,
@@ -219,7 +227,28 @@ class RelationCreateRequest(BaseModel):
         return _require_nonempty_entity_name(entity_name)
 
 
-def create_graph_routes(rag, api_key: Optional[str] = None):
+def create_graph_routes(
+    rag,
+    api_key: Optional[str] = None,
+    workspace_registry: Optional[WorkspaceRegistry] = None,
+):
+    """Register the graph routes, resolving the request's workspace per request.
+
+    The factory keeps its historical call shape
+    (``create_graph_routes(rag, api_key=...)``): with a registry wired, a
+    request carrying no ``LIGHTRAG-WORKSPACE`` header -- or naming the server's
+    default workspace -- is served by the registry's adopted entry for it;
+    a request naming another legal workspace is served by an instance the
+    registry's ``get_or_create`` builds lazily and caches, so no data endpoint
+    ever answers 404/400 merely because that workspace has not been used
+    before (Wave 0 workspace contract). Without a registry the injected
+    ``rag`` serves every request: the previous single-workspace behavior.
+
+    ``workspace_registry`` is the ``WorkspaceRegistry`` the server's lifespan
+    constructs and mounts on ``app.state``; passed explicitly it wins, else
+    ``app.state.registry`` is read per request. A factory without a registry
+    keeps its previous single-rag behavior.
+    """
     # Fresh router per call. A module-level instance would accumulate
     # duplicate routes when the factory is invoked more than once in the
     # same process (e.g. across tests), which triggers FastAPI's
@@ -228,8 +257,61 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
 
     combined_auth = get_combined_auth_dependency(api_key)
 
+    async def resolve_graph_workspace_rag(request: Request) -> Any:
+        """Resolve this request's rag for its workspace, once.
+
+        A handler parameter dependency, so it runs after auth (the route's
+        decorator dependencies resolve before the handler's own parameters)
+        and before any handler-body await — the ingress and namespace handles
+        a workspace's rag needs are never lazily resolved inside a lock
+        critical section.
+
+        The workspace is resolved fail-closed: a header naming an illegal
+        workspace is a 400, a missing or blank header falls back to the
+        factory rag's workspace. The registry — passed in via
+        ``workspace_registry`` or read from ``app.state``, where the server's
+        lifespan constructs it — supplies the workspace's rag through
+        ``get_or_create``: a legal but never-seen workspace is created
+        transparently (the data endpoints' lazy auto-create; an unknown one
+        is never a 404). Without a registry the factory rag serves every
+        request: the previous single-workspace behavior, unchanged.
+        """
+        try:
+            workspace = resolve_workspace(
+                request.headers.get(WORKSPACE_HEADER), getattr(rag, "workspace", "")
+            )
+        except InvalidWorkspaceError as exc:
+            raise workspace_rejection(exc) from exc
+        registry = workspace_registry or getattr(request.app.state, "registry", None)
+        if registry is None:
+            resolved_rag: Any = rag
+        else:
+            try:
+                resolved_rag = (await registry.get_or_create(workspace)).rag
+            except ValueError as exc:
+                # The registry re-validates the name fail-closed; its
+                # InvalidWorkspaceError (a ValueError) maps to the same 400
+                # resolve_workspace's rejection takes.
+                raise workspace_rejection(exc) from exc
+        return resolved_rag
+
+    def _adopt_graph_workspace_rag(resolved: Any) -> Any:
+        """Normalize a handler's ``workspace_rag`` parameter.
+
+        Through FastAPI the parameter is the resolved rag. A DIRECT call of
+        the endpoint function (test rigs resolve no dependencies) leaves the
+        ``Depends`` default in place, and that call is served the factory
+        rag — the single-workspace behavior.
+        """
+        if isinstance(resolved, params.Depends):
+            return rag
+        return resolved
+
     @router.get("/graph/label/list", dependencies=[Depends(combined_auth)])
-    async def get_graph_labels():
+    async def get_graph_labels(
+        workspace_rag: Any = Depends(resolve_graph_workspace_rag),
+    ):
+        rag = _adopt_graph_workspace_rag(workspace_rag)
         """
         Get all graph labels
 
@@ -245,6 +327,7 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
 
     @router.get("/graph/label/popular", dependencies=[Depends(combined_auth)])
     async def get_popular_labels(
+        workspace_rag: Any = Depends(resolve_graph_workspace_rag),
         limit: int = Query(
             300, description="Maximum number of popular labels to return", ge=1, le=1000
         ),
@@ -258,6 +341,7 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
         Returns:
             List[str]: List of popular labels sorted by degree (highest first)
         """
+        rag = _adopt_graph_workspace_rag(workspace_rag)
         try:
             return await rag.chunk_entity_relation_graph.get_popular_labels(limit)
         except Exception as e:
@@ -267,6 +351,7 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
 
     @router.get("/graph/label/search", dependencies=[Depends(combined_auth)])
     async def search_labels(
+        workspace_rag: Any = Depends(resolve_graph_workspace_rag),
         q: str = Query(..., description="Search query string"),
         limit: int = Query(
             50, description="Maximum number of search results to return", ge=1, le=100
@@ -282,6 +367,7 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
         Returns:
             List[str]: List of matching labels sorted by relevance
         """
+        rag = _adopt_graph_workspace_rag(workspace_rag)
         try:
             return await rag.chunk_entity_relation_graph.search_labels(q, limit)
         except Exception as e:
@@ -291,6 +377,7 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
 
     @router.get("/graphs", dependencies=[Depends(combined_auth)])
     async def get_knowledge_graph(
+        workspace_rag: Any = Depends(resolve_graph_workspace_rag),
         label: str = Query(..., description="Label to get knowledge graph for"),
         max_depth: int = Query(3, description="Maximum depth of graph", ge=1),
         max_nodes: int = Query(1000, description="Maximum nodes to return", ge=1),
@@ -309,6 +396,7 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
         Returns:
             Dict[str, List[str]]: Knowledge graph for label
         """
+        rag = _adopt_graph_workspace_rag(workspace_rag)
         try:
             # Log the label parameter to check for leading spaces
             logger.debug(
@@ -384,6 +472,7 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
 
     @router.get("/graph/entity/exists", dependencies=[Depends(combined_auth)])
     async def check_entity_exists(
+        workspace_rag: Any = Depends(resolve_graph_workspace_rag),
         name: str = Query(..., description="Entity name to check"),
     ):
         """
@@ -395,6 +484,7 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
         Returns:
             Dict[str, bool]: Dictionary with 'exists' key indicating if entity exists
         """
+        rag = _adopt_graph_workspace_rag(workspace_rag)
         try:
             # Same resolution as the write paths, so a name POST /graph/entity/create
             # accepted reports as existing.
@@ -409,7 +499,11 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
             raise internal_server_error(e)
 
     @router.post("/graph/entity/edit", dependencies=[Depends(combined_auth)])
-    async def update_entity(request: EntityUpdateRequest):
+    async def update_entity(
+        request: EntityUpdateRequest,
+        workspace_rag: Any = Depends(resolve_graph_workspace_rag),
+    ):
+        rag = _adopt_graph_workspace_rag(workspace_rag)
         """
         Update an entity's properties in the knowledge graph
 
@@ -609,7 +703,11 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
             raise internal_server_error(e)
 
     @router.post("/graph/relation/edit", dependencies=[Depends(combined_auth)])
-    async def update_relation(request: RelationUpdateRequest):
+    async def update_relation(
+        request: RelationUpdateRequest,
+        workspace_rag: Any = Depends(resolve_graph_workspace_rag),
+    ):
+        rag = _adopt_graph_workspace_rag(workspace_rag)
         """Update a relation's properties in the knowledge graph
 
         Args:
@@ -662,7 +760,11 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
             raise internal_server_error(e)
 
     @router.post("/graph/entity/create", dependencies=[Depends(combined_auth)])
-    async def create_entity(request: EntityCreateRequest):
+    async def create_entity(
+        request: EntityCreateRequest,
+        workspace_rag: Any = Depends(resolve_graph_workspace_rag),
+    ):
+        rag = _adopt_graph_workspace_rag(workspace_rag)
         """
         Create a new entity in the knowledge graph
 
@@ -743,7 +845,11 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
             raise internal_server_error(e)
 
     @router.post("/graph/relation/create", dependencies=[Depends(combined_auth)])
-    async def create_relation(request: RelationCreateRequest):
+    async def create_relation(
+        request: RelationCreateRequest,
+        workspace_rag: Any = Depends(resolve_graph_workspace_rag),
+    ):
+        rag = _adopt_graph_workspace_rag(workspace_rag)
         """
         Create a new relationship between two entities in the knowledge graph
 
@@ -847,7 +953,11 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
             raise internal_server_error(e)
 
     @router.post("/graph/entities/merge", dependencies=[Depends(combined_auth)])
-    async def merge_entities(request: EntityMergeRequest):
+    async def merge_entities(
+        request: EntityMergeRequest,
+        workspace_rag: Any = Depends(resolve_graph_workspace_rag),
+    ):
+        rag = _adopt_graph_workspace_rag(workspace_rag)
         """
         Merge multiple entities into a single entity, preserving all relationships
 
@@ -947,7 +1057,11 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
         response_model=DeletionResult,
         dependencies=[Depends(combined_auth)],
     )
-    async def delete_entity(request: DeleteEntityRequest):
+    async def delete_entity(
+        request: DeleteEntityRequest,
+        workspace_rag: Any = Depends(resolve_graph_workspace_rag),
+    ):
+        rag = _adopt_graph_workspace_rag(workspace_rag)
         """
         Delete an entity and all its relationships from the knowledge graph.
 
@@ -992,7 +1106,11 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
         response_model=DeletionResult,
         dependencies=[Depends(combined_auth)],
     )
-    async def delete_relation(request: DeleteRelationRequest):
+    async def delete_relation(
+        request: DeleteRelationRequest,
+        workspace_rag: Any = Depends(resolve_graph_workspace_rag),
+    ):
+        rag = _adopt_graph_workspace_rag(workspace_rag)
         """
         Delete a relationship between two entities from the knowledge graph.
 
