@@ -1773,6 +1773,20 @@ class BaseGraphStorage(StorageNameSpace, ABC):
             (Edge is bidirectional for some storage implementation; deduplication must be handled by the caller)
         """
 
+    async def iter_nodes(self, batch_size: int) -> AsyncIterator[list[dict]]:
+        """Yield all graph nodes in bounded batches.
+
+        The returned dictionaries follow ``get_all_nodes`` and carry ``id``
+        (and ``entity_id`` when stored), yielding one dict per stored vertex
+        row so backends without a unique index on ``entity_id`` do not
+        collapse duplicate rows. See :meth:`iter_labels` for the fail-closed
+        compatibility rule.
+        """
+        raise StorageCapabilityError(
+            f"{type(self).__name__} does not support bounded node iteration"
+        )
+        yield []  # pragma: no cover - make this an async generator
+
     @abstractmethod
     async def get_all_edges(self) -> list[dict]:
         """Get all edges in the graph.

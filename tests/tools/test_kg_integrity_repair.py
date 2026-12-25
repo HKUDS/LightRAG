@@ -318,3 +318,49 @@ async def test_audit_rejects_non_positive_batch_size():
 
     with pytest.raises(ValueError, match="batch_size"):
         await audit_kg_integrity(rag, batch_size=0)
+
+
+async def test_audit_merges_duplicate_age_node_rows_via_iter_nodes():
+    from lightrag.kg.postgres_impl import PGGraphStorage
+    from lightrag.tools.kg_integrity_repair import audit_kg_integrity
+
+    storage = PGGraphStorage.__new__(PGGraphStorage)
+    storage.workspace = "test_ws"
+    storage.namespace = "test_graph"
+    storage.graph_name = "test_graph"
+
+    async def _query(sql, params=None):
+        if "FROM test_graph.base" in sql and "OFFSET 0" in sql:
+            return [{"properties": '{"entity_id": "Dana", "source_id": "chunk-a"}'}]
+        if "FROM test_graph.base" in sql and "OFFSET 1" in sql:
+            return [{"properties": '{"entity_id": "Dana", "source_id": "chunk-b"}'}]
+        return []
+
+    storage._query = _query
+
+    rag = _FakeRAG(
+        nodes=[],
+        edges=[],
+        chunks={
+            "chunk-a": {"full_doc_id": "doc-a"},
+            "chunk-b": {"full_doc_id": "doc-b"},
+        },
+        doc_ids=["doc-a", "doc-b"],
+        entity_rows={},
+        relation_rows={},
+    )
+    rag.chunk_entity_relation_graph = storage
+
+    report = await audit_kg_integrity(rag, apply=True, batch_size=1)
+
+    assert report["entities_total"] == 1
+    assert report["anchorless_docs"] == []
+    assert report["orphan_entities"] == []
+    assert report["missing_entity_anchors"] == {
+        "doc-a": ["Dana"],
+        "doc-b": ["Dana"],
+    }
+    assert rag.anchor_updates == [
+        ("doc-a", ["Dana"], []),
+        ("doc-b", ["Dana"], []),
+    ]

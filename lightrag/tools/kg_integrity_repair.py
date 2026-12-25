@@ -138,6 +138,13 @@ class _AuditSpool:
         self._db.execute("PRAGMA synchronous = OFF")
         self.labels = LabelSpool(db)
         self._db.execute(
+            "CREATE TABLE node_sources ("
+            "name TEXT NOT NULL, "
+            "chunk_id TEXT NOT NULL, "
+            "PRIMARY KEY (name, chunk_id)"
+            ") WITHOUT ROWID"
+        )
+        self._db.execute(
             "CREATE TABLE chunk_docs ("
             "chunk_id TEXT PRIMARY KEY, "
             "doc_id TEXT"
@@ -185,6 +192,25 @@ class _AuditSpool:
                 chunk,
             ):
                 found[cid] = doc_id
+        return found
+
+    def record_node_sources(self, rows: list[tuple[str, str]]) -> None:
+        if rows:
+            self._db.executemany(
+                "INSERT OR IGNORE INTO node_sources (name, chunk_id) VALUES (?, ?)",
+                rows,
+            )
+
+    def node_sources_for_batch(self, names: list[str]) -> dict[str, list[str]]:
+        found: dict[str, list[str]] = {}
+        for i in range(0, len(names), _SQLITE_IN_BATCH):
+            chunk = names[i : i + _SQLITE_IN_BATCH]
+            marks = ",".join("?" * len(chunk))
+            for name, cid in self._db.execute(
+                f"SELECT name, chunk_id FROM node_sources WHERE name IN ({marks})",
+                chunk,
+            ):
+                found.setdefault(name, []).append(cid)
         return found
 
     def store_chunks(self, rows: Iterable[tuple[str, str | None]]) -> None:
@@ -334,6 +360,43 @@ async def _resolve_chunks_to_docs(
     return resolved
 
 
+async def _resolve_node_batch(
+    rag,
+    spool: _AuditSpool,
+    cache: OrderedDict[str, str | None],
+    entity_chunks_storage,
+    present: list[str],
+    graph_sources_by_name: dict[str, list[str]],
+    batch_size: int,
+    orphan_entities: list[str],
+    entity_doc_ids: set[str],
+) -> None:
+    tracked = await _read_chunk_tracking(entity_chunks_storage, present, batch_size)
+    batch_sources: dict[str, list[str]] = {}
+    batch_chunk_ids: set[str] = set()
+    for name in present:
+        sources = _union_ids(tracked.get(name), graph_sources_by_name.get(name, []))
+        batch_sources[name] = sources
+        batch_chunk_ids.update(sources)
+
+    chunk_map = (
+        await _resolve_chunks_to_docs(rag, spool, cache, batch_chunk_ids, batch_size)
+        if batch_chunk_ids
+        else {}
+    )
+    doc_entity_rows: list[tuple[str, str]] = []
+    for name, sources in batch_sources.items():
+        docs = {doc_id for c in sources if (doc_id := chunk_map.get(c)) is not None}
+        if not docs:
+            orphan_entities.append(name)
+            continue
+        for doc_id in docs:
+            entity_doc_ids.add(doc_id)
+            doc_entity_rows.append((doc_id, name))
+    if doc_entity_rows:
+        spool.add_doc_entities(doc_entity_rows)
+
+
 async def audit_kg_integrity(
     rag,
     *,
@@ -342,8 +405,11 @@ async def audit_kg_integrity(
 ) -> dict[str, Any]:
     """Audit (and optionally repair) per-document recovery-anchor coverage.
 
-    Walks the graph via bounded iteration (``iter_labels`` / ``get_nodes_batch``
-    / ``iter_edges``) backed by :class:`LabelSpool` so client-side memory does
+    Walks the graph via bounded iteration (preferring ``iter_nodes`` so
+    duplicate physical vertex rows on backends without a unique ``entity_id``
+    index keep all provenance, falling back to ``iter_labels`` /
+    ``get_nodes_batch`` when a backend lacks ``iter_nodes``, plus
+    ``iter_edges``) backed by :class:`LabelSpool` so client-side memory does
     not grow with the graph. Backends without bounded iteration raise
     :class:`StorageCapabilityError`; there is no fallback to ``get_all_nodes``
     or ``get_all_edges``.
@@ -388,54 +454,82 @@ async def audit_kg_integrity(
     ):
         spool = _AuditSpool(db)
 
-        # Pass 1: drain labels so the backend cursor is closed before
-        # get_nodes_batch runs (avoids deadlocking a single-connection pool).
-        async for labels in _drain(
-            graph.iter_labels(batch_size), error_cls=StorageCapabilityError
-        ):
-            spool.labels.add(label for label in labels if label)
+        # Pass 1 & 2: prefer iter_nodes so duplicate physical vertex rows
+        # (for example, on backends without a unique entity_id index) preserve
+        # every row's source_id. Close the node cursor before reading tracking
+        # or chunk KV namespaces (avoids deadlocking a single-connection pool).
+        used_iter_nodes = False
+        iter_nodes_fn = getattr(graph, "iter_nodes", None)
+        if iter_nodes_fn is not None:
+            try:
+                async for nodes in _drain(
+                    iter_nodes_fn(batch_size), error_cls=StorageCapabilityError
+                ):
+                    used_iter_nodes = True
+                    batch_names: list[str] = []
+                    node_source_rows: list[tuple[str, str]] = []
+                    for node in nodes:
+                        name = node.get("entity_id") or node.get("id")
+                        if not name:
+                            continue
+                        batch_names.append(name)
+                        for cid in _split_sources(node):
+                            node_source_rows.append((name, cid))
+                    if batch_names:
+                        spool.labels.add(batch_names)
+                        spool.labels.mark_exported(batch_names)
+                        spool.record_node_sources(node_source_rows)
+            except StorageCapabilityError:
+                if used_iter_nodes:
+                    raise
+            else:
+                used_iter_nodes = True
 
-        # Pass 2: stream node batches, union chunk tracking with graph
-        # source_id, and resolve document ownership per batch so full node
-        # payloads never accumulate on the heap.
-        for labels in spool.labels.batches(batch_size):
-            got = await graph.get_nodes_batch(labels)
-            present = [label for label in labels if got.get(label) is not None]
-            if not present:
-                continue
-            spool.labels.mark_exported(present)
-            entities_total += len(present)
-
-            tracked = await _read_chunk_tracking(
-                entity_chunks_storage, present, batch_size
-            )
-            batch_sources: dict[str, list[str]] = {}
-            batch_chunk_ids: set[str] = set()
-            for name in present:
-                sources = _union_ids(tracked.get(name), _split_sources(got[name]))
-                batch_sources[name] = sources
-                batch_chunk_ids.update(sources)
-
-            chunk_map = (
-                await _resolve_chunks_to_docs(
-                    rag, spool, chunk_cache, batch_chunk_ids, batch_size
+        if used_iter_nodes:
+            for present in spool.labels.batches(batch_size):
+                entities_total += len(present)
+                graph_sources_by_name = spool.node_sources_for_batch(present)
+                await _resolve_node_batch(
+                    rag,
+                    spool,
+                    chunk_cache,
+                    entity_chunks_storage,
+                    present,
+                    graph_sources_by_name,
+                    batch_size,
+                    orphan_entities,
+                    entity_doc_ids,
                 )
-                if batch_chunk_ids
-                else {}
-            )
-            doc_entity_rows: list[tuple[str, str]] = []
-            for name, sources in batch_sources.items():
-                docs = {
-                    doc_id for c in sources if (doc_id := chunk_map.get(c)) is not None
-                }
-                if not docs:
-                    orphan_entities.append(name)
+        else:
+            # Fallback for custom backends implementing only iter_labels and
+            # get_nodes_batch. Drain labels first so the cursor closes before
+            # get_nodes_batch runs.
+            async for labels in _drain(
+                graph.iter_labels(batch_size), error_cls=StorageCapabilityError
+            ):
+                spool.labels.add(label for label in labels if label)
+
+            for labels in spool.labels.batches(batch_size):
+                got = await graph.get_nodes_batch(labels)
+                present = [label for label in labels if got.get(label) is not None]
+                if not present:
                     continue
-                for doc_id in docs:
-                    entity_doc_ids.add(doc_id)
-                    doc_entity_rows.append((doc_id, name))
-            if doc_entity_rows:
-                spool.add_doc_entities(doc_entity_rows)
+                spool.labels.mark_exported(present)
+                entities_total += len(present)
+                graph_sources_by_name = {
+                    name: _split_sources(got[name]) for name in present
+                }
+                await _resolve_node_batch(
+                    rag,
+                    spool,
+                    chunk_cache,
+                    entity_chunks_storage,
+                    present,
+                    graph_sources_by_name,
+                    batch_size,
+                    orphan_entities,
+                    entity_doc_ids,
+                )
 
         # Pass 3: stream edges, check endpoints against the fetched nodes for
         # dangling edges and self-loops (report only), and spool canonical

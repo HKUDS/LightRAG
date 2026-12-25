@@ -3839,6 +3839,21 @@ class MongoGraphStorage(BaseGraphStorage):
             edges.append(edge_dict)
         return edges
 
+    async def iter_nodes(self, batch_size: int):
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive")
+        cursor = self.collection.find({})
+        batch: list[dict] = []
+        async for node in cursor:
+            item = dict(node)
+            item["id"] = item.get("_id")
+            batch.append(item)
+            if len(batch) == batch_size:
+                yield batch
+                batch = []
+        if batch:
+            yield batch
+
     async def iter_edges(self, batch_size: int):
         if batch_size <= 0:
             raise ValueError("batch_size must be positive")

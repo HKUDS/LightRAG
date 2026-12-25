@@ -123,8 +123,11 @@ loudly instead of certifying on a partial view**:
 - the `doc_status` enumeration uses `strict=True`, so a transport or
   deserialization failure raises rather than silently narrowing the set of
   documents being certified;
-- the graph scan uses bounded iteration (`iter_labels()` / `get_nodes_batch()`
-  / `iter_edges()`), spooling labels and intermediate provenance to a private
+- the graph scan uses bounded iteration (preferring `iter_nodes()` so
+  duplicate physical vertex rows on backends without a unique `entity_id`
+  index keep all `source_id` provenance, falling back to `iter_labels()` /
+  `get_nodes_batch()` for custom backends that implement only those, plus
+  `iter_edges()`), spooling labels and intermediate provenance to a private
   temporary SQLite file so client-side memory does not grow with the graph.
   Backends without bounded iteration fail closed with `StorageCapabilityError`
   rather than falling back to `get_all_nodes()` / `get_all_edges()`. All

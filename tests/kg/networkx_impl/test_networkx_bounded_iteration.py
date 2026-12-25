@@ -24,11 +24,14 @@ async def test_graph_iteration_never_exceeds_the_requested_batch_size():
     storage = _make_storage(graph)
 
     label_batches = [batch async for batch in storage.iter_labels(3)]
+    node_batches = [batch async for batch in storage.iter_nodes(3)]
     edge_batches = [batch async for batch in storage.iter_edges(4)]
 
     assert max(map(len, label_batches)) == 3
+    assert max(map(len, node_batches)) == 3
     assert max(map(len, edge_batches)) == 4
     assert {label for batch in label_batches for label in batch} == set(graph.nodes)
+    assert {node["id"] for batch in node_batches for node in batch} == set(graph.nodes)
     assert {
         frozenset((edge["source"], edge["target"]))
         for batch in edge_batches
@@ -42,6 +45,8 @@ async def test_graph_iteration_rejects_non_positive_batch_size():
 
     with pytest.raises(ValueError, match="positive"):
         await anext(storage.iter_labels(0))
+    with pytest.raises(ValueError, match="positive"):
+        await anext(storage.iter_nodes(0))
     with pytest.raises(ValueError, match="positive"):
         await anext(storage.iter_edges(0))
 
@@ -58,15 +63,15 @@ class _CountingGraph:
             self.reads += 1
             yield item
 
-    def nodes(self):
-        return self._counted(self._graph.nodes())
+    def nodes(self, data=False):
+        return self._counted(self._graph.nodes(data=data))
 
     def edges(self, data=False):
         return self._counted(self._graph.edges(data=data))
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("method", ["iter_labels", "iter_edges"])
+@pytest.mark.parametrize("method", ["iter_labels", "iter_nodes", "iter_edges"])
 async def test_first_batch_reads_only_one_batch_of_the_graph(method):
     """``iter_*`` are the BOUNDED readers: the first-batch probes in
     ``vector_space_gate`` (``batch_size=1``) must not pay for a walk over, or
@@ -90,6 +95,11 @@ async def test_first_batch_reads_only_one_batch_of_the_graph(method):
     [
         pytest.param(
             "iter_labels", lambda graph: graph.add_node("LATE_ARRIVAL"), id="node"
+        ),
+        pytest.param(
+            "iter_nodes",
+            lambda graph: graph.add_node("LATE_ARRIVAL"),
+            id="node-props",
         ),
         pytest.param(
             "iter_edges",

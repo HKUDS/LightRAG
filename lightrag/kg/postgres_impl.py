@@ -10588,6 +10588,51 @@ class PGGraphStorage(BaseGraphStorage):
             edges.append(edge_properties)
         return edges
 
+    async def iter_nodes(self, batch_size: int):
+        """Yield all vertex rows in bounded batches, keeping duplicate entity_ids.
+
+        Orders by AGE's internal ``id`` without projecting it so AGE >= 1.8.0
+        never has to cast ``graphid``. Raises ``PGGraphQueryException`` on
+        corrupt JSON properties, matching ``get_all_nodes``.
+        """
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive")
+        offset = 0
+        while True:
+            query = f"""
+                SELECT properties
+                FROM {self.graph_name}.base
+                ORDER BY id
+                LIMIT {int(batch_size)} OFFSET {int(offset)}
+            """
+            results = await self._query(query)
+            if not results:
+                break
+            batch: list[dict] = []
+            for result in results:
+                node_dict = result.get("properties")
+                if not node_dict:
+                    continue
+                if isinstance(node_dict, str):
+                    try:
+                        node_dict = json.loads(node_dict)
+                    except json.JSONDecodeError as e:
+                        raise PGGraphQueryException(
+                            {
+                                "message": f"Corrupt node properties in graph {self.graph_name}: {e}",
+                                "details": node_dict[:200],
+                            }
+                        ) from e
+                else:
+                    node_dict = dict(node_dict)
+                node_dict["id"] = node_dict.get("entity_id")
+                batch.append(node_dict)
+            if batch:
+                yield batch
+            offset += len(results)
+            if len(results) < batch_size:
+                break
+
     async def iter_edges(self, batch_size: int):
         if batch_size <= 0:
             raise ValueError("batch_size must be positive")

@@ -1435,6 +1435,26 @@ class NetworkXStorage(BaseGraphStorage):
             all_edges.append(edge_data_with_nodes)
         return all_edges
 
+    async def iter_nodes(self, batch_size: int):
+        """Yield nodes in bounded batches, read from the live graph.
+
+        Same rule as :meth:`iter_labels`: do not mutate the graph while the
+        generator is suspended between batches.
+        """
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive")
+        graph = await self._get_graph()
+        batch: list[dict] = []
+        for node_id, node_data in _walk_live_view(graph.nodes(data=True), "iter_nodes"):
+            node = node_data.copy()
+            node["id"] = node_id
+            batch.append(node)
+            if len(batch) == batch_size:
+                yield batch
+                batch = []
+        if batch:
+            yield batch
+
     async def iter_edges(self, batch_size: int):
         """Yield edges in bounded batches, read from the live graph.
 
