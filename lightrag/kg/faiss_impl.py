@@ -1187,12 +1187,13 @@ class FaissVectorDBStorage(BaseVectorStorage):
             )
 
         # All pending vectors are now non-None and already-normalized float32.
-        # Note which existing fids the re-upserted ids occupy (find-all so
-        # duplicate __id__ rows from a legacy / corrupt store still get fully
-        # cleaned).
-        existing_fids: list[int] = []
-        for doc_id, _ in pending_items:
-            existing_fids.extend(self._find_faiss_ids_by_custom_id(doc_id))
+        # Scan once for the whole batch, keeping every fid for duplicate ids
+        # in legacy stores. The storage lock keeps the pending keys stable.
+        existing_fids = [
+            fid
+            for fid, meta in self._id_to_meta.items()
+            if meta.get("__id__") in self._pending_upserts
+        ]
 
         matrix = np.vstack([pdoc.vector for _, pdoc in pending_items]).astype(
             np.float32
