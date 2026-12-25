@@ -815,10 +815,15 @@ def test_html_table_captured_verbatim_spanning_lines():
 
 
 def test_html_table_preserves_same_line_trailing_text():
-    ex = _extract("<table><tr><td>a</td></tr></table> trailing prose")
+    # The pipe in the HTML cell must not turn this table into another body row.
+    html = "<table><tr><td>sort | uniq</td></tr></table>"
+    ex = _extract(
+        f"| Tool | Count |\n| --- | --- |\n| grep | 2 |\n{html} trailing prose"
+    )
 
-    (table,) = ex.tables.values()
-    assert table["html"] == "<table><tr><td>a</td></tr></table>"
+    pipe, table = ex.tables.values()
+    assert pipe["rows"] == [["grep", "2"]]
+    assert table["html"] == html
     assert ex.blocks[0]["content"].endswith(" trailing prose")
 
 
