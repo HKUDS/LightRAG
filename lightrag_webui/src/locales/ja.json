@@ -403,7 +403,11 @@
       "refreshCurrentLabelTooltip": "現在のページのグラフデータを更新",
       "refreshingTooltip": "データを更新中..."
     },
-    "emptyGraph": "空（再読み込みをお試しください）"
+    "emptyGraph": "空（再読み込みをお試しください）",
+    "webglUnavailable": {
+      "title": "グラフ表示には WebGL が必要です",
+      "description": "このブラウザでは WebGL コンテキストを作成できないため、ナレッジグラフを描画できません。ブラウザの設定でハードウェアアクセラレーションを有効にし（例: chrome://settings/system）、ページを再読み込みしてください。他のタブは引き続き使用できます。"
+    }
   },
   "retrievePanel": {
     "chatMessage": {

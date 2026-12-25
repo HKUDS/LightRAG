@@ -403,7 +403,11 @@
       "refreshCurrentLabelTooltip": "تحديث بيانات الرسم البياني للصفحة الحالية",
       "refreshingTooltip": "جارٍ تحديث البيانات..."
     },
-    "emptyGraph": "فارغ (حاول إعادة التحميل)"
+    "emptyGraph": "فارغ (حاول إعادة التحميل)",
+    "webglUnavailable": {
+      "title": "عرض الرسم البياني يتطلب WebGL",
+      "description": "تعذّر على هذا المتصفح إنشاء سياق WebGL، لذلك لا يمكن رسم الرسم البياني المعرفي. فعّل تسريع الأجهزة في إعدادات المتصفح (مثل chrome://settings/system) ثم أعد تحميل الصفحة. تظل علامات التبويب الأخرى تعمل."
+    }
   },
   "retrievePanel": {
     "chatMessage": {

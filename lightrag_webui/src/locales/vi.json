@@ -403,7 +403,11 @@
       "refreshCurrentLabelTooltip": "Làm mới dữ liệu đồ thị trang hiện tại",
       "refreshingTooltip": "Đang làm mới dữ liệu..."
     },
-    "emptyGraph": "Trống (Thử Tải Lại)"
+    "emptyGraph": "Trống (Thử Tải Lại)",
+    "webglUnavailable": {
+      "title": "Chế độ xem đồ thị cần WebGL",
+      "description": "Trình duyệt này không tạo được ngữ cảnh WebGL nên không thể vẽ đồ thị tri thức. Hãy bật tăng tốc phần cứng trong cài đặt trình duyệt (ví dụ chrome://settings/system) rồi tải lại trang. Các tab khác vẫn hoạt động bình thường."
+    }
   },
   "retrievePanel": {
     "chatMessage": {

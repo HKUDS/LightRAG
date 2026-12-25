@@ -403,7 +403,11 @@
       "refreshCurrentLabelTooltip": "重新整理目前頁面圖形資料",
       "refreshingTooltip": "正在重新整理資料..."
     },
-    "emptyGraph": "無數據(請重載圖形數據)"
+    "emptyGraph": "無數據(請重載圖形數據)",
+    "webglUnavailable": {
+      "title": "圖譜檢視需要 WebGL",
+      "description": "此瀏覽器無法建立 WebGL 環境，因此無法繪製知識圖譜。請在瀏覽器設定中開啟硬體加速（例如 chrome://settings/system），然後重新整理頁面。其他分頁仍可正常使用。"
+    }
   },
   "retrievePanel": {
     "chatMessage": {

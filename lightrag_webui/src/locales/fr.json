@@ -403,7 +403,11 @@
       "refreshCurrentLabelTooltip": "Actualiser les données du graphe de la page actuelle",
       "refreshingTooltip": "Actualisation des données en cours..."
     },
-    "emptyGraph": "Vide (Essayez de recharger)"
+    "emptyGraph": "Vide (Essayez de recharger)",
+    "webglUnavailable": {
+      "title": "La vue graphe nécessite WebGL",
+      "description": "Ce navigateur n'a pas pu créer de contexte WebGL, le graphe de connaissances ne peut donc pas être affiché. Activez l'accélération matérielle dans les paramètres du navigateur (par exemple chrome://settings/system), puis rechargez la page. Les autres onglets continuent de fonctionner."
+    }
   },
   "retrievePanel": {
     "chatMessage": {
