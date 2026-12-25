@@ -516,3 +516,131 @@ def test_graph_names_are_ascii_so_bytes_equal_characters():
 
     assert name.isascii(), name
     assert len(name) == len(name.encode("utf-8"))
+
+
+# ---------------------------------------------------------------------------
+# Concurrent AGE init DDL recovery (multi-instance cold-start deadlocks and
+# catalog tuple conflicts).
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "index_state, expect_drop, expect_exec_count",
+    [
+        pytest.param({"valid": True}, False, 1, id="peer_built_valid_index"),
+        pytest.param({"valid": False}, True, 3, id="invalid_stub_dropped_and_rebuilt"),
+        pytest.param(None, False, 2, id="absent_index_retried"),
+    ],
+)
+async def test_age_init_ddl_recovers_from_deadlock_on_index(
+    monkeypatch, index_state, expect_drop, expect_exec_count
+):
+    """A concurrent CREATE INDEX CONCURRENTLY deadlock checks pg_index.indisvalid:
+    a valid peer-built index ends the retry, an INVALID stub is dropped first,
+    and a missing index is simply retried."""
+    monkeypatch.setattr("lightrag.kg.postgres_impl.asyncio.sleep", AsyncMock())
+    storage, db = _make_graph_storage(["base", "DIRECTED"])
+    storage.graph_name = "space1_chunk_entity_relation"
+    db.query = AsyncMock(return_value=index_state)
+    # First call deadlocks; subsequent calls (DROP if any, then CREATE) succeed.
+    db.execute = AsyncMock(
+        side_effect=[
+            asyncpg.exceptions.DeadlockDetectedError("deadlock detected"),
+            None,
+            None,
+        ]
+    )
+
+    sql = (
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS edge_sid_idx "
+        'ON space1_chunk_entity_relation."_ag_label_edge" (start_id)'
+    )
+    await storage._execute_age_init_ddl(sql, index_name="edge_sid_idx")
+
+    assert db.execute.await_count == expect_exec_count
+    executed = [c.args[0] for c in db.execute.await_args_list]
+    if expect_drop:
+        assert (
+            'DROP INDEX CONCURRENTLY IF EXISTS space1_chunk_entity_relation."edge_sid_idx"'
+            in executed
+        )
+        assert executed[-1] == sql
+    else:
+        assert not any("DROP INDEX" in s for s in executed)
+
+
+@pytest.mark.asyncio
+async def test_age_init_ddl_retries_tuple_concurrently_updated(monkeypatch):
+    """Concurrent ALTER TABLE ... CLUSTER ON raises InternalServerError('tuple
+    concurrently updated') and must retry cleanly."""
+    monkeypatch.setattr("lightrag.kg.postgres_impl.asyncio.sleep", AsyncMock())
+    storage, db = _make_graph_storage(["base", "DIRECTED"])
+    storage.graph_name = "space1_chunk_entity_relation"
+    db.execute = AsyncMock(
+        side_effect=[
+            asyncpg.exceptions.InternalServerError("tuple concurrently updated"),
+            None,
+        ]
+    )
+
+    sql = (
+        'ALTER TABLE space1_chunk_entity_relation."DIRECTED" '
+        "CLUSTER ON directed_sid_idx"
+    )
+    await storage._execute_age_init_ddl(sql, index_name=None)
+
+    assert db.execute.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "exc",
+    [
+        pytest.param(
+            asyncpg.exceptions.InsufficientPrivilegeError("permission denied"),
+            id="unrelated_error_class",
+        ),
+        pytest.param(
+            asyncpg.exceptions.InternalServerError("cache lookup failed"),
+            id="internal_error_other_message",
+        ),
+    ],
+)
+async def test_age_init_ddl_does_not_retry_non_conflict_errors(monkeypatch, exc):
+    """Unrelated exceptions — and InternalServerError with any message other
+    than 'tuple concurrently updated' — must propagate on the first attempt."""
+    sleep_mock = AsyncMock()
+    monkeypatch.setattr("lightrag.kg.postgres_impl.asyncio.sleep", sleep_mock)
+    storage, db = _make_graph_storage(["base", "DIRECTED"])
+    storage.graph_name = "space1_chunk_entity_relation"
+    db.execute = AsyncMock(side_effect=exc)
+
+    with pytest.raises(type(exc)):
+        await storage._execute_age_init_ddl(
+            'CREATE INDEX CONCURRENTLY IF NOT EXISTS edge_sid_idx ON g."_ag_label_edge" (start_id)',
+            index_name="edge_sid_idx",
+        )
+
+    assert db.execute.await_count == 1
+    sleep_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_age_init_ddl_reraises_after_exhausting_retries(monkeypatch):
+    """Persistent deadlocks propagate once _AGE_INIT_DDL_MAX_RETRIES is reached."""
+    monkeypatch.setattr("lightrag.kg.postgres_impl.asyncio.sleep", AsyncMock())
+    storage, db = _make_graph_storage(["base", "DIRECTED"])
+    storage.graph_name = "space1_chunk_entity_relation"
+    db.query = AsyncMock(return_value=None)
+    db.execute = AsyncMock(
+        side_effect=asyncpg.exceptions.DeadlockDetectedError("deadlock detected")
+    )
+
+    with pytest.raises(asyncpg.exceptions.DeadlockDetectedError):
+        await storage._execute_age_init_ddl(
+            'CREATE INDEX CONCURRENTLY IF NOT EXISTS edge_sid_idx ON g."_ag_label_edge" (start_id)',
+            index_name="edge_sid_idx",
+        )
+
+    assert db.execute.await_count == PGGraphStorage._AGE_INIT_DDL_MAX_RETRIES
