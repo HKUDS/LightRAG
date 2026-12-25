@@ -8433,6 +8433,46 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             if (kept := [chunk_id for chunk_id in ids if chunk_id in live])
         }
 
+    async def _drop_chunks_from_tracking(
+        self, tracking: BaseKVStorage | None, keys: list[str], chunk_ids: list[str]
+    ) -> None:
+        """Take ``chunk_ids`` out of the tracking rows of ``keys``, whose graph
+        objects do not exist, and delete the rows this leaves empty.
+
+        A merge writes the tracking row before the object. If it failed in
+        between, the row is all there is, and the next merge of that key would
+        read the purged chunks back as live sources.
+        """
+        if not tracking or not keys:
+            return
+        keys = list(dict.fromkeys(keys))
+        narrowed: dict[str, dict[str, Any]] = {}
+        emptied: list[str] = []
+        rows = await tracking.get_by_ids(keys)
+        for key, row in zip(keys, rows, strict=True):
+            tracked = (row or {}).get("chunk_ids") or []
+            remaining = subtract_source_ids(tracked, chunk_ids)
+            if len(remaining) == len(tracked):
+                continue
+            # As in the purge's own payload, the no-evidence placeholders must not be written here.
+            remaining = [
+                chunk_id
+                for chunk_id in remaining
+                if chunk_id not in RELATION_NO_EVIDENCE_SOURCE_IDS
+            ]
+            if remaining:
+                narrowed[key] = {
+                    "chunk_ids": remaining,
+                    "count": len(remaining),
+                    "updated_at": int(time.time()),
+                }
+            else:
+                emptied.append(key)
+        if narrowed:
+            await tracking.upsert(narrowed)
+        if emptied:
+            await tracking.delete(emptied)
+
     async def _purge_derived_kg_contributions(
         self,
         doc_id: str,
@@ -8532,6 +8572,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
             affected_nodes: list[dict[str, Any]] = []
             affected_edges: list[dict[str, Any]] = []
+            absent_entities: list[str] = []
+            absent_relations: list[tuple[str, str]] = []
 
             if candidate_entities:
                 nodes_dict = await self.chunk_entity_relation_graph.get_nodes_batch(
@@ -8541,11 +8583,14 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     node_data = nodes_dict.get(entity_name)
                     # Absent graph node: the candidate was prewritten but the
                     # mutation never landed (or a previous purge already
-                    # removed it) — an idempotent no-op, not an error.
+                    # removed it) — not an error. Its tracking row may have
+                    # landed all the same, and is narrowed below.
                     if node_data:
                         if "id" not in node_data:
                             node_data["id"] = entity_name
                         affected_nodes.append(node_data)
+                    else:
+                        absent_entities.append(entity_name)
 
             if candidate_relations:
                 edge_pairs_dicts = [
@@ -8563,6 +8608,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                         if "target" not in edge_data:
                             edge_data["target"] = tgt
                         affected_edges.append(edge_data)
+                    else:
+                        absent_relations.append((src, tgt))
         except Exception as e:
             logger.error(
                 f"[purge] Failed to analyze affected graph elements for {doc_id}: {e}"
@@ -8780,6 +8827,15 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     }
                 if relation_upsert_payload:
                     await self.relation_chunks.upsert(relation_upsert_payload)
+
+            await self._drop_chunks_from_tracking(
+                self.entity_chunks, absent_entities, chunk_ids
+            )
+            await self._drop_chunks_from_tracking(
+                self.relation_chunks,
+                [make_relation_chunk_key(*pair) for pair in absent_relations],
+                chunk_ids,
+            )
         except Exception as e:
             logger.error(
                 f"[purge] Failed to process graph analysis results for {doc_id}: {e}"
