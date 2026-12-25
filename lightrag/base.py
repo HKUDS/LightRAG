@@ -237,6 +237,26 @@ class QueryParam:
     retrieved, and workspaces remain the isolation mechanism.
     """
 
+    # Declared last for the same reason as ``disable_user_prompt_prefix``.
+    rewrite_query_with_history: bool = get_env_value(
+        "QUERY_REWRITE_WITH_HISTORY", False, bool
+    )
+    """Retrieve with a standalone rewrite of a follow-up question.
+
+    When True and ``conversation_history`` is not empty, the ``keyword`` role
+    LLM first rewrites ``query`` into a standalone query using the most recent
+    turns of the history (``"Who founded it?"`` becomes ``"Who founded Acme
+    Corp?"``). Keyword extraction, vector search and reranking then use the
+    rewrite; the answer prompt still carries the original ``query`` and the
+    history. Ignored in ``bypass`` mode and without history.
+
+    Costs one extra LLM call per query, which is not cached. A failed or empty
+    rewrite falls back to the original query. The outcome is reported in
+    ``raw_data["metadata"]["query_rewrite"]``. Default from the
+    ``QUERY_REWRITE_WITH_HISTORY`` environment variable, else False. See
+    docs/QueryRewrite.md.
+    """
+
 
 @dataclass
 class StorageNameSpace(ABC):

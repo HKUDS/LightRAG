@@ -105,6 +105,8 @@ from lightrag.constants import (
     DEFAULT_MAX_RELATION_TOKENS,
     DEFAULT_MAX_TOTAL_TOKENS,
     DEFAULT_QUERY_PRIORITY,
+    DEFAULT_QUERY_REWRITE_HISTORY_MESSAGES,
+    DEFAULT_QUERY_REWRITE_MESSAGE_CHARS,
     DEFAULT_SUMMARY_PRIORITY,
     DEFAULT_RELATED_CHUNK_NUMBER,
     DEFAULT_ENABLE_RELATION_CANDIDATE_LIMIT,
@@ -5596,10 +5598,16 @@ async def kg_query(
         query_param, hashing_kv, global_config
     )
 
+    # Retrieval may use a standalone rewrite of a follow-up question; the
+    # answer below is always generated for the original ``query``.
+    retrieval_query, query_rewrite = await resolve_retrieval_query(
+        query, query_param, global_config
+    )
+
     if progress_callback:
         await progress_callback(QueryProgress.EXTRACTING_KEYWORDS)
     hl_keywords, ll_keywords = await get_keywords_from_query(
-        query, query_param, global_config, hashing_kv
+        retrieval_query, query_param, global_config, hashing_kv
     )
 
     logger.debug(f"High-level keywords: {hl_keywords}")
@@ -5620,9 +5628,11 @@ async def kg_query(
     ):
         logger.warning("high_level_keywords is empty")
     if hl_keywords == [] and ll_keywords == []:
-        if len(query) < 50:
-            logger.warning(f"Forced low_level_keywords to origin query: {query}")
-            ll_keywords = [query]
+        if len(retrieval_query) < 50:
+            logger.warning(
+                f"Forced low_level_keywords to origin query: {retrieval_query}"
+            )
+            ll_keywords = [retrieval_query]
         # Mix can still search the chunk store with the original question.
         elif query_param.mode != "mix" or not chunks_vdb:
             return QueryResult(content=PROMPTS["fail_response"], llm_generated=False)
@@ -5648,11 +5658,16 @@ async def kg_query(
         user_prompt_prefix=global_config.get("user_prompt_prefix", ""),
         diagnostics=diagnostics,
         chunk_kg_refs=chunk_kg_refs,
+        retrieval_query=retrieval_query,
     )
 
     if context_result is None:
         logger.info("[kg_query] No query context could be built; returning no-result.")
         return None
+    if query_rewrite is not None:
+        context_result.raw_data.setdefault("metadata", {})["query_rewrite"] = (
+            query_rewrite
+        )
 
     # Report the keyword lists themselves: splitting the joined search strings
     # on ", " again would break a keyword that contains one ("Washington, D.C.").
@@ -5900,6 +5915,108 @@ async def kg_query(
             raw_data=context_result.raw_data,
             is_streaming=True,
         )
+
+
+# A label some models put in front of the rewrite despite the prompt; matched
+# case-insensitively at the start of the answer only.
+_QUERY_REWRITE_LABEL = re.compile(
+    r"^\s*(?:standalone\s+(?:search\s+)?query|rewritten\s+query|query)\s*[:：]\s*",
+    re.IGNORECASE,
+)
+
+
+def _format_rewrite_history(conversation_history: list[dict[str, Any]]) -> str:
+    """The most recent history messages as ``role: content`` lines.
+
+    Keeps the last ``DEFAULT_QUERY_REWRITE_HISTORY_MESSAGES`` messages with a
+    string content, each cut to its last ``DEFAULT_QUERY_REWRITE_MESSAGE_CHARS``
+    characters. System turns are skipped: they carry instructions, not the
+    topics a follow-up refers to.
+    """
+    lines: list[str] = []
+    for message in conversation_history:
+        role = str(message.get("role", "")).strip()
+        content = message.get("content")
+        if role == "system" or not isinstance(content, str) or not content.strip():
+            continue
+        content = " ".join(content.split())
+        if len(content) > DEFAULT_QUERY_REWRITE_MESSAGE_CHARS:
+            content = "..." + content[-DEFAULT_QUERY_REWRITE_MESSAGE_CHARS:]
+        lines.append(f"{role}: {content}")
+    return "\n".join(lines[-DEFAULT_QUERY_REWRITE_HISTORY_MESSAGES:])
+
+
+def _clean_query_rewrite(result: Any) -> str:
+    """The rewrite as one line, or ``""`` when the answer is unusable."""
+    if not isinstance(result, str) or is_truncated_response(result):
+        return ""
+    text = remove_think_tags(result).strip()
+    if not text:
+        return ""
+    # The first non-empty line: a model that explains its answer puts the
+    # rewrite first, and a query is a single line.
+    text = next(line.strip() for line in text.splitlines() if line.strip())
+    text = _QUERY_REWRITE_LABEL.sub("", text, count=1).strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'`":
+        text = text[1:-1].strip()
+    return text
+
+
+async def resolve_retrieval_query(
+    query: str,
+    query_param: QueryParam,
+    global_config: dict[str, Any],
+) -> tuple[str, dict[str, Any] | None]:
+    """The text to retrieve with, and the rewrite report for the metadata.
+
+    Returns ``(query, None)`` unless ``query_param.rewrite_query_with_history``
+    is set, the mode retrieves, and the history holds at least one usable
+    message. Otherwise the ``keyword`` role LLM rewrites ``query`` into a
+    standalone query and the report is ``{"original", "rewritten", "applied"}``
+    (plus ``"error"`` when the call failed). A failed, empty or truncated
+    rewrite falls back to ``query`` with ``applied`` False: retrieval never
+    fails because the rewrite did. Cancellation propagates.
+
+    Callers must answer with the original ``query``; only retrieval (keyword
+    extraction, vector search, reranking) uses the returned text.
+    """
+    if (
+        not query_param.rewrite_query_with_history
+        or query_param.mode == "bypass"
+        or not query_param.conversation_history
+    ):
+        return query, None
+    history = _format_rewrite_history(query_param.conversation_history)
+    if not history:
+        return query, None
+
+    report: dict[str, Any] = {"original": query, "rewritten": query, "applied": False}
+    prompt = PROMPTS["query_rewrite"].format(history=history, query=query)
+    use_model_func = partial(
+        global_config["role_llm_funcs"]["keyword"], _priority=DEFAULT_QUERY_PRIORITY
+    )
+    try:
+        result = await use_model_func(prompt)
+    except Exception as error:  # fall back; reported in the metadata
+        logger.warning(
+            "Query rewrite failed (%s: %s); retrieving with the original query",
+            type(error).__name__,
+            error,
+        )
+        report["error"] = f"{type(error).__name__}: {error}"
+        return query, report
+
+    rewritten = _clean_query_rewrite(result)
+    if not rewritten:
+        logger.warning(
+            "Query rewrite returned no usable text; retrieving with the original query"
+        )
+        return query, report
+
+    report["rewritten"] = rewritten
+    report["applied"] = rewritten != query
+    logger.info(f"Query rewritten for retrieval: {query!r} -> {rewritten!r}")
+    return rewritten, report
 
 
 async def get_keywords_from_query(
@@ -7320,6 +7437,7 @@ async def _build_context_str(
     system_prompt: str | None = None,
     token_memo: dict[str, int] | None = None,
     diagnostics: dict | None = None,
+    rerank_query: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """
     Build the final LLM context string with token processing.
@@ -7463,7 +7581,7 @@ async def _build_context_str(
     # Apply token truncation to chunks using the dynamic limit
     rerank_outcome: dict[str, bool] = {}
     truncated_chunks = await process_chunks_unified(
-        query=query,
+        query=rerank_query or query,
         unique_chunks=merged_chunks,
         query_param=query_param,
         global_config=global_config,
@@ -7599,21 +7717,27 @@ async def _build_query_context(
     *,
     diagnostics: dict | None = None,
     chunk_kg_refs: BaseKVStorage | None = None,
+    retrieval_query: str | None = None,
 ) -> QueryContextResult | None:
     """
     Main query context building function using the new 4-stage architecture:
     1. Search -> 2. Truncate -> 3. Merge chunks -> 4. Build LLM context
 
     Returns unified QueryContextResult containing both context and raw_data.
+
+    ``retrieval_query`` (default: ``query``) is the text searched, chunk-picked
+    and reranked with; ``query`` is the one the prompt carries, so the token
+    budget is always charged for it.
     """
 
     if not query:
         logger.warning("Query is empty, skipping context building")
         return None
+    retrieval_query = retrieval_query or query
 
     # Stage 1: Pure search
     search_result = await _perform_kg_search(
-        query,
+        retrieval_query,
         ll_keywords,
         hl_keywords,
         knowledge_graph_inst,
@@ -7667,7 +7791,7 @@ async def _build_query_context(
         filtered_entities=truncation_result["filtered_entities"],
         filtered_relations=truncation_result["filtered_relations"],
         vector_chunks=search_result["vector_chunks"],
-        query=query,
+        query=retrieval_query,
         knowledge_graph_inst=knowledge_graph_inst,
         text_chunks_db=text_chunks_db,
         query_param=query_param,
@@ -7703,6 +7827,7 @@ async def _build_query_context(
         system_prompt=system_prompt,
         token_memo=token_memo,
         diagnostics=diagnostics,
+        rerank_query=retrieval_query,
     )
 
     if not context:
@@ -8561,13 +8686,19 @@ async def naive_query(
         logger.error("Tokenizer not found in global configuration.")
         return QueryResult(content=PROMPTS["fail_response"], llm_generated=False)
 
+    # Retrieval may use a standalone rewrite of a follow-up question; the
+    # answer below is always generated for the original ``query``.
+    retrieval_query, query_rewrite = await resolve_retrieval_query(
+        query, query_param, global_config
+    )
+
     if progress_callback:
         await progress_callback(QueryProgress.RETRIEVING_CHUNKS)
     # Storage kwargs can override the top-level threshold.
     cosine_threshold = chunks_vdb.cosine_better_than_threshold
     doc_ids = normalize_query_doc_ids(query_param.doc_ids)
     chunks = await _get_vector_context(
-        query, chunks_vdb, query_param, None, doc_ids=doc_ids
+        retrieval_query, chunks_vdb, query_param, None, doc_ids=doc_ids
     )
 
     diagnostics = _start_retrieval_diagnostics(query_param, diagnostics)
@@ -8632,7 +8763,7 @@ async def naive_query(
     # Process chunks using unified processing with dynamic token limit
     rerank_outcome: dict[str, bool] = {}
     processed_chunks = await process_chunks_unified(
-        query=query,
+        query=retrieval_query,
         unique_chunks=chunks,
         query_param=query_param,
         global_config=global_config,
@@ -8706,6 +8837,8 @@ async def naive_query(
         "final_chunks_count": len(processed_chunks_with_ref_ids),
         "rerank_applied": rerank_applied,
     }
+    if query_rewrite is not None:
+        raw_data["metadata"]["query_rewrite"] = query_rewrite
     if diagnostics is not None:
         raw_data["metadata"]["retrieval_diagnostics"] = diagnostics
 

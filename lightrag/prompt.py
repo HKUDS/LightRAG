@@ -522,6 +522,25 @@ PROMPTS["keywords_extraction_examples"] = [
 """,
 ]
 
+PROMPTS["query_rewrite"] = """---Role---
+You rewrite the latest message of a conversation into a standalone search query for a Retrieval-Augmented Generation (RAG) system. The query is used only to search a document index; it is never shown to the user.
+
+---Instructions---
+1. Resolve every pronoun, ellipsis and implicit reference in the `Latest Message` (for example "it", "they", "that company", "what about the second one?") into the explicit names, terms or topics they refer to in the `Conversation History`.
+2. Keep the meaning, scope and intent of the `Latest Message`. Do not answer it, and do not add facts, assumptions or entities that the conversation does not state.
+3. If the `Latest Message` is already understandable on its own, return it unchanged.
+4. Write the query in the same language as the `Latest Message`.
+5. Output the rewritten query only, on a single line: no explanation, label, quotes or markdown.
+
+---Conversation History---
+{history}
+
+---Latest Message---
+{query}
+
+---Standalone Query---
+"""
+
 
 class EntityExtractionPromptProfile(TypedDict):
     entity_types_guidance: str

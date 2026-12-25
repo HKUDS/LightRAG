@@ -918,3 +918,10 @@ ENQUEUE_SERIALIZE_LOCK_NAMESPACE = "enqueue_serialize"
 # it via utils_pipeline.source_candidate_set_lock, which is the single place the
 # namespace/key spelling is built (a mismatched spelling excludes nothing).
 SOURCE_CONFLICT_LOCK_NAMESPACE = "DocSource"
+
+# History-aware query rewriting (QueryParam.rewrite_query_with_history): how
+# many of the most recent history messages the rewrite prompt sees, and the
+# character cap applied to each one. Long assistant answers are cut from the
+# front so the rewrite keeps their end, where a follow-up usually points.
+DEFAULT_QUERY_REWRITE_HISTORY_MESSAGES = 6
+DEFAULT_QUERY_REWRITE_MESSAGE_CHARS = 2000

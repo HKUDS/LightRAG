@@ -1393,6 +1393,10 @@ The `include_chunk_content` parameter (default: `false`) controls whether the ac
 - Only `/query/data` returns the diagnostics. `/query` and `/query/stream` accept the field but do not return them.
 - In `naive` mode and for the vector part of `mix`, vector search itself returns at most `chunk_top_k` chunks, so chunks ranked below that limit never appear in any stage.
 
+### Follow-up Questions in a Conversation
+
+By default `conversation_history` reaches only the answer model: retrieval searches with the latest message alone, so a follow-up such as "Where is it headquartered?" finds nothing about the company the conversation is about. Set `rewrite_query_with_history: true` on `/query`, `/query/stream` or `/query/data` (or `QUERY_REWRITE_WITH_HISTORY=true` on the server, which also covers the Ollama and OpenAI-compatible chat endpoints) to retrieve with a standalone rewrite of the question. The answer is still written for the original question. `/query/data` reports the rewrite in `metadata.query_rewrite`. See [QueryRewrite.md](./QueryRewrite.md).
+
 ### Restricting a Query to Documents
 
 `/query`, `/query/stream` and `/query/data` accept an optional `doc_ids` list (at most 1000 ids), in every mode except `bypass`. Every chunk and reference in the answer comes from those documents.
