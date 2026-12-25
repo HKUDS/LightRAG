@@ -3635,6 +3635,12 @@ def check_and_install_dependencies():
 
 
 def main():
+    # A redirected stdout on Windows (a log file, a pipe, a service wrapper) uses
+    # the ANSI code page, which cannot encode the splash screen. Escape what it
+    # cannot encode, so the server still starts.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
+
     # On Windows, ProactorEventLoop (default since Python 3.8) has known
     # race conditions with uvicorn's socket binding that can cause the server
     # to report it's running while the port is never actually bound.
