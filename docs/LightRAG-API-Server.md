@@ -345,7 +345,7 @@ Besides the admin WebUI at `/webui`, the server mounts a second entry at `/works
 
 Hiding the admin UI from query users is a UX split, **not** a security boundary: API authorization is still enforced server-side for every endpoint.
 
-> **`WHITELIST_PATHS` is written without the prefix.** Its entries are internal route paths, exactly as the routes are declared. The mount prefix is removed before matching, in both forwarding styles, so with `LIGHTRAG_API_PREFIX=/site01` the shipped default `WHITELIST_PATHS=/health,/api/*` is already correct and exempts `/site01/health` as the browser sees it. Writing the browser-visible form (`WHITELIST_PATHS=/site01/health`) matches nothing and makes those paths require authentication.
+> **`WHITELIST_PATHS` is written without the prefix.** Its entries are internal route paths, exactly as the routes are declared. The mount prefix is removed before matching, in both forwarding styles, so with `LIGHTRAG_API_PREFIX=/site01` the default without an API key `WHITELIST_PATHS=/health/*,/api/*` is already correct and exempts `/site01/health` as the browser sees it. Writing the browser-visible form (`WHITELIST_PATHS=/site01/health`) matches nothing and makes those paths require authentication.
 
 ### Launching LightRAG Server with Docker
 
@@ -787,7 +787,7 @@ By default, the LightRAG Server can be accessed without any authentication. We c
 LIGHTRAG_API_KEY=your-secure-api-key-here
 ```
 
-> When `WHITELIST_PATHS` is unset, its default follows `LIGHTRAG_API_KEY`: with a key it is `/health`, so the Ollama emulation endpoints require the key like every other route; without one it is `/health,/api/*`, so they stay open (also when only `AUTH_ACCOUNTS` is set, because an Ollama client cannot log in). The Ollama endpoints accept the key both as `X-API-Key` and as `Authorization: Bearer <key>`, which is how Ollama clients send it; the other routes accept `X-API-Key` only. To keep the Ollama endpoints open next to a key, set `WHITELIST_PATHS=/health,/api/*` explicitly. `/health` stays whitelisted as a liveness probe but only returns its full configuration to authenticated callers — unauthenticated requests get liveness signals only.
+> When `WHITELIST_PATHS` is unset, its default follows `LIGHTRAG_API_KEY`: with a key it is `/health/*`, so the Ollama emulation endpoints require the key like every other route; without one it is `/health/*,/api/*`, so they stay open (also when only `AUTH_ACCOUNTS` is set, because an Ollama client cannot log in). The Ollama endpoints accept the key both as `X-API-Key` and as `Authorization: Bearer <key>`, which is how Ollama clients send it; the other routes accept `X-API-Key` only. To keep the Ollama endpoints open next to a key, set `WHITELIST_PATHS=/health/*,/api/*` explicitly. `/health` stays whitelisted as a liveness probe but only returns its full configuration to authenticated callers — unauthenticated requests get liveness signals only.
 >
 > **Entries are internal route paths, never prefixed.** A `/*` suffix matches on path-segment boundaries, so `/api/*` covers `/api` and everything under `/api/` and nothing else. If `LIGHTRAG_API_PREFIX` is set, do **not** include it here: the prefix is removed before matching, so `WHITELIST_PATHS=/health` exempts `/site01/health` and `WHITELIST_PATHS=/site01/health` exempts nothing. See [Path Prefix and Multi-Site WebUI](#path-prefix-and-multi-site-webui).
 
@@ -859,6 +859,24 @@ backend authorization policy. This migration does not change `WHITELIST_PATHS`
 handling either.
 
 > Although the server can be configured with **both** an API key and account credentials, a single programmatic request should send **either** `X-API-Key` **or** `Authorization: Bearer <token>` — not both. When both headers are present, the `Authorization` token is validated first; if it is invalid or expired the request is rejected with `401 Invalid token` even when a valid `X-API-Key` is also supplied. This WebUI migration does not change that behavior.
+
+## Kubernetes readiness probe
+
+Keep `GET /health` for liveness. To pause traffic to a pod during a storage outage, replace the container's readiness probe with the example below. The Helm chart still defaults to `/health`. `GET /health/ready` returns 200 once storage initialization and all checks succeed, or 503 when the instance cannot serve.
+
+```yaml
+readinessProbe:
+  httpGet:
+    path: /health/ready
+    port: http
+  timeoutSeconds: 7
+  periodSeconds: 10
+  failureThreshold: 3
+```
+
+Set `timeoutSeconds` above `HEALTH_READY_TIMEOUT` (default 5 seconds) so the server has time to return its result. Include `LIGHTRAG_API_PREFIX` in the probe path when connecting directly to a prefixed server.
+
+The default `/health/*` exemption allows anonymous access to both probes. An explicit `WHITELIST_PATHS=/health` exempts only liveness. To allow anonymous readiness checks, change that entry to `/health/*` and keep your other entries unchanged. Anonymous callers receive only the readiness status. Authenticated callers also receive per-storage results.
 
 ## For Azure OpenAI Backend
 
@@ -1516,7 +1534,7 @@ EMBEDDING_BINDING_HOST=http://localhost:11434
 
 # LIGHTRAG_API_KEY=your-secure-api-key-here-123
 # WHITELIST_PATHS=/api/*
-# WHITELIST_PATHS=/health,/api/*
+# WHITELIST_PATHS=/health/*,/api/*
 ```
 
 ## Document and Chunk Processing

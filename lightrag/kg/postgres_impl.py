@@ -38,6 +38,7 @@ from tenacity import (
     wait_fixed,
 )
 
+from .storage_health import PostgresHealth
 from ..base import (
     CURSOR_END,
     CURSOR_START,
@@ -1021,6 +1022,21 @@ class PostgreSQLDB:
                 raise
             self._pool_connect_failure = None
             self._pool_connect_generation += 1
+
+    async def ping(self) -> None:
+        """Run ``SELECT 1`` on one pooled connection, without the retry loop.
+
+        For health probes: a probe must report an outage, not wait it out
+        behind the transient-error retries ``query`` applies. Opens the pool
+        if it is not open yet (the same single-flight reconnect ``query``
+        uses); raises whatever the connect or the query raises.
+        """
+        await self._ensure_pool()
+        pool = self.pool
+        if pool is None:
+            raise ConnectionError("PostgreSQL connection pool is not available")
+        async with pool.acquire() as connection:
+            await connection.fetchval("SELECT 1")
 
     async def _reset_pool(self, failed_pool: Pool | None = None) -> None:
         async with self._pool_reconnect_lock:
@@ -3686,7 +3702,7 @@ def _config_row_from_pg(row: dict[str, Any]) -> dict[str, Any]:
 
 @final
 @dataclass
-class PGKVStorage(BaseKVStorage):
+class PGKVStorage(PostgresHealth, BaseKVStorage):
     db: PostgreSQLDB = field(default=None)
 
     supports_strict_point_reads: ClassVar[bool] = True
@@ -4563,7 +4579,7 @@ class _PendingPGVectorDoc:
 
 @final
 @dataclass
-class PGVectorStorage(BaseVectorStorage):
+class PGVectorStorage(PostgresHealth, BaseVectorStorage):
     db: PostgreSQLDB | None = field(default=None)
 
     def __post_init__(self):
@@ -6553,7 +6569,7 @@ _DOC_STATUS_DATETIME_COLUMNS = frozenset({"updated_at", "created_at"})
 
 @final
 @dataclass
-class PGDocStatusStorage(DocStatusStorage):
+class PGDocStatusStorage(PostgresHealth, DocStatusStorage):
     db: PostgreSQLDB = field(default=None)
 
     supports_strict_point_reads: ClassVar[bool] = True
@@ -8423,7 +8439,7 @@ _GRAPH_ADVISORY_LOCK_SHARED_SQL = (
 
 @final
 @dataclass
-class PGGraphStorage(BaseGraphStorage):
+class PGGraphStorage(PostgresHealth, BaseGraphStorage):
     def __post_init__(self):
         validate_workspace(self.workspace)
         # Graph name will be dynamically generated in initialize() based on workspace

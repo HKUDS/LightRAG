@@ -16,6 +16,7 @@ from tenacity import (
 
 import logging
 from ..utils import logger, parse_bool_setting, validate_workspace
+from .storage_health import GraphDriverHealth
 from ..base import BaseGraphStorage
 from ..exceptions import GraphEntityIdNotUniqueError
 from ..types import KnowledgeGraph, KnowledgeGraphNode, KnowledgeGraphEdge
@@ -90,7 +91,7 @@ class WorkspaceIndexCollisionError(ValueError):
 # silences nobody's tests; it re-asserts the constraint whose removal was asked
 # for, somewhere its author will not see it.
 @dataclass
-class Neo4JStorage(BaseGraphStorage):
+class Neo4JStorage(GraphDriverHealth, BaseGraphStorage):
     # Lucene query-syntax reserved characters. The full-text query parser
     # interprets these (e.g. '-' as NOT) before the analyzer runs, so a raw
     # 'tb-' becomes a NOT clause and silently matches nothing. Replace them

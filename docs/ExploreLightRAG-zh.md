@@ -137,7 +137,7 @@ LIGHTRAG_API_KEY=<一串足够长的随机字符>       # 同时保护 Ollama �
 python -c "import bcrypt, getpass; print(bcrypt.hashpw(getpass.getpass().encode(), bcrypt.gensalt(12)).decode())"
 ```
 
-配置了 `AUTH_ACCOUNTS` 却没有设置非默认的 `TOKEN_SECRET`，服务会拒绝启动。设置了 `LIGHTRAG_API_KEY` 时，`WHITELIST_PATHS` 的默认值是 `/health`，Ollama 兼容的 `/api/*` 也要求这个 key；Ollama 客户端以 `Authorization: Bearer <key>` 发送它（在连接设置里填为 API key）。没有设置 key 时，默认值让 `/api/*` 保持开放，即使配置了 `AUTH_ACCOUNTS` 也一样，因为 Ollama 客户端无法登录。
+配置了 `AUTH_ACCOUNTS` 却没有设置非默认的 `TOKEN_SECRET`，服务会拒绝启动。设置了 `LIGHTRAG_API_KEY` 时，`WHITELIST_PATHS` 的默认值是 `/health/*`，Ollama 兼容的 `/api/*` 也要求这个 key；Ollama 客户端以 `Authorization: Bearer <key>` 发送它（在连接设置里填为 API key）。没有设置 key 时，默认值让 `/api/*` 保持开放，即使配置了 `AUTH_ACCOUNTS` 也一样，因为 Ollama 客户端无法登录。
 
 **验证：**
 

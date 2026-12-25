@@ -54,6 +54,7 @@ from lightrag import LightRAG, ROLES, RoleLLMConfig, __version__ as core_version
 from lightrag.api import __api_version__
 from lightrag.utils import EmbeddingFunc
 from lightrag.constants import (
+    DEFAULT_HEALTH_READY_TIMEOUT,
     DEFAULT_LOG_MAX_BYTES,
     DEFAULT_LOG_BACKUP_COUNT,
     DEFAULT_LOG_FILENAME,
@@ -3271,6 +3272,84 @@ def create_app(args):
         except Exception as e:
             logger.error(f"Error getting health status: {str(e)}")
             raise internal_server_error(e)
+
+    # A test app built from a bare namespace may not carry the knob.
+    health_ready_timeout = getattr(
+        args, "health_ready_timeout", DEFAULT_HEALTH_READY_TIMEOUT
+    )
+
+    @app.get(
+        "/health/ready",
+        dependencies=[Depends(combined_auth)],
+        summary="Readiness probe: can this instance reach its storages?",
+        description=(
+            "Probes every storage backend concurrently, each under "
+            "HEALTH_READY_TIMEOUT seconds, and answers HTTP 200 when all of them "
+            "can serve and HTTP 503 when any cannot or the storages are not "
+            "initialized. Never writes. WHITELIST_PATHS exempts /health/* by default. "
+            "Anonymous callers receive only the status. Authenticated callers "
+            "also receive the "
+            "per-storage results. Use /health for liveness."
+        ),
+        responses={
+            200: {
+                "description": "Every storage answered",
+                "content": {
+                    "application/json": {
+                        "example": {
+                            "status": "ready",
+                            "storages_status": "initialized",
+                            "storages": {
+                                "chunks_vdb": {
+                                    "backend": "PGVectorStorage",
+                                    "ok": True,
+                                    "probed": True,
+                                    "latency_ms": 1.82,
+                                }
+                            },
+                        }
+                    }
+                },
+            },
+            503: {
+                "description": "A storage failed its probe, or storages are not ready",
+                "content": {
+                    "application/json": {
+                        "example": {
+                            "status": "not_ready",
+                            "storages_status": "initialized",
+                            "storages": {
+                                "chunk_entity_relation_graph": {
+                                    "backend": "Neo4JStorage",
+                                    "ok": False,
+                                    "error_type": "ServiceUnavailable",
+                                    "error": "Couldn't connect to neo4j:7687",
+                                    "latency_ms": 12.4,
+                                }
+                            },
+                        }
+                    }
+                },
+            },
+        },
+    )
+    async def get_readiness(authenticated: bool = Depends(auth_status)):
+        """Report storage readiness; details only for authenticated callers."""
+        try:
+            report = await rag.ahealth_check(timeout=health_ready_timeout)
+        except Exception as e:
+            # ahealth_check reports backend failures in its result; reaching
+            # here means the check itself broke, which is still "not ready".
+            logger.error(f"Readiness check failed: {e!r}")
+            report = {"ready": False, "reason": f"check failed: {type(e).__name__}"}
+        body: dict[str, Any] = {"status": "ready" if report["ready"] else "not_ready"}
+        if authenticated:
+            body.update({k: v for k, v in report.items() if k != "ready"})
+        return JSONResponse(
+            status_code=200 if report["ready"] else 503,
+            content=body,
+            headers={"Cache-Control": "no-store"},
+        )
 
     if getattr(args, "enable_metrics", False):
 

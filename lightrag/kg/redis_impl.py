@@ -33,6 +33,7 @@ from lightrag.utils import (
     validate_workspace_override,
 )
 
+from .storage_health import RedisHealth
 from lightrag.base import (
     normalize_kv_create_time,
     CURSOR_END,
@@ -388,7 +389,7 @@ class RedisConnectionManager:
 
 @final
 @dataclass
-class RedisKVStorage(BaseKVStorage):
+class RedisKVStorage(RedisHealth, BaseKVStorage):
     supports_strict_point_reads: ClassVar[bool] = True
 
     def __post_init__(self):
@@ -1011,7 +1012,7 @@ class RedisKVStorage(BaseKVStorage):
 
 @final
 @dataclass
-class RedisDocStatusStorage(DocStatusStorage):
+class RedisDocStatusStorage(RedisHealth, DocStatusStorage):
     """Redis implementation of document status storage.
 
     Memory-bounding scheduling sidecar (Phase 1)

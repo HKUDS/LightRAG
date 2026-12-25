@@ -30,26 +30,26 @@ def _reset_env(monkeypatch):
 
 
 def test_without_a_key_the_ollama_routes_stay_open():
-    assert parse_args().whitelist_paths == "/health,/api/*"
+    assert parse_args().whitelist_paths == "/health/*,/api/*"
 
 
 def test_a_key_from_the_environment_protects_the_ollama_routes(monkeypatch):
     monkeypatch.setenv("LIGHTRAG_API_KEY", "an-api-key")
 
-    assert parse_args().whitelist_paths == "/health"
+    assert parse_args().whitelist_paths == "/health/*"
 
 
 def test_a_key_from_the_command_line_counts_too(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["lightrag-server", "--key", "an-api-key"])
 
-    assert parse_args().whitelist_paths == "/health"
+    assert parse_args().whitelist_paths == "/health/*"
 
 
 def test_accounts_alone_leave_the_default_open(monkeypatch):
     monkeypatch.setenv("AUTH_ACCOUNTS", "reader:a-strong-secret")
     monkeypatch.setenv("TOKEN_SECRET", "a-non-default-token-secret")
 
-    assert parse_args().whitelist_paths == "/health,/api/*"
+    assert parse_args().whitelist_paths == "/health/*,/api/*"
 
 
 @pytest.mark.parametrize("explicit", ["/health,/api/*", "/health", ""])
@@ -63,4 +63,4 @@ def test_an_explicit_value_always_wins(monkeypatch, explicit):
 def test_an_empty_key_counts_as_no_key():
     # No key and a key are driven through parse_args above; an empty one only
     # reaches the helper this way.
-    assert default_whitelist_paths("") == "/health,/api/*"
+    assert default_whitelist_paths("") == "/health/*,/api/*"

@@ -35,6 +35,7 @@ from tenacity import (
     wait_exponential,
 )
 
+from .storage_health import PostgresHealth
 from ..base import BaseGraphStorage
 from ..kg.shared_storage import get_data_init_lock
 from ..types import KnowledgeGraph, KnowledgeGraphEdge, KnowledgeGraphNode
@@ -264,7 +265,7 @@ END $$;
 
 
 @dataclass
-class PGTableGraphStorage(BaseGraphStorage):
+class PGTableGraphStorage(PostgresHealth, BaseGraphStorage):
     """LightRAG BaseGraphStorage-compatible, PostgreSQL-native graph backend.
 
     This is NOT an AGE / PGGraphStorage clone. It implements the LightRAG

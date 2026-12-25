@@ -22,6 +22,7 @@ from typing import Any, AsyncIterator, ClassVar, Collection, Sequence, Union, fi
 import numpy as np
 import configparser
 
+from .storage_health import OpenSearchHealth
 from ..base import (
     CURSOR_END,
     CURSOR_START,
@@ -1186,7 +1187,7 @@ async def _verify_mirrored_id_mapping(client: AsyncOpenSearch, index_name: str) 
 
 @final
 @dataclass
-class OpenSearchKVStorage(BaseKVStorage):
+class OpenSearchKVStorage(OpenSearchHealth, BaseKVStorage):
     """Key-Value storage using OpenSearch. Uses dynamic mapping to support varied schemas."""
 
     supports_strict_point_reads: ClassVar[bool] = True
@@ -2368,7 +2369,7 @@ class OpenSearchKVStorage(BaseKVStorage):
 
 @final
 @dataclass
-class OpenSearchDocStatusStorage(DocStatusStorage):
+class OpenSearchDocStatusStorage(OpenSearchHealth, DocStatusStorage):
     """Document status storage using OpenSearch.
 
     Memory-bounding scheduling API (Phase 1): implements native
@@ -4156,7 +4157,7 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
 
 @final
 @dataclass
-class OpenSearchGraphStorage(BaseGraphStorage):
+class OpenSearchGraphStorage(OpenSearchHealth, BaseGraphStorage):
     """Graph storage using OpenSearch with separate nodes and edges indices.
 
     Supports two BFS traversal strategies:
@@ -7067,7 +7068,7 @@ class OpenSearchGraphStorage(BaseGraphStorage):
 
 @final
 @dataclass
-class OpenSearchVectorDBStorage(BaseVectorStorage):
+class OpenSearchVectorDBStorage(OpenSearchHealth, BaseVectorStorage):
     """Vector storage using OpenSearch k-NN plugin with corrected cosine score handling."""
 
     client: AsyncOpenSearch = field(default=None)

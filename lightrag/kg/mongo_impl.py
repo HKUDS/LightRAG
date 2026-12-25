@@ -12,6 +12,7 @@ import asyncio
 
 from typing import Any, AsyncIterator, ClassVar, Collection, Sequence, Union, final
 
+from .storage_health import MongoHealth
 from ..base import (
     CURSOR_END,
     CURSOR_START,
@@ -425,7 +426,7 @@ class ClientManager:
 
 @final
 @dataclass
-class MongoKVStorage(BaseKVStorage):
+class MongoKVStorage(MongoHealth, BaseKVStorage):
     db: AsyncDatabase = field(default=None)
     _data: AsyncCollection = field(default=None)
 
@@ -721,7 +722,7 @@ class MongoKVStorage(BaseKVStorage):
 
 @final
 @dataclass
-class MongoDocStatusStorage(DocStatusStorage):
+class MongoDocStatusStorage(MongoHealth, DocStatusStorage):
     db: AsyncDatabase = field(default=None)
     _data: AsyncCollection = field(default=None)
 
@@ -1941,7 +1942,7 @@ def _label_wildcard_clause(pattern: str, score: float) -> dict[str, Any]:
 
 @final
 @dataclass
-class MongoGraphStorage(BaseGraphStorage):
+class MongoGraphStorage(MongoHealth, BaseGraphStorage):
     """
     A concrete implementation using MongoDB's $graphLookup to demonstrate multi-hop queries.
     """
@@ -4494,7 +4495,7 @@ class _PendingVectorDoc:
 
 @final
 @dataclass
-class MongoVectorDBStorage(BaseVectorStorage):
+class MongoVectorDBStorage(MongoHealth, BaseVectorStorage):
     db: AsyncDatabase | None = field(default=None)
     _data: AsyncCollection | None = field(default=None)
     _index_name: str = field(default="", init=False)

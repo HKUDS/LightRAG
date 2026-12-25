@@ -6,6 +6,7 @@ from typing import final
 import configparser
 
 from ..utils import logger, get_env_value, validate_workspace
+from .storage_health import GraphDriverHealth
 from ..base import BaseGraphStorage
 from ..constants import DEFAULT_MAX_GRAPH_NODES
 from ..exceptions import GraphEntityIdNotUniqueError
@@ -51,7 +52,7 @@ def _lost_merge_race(error: BaseException, raw_label: str) -> bool:
 
 @final
 @dataclass
-class MemgraphStorage(BaseGraphStorage):
+class MemgraphStorage(GraphDriverHealth, BaseGraphStorage):
     def __init__(self, namespace, global_config, embedding_func, workspace=None):
         # Priority: 1) MEMGRAPH_WORKSPACE env 2) user arg 3) default 'base'
         memgraph_workspace = os.environ.get("MEMGRAPH_WORKSPACE")
