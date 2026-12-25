@@ -78,6 +78,30 @@ async def test_distance_is_converted_back_to_raw_cosine_similarity():
     )
 
     results = await storage.query("test", top_k=5, query_embedding=[0.1] * 8)
-
     assert len(results) == 1
     assert results[0]["distance"] == pytest.approx(0.7)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query_vec",
+    [
+        pytest.param(np.zeros(8, dtype=np.float32), id="zero"),
+        pytest.param(np.full(8, 1e30, dtype=np.float32), id="norm-overflow"),
+        pytest.param(np.full(8, 1e-30, dtype=np.float32), id="norm-underflow"),
+    ],
+)
+async def test_query_skips_aggregate_when_query_norm_is_unusable(
+    query_vec, lightrag_log_records
+):
+    """Zero and non-finite (including float32 overflow/underflow) query
+    vectors must return [] with a warning without running $vectorSearch."""
+    storage = _make_storage(threshold=0.2)
+    storage._data.aggregate = AsyncMock(return_value=_AsyncCursor([]))
+    lightrag_log_records.clear()
+
+    assert await storage.query("test", top_k=5, query_embedding=query_vec) == []
+    storage._data.aggregate.assert_not_awaited()
+    assert [
+        r.levelname for r in lightrag_log_records if "unusable norm" in r.getMessage()
+    ] == ["WARNING"]

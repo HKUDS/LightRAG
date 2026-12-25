@@ -4652,6 +4652,33 @@ class TestVectorStorage:
             assert body["query"]["knn"]["vector"]["vector"] == vec.tolist()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "query_vec",
+        [
+            pytest.param(np.zeros(128, dtype=np.float32), id="zero"),
+            pytest.param(np.full(128, 1e30, dtype=np.float32), id="norm-overflow"),
+            pytest.param(np.full(128, 1e-30, dtype=np.float32), id="norm-underflow"),
+        ],
+    )
+    async def test_query_skips_search_when_query_norm_is_unusable(
+        self, global_config, embed_func, mock_client, query_vec, lightrag_log_records
+    ):
+        """Zero and non-finite (including float32 overflow/underflow) query
+        vectors must return [] with a warning without hitting OpenSearch."""
+        mock_client.search = AsyncMock()
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            s = self._make(global_config, embed_func)
+            await s.initialize()
+            lightrag_log_records.clear()
+            assert await s.query("test", top_k=5, query_embedding=query_vec) == []
+            mock_client.search.assert_not_awaited()
+            assert [
+                r.levelname
+                for r in lightrag_log_records
+                if "unusable norm" in r.getMessage()
+            ] == ["WARNING"]
+
+    @pytest.mark.asyncio
     async def test_get_vectors_by_ids(self, global_config, embed_func, mock_client):
         vec = [0.1] * 128
         mock_client.mget = AsyncMock(

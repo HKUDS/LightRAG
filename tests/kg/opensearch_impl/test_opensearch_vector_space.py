@@ -205,7 +205,7 @@ class _Embed:
 
     async def __call__(self, texts, **kwargs):
         self.calls += 1
-        return np.zeros((len(texts), self.embedding_dim), dtype=np.float32)
+        return np.ones((len(texts), self.embedding_dim), dtype=np.float32)
 
 
 @pytest.fixture

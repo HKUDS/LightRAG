@@ -7975,6 +7975,20 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
             )
             query_vector = embedding[0].tolist()
 
+        # A zero or non-finite query vector (including float32 norm overflow /
+        # underflow) has no cosine direction: OpenSearch rejects zero/non-finite
+        # vectors with HTTP 400 and returns "NaN" scores on underflow.
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            norm = float(np.linalg.norm(np.asarray(query_vector, dtype=np.float32)))
+        if not math.isfinite(norm) or norm == 0.0:
+            # An embedder that returns such a vector is broken; say so rather
+            # than let the empty result read as "nothing matched".
+            logger.warning(
+                f"[{self.workspace}] {self.namespace}: query embedding has an "
+                f"unusable norm ({norm}); no vector search was run"
+            )
+            return []
+
         knn: dict[str, Any] = {"vector": query_vector, "k": top_k}
         search_body = {
             "size": top_k,
