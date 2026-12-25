@@ -27,6 +27,7 @@ import asyncio
 import json
 import logging
 import struct
+import sys
 import zlib
 from pathlib import Path
 
@@ -2560,4 +2561,57 @@ async def test_analyze_rewrite_keeps_lf_line_endings(
         assert b"\n" in raw
         assert b"\r\n" not in raw, "analyze rewrote the sidecar with CRLF"
     finally:
+        await rag.finalize_storages()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="RLIMIT_FSIZE is POSIX-only")
+@pytest.mark.asyncio
+async def test_failed_sidecar_rewrite_keeps_previous_sidecar(tmp_path, monkeypatch):
+    """A rewrite that fails part-way must not destroy the sidecar.
+
+    ``RLIMIT_FSIZE`` makes ``write()`` fail with ``EFBIG`` after a partial
+    write, the way ENOSPC / EDQUOT do on a full disk. The rewrite error is only
+    logged, and a retry restarts from the analysis stage and reads this very
+    file, so an in-place truncating write would turn one failed write into a
+    ``failed to read sidecar`` failure on every retry.
+    """
+    import resource
+    import signal
+
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)  # no .pyc under the limit
+    old_handler = signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    rag = _build_rag(tmp_path, vlm_func=_make_vlm_mock([]))
+    await rag.initialize_storages()
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    try:
+        doc_id, parsed_data, sidecar_path = _write_sidecar_fixtures(tmp_path)
+        before = sidecar_path.read_bytes()
+        resource.setrlimit(resource.RLIMIT_FSIZE, (len(before) + 100, hard))
+        try:
+            await rag.analyze_multimodal(
+                doc_id=doc_id,
+                file_path="fixture.pdf",
+                parsed_data=parsed_data,
+                process_options="i",
+            )
+        finally:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+
+        json.loads(sidecar_path.read_bytes())  # still parseable, not truncated
+        assert not list(sidecar_path.parent.glob("*.tmp.*")), "tmp file left behind"
+
+        # The retry reads the sidecar again and now has room to finish.
+        await rag.analyze_multimodal(
+            doc_id=doc_id,
+            file_path="fixture.pdf",
+            parsed_data=parsed_data,
+            process_options="i",
+        )
+        payload = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        assert (
+            payload["drawings"]["im-001"]["llm_analyze_result"]["status"] == "success"
+        )
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+        signal.signal(signal.SIGXFSZ, old_handler)
         await rag.finalize_storages()
