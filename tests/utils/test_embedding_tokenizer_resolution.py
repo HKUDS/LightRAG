@@ -112,6 +112,7 @@ def test_hf_counter_measures_uncapped_model_inputs(tmp_path, monkeypatch, spec_t
     # ignores TOKENIZER_DIR, so it points nowhere for those cases.
     # A "~" root expands like the downloader's, never under the cwd.
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     root = {"relative-name": str(tmp_path), "home-relative-root": "~"}.get(
         spec_target, str(tmp_path / "elsewhere")
     )
