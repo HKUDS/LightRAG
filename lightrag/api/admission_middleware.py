@@ -120,6 +120,7 @@ class AdmissionMiddleware:
                 token=bearer_token(scope),
                 api_key_header_value=header_value(scope, b"x-api-key"),
                 api_key=self._api_key,
+                scope=scope,
             ):
                 # Refuse before reserving AND before reading the body: an
                 # unauthenticated caller must not be able to consume capacity,

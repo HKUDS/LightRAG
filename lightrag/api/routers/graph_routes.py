@@ -15,6 +15,7 @@ from lightrag.exceptions import (
 )
 from lightrag.utils import logger
 from lightrag.utils_graph import resolve_entity_name_for_lookup
+from lightrag.api.free_text import FREE_TEXT
 from ..utils_api import get_combined_auth_dependency, internal_server_error
 from .document_routes import check_pipeline_busy_or_raise
 
@@ -82,8 +83,8 @@ def _require_nonempty_entity_name(entity_name: str) -> str:
 
 
 class EntityUpdateRequest(BaseModel):
-    entity_name: str
-    updated_data: Dict[str, Any]
+    entity_name: str = Field(json_schema_extra=FREE_TEXT)
+    updated_data: Dict[str, Any] = Field(json_schema_extra=FREE_TEXT)
     allow_rename: bool = False
     allow_merge: bool = False
 
@@ -105,9 +106,9 @@ class EntityUpdateRequest(BaseModel):
 
 
 class RelationUpdateRequest(BaseModel):
-    source_id: str
-    target_id: str
-    updated_data: Dict[str, Any]
+    source_id: str = Field(json_schema_extra=FREE_TEXT)
+    target_id: str = Field(json_schema_extra=FREE_TEXT)
+    updated_data: Dict[str, Any] = Field(json_schema_extra=FREE_TEXT)
 
     @field_validator("source_id", "target_id", mode="after")
     @classmethod
@@ -121,12 +122,14 @@ class EntityMergeRequest(BaseModel):
         description="List of entity names to be merged and deleted. These are typically duplicate or misspelled entities.",
         min_length=1,
         examples=[["Elon Msk", "Ellon Musk"]],
+        json_schema_extra=FREE_TEXT,
     )
     entity_to_change_into: str = Field(
         ...,
         description="Target entity name that will receive all relationships from the source entities. An existing entity is preserved and merged; a missing target is created.",
         min_length=1,
         examples=["Elon Musk"],
+        json_schema_extra=FREE_TEXT,
     )
 
     @field_validator("entities_to_change", mode="after")
@@ -146,6 +149,7 @@ class EntityCreateRequest(BaseModel):
         description="Unique name for the new entity",
         min_length=1,
         examples=["Tesla"],
+        json_schema_extra=FREE_TEXT,
     )
     entity_data: Dict[str, Any] = Field(
         ...,
@@ -156,6 +160,7 @@ class EntityCreateRequest(BaseModel):
                 "entity_type": "ORGANIZATION",
             }
         ],
+        json_schema_extra=FREE_TEXT,
     )
 
     @field_validator("entity_name", mode="after")
@@ -165,7 +170,11 @@ class EntityCreateRequest(BaseModel):
 
 
 class DeleteEntityRequest(BaseModel):
-    entity_name: str = Field(..., description="The name of the entity to delete.")
+    entity_name: str = Field(
+        ...,
+        description="The name of the entity to delete.",
+        json_schema_extra=FREE_TEXT,
+    )
 
     @field_validator("entity_name", mode="after")
     @classmethod
@@ -174,8 +183,12 @@ class DeleteEntityRequest(BaseModel):
 
 
 class DeleteRelationRequest(BaseModel):
-    source_entity: str = Field(..., description="The name of the source entity.")
-    target_entity: str = Field(..., description="The name of the target entity.")
+    source_entity: str = Field(
+        ..., description="The name of the source entity.", json_schema_extra=FREE_TEXT
+    )
+    target_entity: str = Field(
+        ..., description="The name of the target entity.", json_schema_extra=FREE_TEXT
+    )
 
     @field_validator("source_entity", "target_entity", mode="after")
     @classmethod
@@ -189,12 +202,14 @@ class RelationCreateRequest(BaseModel):
         description="Name of the source entity. This entity must already exist in the knowledge graph.",
         min_length=1,
         examples=["Elon Musk"],
+        json_schema_extra=FREE_TEXT,
     )
     target_entity: str = Field(
         ...,
         description="Name of the target entity. This entity must already exist in the knowledge graph.",
         min_length=1,
         examples=["Tesla"],
+        json_schema_extra=FREE_TEXT,
     )
     relation_data: Dict[str, Any] = Field(
         ...,
@@ -211,6 +226,7 @@ class RelationCreateRequest(BaseModel):
                 "weight": 1.0,
             }
         ],
+        json_schema_extra=FREE_TEXT,
     )
 
     @field_validator("source_entity", "target_entity", mode="after")
@@ -267,7 +283,9 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
 
     @router.get("/graph/label/search", dependencies=[Depends(combined_auth)])
     async def search_labels(
-        q: str = Query(..., description="Search query string"),
+        q: str = Query(
+            ..., description="Search query string", json_schema_extra=FREE_TEXT
+        ),
         limit: int = Query(
             50, description="Maximum number of search results to return", ge=1, le=100
         ),
@@ -291,7 +309,11 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
 
     @router.get("/graphs", dependencies=[Depends(combined_auth)])
     async def get_knowledge_graph(
-        label: str = Query(..., description="Label to get knowledge graph for"),
+        label: str = Query(
+            ...,
+            description="Label to get knowledge graph for",
+            json_schema_extra=FREE_TEXT,
+        ),
         max_depth: int = Query(3, description="Maximum depth of graph", ge=1),
         max_nodes: int = Query(1000, description="Maximum nodes to return", ge=1),
     ):
@@ -384,7 +406,9 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
 
     @router.get("/graph/entity/exists", dependencies=[Depends(combined_auth)])
     async def check_entity_exists(
-        name: str = Query(..., description="Entity name to check"),
+        name: str = Query(
+            ..., description="Entity name to check", json_schema_extra=FREE_TEXT
+        ),
     ):
         """
         Check if an entity with the given name exists in the knowledge graph

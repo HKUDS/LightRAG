@@ -98,6 +98,11 @@ from lightrag.utils_pipeline import describe_doc_status_capabilities
 from fastapi.security import OAuth2PasswordRequestForm
 from lightrag.api.auth import auth_handler
 from lightrag.api.login_rate_limit import LoginRateLimiter
+from lightrag.api.security_events import (
+    configure_security_log,
+    record_security_event,
+)
+from lightrag.api.security_log_middleware import SecurityLogMiddleware
 
 # use the .env that is inside the current folder
 # allows to use different .env file for each lightrag instance
@@ -1949,6 +1954,13 @@ def create_app(args):
         ],  # Expose token renewal header for cross-origin requests
     )
 
+    # Added last, so it runs outermost and sees the final status of every
+    # response, the refusals of the middlewares above included.
+    security_log_file = getattr(args, "security_log_file", None)
+    configure_security_log(security_log_file)
+    if security_log_file:
+        app.add_middleware(SecurityLogMiddleware, api_prefix=api_prefix)
+
     # Create combined auth dependency for all endpoints
     combined_auth = get_combined_auth_dependency(api_key)
     # Non-enforcing dependency: reports whether the caller is authenticated so
@@ -2970,6 +2982,12 @@ def create_app(args):
 
         retry_after = login_rate_limiter.retry_after(rate_limit_key)
         if retry_after is not None:
+            record_security_event(
+                request.scope,
+                "login_locked",
+                reason="rate_limited",
+                principal=auth_handler.security_principal(username),
+            )
             raise HTTPException(
                 status_code=429,
                 detail="Too many failed login attempts. Please try again later.",
@@ -2997,6 +3015,12 @@ def create_app(args):
                 # Confirmed failure -> count it (and emit the lockout alert only
                 # here, so a correct password on the Nth attempt never does).
                 login_rate_limiter.commit_failure(rate_limit_key)
+                record_security_event(
+                    request.scope,
+                    "login_failed",
+                    reason="credentials",
+                    principal=auth_handler.security_principal(username),
+                )
                 raise HTTPException(status_code=401, detail="Incorrect credentials")
             # Success clears the key's earlier failures.
             login_rate_limiter.reset(rate_limit_key)

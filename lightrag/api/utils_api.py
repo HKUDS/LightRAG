@@ -12,7 +12,7 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import AsyncGenerator, Awaitable, Callable
-from typing import Any, Mapping, Optional, List, Tuple
+from typing import Any, Mapping, MutableMapping, Optional, List, Tuple
 
 import anyio
 from ascii_colors import ASCIIColors
@@ -30,12 +30,18 @@ from starlette.types import Receive, Scope, Send
 from ..utils import safe_log_value
 from lightrag.kg import deprecated_storage_message
 from lightrag.config_store import default_configuration_storage
-from .auth import auth_handler
+from .auth import TokenRejected, auth_handler
 from .config import (
     ollama_server_infos,
     global_args,
     get_env_value,
     normalize_api_prefix,
+)
+from .security_events import (
+    API_KEY_PRINCIPAL,
+    GUEST_PRINCIPAL,
+    record_principal,
+    record_security_event,
 )
 
 logger = logging.getLogger("lightrag")
@@ -577,11 +583,40 @@ def api_key_matches(presented: Optional[str], api_key: Optional[str]) -> bool:
     return hmac.compare_digest(presented.encode("utf-8"), api_key.encode("utf-8"))
 
 
+def _record_token_rejection(
+    scope: MutableMapping[str, Any],
+    rejection: TokenRejected,
+    *,
+    bearer_is_api_key: bool = False,
+) -> None:
+    """Record why a bearer value was refused.
+
+    ``bearer_is_api_key``: on the routes whose clients send the API key as a
+    bearer token, a value that is not a JWT at all is a wrong key.
+    """
+    if bearer_is_api_key and rejection.reason == "malformed":
+        record_security_event(scope, "api_key_invalid", reason="mismatch")
+        return
+    record_security_event(
+        scope,
+        "token_expired" if rejection.reason == "expired" else "token_invalid",
+        reason=rejection.reason,
+        principal=rejection.principal,
+    )
+
+
+def _token_principal(token_info: Mapping[str, Any]) -> str:
+    if token_info.get("role") == "guest":
+        return GUEST_PRINCIPAL
+    return auth_handler.security_principal(token_info["username"])
+
+
 def credentials_accepted(
     *,
     token: Optional[str],
     api_key_header_value: Optional[str],
     api_key: Optional[str],
+    scope: MutableMapping[str, Any],
 ) -> bool:
     """Whether these credentials authenticate, per the configured auth mode.
 
@@ -600,19 +635,29 @@ def credentials_accepted(
     (:func:`path_is_whitelisted`), because a whitelisted path is unauthenticated
     but reachable — conflating the two would let ``/health`` report itself as an
     authenticated caller and reveal configuration.
+
+    The outcome is recorded on ``scope`` for the security event log.
     """
     api_key_configured = bool(api_key)
     if not auth_configured and not api_key_configured:
+        record_principal(scope, GUEST_PRINCIPAL)
         return True
     if api_key_configured and api_key_matches(api_key_header_value, api_key):
+        record_principal(scope, API_KEY_PRINCIPAL)
         return True
     if token:
         try:
             token_info = auth_handler.validate_token(token)
+        except TokenRejected as rejection:
+            _record_token_rejection(scope, rejection)
+            return False
         except Exception:
             token_info = None
         if token_info and auth_configured and token_info.get("role") != "guest":
+            record_principal(scope, _token_principal(token_info))
             return True
+    if api_key_configured and api_key_header_value:
+        record_security_event(scope, "api_key_invalid", reason="mismatch")
     return False
 
 
@@ -685,6 +730,7 @@ def get_combined_auth_dependency(
         # can send. Checked before step 2, which would reject it as a malformed
         # JWT. Nothing to renew: no token was issued for it.
         if accept_bearer_api_key and api_key_matches(token, api_key):
+            record_principal(request.scope, API_KEY_PRINCIPAL)
             return
 
         # 1c. Nothing is protected, and these clients always send a bearer
@@ -692,6 +738,7 @@ def get_combined_auth_dependency(
         # arrives even when the server has none). Step 2 would reject it as a
         # malformed JWT although step 3 lets a credential-less request through.
         if accept_bearer_api_key and not auth_configured and not api_key_configured:
+            record_principal(request.scope, GUEST_PRINCIPAL)
             return
 
         # 2. Validate token first if provided in the request (Ensure 401 error if token is invalid)
@@ -720,6 +767,7 @@ def get_combined_auth_dependency(
                 # through so the API key stays mandatory in that mode.
                 if not auth_configured and token_info.get("role") == "guest":
                     if not api_key_configured:
+                        record_principal(request.scope, GUEST_PRINCIPAL)
                         _renew_token_if_needed(path, response, token_info)
                         return
                     # API-key-only mode: ignore the guest token; the X-API-Key check
@@ -728,17 +776,24 @@ def get_combined_auth_dependency(
                     # not authenticate anything.
                 elif auth_configured and token_info.get("role") != "guest":
                     # Accept non-guest token if password auth is configured
+                    record_principal(request.scope, _token_principal(token_info))
                     _renew_token_if_needed(path, response, token_info)
                     return
                 else:
                     # Token present but not valid for the configured auth mode.
-                    raise HTTPException(
-                        status_code=status.HTTP_401_UNAUTHORIZED,
-                        detail="Invalid token. Please login again.",
+                    raise TokenRejected(
+                        "revoked", detail="Invalid token. Please login again."
                     )
             except HTTPException as e:
                 # If already a 401 error, re-raise it
                 if e.status_code == status.HTTP_401_UNAUTHORIZED:
+                    if isinstance(e, TokenRejected):
+                        _record_token_rejection(
+                            request.scope,
+                            e,
+                            bearer_is_api_key=accept_bearer_api_key
+                            and api_key_configured,
+                        )
                     if accept_bearer_api_key and api_key_configured:
                         # An Ollama client's bearer value is meant as the API
                         # key: "login again" would point it at a flow it cannot
@@ -752,6 +807,7 @@ def get_combined_auth_dependency(
 
         # 3. Acept all request if no API protection needed
         if not auth_configured and not api_key_configured:
+            record_principal(request.scope, GUEST_PRINCIPAL)
             return
 
         # 4. Validate API key if provided and API-Key authentication is configured
@@ -764,11 +820,17 @@ def get_combined_auth_dependency(
             # makes step 2 reject every request with 401.
             # Still strictly post-authorization, so no unauthenticated caller
             # reaches the bookkeeping (GHSA-3wg5-5w54-3rfm).
+            record_principal(request.scope, API_KEY_PRINCIPAL)
             if token_info is not None:
                 _renew_token_if_needed(path, response, token_info)
             return  # API key validation successful
 
         ### Authentication failed ####
+
+        # Before the raises below: with password auth configured, a wrong key
+        # without a token is answered 401 "No credentials provided".
+        if api_key_header_value:
+            record_security_event(request.scope, "api_key_invalid", reason="mismatch")
 
         # An Ollama client that sent nothing: name the credential it can send.
         if (
@@ -843,6 +905,7 @@ def get_auth_status_dependency(api_key: Optional[str] = None):
         )
 
     async def auth_status_dependency(
+        request: Request,
         token: str = Security(oauth2_scheme),
         api_key_header_value: Optional[str] = None
         if api_key_header is None
@@ -854,6 +917,7 @@ def get_auth_status_dependency(api_key: Optional[str] = None):
             token=token,
             api_key_header_value=api_key_header_value,
             api_key=api_key,
+            scope=request.scope,
         )
 
     return auth_status_dependency

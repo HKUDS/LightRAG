@@ -9,6 +9,7 @@ import re
 from enum import Enum
 import asyncio
 from lightrag import LightRAG, QueryParam
+from lightrag.api.free_text import FREE_TEXT
 from lightrag.api.input_limits import count_conversation_input_chars
 from lightrag.constants import (
     DEFAULT_QUERY_PRIORITY,
@@ -120,7 +121,7 @@ def _bound_input_chars(total: int) -> None:
 
 class OllamaMessage(BaseModel):
     role: str = Field(max_length=MAX_ROLE_CHARS)
-    content: str = Field(max_length=MAX_MESSAGE_CHARS)
+    content: str = Field(max_length=MAX_MESSAGE_CHARS, json_schema_extra=FREE_TEXT)
     images: Optional[List[str]] = Field(default=None, max_length=MAX_IMAGES_PER_MESSAGE)
 
 
@@ -148,8 +149,12 @@ class OllamaChatRequest(BaseModel):
     model: str = Field(max_length=MAX_MODEL_NAME_CHARS)
     messages: List[OllamaMessage] = Field(max_length=MAX_MESSAGES_PER_REQUEST)
     stream: bool = True
-    options: Optional[Dict[str, Any]] = None
-    system: Optional[str] = Field(default=None, max_length=MAX_MESSAGE_CHARS)
+    options: Optional[Dict[str, Any]] = Field(default=None, json_schema_extra=FREE_TEXT)
+    system: Optional[str] = Field(
+        default=None,
+        max_length=MAX_MESSAGE_CHARS,
+        json_schema_extra=FREE_TEXT,
+    )
 
     @model_validator(mode="after")
     def _bound_aggregate_text(self) -> "OllamaChatRequest":
@@ -176,10 +181,14 @@ class OllamaChatResponse(BaseModel):
 
 class OllamaGenerateRequest(BaseModel):
     model: str = Field(max_length=MAX_MODEL_NAME_CHARS)
-    prompt: str = Field(max_length=MAX_QUERY_CHARS)
-    system: Optional[str] = Field(default=None, max_length=MAX_MESSAGE_CHARS)
+    prompt: str = Field(max_length=MAX_QUERY_CHARS, json_schema_extra=FREE_TEXT)
+    system: Optional[str] = Field(
+        default=None,
+        max_length=MAX_MESSAGE_CHARS,
+        json_schema_extra=FREE_TEXT,
+    )
     stream: bool = True
-    options: Optional[Dict[str, Any]] = None
+    options: Optional[Dict[str, Any]] = Field(default=None, json_schema_extra=FREE_TEXT)
 
     @model_validator(mode="after")
     def _bound_aggregate_text(self) -> "OllamaGenerateRequest":

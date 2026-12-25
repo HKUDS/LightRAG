@@ -1,0 +1,4 @@
+filenames:
+  - /var/log/lightrag/security.log
+labels:
+  type: lightrag

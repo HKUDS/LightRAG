@@ -617,6 +617,8 @@ server {
    - Never set it to `*` while the port can be reached without the proxy: uvicorn then takes the leftmost `X-Forwarded-For` entry, which the client writes, so every client chooses its own IP.
    - `docker-compose.yml` publishes the port on `${HOST:-0.0.0.0}`. When a proxy on the same machine fronts the container, set `HOST=127.0.0.1` in `.env` so the port is reachable only through the proxy; the container itself keeps listening on `0.0.0.0`. The proxy's connections then reach the container from the gateway of the compose network, not from `127.0.0.1`, so also set `FORWARDED_ALLOW_IPS` to that network's subnet, which `docker network inspect <project>_default` shows.
 
+For rate limits per route, banning clients after failed logins, and WAF exclusions for free-text inputs, see [Hardening LightRAG Behind a Reverse Proxy](./ReverseProxySecurity.md).
+
 ### Offline Deployment
 
 Official LightRAG Docker images are fully compatible with offline or air-gapped environments. If you want to build up your own offline environment, please refer to [Offline Deployment Guide](./OfflineDeployment.md).

@@ -998,6 +998,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "LOGIN_LOCKOUT_WINDOW_SECONDS", 300, float
     )
 
+    # JSON-lines security event log for fail2ban, CrowdSec and similar tools.
+    args.security_log_file = get_env_value("SECURITY_LOG_FILE", None)
+
     # Rerank model configuration
     args.rerank_model = get_env_value("RERANK_MODEL", None)
     args.rerank_binding_host = get_env_value("RERANK_BINDING_HOST", None)

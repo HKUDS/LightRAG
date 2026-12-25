@@ -41,6 +41,9 @@ _DUMMY_VERIFY_SPEC = (
 # comment in validate_token.
 MAX_TOKEN_SUBJECT_LENGTH = 256
 
+# Domain separator for the principal in the security event log.
+_SECURITY_PRINCIPAL_CONTEXT = b"lightrag-security-principal-v1"
+
 # Domain separator for the credential-version claim, so the HMAC it carries
 # can never be confused with any other value derived from TOKEN_SECRET.
 _CREDENTIAL_VERSION_CONTEXT = b"lightrag-auth-credential-version-v1"
@@ -54,6 +57,25 @@ class TokenPayload(BaseModel):
     # Credential version of an account token (see AuthHandler._credential_version).
     # None for guest tokens, and then left out of the encoded payload.
     cred: str | None = None
+
+
+class TokenRejected(HTTPException):
+    """A bearer token that does not authenticate, with the reason for the log.
+
+    ``reason`` is ``signature``, ``malformed``, ``revoked`` or ``expired``. The
+    client is told only ``detail``.
+    """
+
+    def __init__(
+        self,
+        reason: str,
+        *,
+        principal: str | None = None,
+        detail: str = "Invalid token",
+    ) -> None:
+        super().__init__(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail)
+        self.reason = reason
+        self.principal = principal
 
 
 class AuthHandler:
@@ -160,6 +182,16 @@ class AuthHandler:
         # Known {bcrypt} account: the real verification already costs one bcrypt.
         return verify_password(plain_password, stored_password)
 
+    def security_principal(self, username: str) -> str:
+        """Pseudonym of ``username`` in the security event log.
+
+        Keyed, so a log reader cannot confirm a guessed username. Rotating
+        TOKEN_SECRET changes every principal.
+        """
+        message = _SECURITY_PRINCIPAL_CONTEXT + username.encode("utf-8")
+        digest = hmac.new(self.secret.encode("utf-8"), message, hashlib.sha256)
+        return digest.hexdigest()[:16]
+
     def _credential_version(self, username: str) -> str | None:
         """Version tag of ``username``'s configured credential, or None if unknown.
 
@@ -241,7 +273,7 @@ class AuthHandler:
             dict: Dictionary containing user information
 
         Raises:
-            HTTPException: If token is invalid or expired
+            TokenRejected: If token is invalid or expired
         """
         try:
             # Explicitly exclude 'none' to prevent algorithm confusion attacks
@@ -264,36 +296,23 @@ class AuthHandler:
             # signature-valid token missing either claim surfaced as HTTP 500.
             username = payload.get("sub")
             if not isinstance(username, str) or not username:
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token"
-                )
+                raise TokenRejected("malformed")
             if len(username) > MAX_TOKEN_SUBJECT_LENGTH:
                 # Bounds every downstream use of the claim at once: the renewal
                 # cache key, the renewal log line, and the cost of re-signing it.
                 # Without this an attacker mints a ~100 KB "sub" per request
                 # (CWE-770 / CWE-117, GHSA-3wg5-5w54-3rfm).
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token"
-                )
+                raise TokenRejected("malformed")
 
             expire_timestamp = payload.get("exp")
             if expire_timestamp is None:
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token"
-                )
+                raise TokenRejected("malformed")
             try:
                 # jwt.decode already rejects a non-numeric "exp", but a numeric
                 # one far outside the datetime range reaches here intact.
                 expire_time = datetime.fromtimestamp(expire_timestamp, timezone.utc)
             except (OverflowError, OSError, ValueError):
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token"
-                )
-
-            if datetime.now(timezone.utc) > expire_time:
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED, detail="Token expired"
-                )
+                raise TokenRejected("malformed")
 
             role = payload.get("role", "user")
             if self.accounts and role != "guest":
@@ -314,9 +333,8 @@ class AuthHandler:
                         presented.encode("utf-8"), expected.encode("utf-8")
                     )
                 ):
-                    raise HTTPException(
-                        status_code=status.HTTP_401_UNAUTHORIZED,
-                        detail="Invalid token",
+                    raise TokenRejected(
+                        "revoked", principal=self.security_principal(username)
                     )
 
             # Return complete payload instead of just username
@@ -326,10 +344,12 @@ class AuthHandler:
                 "metadata": payload.get("metadata", {}),
                 "exp": expire_time,
             }
+        except jwt.ExpiredSignatureError:
+            raise TokenRejected("expired")
+        except jwt.InvalidSignatureError:
+            raise TokenRejected("signature")
         except jwt.PyJWTError:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token"
-            )
+            raise TokenRejected("malformed")
 
 
 auth_handler = AuthHandler()

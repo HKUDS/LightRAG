@@ -617,6 +617,8 @@ server {
    - 端口可以绕过代理直接访问时，切勿设置为 `*`：此时 uvicorn 会采用 `X-Forwarded-For` 最左侧的条目，而该条目由客户端填写，任何客户端都能自选 IP。
    - `docker-compose.yml` 将端口发布在 `${HOST:-0.0.0.0}` 上。由同一台机器上的代理转发到容器时，请在 `.env` 中设置 `HOST=127.0.0.1`，使端口只能经由代理访问；容器内部仍监听 `0.0.0.0`。此时代理的连接在容器看来来自 compose 网络的网关，而不是 `127.0.0.1`，因此还需将 `FORWARDED_ALLOW_IPS` 设置为该网络的子网，可通过 `docker network inspect <project>_default` 查看。
 
+按路由限流、登录失败后封禁客户端，以及自由文本输入的 WAF 排除规则，参见[反向代理后的 LightRAG 安全加固](./ReverseProxySecurity-zh.md)。
+
 ### 离线部署
 
 官方的 LightRAG Docker 镜像完全兼容离线或隔离网络环境。如需搭建自己的离线部署环境，请参考 [离线部署指南](./OfflineDeployment.md)。
