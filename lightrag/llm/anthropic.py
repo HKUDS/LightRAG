@@ -128,7 +128,7 @@ async def anthropic_complete_if_cache(
     api_key: str | None = None,
     image_inputs: list[Any] | None = None,
     token_tracker: Any | None = None,
-    cache_system_prompt: bool = False,
+    cache_system_prompt: bool | None = None,
     **kwargs: Any,
 ) -> Union[str, AsyncIterator[str]]:
     """Call Anthropic Messages API with LightRAG-compatible shims.
@@ -137,14 +137,16 @@ async def anthropic_complete_if_cache(
     - ``cache_system_prompt=True`` puts a ``cache_control`` breakpoint on the
       system prompt, so calls that share it (every chunk of an extraction
       run) read it from Anthropic's cache instead of paying for it again.
-      Off by default: a cache write costs more than plain input, so a run
-      with only a few calls can end up paying more. Prompts below the
-      model's minimum cacheable length are simply not cached.
-    - Turn it on for the ``extract`` role only, e.g. ``RoleLLMConfig(kwargs=
-      {"cache_system_prompt": True})``. The query roles put the retrieved
-      context into the system prompt, so there every call pays for a cache
-      write that is almost never read. It does not change LightRAG's own LLM
-      cache keys.
+      Prompts below the model's minimum cacheable length are simply not
+      cached. It does not change LightRAG's own LLM cache keys.
+    - ``None`` (the default) means no breakpoint on a direct call, while
+      LightRAG's ``extract`` role passes ``True``. ``False`` in that role's
+      kwargs, or ``EXTRACT_LLM_CACHE_SYSTEM_PROMPT=false``, turns it off: a
+      cache write costs more than plain input, so a run of only a few chunks
+      without gleaning pays slightly more.
+    - Do not turn it on for the query roles. They put the retrieved context
+      into the system prompt, so there every call pays for a cache write
+      that is almost never read.
     - With a ``token_tracker``, cache reads and writes show up as
       ``cached_prompt_tokens`` and ``cache_creation_tokens``.
 
@@ -521,15 +523,16 @@ async def anthropic_complete(
     system_prompt: str | None = None,
     history_messages: list[dict[str, Any]] | None = None,
     enable_cot: bool = False,
-    cache_system_prompt: bool = False,
+    cache_system_prompt: bool | None = None,
     **kwargs: Any,
 ) -> Union[str, AsyncIterator[str]]:
     """Prompt-first Anthropic completion, usable as ``llm_model_func``.
 
     ``cache_system_prompt`` is a named parameter, not left to ``**kwargs``,
-    because the ``{ROLE}_LLM_CACHE_SYSTEM_PROMPT`` env seed is applied only to
-    a function that declares it; :func:`anthropic_complete_if_cache` documents
-    what the flag does.
+    because the ``extract`` role's default and the
+    ``{ROLE}_LLM_CACHE_SYSTEM_PROMPT`` env seed are applied only to a function
+    that declares it; :func:`anthropic_complete_if_cache` documents what the
+    flag does.
     """
     apply_llm_timeout(kwargs)
     if history_messages is None:

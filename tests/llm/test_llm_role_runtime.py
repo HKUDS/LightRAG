@@ -3,6 +3,7 @@
 import asyncio
 import json
 from argparse import Namespace
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -147,29 +148,46 @@ ROLE_CACHE_SYSTEM_PROMPT_ENV_KEYS = (
 )
 
 
+@pytest.mark.parametrize(
+    ("bind_model", "env_value", "role_kwargs", "cached"),
+    [
+        pytest.param(False, None, None, True, id="on-by-default"),
+        pytest.param(True, None, None, True, id="on-by-default-if-cache-partial"),
+        pytest.param(False, "false", None, False, id="env-turns-it-off"),
+        pytest.param(
+            False, "true", {"cache_system_prompt": False}, False, id="kwarg-beats-env"
+        ),
+    ],
+)
 @pytest.mark.asyncio
-async def test_role_cache_system_prompt_env_seed_reaches_anthropic_request(
-    tmp_path, monkeypatch
+async def test_extract_role_cache_system_prompt_reaches_anthropic_request(
+    bind_model, env_value, role_kwargs, cached, tmp_path, monkeypatch
 ):
-    """{ROLE}_LLM_CACHE_SYSTEM_PROMPT reaches the request anthropic_complete
-    sends, and an explicit cache_system_prompt in the role's kwargs wins."""
-    from lightrag.llm.anthropic import anthropic_complete
+    """The extract role caches its system prompt on Anthropic with nothing set.
+    EXTRACT_LLM_CACHE_SYSTEM_PROMPT turns that off, and an explicit
+    cache_system_prompt in the role's kwargs wins over both."""
+    from lightrag.llm.anthropic import (
+        anthropic_complete,
+        anthropic_complete_if_cache,
+    )
 
     for env_key in ROLE_CACHE_SYSTEM_PROMPT_ENV_KEYS:
         monkeypatch.delenv(env_key, raising=False)
-    monkeypatch.setenv("EXTRACT_LLM_CACHE_SYSTEM_PROMPT", "true")
-    monkeypatch.setenv("QUERY_LLM_CACHE_SYSTEM_PROMPT", "true")
+    if env_value is not None:
+        monkeypatch.setenv("EXTRACT_LLM_CACHE_SYSTEM_PROMPT", env_value)
 
     rag = _make_rag(
         tmp_path,
-        extract_llm_model_func=anthropic_complete,
-        query_llm_model_func=anthropic_complete,
-        query_llm_model_kwargs={"cache_system_prompt": False},
+        extract_llm_model_func=(
+            partial(anthropic_complete_if_cache, "claude-test")
+            if bind_model
+            else anthropic_complete
+        ),
+        extract_llm_model_kwargs=role_kwargs,
     )
 
-    assert rag._get_effective_role_llm_kwargs("query") == {"cache_system_prompt": False}
-    # The seed is not written into the role's own kwargs.
-    assert rag._role_llm_states["extract"].kwargs is None
+    # Neither the default nor the env seed is written into the role's own kwargs.
+    assert rag._role_llm_states["extract"].kwargs == role_kwargs
 
     response = SimpleNamespace(
         content=[SimpleNamespace(type="text", text="answer")],
@@ -190,13 +208,17 @@ async def test_role_cache_system_prompt_env_seed_reaches_anthropic_request(
         )
 
     assert result == "answer"
-    assert create.await_args.kwargs["system"] == [
-        {
-            "type": "text",
-            "text": "shared extraction rules",
-            "cache_control": {"type": "ephemeral"},
-        }
-    ]
+    assert create.await_args.kwargs["system"] == (
+        [
+            {
+                "type": "text",
+                "text": "shared extraction rules",
+                "cache_control": {"type": "ephemeral"},
+            }
+        ]
+        if cached
+        else "shared extraction rules"
+    )
 
 
 def test_role_cache_system_prompt_env_seed_is_ignored_with_warning(
@@ -206,8 +228,11 @@ def test_role_cache_system_prompt_env_seed_is_ignored_with_warning(
     the seed (openai_complete_if_cache would forward it into the SDK call),
     and the ignored variable is reported: at construction, and again when a
     runtime update moves a seeded role onto such a function. A blank value
-    is unset, not False."""
+    is unset, not False. With nothing set, only the extract role on Anthropic
+    caches: not another role, whose system prompt changes with every call, and
+    not Bedrock, where not every model accepts a cachePoint."""
     from lightrag.llm.anthropic import anthropic_complete
+    from lightrag.llm.bedrock import bedrock_complete
     from lightrag.llm.openai import openai_complete_if_cache
 
     def ignored_warnings() -> list[str]:
@@ -225,11 +250,13 @@ def test_role_cache_system_prompt_env_seed_is_ignored_with_warning(
 
     rag = _make_rag(
         tmp_path,
+        extract_llm_model_func=bedrock_complete,
         keyword_llm_model_func=openai_complete_if_cache,
         query_llm_model_func=anthropic_complete,
         vlm_llm_model_func=anthropic_complete,
     )
 
+    assert "cache_system_prompt" not in rag._get_effective_role_llm_kwargs("extract")
     assert "cache_system_prompt" not in rag._get_effective_role_llm_kwargs("keyword")
     assert "cache_system_prompt" not in rag._get_effective_role_llm_kwargs("vlm")
     assert rag._get_effective_role_llm_kwargs("query")["cache_system_prompt"] is True
