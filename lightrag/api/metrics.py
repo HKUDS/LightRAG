@@ -244,6 +244,27 @@ def _queue_families(queues: Mapping[str, Mapping[str, Any]]) -> list[MetricFamil
     return [family for _, family in gauges + counters]
 
 
+def _webhook_families(stats: Iterable[Mapping[str, Any]]) -> list[MetricFamily]:
+    """One counter family with ``url`` and ``outcome`` labels for webhooks.
+
+    ``url`` is the redacted endpoint (no credentials, no query string), so a
+    token in the URL never becomes a label value.
+    """
+    family = MetricFamily(
+        "lightrag_webhook_events_total",
+        "counter",
+        "Webhook delivery attempts by endpoint and outcome "
+        "(delivered, failed, dropped).",
+    )
+    for stat in stats:
+        url = str(stat.get("url", ""))
+        for outcome in ("delivered", "failed", "dropped"):
+            number = _as_number(stat.get(outcome))
+            if number is not None:
+                family.add(number, url=url, outcome=outcome)
+    return [family]
+
+
 async def collect_server_metrics(
     *,
     rag: Any,
@@ -251,11 +272,14 @@ async def collect_server_metrics(
     read_pipeline_status: Callable[[], Awaitable[Mapping[str, Any]]],
     core_version: str,
     api_version: str,
+    webhook_stats: Callable[[], Iterable[Mapping[str, Any]]] | None = None,
 ) -> list[MetricFamily]:
     """Collect every metric family for one scrape.
 
     ``read_pipeline_status`` returns a plain snapshot of the workspace's
-    ``pipeline_status`` dict (one copy, not a live proxy).
+    ``pipeline_status`` dict (one copy, not a live proxy). ``webhook_stats``
+    returns one mapping per configured webhook URL with ``url``, ``delivered``,
+    ``failed`` and ``dropped``; it is omitted when webhooks are off.
     """
     info = MetricFamily(
         "lightrag_info", "gauge", "LightRAG Server build information (always 1)."
@@ -302,6 +326,14 @@ async def collect_server_metrics(
     except Exception as exc:
         logger.warning(f"/metrics: queue status unavailable: {exc}")
         scrape_error.add(1, source="queues")
+
+    if webhook_stats is not None:
+        try:
+            families.extend(_webhook_families(webhook_stats()))
+            scrape_error.add(0, source="webhooks")
+        except Exception as exc:
+            logger.warning(f"/metrics: webhook stats unavailable: {exc}")
+            scrape_error.add(1, source="webhooks")
 
     families.append(scrape_error)
     return families

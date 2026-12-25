@@ -3151,6 +3151,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         cancelled: asyncio.CancelledError | None = None
         try:
             try:
+                # Drain the document status listener queues before the storages
+                # go. Bounded and interruptible: after this call no later status
+                # write resurrects a worker, and a wedged listener cannot wedge
+                # shutdown.
+                await self._shutdown_document_status_listeners()
                 await self._cancel_admin_release_drives()
                 await self._shutdown_llm_and_rerank_queues()
             except asyncio.CancelledError as exc:

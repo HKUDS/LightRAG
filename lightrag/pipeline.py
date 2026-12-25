@@ -90,6 +90,14 @@ from lightrag.chunker.registry import (
     invoke_chunker,
 )
 from lightrag.kg.pipeline_ingress import PipelineIngressMessage
+from lightrag.document_events import (
+    DEFAULT_LISTENER_QUEUE_SIZE,
+    DEFAULT_LISTENER_TIMEOUT,
+    LISTENER_SHUTDOWN_TIMEOUT,
+    DocumentStatusEventRegistry,
+    DocumentStatusListener,
+    events_from_status_records,
+)
 from lightrag.operate import collect_chunk_kg_refs, merge_nodes_and_edges
 from lightrag.parser.base import ParseContext
 from lightrag.parser.exceptions import (
@@ -1498,6 +1506,7 @@ class _PipelineMixin:
                 # Store duplicate records in doc_status
                 if duplicate_docs:
                     await self.doc_status.upsert(duplicate_docs)
+                    self._notify_document_status(duplicate_docs)
                     logger.info(
                         f"Created {len(duplicate_docs)} duplicate document records with track_id: {track_id}"
                     )
@@ -1721,6 +1730,7 @@ class _PipelineMixin:
         # Store error documents in doc_status
         if error_docs:
             await self.doc_status.upsert(error_docs)
+            self._notify_document_status(error_docs)
             # Log each error for debugging
             for doc_id, error_doc in error_docs.items():
                 logger.error(
@@ -6207,6 +6217,77 @@ class _PipelineMixin:
     # doc_status state-machine helpers (shared by all layers)
     # ============================================================
 
+    def add_document_status_listener(
+        self,
+        listener: DocumentStatusListener,
+        *,
+        timeout: float = DEFAULT_LISTENER_TIMEOUT,
+        queue_size: int = DEFAULT_LISTENER_QUEUE_SIZE,
+    ) -> None:
+        """Call ``listener`` when a document reaches ``processed`` or ``failed``.
+
+        ``listener`` must be an async callable receiving one
+        :class:`~lightrag.document_events.DocumentStatusEvent`; a synchronous
+        one raises ``TypeError`` (wrap blocking code in ``asyncio.to_thread``).
+        The listener never runs inside the pipeline: it gets its own bounded
+        queue and worker task, each call is bounded by ``timeout`` seconds, and
+        a full queue drops the oldest event. Exceptions are logged, never
+        raised, so a listener cannot fail a document. See
+        ``lightrag/document_events.py`` and ``docs/DocumentEvents.md``.
+        Registering the same listener twice is a no-op.
+        """
+        if not callable(listener):
+            raise TypeError("listener must be callable")
+        # A plain attribute, not a dataclass field: ``_build_global_config``
+        # deep-copies every field (``asdict``), and a listener bound to an
+        # object holding a lock or an HTTP client cannot be copied.
+        registry = self.__dict__.get("_document_status_events")
+        if registry is None:
+            registry = DocumentStatusEventRegistry()
+            self.__dict__["_document_status_events"] = registry
+        registry.add(listener, timeout=timeout, queue_size=queue_size)
+
+    def remove_document_status_listener(self, listener: DocumentStatusListener) -> None:
+        """Stop calling ``listener``; removing an unknown listener is a no-op."""
+        registry = self.__dict__.get("_document_status_events")
+        if registry is not None:
+            registry.remove(listener)
+
+    def document_status_listener_stats(self) -> list[dict[str, Any]]:
+        """Per-listener counters: ``queued`` / ``delivered`` / ``failed`` / ``dropped``.
+
+        Intended for server metrics; the values are read, never mutated.
+        """
+        registry = self.__dict__.get("_document_status_events")
+        return registry.stats() if registry is not None else []
+
+    def _notify_document_status(self, records: Mapping[str, Mapping[str, Any]]) -> None:
+        """Drop an event for each final-status record onto each listener's queue.
+
+        Call only after the upsert returned: an event announces a durable
+        status. Synchronous and non-blocking; never raises.
+        """
+        registry = self.__dict__.get("_document_status_events")
+        if registry is None:
+            return
+        events = events_from_status_records(
+            records, getattr(self, "workspace", "") or ""
+        )
+        if events:
+            registry.emit(events)
+
+    async def _shutdown_document_status_listeners(
+        self, timeout: float = LISTENER_SHUTDOWN_TIMEOUT
+    ) -> None:
+        """Drain each listener queue for up to ``timeout`` seconds, then cancel.
+
+        Called once from ``finalize_storages``: after it, events are no longer
+        accepted, so a later status write does not resurrect a worker.
+        """
+        registry = self.__dict__.pop("_document_status_events", None)
+        if registry is not None:
+            await registry.aclose(timeout)
+
     async def _upsert_doc_status_transition(
         self,
         doc_id: str,
@@ -6263,6 +6344,7 @@ class _PipelineMixin:
         if extra_fields:
             payload.update(extra_fields)
         await self.doc_status.upsert({doc_id: payload})
+        self._notify_document_status({doc_id: payload})
 
     async def _raise_if_cancelled(
         self,
@@ -6797,37 +6879,38 @@ class _PipelineMixin:
                 f"Original doc_id: {original_doc_id}, Status: {original_status}"
             )
 
-            await self.doc_status.upsert(
-                {
-                    doc_id: {
-                        "status": DocStatus.FAILED,
-                        "content_summary": (
-                            f"[DUPLICATE:content_hash] Original document: "
-                            f"{original_doc_id}"
-                        ),
-                        "content_length": content_length,
-                        "chunks_count": 0,
-                        "chunks_list": [],
-                        "created_at": status_doc.created_at,
-                        "updated_at": now,
-                        "file_path": file_path,
-                        "track_id": status_doc.track_id,
-                        "content_hash": content_hash,
-                        "error_msg": message,
-                        "metadata": _without_source_location(
-                            doc_status_transition_metadata(
-                                status_doc,
-                                extra={
-                                    "is_duplicate": True,
-                                    "duplicate_kind": "content_hash",
-                                    "original_doc_id": original_doc_id,
-                                    "original_track_id": original_track_id,
-                                },
-                            )
-                        ),
-                    }
+            duplicate_record: dict[str, Any] = {
+                doc_id: {
+                    "status": DocStatus.FAILED,
+                    "content_summary": (
+                        f"[DUPLICATE:content_hash] Original document: {original_doc_id}"
+                    ),
+                    "content_length": content_length,
+                    "chunks_count": 0,
+                    "chunks_list": [],
+                    "created_at": status_doc.created_at,
+                    "updated_at": now,
+                    "file_path": file_path,
+                    "track_id": status_doc.track_id,
+                    "content_hash": content_hash,
+                    "error_msg": message,
+                    "metadata": _without_source_location(
+                        doc_status_transition_metadata(
+                            status_doc,
+                            extra={
+                                "is_duplicate": True,
+                                "duplicate_kind": "content_hash",
+                                "original_doc_id": original_doc_id,
+                                "original_track_id": original_track_id,
+                            },
+                        )
+                    ),
                 }
-            )
+            }
+            await self.doc_status.upsert(duplicate_record)
+        # Outside the keyed lock: an event announces a durable status and must
+        # never lengthen the critical section that guards the holder match.
+        self._notify_document_status(duplicate_record)
         try:
             await self.full_docs.delete([doc_id])
             await self.full_docs.index_done_callback()
