@@ -6,26 +6,54 @@ from types import SimpleNamespace
 
 import pytest
 
+import lightrag
 import lightrag.llm.nvidia_openai as nvidia_openai
 import lightrag.llm.openai as lightrag_openai
 from tests.examples._demo_source import EXAMPLES_DIR
+
+# nvidia/nv-embedqa-e5-v5, the demo's model, returns 1024-dimensional vectors.
+EMBEDDING_DIM = 1024
 
 
 @pytest.mark.offline
 async def test_demo_imports_and_forwards_to_the_nvidia_bindings(monkeypatch, tmp_path):
     llm_calls = []
-    embed_calls = []
+    input_types = []
 
     async def fake_complete(model, prompt, **kwargs):
         llm_calls.append((model, prompt, kwargs))
         return '{"high_level_keywords": []}'
 
-    async def fake_embed(texts, **kwargs):
-        embed_calls.append((texts, kwargs))
-        return [[0.0]]
+    class FakeEmbeddingClient:
+        def __init__(self, **kwargs):
+            self.embeddings = SimpleNamespace(create=self.create)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc_info):
+            return None
+
+        async def create(self, *, input, extra_body, **kwargs):
+            input_types.append(extra_body["input_type"])
+            return SimpleNamespace(
+                data=[
+                    SimpleNamespace(index=i, embedding=[0.1] * EMBEDDING_DIM)
+                    for i in range(len(input))
+                ],
+                usage=None,
+            )
+
+    class FakeLightRAG:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        async def initialize_storages(self):
+            return None
 
     monkeypatch.setattr(lightrag_openai, "openai_complete_if_cache", fake_complete)
-    monkeypatch.setattr(nvidia_openai, "nvidia_openai_embed", fake_embed)
+    monkeypatch.setattr(nvidia_openai, "AsyncOpenAI", FakeEmbeddingClient)
+    monkeypatch.setattr(lightrag, "LightRAG", FakeLightRAG)
     monkeypatch.setitem(
         sys.modules, "nest_asyncio", SimpleNamespace(apply=lambda: None)
     )
@@ -39,8 +67,11 @@ async def test_demo_imports_and_forwards_to_the_nvidia_bindings(monkeypatch, tmp
     result = await demo["llm_model_func"](
         "hello", system_prompt="be brief", keyword_extraction=True, stream=False
     )
-    await demo["indexing_embedding_func"](["passage text"])
-    await demo["query_embedding_func"](["query text"])
+    # The EmbeddingFunc the demo registers with LightRAG, as LightRAG calls it.
+    embedding_func = (await demo["initialize_rag"]()).kwargs["embedding_func"]
+    input_types.clear()
+    await embedding_func(["passage text"], context="document")
+    await embedding_func(["query text"], context="query")
 
     assert result == '{"high_level_keywords": []}'
     model, prompt, kwargs = llm_calls[0]
@@ -49,7 +80,5 @@ async def test_demo_imports_and_forwards_to_the_nvidia_bindings(monkeypatch, tmp
     assert kwargs["base_url"] == "https://integrate.api.nvidia.com/v1"
     assert kwargs["stream"] is False
     assert "keyword_extraction" not in kwargs
-    assert [kwargs["input_type"] for _, kwargs in embed_calls] == [
-        "passage",
-        "query",
-    ]
+    assert embedding_func.embedding_dim == EMBEDDING_DIM
+    assert input_types == ["passage", "query"]
