@@ -67,9 +67,10 @@ read is bounded to 5 seconds (see [Failures](#failures)).
 
 All metrics are read when the scrape arrives, from the same sources as the
 authenticated part of `/health`. Labels are limited to the workspace, the
-document status, the queue name and, on the queue counters only, the worker
-process ID, so the number of series stays small. A worker restart starts new
-`worker` series for the queue counters. That is normal churn for a
+document status, the queue name, the webhook URL and outcome, and, on the
+queue counters only, the worker process ID, so the number of series stays
+small. A worker restart starts new `worker` series for the queue counters.
+That is normal churn for a
 multi-process target.
 
 | Metric | Type | Labels | Meaning |
@@ -91,7 +92,8 @@ multi-process target.
 | `lightrag_queue_failed_total` | counter | `queue`, `worker` | Calls that raised an error. |
 | `lightrag_queue_cancelled_total` | counter | `queue`, `worker` | Calls cancelled. |
 | `lightrag_queue_rejected_total` | counter | `queue`, `worker` | Calls refused because the queue was full. |
-| `lightrag_scrape_error` | gauge | `source` | 1 when a source (`documents`, `pipeline`, `queues`) failed during this scrape. |
+| `lightrag_webhook_events_total` | counter | `url`, `outcome` | Webhook delivery attempts per endpoint, with `outcome` one of `delivered`, `failed` or `dropped`. Only when `WEBHOOK_URLS` is set. `url` is redacted (no credentials, no query string). Dropped is a webhook queue that was full; see [DocumentEvents.md](DocumentEvents.md). |
+| `lightrag_scrape_error` | gauge | `source` | 1 when a source (`documents`, `pipeline`, `queues`, `webhooks`) failed during this scrape. |
 
 The `queue` label is `llm_<role>` for each role LLM (`llm_extract`,
 `llm_keyword`, `llm_query`, `llm_vlm`), plus `embedding` and `rerank`. A queue

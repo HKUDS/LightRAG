@@ -956,6 +956,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     # /static/swagger-ui mount). When False all five return 404 (one flag). Any route audit must condition the same set on this flag.
     args.enable_api_docs = get_env_value("ENABLE_API_DOCS", True, bool)
 
+    # Webhook notifications for document status events (lightrag/api/webhooks.py).
+    # Off while WEBHOOK_URLS is empty; values are validated at startup.
+    args.webhook_urls = get_env_value("WEBHOOK_URLS", "")
+    args.webhook_secret = get_env_value("WEBHOOK_SECRET", "")
+    args.webhook_events = get_env_value("WEBHOOK_EVENTS", "")
+    args.webhook_timeout = get_env_value("WEBHOOK_TIMEOUT", 10.0, float)
+    args.webhook_max_retries = get_env_value("WEBHOOK_MAX_RETRIES", 3, int)
+    args.webhook_queue_size = get_env_value("WEBHOOK_QUEUE_SIZE", 1000, int)
+
     # Opt-in Prometheus endpoint (GET /metrics). Off by default: when False the
     # route is not registered at all, so it answers 404 like any unknown path.
     # See docs/PrometheusMetrics.md.

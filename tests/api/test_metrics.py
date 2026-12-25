@@ -383,3 +383,62 @@ def test_metrics_route_switch_and_auth(
         assert 'lightrag_pipeline_pending_enqueues{workspace="default"} 3' in lines
         assert 'lightrag_documents{workspace="default",status="processed"} 7' in lines
         assert 'lightrag_queue_queued{queue="llm_extract"} 5' in lines
+
+
+async def test_collect_exports_webhook_counters_per_url():
+    async def read_pipeline_status():
+        return {}
+
+    families = await metrics.collect_server_metrics(
+        rag=_StubRag(),
+        workspace="ws1",
+        read_pipeline_status=read_pipeline_status,
+        core_version="1.2.3",
+        api_version="0456",
+        webhook_stats=lambda: [
+            {
+                "url": "https://hooks.example.com/in",
+                "delivered": 5,
+                "failed": 2,
+                "dropped": 1,
+            }
+        ],
+    )
+    lines = metrics.render(families).splitlines()
+
+    assert (
+        'lightrag_webhook_events_total{url="https://hooks.example.com/in",'
+        'outcome="delivered"} 5' in lines
+    )
+    assert (
+        'lightrag_webhook_events_total{url="https://hooks.example.com/in",'
+        'outcome="failed"} 2' in lines
+    )
+    assert (
+        'lightrag_webhook_events_total{url="https://hooks.example.com/in",'
+        'outcome="dropped"} 1' in lines
+    )
+    assert 'lightrag_scrape_error{source="webhooks"} 0' in lines
+
+
+async def test_collect_isolates_a_failing_webhook_source():
+    async def read_pipeline_status():
+        return {}
+
+    def boom():
+        raise RuntimeError("webhook stats down")
+
+    families = await metrics.collect_server_metrics(
+        rag=_StubRag(),
+        workspace="ws1",
+        read_pipeline_status=read_pipeline_status,
+        core_version="1.2.3",
+        api_version="0456",
+        webhook_stats=boom,
+    )
+    lines = metrics.render(families).splitlines()
+
+    assert 'lightrag_scrape_error{source="webhooks"} 1' in lines
+    assert not any(line.startswith("lightrag_webhook_events_total") for line in lines)
+    # The other sources still reported.
+    assert 'lightrag_scrape_error{source="documents"} 0' in lines

@@ -40,6 +40,7 @@ from lightrag.api.utils_api import (
 from lightrag.api.admission_middleware import AdmissionMiddleware
 from lightrag.api.startup_errors import StartupErrorMiddleware
 from lightrag.api.body_limit_middleware import BodyLimitMiddleware, resolve_body_limits
+from lightrag.api.webhooks import WebhookConfig, WebhookDispatcher, redact_url
 from lightrag.api import metrics as prometheus_metrics
 from .config import (
     global_args,
@@ -1515,6 +1516,26 @@ async def validation_exception_handler(
     )
 
 
+def register_webhook_listeners(rag: Any, dispatcher: WebhookDispatcher) -> None:
+    """Register one document status listener per configured webhook URL.
+
+    Each URL gets its own queue and worker on the core side, which is what
+    isolates a dead endpoint; the timeout covers its whole retry schedule.
+    """
+    for listener in dispatcher.listeners:
+        rag.add_document_status_listener(
+            listener,
+            timeout=dispatcher.listener_timeout,
+            queue_size=dispatcher.queue_size,
+        )
+
+
+def unregister_webhook_listeners(rag: Any, dispatcher: WebhookDispatcher) -> None:
+    """Remove this dispatcher's listeners; unknown listeners are a no-op."""
+    for listener in dispatcher.listeners:
+        rag.remove_document_status_listener(listener)
+
+
 def create_app(args):
     # A server with no configured embedding model cannot protect its vectors.
     # The marker every vector backend records is what detects a swap to a
@@ -1720,13 +1741,28 @@ def create_app(args):
     # Initialize document manager with workspace support for data isolation
     doc_manager = DocumentManager(args.input_dir, workspace=args.workspace)
 
+    # Fail at startup, not at the first event, on a malformed WEBHOOK_* setting.
+    # Built before LightRAG so a bad value stops the server with no instance.
+    webhook_config = WebhookConfig.from_args(args)
+    # Shared with the /metrics route (a nested function cannot rebind a
+    # ``create_app`` local, so the live dispatcher lives in a dict).
+    webhook_state: dict[str, WebhookDispatcher | None] = {"dispatcher": None}
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         """Lifespan context manager for startup and shutdown events"""
         # Store background tasks
         app.state.background_tasks = set()
+        webhook_dispatcher: WebhookDispatcher | None = None
 
         try:
+            # Before the storages, so a pipeline resumed at startup is reported.
+            if webhook_config is not None:
+                webhook_dispatcher = WebhookDispatcher(webhook_config)
+                await webhook_dispatcher.start()
+                webhook_state["dispatcher"] = webhook_dispatcher
+                register_webhook_listeners(rag, webhook_dispatcher)
+
             # Initialize database connections
             # Note: initialize_storages() now auto-initializes pipeline_status for rag.workspace
             await rag.initialize_storages()
@@ -1769,6 +1805,17 @@ def create_app(args):
 
             # Clean up database connections
             await rag.finalize_storages()
+
+            # finalize_storages() drained the listener queues, so the HTTP
+            # client may close now. Unregistering is a no-op after the drain
+            # but keeps the intent explicit.
+            if webhook_dispatcher is not None:
+                webhook_state["dispatcher"] = None
+                unregister_webhook_listeners(rag, webhook_dispatcher)
+                try:
+                    await webhook_dispatcher.aclose()
+                except Exception as webhook_close_error:
+                    logger.warning(f"Webhook shutdown failed: {webhook_close_error}")
 
             if "LIGHTRAG_GUNICORN_MODE" not in os.environ:
                 # Only perform cleanup in Uvicorn single-process mode
@@ -3290,12 +3337,33 @@ def create_app(args):
         async def get_metrics() -> Response:
             workspace = get_default_workspace() or ""
 
+            def _webhook_snapshot() -> list[dict]:
+                dispatcher = webhook_state["dispatcher"]
+                if dispatcher is None:
+                    return []
+                dropped_by_listener = {
+                    id(snapshot["listener"]): snapshot.get("dropped", 0)
+                    for snapshot in rag.document_status_listener_stats()
+                }
+                return [
+                    {
+                        "url": redact_url(listener.url),
+                        "delivered": listener.delivered,
+                        "failed": listener.failed,
+                        "dropped": dropped_by_listener.get(id(listener), 0),
+                    }
+                    for listener in dispatcher.listeners
+                ]
+
             families = await prometheus_metrics.collect_server_metrics(
                 rag=rag,
                 workspace=workspace,
                 read_pipeline_status=lambda: _pipeline_status_snapshot(workspace),
                 core_version=str(core_version),
                 api_version=str(__api_version__),
+                webhook_stats=(
+                    _webhook_snapshot if webhook_config is not None else None
+                ),
             )
             return Response(
                 content=prometheus_metrics.render(families),
