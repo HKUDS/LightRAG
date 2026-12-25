@@ -164,17 +164,41 @@ async def test_issue_reproduction_curated_objects_survive_document_deletion(rag)
     assert await _tracking(rag) == ([CURATED_CHUNK],) * 3
 
 
+_MISSING = object()
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("field", ["description", "keywords"])
-async def test_missing_relation_field_leaves_stores_unchanged(rag, field):
+@pytest.mark.parametrize(
+    ("field", "value", "reason"),
+    [
+        ("description", _MISSING, "is required"),
+        ("keywords", _MISSING, "is required"),
+        ("description", None, "must be a string, number or boolean, got NoneType"),
+        ("keywords", ["load"], "must be a string, number or boolean, got list"),
+        ("description", "form\x0cfeed", "must not contain the character U+000C"),
+        ("keywords", float("nan"), "must be a finite number"),
+    ],
+    ids=[
+        "description-missing",
+        "keywords-missing",
+        "description-none",
+        "keywords-list",
+        "description-control-character",
+        "keywords-nan",
+    ],
+)
+async def test_refused_relation_text_leaves_stores_unchanged(rag, field, value, reason):
     await _insert_doc(rag)
     entity_id = compute_mdhash_id("Foo", prefix="ent-")
     vector = await rag.entities_vdb.get_by_id(entity_id)
     assert vector is not None
 
     payload = _custom_kg()
-    del payload["relationships"][0][field]
-    with pytest.raises(ValueError, match=rf"relationships\[0\]\.{field} is required"):
+    if value is _MISSING:
+        del payload["relationships"][0][field]
+    else:
+        payload["relationships"][0][field] = value
+    with pytest.raises(ValueError) as excinfo:
         await rag.ainsert_custom_kg(payload)
 
     foo = await rag.chunk_entity_relation_graph.get_node("Foo")
@@ -183,6 +207,8 @@ async def test_missing_relation_field_leaves_stores_unchanged(rag, field):
     assert await _tracking(rag) == ([DOC_CHUNK],) * 3
     assert await rag.text_chunks.get_by_id(CURATED_CHUNK) is None
     assert await rag.chunks_vdb.get_by_id(CURATED_CHUNK) is None
+    # Checked last: the graph guard raises ValueError too, only after the writes.
+    assert f"relationships[0].{field} {reason}" in str(excinfo.value)
 
 
 @pytest.mark.asyncio
@@ -272,7 +298,8 @@ async def test_unmapped_source_writes_no_tracking_row(rag):
 @pytest.mark.asyncio
 async def test_edges_are_read_in_one_batch_call(rag, monkeypatch):
     """All pairs go through a single get_edges_batch, new ones included: the
-    lookup must stay one round trip however many relationships are imported."""
+    lookup must stay one round trip however many relationships are imported.
+    An empty string, a number and a boolean are stored as given."""
     await _insert_doc(rag)
     graph = rag.chunk_entity_relation_graph
     requested: list[list[dict]] = []
@@ -284,12 +311,13 @@ async def test_edges_are_read_in_one_batch_call(rag, monkeypatch):
 
     monkeypatch.setattr(graph, "get_edges_batch", _recording)
     custom_kg = _custom_kg()
+    custom_kg["relationships"][0].update(description=7, keywords="")
     custom_kg["relationships"].append(
         {
             "src_id": "Foo",
             "tgt_id": "Newcomer",
-            "description": "Curated newcomer",
-            "keywords": "curated",
+            "description": "",
+            "keywords": True,
             "source_id": "curated",
         }
     )
@@ -298,7 +326,12 @@ async def test_edges_are_read_in_one_batch_call(rag, monkeypatch):
     assert requested == [
         [{"src": "Bar", "tgt": "Foo"}, {"src": "Foo", "tgt": "Newcomer"}]
     ]
-    assert (await graph.get_edge("Foo", "Newcomer"))["source_id"] == CURATED_CHUNK
+    newcomer = await graph.get_edge("Foo", "Newcomer")
+    assert newcomer["source_id"] == CURATED_CHUNK
+    bar = await graph.get_edge("Foo", "Bar")
+    assert (bar["description"], bar["keywords"]) == (7, "")
+    assert newcomer["description"] == ""
+    assert newcomer["keywords"] is True
 
 
 @pytest.mark.asyncio
