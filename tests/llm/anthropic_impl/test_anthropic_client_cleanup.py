@@ -291,17 +291,26 @@ async def test_stream_closed_after_full_consumption():
 @pytest.mark.asyncio
 async def test_stream_closed_on_early_consumer_break():
     """Closing the generator early (GeneratorExit) still runs the finally cleanup."""
-    stream = _FakeAnthropicStream([_make_text_event("a"), _make_text_event("b")])
+    recorded = []
+    start = SimpleNamespace(
+        message=SimpleNamespace(usage=SimpleNamespace(input_tokens=8, output_tokens=1))
+    )
+    stream = _FakeAnthropicStream([start, _make_text_event("a"), _make_text_event("b")])
     fake_client = _make_stream_client(stream)
 
     with patch("lightrag.llm.anthropic.AsyncAnthropic", return_value=fake_client):
         gen = await anthropic_complete_if_cache(
-            model="claude-3-opus", prompt="hello", api_key="test-key", stream=True
+            model="claude-3-opus",
+            prompt="hello",
+            api_key="test-key",
+            stream=True,
+            token_tracker=SimpleNamespace(add_usage=recorded.append),
         )
         first = await gen.__anext__()  # start iteration, then bail out early
         await gen.aclose()
 
     assert first == "a"
+    assert recorded == [{"prompt_tokens": 8, "completion_tokens": 1, "total_tokens": 9}]
     stream.close.assert_awaited()
     fake_client.close.assert_awaited()
 
