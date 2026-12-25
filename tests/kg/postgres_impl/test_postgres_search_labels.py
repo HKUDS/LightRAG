@@ -82,8 +82,28 @@ async def test_percent_in_query_is_not_a_wildcard():
 
 @pytest.mark.asyncio
 async def test_exact_match_parameter_is_the_raw_query():
-    _, params = await captured_search("A_B%")
-    assert params[1] == "a_b%"
+    sql, params = await captured_search("A_B%")
+    assert params[1] == "A_B%"
+    assert "LOWER($2)" in sql
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query",
+    [
+        pytest.param("İstanbul", id="turkish_dotted_I"),
+        pytest.param("ΝΙΚΟΣ", id="greek_final_sigma"),
+    ],
+)
+async def test_query_is_folded_in_sql_not_python(query):
+    """Python str.lower() turns 'İ' into 'i\\u0307' and final 'Σ' into 'ς',
+    which never match PostgreSQL LOWER(entity_id). Keep the raw stripped text
+    in parameters and let SQL LOWER($n) fold both sides identically."""
+    sql, params = await captured_search(f" {query} ")
+    assert params[1] == query
+    assert params[0] == f"%{query}%"
+    for idx in range(1, 6):
+        assert f"LOWER(${idx})" in sql
 
 
 @pytest.mark.asyncio
@@ -103,7 +123,7 @@ async def test_boundary_bonus_only_applies_to_contains_matches():
     sql, _ = await captured_search("foo")
     normalized = re.sub(r"\s+", " ", sql)
     assert re.search(
-        r"ELSE \(100 - LENGTH\(label\)\) \+ CASE WHEN label_lower LIKE \$4",
+        r"ELSE \(100 - LENGTH\(label\)\) \+ CASE WHEN label_lower LIKE LOWER\(\$4\)",
         normalized,
     )
     assert not re.search(r"END \+ CASE", normalized)

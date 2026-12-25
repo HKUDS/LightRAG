@@ -954,22 +954,50 @@ async def test_search_labels_strips_and_ranks_and_limits_in_sql():
     )
     assert workspace == "test"
     assert namespace == GRAPH_NAMESPACE
-    # $3 is compared with '=', so it must be the raw lowercased query with no
-    # LIKE escaping applied.
-    assert exact == "foo"
-    assert prefix == "foo%"
-    assert space_bnd == "% foo%"
+    # $3 is compared with '=', so it must be the raw stripped query with no
+    # LIKE escaping and no Python .lower() applied (SQL LOWER($3..$7) folds
+    # both sides with the database's own LOWER()).
+    assert exact == "Foo"
+    assert prefix == "Foo%"
+    assert space_bnd == "% Foo%"
     # '_' is a LIKE wildcard: the "_query" word-boundary probe must escape it.
-    assert us_bnd == r"%\_foo%"
-    assert contains == "%foo%"
+    assert us_bnd == r"%\_Foo%"
+    assert contains == "%Foo%"
     # Ranking and truncation must happen server-side, not after transferring the
     # whole match set (that was the point of the change).
     assert limit == 7
     assert "ORDER BY score DESC" in sql
     assert "LIMIT $8" in sql
+    for idx in range(3, 8):
+        assert f"LOWER(${idx})" in sql
     # E'' escape literal: unambiguous one-char escape regardless of
     # standard_conforming_strings (see search_labels).
     assert "ESCAPE E'\\\\'" in sql
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query",
+    [
+        pytest.param("İstanbul", id="turkish_dotted_I"),
+        pytest.param("ΝΙΚΟΣ", id="greek_final_sigma"),
+    ],
+)
+async def test_search_labels_folds_unicode_query_in_sql_not_python(query):
+    """Keep Unicode capitals intact in SQL parameters so PostgreSQL LOWER()
+    folds both sides identically instead of diverging with Python str.lower()."""
+    storage = make_storage()
+    fetch = AsyncMock(return_value=[])
+
+    with patch.object(storage, "_fetch", new=fetch):
+        await storage.search_labels(f" {query} ")
+
+    sql, _, _, exact, prefix, _, _, contains, _ = fetch.call_args.args
+    assert exact == query
+    assert prefix == f"{query}%"
+    assert contains == f"%{query}%"
+    assert "LOWER($3)" in sql
+    assert "LOWER($7)" in sql
 
 
 @pytest.mark.asyncio
