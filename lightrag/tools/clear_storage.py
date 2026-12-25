@@ -1433,6 +1433,12 @@ configuration and clear another workspace. See README_CLEAR_STORAGE.md.
 
 def main():
     """Synchronous entry point. Exits non-zero on any failure or partial clear."""
+    # A cp1252 or GBK stdout (Windows output redirected to a file or pipe)
+    # cannot encode the status marks. Escape what it cannot encode, so printing
+    # the header never turns the run into a traceback with status 1.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
+
     if len(sys.argv) > 1:
         wants_help = sys.argv[1] in ("-h", "--help")
         print(USAGE, file=sys.stdout if wants_help else sys.stderr)
