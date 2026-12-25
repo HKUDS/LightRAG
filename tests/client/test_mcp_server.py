@@ -223,6 +223,14 @@ async def test_write_tools_disabled_by_default_and_never_exposes_destructive_too
         ),
         (
             "lightrag_query",
+            {"query": "Charts", "mode": "naive", "doc_ids": [" doc-a ", "b,c"]},
+            "query",
+            ("Charts",),
+            {"mode": "naive", "doc_ids": [" doc-a ", "b,c"]},
+            _QUERY_RAW,
+        ),
+        (
+            "lightrag_query",
             {
                 "query": "Deep dive",
                 "mode": "local",
@@ -260,6 +268,14 @@ async def test_write_tools_disabled_by_default_and_never_exposes_destructive_too
             "retrieve",
             ("graph",),
             {},
+            _RETRIEVE_RAW,
+        ),
+        (
+            "lightrag_retrieve",
+            {"query": "Sources", "mode": "naive", "doc_ids": ["doc-7"]},
+            "retrieve",
+            ("Sources",),
+            {"mode": "naive", "doc_ids": ["doc-7"]},
             _RETRIEVE_RAW,
         ),
         (

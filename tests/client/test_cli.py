@@ -126,6 +126,35 @@ class _RecordingClient:
         (
             [
                 "query",
+                "Charts",
+                "--mode",
+                "naive",
+                "--doc-id",
+                " doc-a ",
+                "--doc-id",
+                "b,c",
+            ],
+            "query",
+            ("Charts",),
+            {"mode": "naive", "doc_ids": [" doc-a ", "b,c"]},
+        ),
+        (
+            [
+                "retrieve",
+                "Sources",
+                "--mode",
+                "naive",
+                "--doc-id=-a",
+                "--doc-id",
+                "文档",
+            ],
+            "retrieve",
+            ("Sources",),
+            {"mode": "naive", "doc_ids": ["-a", "文档"]},
+        ),
+        (
+            [
+                "query",
                 "Deep dive",
                 "--mode",
                 "global",
