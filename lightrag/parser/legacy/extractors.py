@@ -234,8 +234,53 @@ def _escape_table_cell(text: str) -> str:
     )
 
 
+def _inline_docx_notes(doc, budget) -> None:
+    """Put the text of each footnote and endnote where the body refers to it.
+
+    Word keeps the notes in parts of their own and leaves only a
+    ``w:footnoteReference`` / ``w:endnoteReference`` in the body. The text goes
+    in that place, a space on either side, as the RTF extractor reads a note.
+    Each note is read once, at its first reference outside
+    ``_DOCX_SKIPPED_INLINE``, so repeated references cannot multiply it, and a
+    reference inside a note is not followed. A note nothing refers to is not
+    shown by Word and is left out. Edits the body in place, so call it on a
+    document loaded for this extraction only.
+    """
+    from docx.opc.constants import RELATIONSHIP_TYPE  # type: ignore
+    from docx.oxml import OxmlElement, parse_xml  # type: ignore
+
+    for kind, reltype in (
+        ("footnote", RELATIONSHIP_TYPE.FOOTNOTES),
+        ("endnote", RELATIONSHIP_TYPE.ENDNOTES),
+    ):
+        try:
+            part = doc.part.part_related_by(reltype)
+        except (KeyError, ValueError):  # no such part, or an external target
+            continue
+        notes = {
+            note.get(_W + "id"): note
+            for note in parse_xml(part.blob).iterchildren(_W + kind)
+        }
+        for reference in list(doc.element.body.iter(f"{_W}{kind}Reference")):
+            if any(
+                node.tag in _DOCX_SKIPPED_INLINE for node in reference.iterancestors()
+            ):
+                continue
+            note = notes.pop(reference.get(_W + "id"), None)
+            if note is None:
+                continue
+            text = _docx_cell_text(note, budget).strip()
+            if text:
+                inline = OxmlElement("w:t")
+                inline.text = f" {text} "
+                reference.addprevious(inline)
+
+
 def _extract_docx(file_bytes: bytes) -> str:
-    """Extract DOCX content including tables in document order (synchronous)."""
+    """Extract DOCX content in document order (synchronous).
+
+    Includes tables, and footnotes and endnotes at their reference.
+    """
     from docx import Document  # type: ignore
 
     from lightrag.parser.docx.zip_budget import DocxTableExpansionBudget
@@ -243,6 +288,7 @@ def _extract_docx(file_bytes: bytes) -> str:
     docx_file = BytesIO(file_bytes)
     doc = Document(docx_file)
     budget = DocxTableExpansionBudget()
+    _inline_docx_notes(doc, budget)
 
     content_parts = []
     in_table = False

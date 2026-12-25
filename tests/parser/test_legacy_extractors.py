@@ -983,6 +983,84 @@ def test_extract_text_docx_leaves_out_runs_that_are_not_the_paragraph_text():
 
 
 @pytest.mark.offline
+def test_extract_text_docx_reads_notes_at_their_reference():
+    from docx.opc.constants import CONTENT_TYPE, RELATIONSHIP_TYPE
+    from docx.opc.packuri import PackURI
+    from docx.opc.part import Part
+
+    def reference(kind: str, note_id: int) -> str:
+        return f'<w:r><w:{kind}Reference w:id="{note_id}"/></w:r>'
+
+    def note(kind: str, note_id: int, *paragraphs: str) -> str:
+        body = "".join(f"<w:p>{content}</w:p>" for content in paragraphs)
+        return f'<w:{kind} w:id="{note_id}">{body}</w:{kind}>'
+
+    # Word starts a note with its own number and a space.
+    number = f"<w:r><w:footnoteRef/></w:r>{_run(' ')}"
+    footnotes = (
+        '<w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p>'
+        "</w:footnote>"
+        # A reference inside a note is not followed, not even to itself.
+        + note("footnote", 1, number + _run("Until 2027.") + reference("footnote", 1))
+        + note("footnote", 2, number + _run("Net of tax."), _run("See annex."))
+        + note("footnote", 3, _run("Not referred to."))
+        + note("footnote", 4, _run("Moved."))
+    )
+    # The same id names another note in the other part.
+    endnotes = note("endnote", 1, _run("Audited."))
+    paragraphs = [
+        _run("The rate is 4 %") + reference("footnote", 1) + _run("for all."),
+        # A note is read at its first reference only, and not at one in text
+        # that was deleted or moved away.
+        f'<w:moveFrom w:id="9" w:author="a">{reference("footnote", 4)}</w:moveFrom>'
+        + _run("Again")
+        + reference("footnote", 1)
+        + reference("footnote", 4)
+        + reference("footnote", 77)
+        + _run("end"),
+        _run("Total") + reference("endnote", 1),
+    ]
+
+    def build(document):
+        for content in paragraphs:
+            _append_xml(document, f"<w:p {_W_DECL}>{content}</w:p>")
+        _append_xml(
+            document,
+            f"<w:tbl {_W_DECL}><w:tblPr/><w:tblGrid><w:gridCol/><w:gridCol/></w:tblGrid>"
+            f"<w:tr><w:tc><w:p>{_run('Price')}{reference('footnote', 2)}</w:p></w:tc>"
+            f"<w:tc><w:p>{_run('35')}</w:p></w:tc></w:tr></w:tbl>",
+        )
+        for kind, notes, content_type, reltype in (
+            (
+                "footnotes",
+                footnotes,
+                CONTENT_TYPE.WML_FOOTNOTES,
+                RELATIONSHIP_TYPE.FOOTNOTES,
+            ),
+            (
+                "endnotes",
+                endnotes,
+                CONTENT_TYPE.WML_ENDNOTES,
+                RELATIONSHIP_TYPE.ENDNOTES,
+            ),
+        ):
+            part = Part(
+                PackURI(f"/word/{kind}.xml"),
+                content_type,
+                f"<w:{kind} {_W_DECL}>{notes}</w:{kind}>".encode(),
+                document.part.package,
+            )
+            document.part.relate_to(part, reltype)
+
+    assert extract_text(_built_docx_bytes(build), "docx") == (
+        "The rate is 4 % Until 2027. for all."
+        "\nAgain Moved. end"
+        "\nTotal Audited. "
+        "\n\nPrice Net of tax.<br>See annex. \t35"
+    )
+
+
+@pytest.mark.offline
 def test_extract_text_docx_keeps_document_order_and_reads_one_alternate_branch():
     mc = 'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"'
 
