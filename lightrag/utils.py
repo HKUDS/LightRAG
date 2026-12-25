@@ -1276,11 +1276,11 @@ def compute_args_hash(*args: Any) -> str:
     # Use 'replace' error handling to safely encode problematic Unicode characters
     # This replaces invalid characters with Unicode replacement character (U+FFFD)
     try:
-        return md5(args_str.encode("utf-8")).hexdigest()
+        return md5(args_str.encode("utf-8"), usedforsecurity=False).hexdigest()
     except UnicodeEncodeError:
         # Handle surrogate characters and other encoding issues
         safe_bytes = args_str.encode("utf-8", errors="replace")
-        return md5(safe_bytes).hexdigest()
+        return md5(safe_bytes, usedforsecurity=False).hexdigest()
 
 
 def _serialize_cache_variant(value: Any) -> str:

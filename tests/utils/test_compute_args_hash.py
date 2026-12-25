@@ -124,3 +124,46 @@ def test_two_args_with_surrogate_still_distinguishable():
     a = compute_args_hash("ab\udcff", "xy")
     b = compute_args_hash("ab", "\udcffxy")
     assert a != b, "Surrogate replacement must not collapse distinct fields"
+
+
+# ---------------------------------------------------------------------------
+# FIPS-mode OpenSSL refuses MD5 unless the caller says it is not security use.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def md5_refused_for_security(monkeypatch):
+    """Emulate a FIPS-enforcing OpenSSL: ``md5`` works only with
+    ``usedforsecurity=False`` (what ``hashlib`` does there, raising otherwise)."""
+    real_md5 = hashlib.md5
+
+    def strict_md5(data=b"", *, usedforsecurity=True):
+        if usedforsecurity:
+            raise ValueError("[digital envelope routines] unsupported")
+        return real_md5(data, usedforsecurity=False)
+
+    monkeypatch.setattr(hashlib, "md5", strict_md5)
+    monkeypatch.setattr("lightrag.utils.md5", strict_md5)
+    return real_md5
+
+
+def test_document_ids_are_computable_where_md5_is_refused(md5_refused_for_security):
+    """The hash is an identifier, never a credential. The ID is unchanged."""
+    assert (
+        compute_mdhash_id("hello", prefix="doc-")
+        == "doc-" + md5_refused_for_security(b"hello").hexdigest()
+    )
+    assert compute_args_hash("a", "b") == compute_args_hash("a", "b")
+
+
+def test_file_content_hash_is_computable_where_md5_is_refused(
+    md5_refused_for_security, tmp_path
+):
+    from lightrag.utils_pipeline import compute_file_content_hash
+
+    path = tmp_path / "doc.txt"
+    path.write_bytes(b"hello")
+    assert (
+        compute_file_content_hash(str(path))
+        == md5_refused_for_security(b"hello").hexdigest()
+    )
