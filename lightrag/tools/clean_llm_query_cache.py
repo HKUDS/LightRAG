@@ -92,8 +92,8 @@ class CleanupStats:
     successfully_deleted: int = 0
     failed_to_delete: int = 0
 
-    # Count by mode and cache_type after cleanup
-    counts_after: Dict[str, Dict[str, int]] = field(default_factory=dict)
+    # Count by mode and cache_type after cleanup; None if it could not be read
+    counts_after: Dict[str, Dict[str, int]] | None = field(default_factory=dict)
 
     # Error tracking
     errors: List[Dict[str, Any]] = field(default_factory=list)
@@ -125,6 +125,7 @@ class CleanupTool:
     def __init__(self):
         self.storage = None
         self.workspace = ""
+        self.failed = False
 
     def get_workspace_for_storage(self, storage_name: str) -> str:
         """Get workspace for a specific storage type
@@ -597,13 +598,16 @@ class CleanupTool:
             counts["query"] + counts["keywords"]
             for counts in stats.counts_before.values()
         )
-        total_after = sum(
-            counts["query"] + counts["keywords"]
-            for counts in stats.counts_after.values()
-        )
         print(f"  Total caches before:      {total_before:,}")
-        print(f"  Total caches after:       {total_after:,}")
-        print(f"  Net reduction:            {total_before - total_after:,}")
+        if stats.counts_after is None:
+            print("  Total caches after:       unknown (verification failed)")
+        else:
+            total_after = sum(
+                counts["query"] + counts["keywords"]
+                for counts in stats.counts_after.values()
+            )
+            print(f"  Total caches after:       {total_after:,}")
+            print(f"  Net reduction:            {total_before - total_after:,}")
 
         # Error details
         if stats.errors:
@@ -716,6 +720,7 @@ class CleanupTool:
             print("- Connection Status: ✓ Success")
 
         except Exception as e:
+            self.failed = True
             print(f"✗ Initialization failed: {e}")
             print(f"\nFor {storage_name}, you can configure using:")
             print("  1. Environment variables (highest priority)")
@@ -771,6 +776,7 @@ class CleanupTool:
             try:
                 counts = await self.count_query_caches(self.storage, storage_name)
             except Exception as e:
+                self.failed = True
                 print(f"✗ Counting failed: {e}")
                 await self.storage.finalize()
                 return
@@ -891,19 +897,20 @@ class CleanupTool:
                     self.storage, storage_name
                 )
             except Exception as e:
-                print(f"⚠️  Verification failed: {e}")
-                # Use zero counts if verification fails
-                stats.counts_after = {
-                    mode: {"query": 0, "keywords": 0} for mode in QUERY_MODES
-                }
+                print(f"✗ Verification failed: {e}")
+                stats.counts_after = None
+                stats.add_error(0, e, 0)
+
+            self.failed = bool(stats.errors)
 
             # Print final report
             self.print_cleanup_report(stats)
 
             # Print after statistics
-            self.print_cache_statistics(
-                stats.counts_after, "\n📊 Query Cache Statistics (After Cleanup):"
-            )
+            if stats.counts_after is not None:
+                self.print_cache_statistics(
+                    stats.counts_after, "\n📊 Query Cache Statistics (After Cleanup):"
+                )
 
             # Cleanup
             await self.storage.finalize()
@@ -911,6 +918,7 @@ class CleanupTool:
         except KeyboardInterrupt:
             print("\n\n✗ Cleanup interrupted by user")
         except Exception as e:
+            self.failed = True
             print(f"\n✗ Cleanup failed: {e}")
             import traceback
 
@@ -932,15 +940,18 @@ class CleanupTool:
                 pass
 
 
-async def async_main():
-    """Async main entry point"""
+async def async_main() -> int:
+    """Run the tool and return its exit status"""
     tool = CleanupTool()
     await tool.run()
+    return 1 if tool.failed else 0
 
 
 def main():
     """Synchronous entry point for CLI command"""
-    asyncio.run(async_main())
+    exit_code = asyncio.run(async_main())
+    if exit_code:
+        raise SystemExit(exit_code)
 
 
 if __name__ == "__main__":

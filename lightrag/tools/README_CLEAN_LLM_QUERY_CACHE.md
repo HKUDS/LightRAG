@@ -309,6 +309,11 @@ After cleanup completes, a detailed report includes:
 - Post-cleanup count verification
 - Before/after statistics comparison
 - Identifies partial cleanup scenarios
+- If the count fails, the remaining count is reported as unknown and the run as failed
+
+### Exit Code
+- `0` when the cleanup succeeded, was cancelled, or found nothing to delete
+- `1` when connecting, counting, deleting, persisting, or verifying failed
 
 ## Important Notes
 
