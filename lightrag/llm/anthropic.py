@@ -461,9 +461,6 @@ async def anthropic_complete_if_cache(
                 delta = getattr(event, "delta", None)
                 stop_reason = getattr(delta, "stop_reason", None)
                 if stop_reason == "refusal":
-                    # The request is billed: count what it spent first.
-                    if token_tracker and usage_counts:
-                        token_tracker.add_usage(_tracker_usage(usage_counts.get))
                     raise _refusal_error(getattr(delta, "stop_details", None))
                 if stop_reason in _TRUNCATION_STOP_REASONS:
                     truncation_stop_reason = stop_reason
@@ -480,18 +477,19 @@ async def anthropic_complete_if_cache(
                     yield text
             if tail := decoder.flush():
                 yield tail
-            if token_tracker and usage_counts:
-                token_tracker.add_usage(_tracker_usage(usage_counts.get))
-            if truncation_stop_reason is not None:
-                logger.warning(
-                    "Anthropic stream truncated by token limit "
-                    f"(stop_reason={truncation_stop_reason}), returning partial content"
-                )
-                yield TruncatedResponse("")
         except Exception as e:
             logger.error(f"Error in stream response: {str(e)}")
             raise
         finally:
+            # Even an interrupted stream can have usage from message_start.
+            # Report the last counts received once, without draining the stream
+            # or letting a tracker failure mask the original error or skip cleanup.
+            if token_tracker and usage_counts:
+                try:
+                    token_tracker.add_usage(_tracker_usage(usage_counts.get))
+                except Exception as tracker_error:
+                    logger.warning(f"Failed to record Anthropic usage: {tracker_error}")
+
             # Release the streaming response and the client. The generator owns
             # the client lifetime, so the caller never closes it; finally also
             # runs on GeneratorExit (early break) which the except clause above
@@ -511,6 +509,13 @@ async def anthropic_complete_if_cache(
                     await anthropic_async_client.close()
                 except Exception as close_error:
                     logger.warning(f"Failed to close Anthropic client: {close_error}")
+
+        if truncation_stop_reason is not None:
+            logger.warning(
+                "Anthropic stream truncated by token limit "
+                f"(stop_reason={truncation_stop_reason}), returning partial content"
+            )
+            yield TruncatedResponse("")
 
     return stream_response()
 
