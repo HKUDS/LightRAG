@@ -571,6 +571,9 @@ class _FakeLightRAG:
     async def get_rerank_queue_status(self):
         return self.rerank_queue_status_snapshot
 
+    def get_rate_limit_status(self):
+        return {}
+
 
 class _FakeOllamaAPI:
     def __init__(self, *_args, **_kwargs):

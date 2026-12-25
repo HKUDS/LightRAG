@@ -286,6 +286,7 @@ from lightrag.llm_roles import (
     _RoleLLMMixin,
     _RoleLLMState,
 )
+from lightrag.provider_rate_limit import ProviderRateLimiter
 from lightrag.storage_migrations import _StorageMigrationMixin
 
 # use the .env that is inside the current folder
@@ -1676,6 +1677,44 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     Declared at the end because field order is public API.
     """
 
+    # Provider rate limits (client-side pacing), declared at the end because
+    # field order is public API.
+
+    llm_requests_per_minute: int | None = field(
+        default=get_env_value("LLM_RPM", None, int, special_none=True)
+    )
+    """Most LLM calls started per minute, over all LLM roles together.
+
+    None or 0 (the default) sets no limit. Calls over the limit wait in the
+    worker queue instead of drawing 429s from the provider. Per process: the
+    API server divides it by its worker count. See
+    ``docs/ProviderRateLimits.md``."""
+
+    llm_tokens_per_minute: int | None = field(
+        default=get_env_value("LLM_TPM", None, int, special_none=True)
+    )
+    """Most LLM tokens per minute: estimated input plus ``max_tokens``.
+
+    Same rules as ``llm_requests_per_minute``."""
+
+    embedding_requests_per_minute: int | None = field(
+        default=get_env_value("EMBEDDING_RPM", None, int, special_none=True)
+    )
+    """Most embedding calls (batches) started per minute. Same rules as
+    ``llm_requests_per_minute``."""
+
+    embedding_tokens_per_minute: int | None = field(
+        default=get_env_value("EMBEDDING_TPM", None, int, special_none=True)
+    )
+    """Most embedded tokens per minute, counted with the content tokenizer.
+    Same rules as ``llm_requests_per_minute``."""
+
+    rerank_requests_per_minute: int | None = field(
+        default=get_env_value("RERANK_RPM", None, int, special_none=True)
+    )
+    """Most rerank calls started per minute. Same rules as
+    ``llm_requests_per_minute``."""
+
     def _mark_addon_params_dirty(self) -> None:
         self._addon_params_dirty = True
 
@@ -2109,6 +2148,22 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 "dispatches no workers, so rerank calls would never "
                 f"run); got {self.rerank_model_max_async}"
             )
+        # Built before any queue: the LLM one is shared by every role queue,
+        # including the ones a runtime role update rebuilds. A bad limit
+        # raises here, by the name of its field.
+        self._llm_rate_limiter = ProviderRateLimiter(
+            "LLM",
+            requests_per_minute=self.llm_requests_per_minute,
+            tokens_per_minute=self.llm_tokens_per_minute,
+        )
+        self._embedding_rate_limiter = ProviderRateLimiter(
+            "Embedding",
+            requests_per_minute=self.embedding_requests_per_minute,
+            tokens_per_minute=self.embedding_tokens_per_minute,
+        )
+        self._rerank_rate_limiter = ProviderRateLimiter(
+            "Rerank", requests_per_minute=self.rerank_requests_per_minute
+        )
         # Per-role seeds are checked here too, so a bad one is reported by
         # the name of the setting that supplied it and before any storage
         # object or the working directory is created.
@@ -2246,6 +2301,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 llm_timeout=self.default_rerank_timeout,
                 queue_name="Rerank func",
                 concurrency_group="rerank",
+                rate_limiter=self._rerank_rate_gate(),
             )(bind_rerank_timeout(self.rerank_model_func, self.default_rerank_timeout))
 
         # Init Embedding
@@ -2315,6 +2371,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 llm_timeout=self.default_embedding_timeout,
                 queue_name="Embedding func",
                 concurrency_group="embedding",
+                rate_limiter=self._embedding_rate_gate(),
             )(
                 bind_embedding_timeout(
                     self.embedding_func.func, self.default_embedding_timeout
