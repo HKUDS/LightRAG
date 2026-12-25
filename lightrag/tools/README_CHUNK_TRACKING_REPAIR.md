@@ -18,7 +18,9 @@ now-unknown incident relation rows could not all be cleaned up.
 The tool preserves an authoritative row for a live graph object when that row
 still exists. If the row is missing, it can reconstruct it only when a matching
 cached extraction result provides chunk-level evidence. It cannot invent
-evidence when both sources are missing.
+evidence when both sources are missing. As on ingestion, a cached relation is
+evidence for both of its endpoints, whether or not the chunk declares them as
+entities.
 
 This is not a general repair for every LightRAG consistency problem:
 
