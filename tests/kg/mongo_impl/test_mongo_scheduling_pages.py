@@ -46,6 +46,7 @@ _ROW_2 = {
     "created_at": "2026-01-02T00:00:00+00:00",
     "updated_at": "2026-01-02T00:00:00+00:00",
     "file_path": "b.txt",
+    "metadata": {"document_date": "2018-10"},
 }
 
 
@@ -475,6 +476,8 @@ async def test_get_docs_by_ids_returns_present_omits_missing():
     assert data.find_queries == [{"_id": {"$in": ["doc-1", "doc-2", "doc-missing"]}}]
     assert set(result) == {"doc-1", "doc-2"}
     assert result["doc-1"].status is DocStatus.PENDING
+    assert result["doc-1"].document_date is None
+    assert result["doc-2"].document_date == "2018-10"
 
 
 async def test_get_docs_by_ids_empty_input_issues_no_query():

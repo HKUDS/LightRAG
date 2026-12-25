@@ -41,6 +41,7 @@ from lightrag.base import (
     CursorPosition,
     BaseKVStorage,
     DocSchedulingRecord,
+    document_date_from_metadata,
     DocStatusPage,
     DocStatusStorage,
     DocStatus,
@@ -2174,6 +2175,7 @@ class RedisDocStatusStorage(DocStatusStorage):
                 track_id=row.get("track_id"),
                 has_custom_chunk_journal=isinstance(metadata, dict)
                 and isinstance(metadata.get(CUSTOM_CHUNK_PATCH_METADATA_KEY), dict),
+                document_date=document_date_from_metadata(metadata),
             )
         except (KeyError, TypeError, ValueError) as e:
             logger.error(f"[{self.workspace}] Unusable scheduling row {doc_id}: {e}")

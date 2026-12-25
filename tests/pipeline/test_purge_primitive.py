@@ -78,6 +78,11 @@ class _DocStatus(_KV):
             (self.data.get(doc_id) or {}).get("metadata", {}).get(KG_PURGE_METADATA_KEY)
         )
 
+    async def get_docs_by_ids(self, doc_ids, *, strict=False):
+        # Read by a rebuild's re-extraction for the documents' dates; none of
+        # the documents here has one.
+        return {}
+
 
 class _Vdb:
     def __init__(self):

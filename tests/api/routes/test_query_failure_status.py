@@ -121,11 +121,11 @@ def failing_rag(monkeypatch):
             query=AsyncMock(return_value=[chunk]),
             doc_filter_unavailable=lambda: None,
         ),
-        # Read only by a doc_ids request.
+        # Read by a doc_ids request, and for the retrieved chunk's document date.
         doc_status=SimpleNamespace(
             get_docs_by_ids=AsyncMock(
                 side_effect=lambda ids, strict: {
-                    i: SimpleNamespace(status=_DOC_STATUS[i])
+                    i: SimpleNamespace(status=_DOC_STATUS[i], document_date=None)
                     for i in ids
                     if i in _DOC_STATUS
                 }

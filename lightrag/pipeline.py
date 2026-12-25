@@ -150,13 +150,17 @@ from lightrag.utils_pipeline import (
     compute_parsed_content_hash,
     compute_text_content_hash,
     doc_status_custom_chunk_patch,
+    doc_status_document_date,
     doc_status_field,
     doc_status_parse_failure_fields,
     doc_status_transition_metadata,
+    DOCUMENT_DATE_METADATA_KEY,
+    fold_document_date_into_content_hash,
     get_duplicate_doc_by_content_hash,
     get_existing_doc_by_content_hash,
     has_known_document_source,
     input_dir_path,
+    normalize_document_date,
     normalize_document_file_path,
     doc_status_metadata_has_attempt_fields,
     doc_status_reset_metadata,
@@ -775,6 +779,7 @@ class _PipelineMixin:
         admission_token: str | None = None,
         from_scan: bool = False,
         source_digests: list[dict[str, Any] | None] | None = None,
+        document_dates: list[str | None] | None = None,
     ) -> str:
         """
         Pipeline for Processing Documents
@@ -840,6 +845,9 @@ class _PipelineMixin:
             source_digests: per-input ``{"sha256", "size"}`` (or ``None``) of
                 the exact bytes the record will process; stored as
                 ``metadata.source_sha256`` / ``source_size``.
+            document_dates: per-input document date (``YYYY``, ``YYYY-MM`` or
+                ``YYYY-MM-DD``; ``None`` / ``""`` for none), stored only as
+                ``metadata.document_date`` and folded into ``content_hash``.
 
         Returns:
             str: tracking ID for monitoring processing status
@@ -1003,6 +1011,19 @@ class _PipelineMixin:
                 return {}
             return source_digest_metadata[index] or {}
 
+        if document_dates is not None:
+            if len(document_dates) != len(input):
+                raise ValueError(
+                    "Number of document_dates must match the number of documents"
+                )
+            document_dates = [
+                normalize_document_date(document_date)
+                for document_date in document_dates
+            ]
+
+        def _document_date_at(index: int) -> str | None:
+            return document_dates[index] if document_dates is not None else None
+
         def _parse_engine_at(index: int, doc_format: str) -> str | None:
             if parse_engine is None:
                 return None
@@ -1109,7 +1130,12 @@ class _PipelineMixin:
             # Compute content hash: skip for pending_parse (content extracted later).
             content_hash: str | None = None
             if doc_format == FULL_DOCS_FORMAT_RAW:
-                content_hash = compute_text_content_hash(content or "")
+                # The date is part of the content: the same text under another
+                # date extracts differently, so it is not a duplicate.
+                content_hash = fold_document_date_into_content_hash(
+                    compute_text_content_hash(content or ""),
+                    _document_date_at(index),
+                )
 
             known_source = has_known_document_source(file_path_canonical)
             if ids is not None:
@@ -1227,6 +1253,10 @@ class _PipelineMixin:
                     # relative to it would name another file: no location.
                     metadata[SOURCE_LOCATION_METADATA_KEY] = source_file
             metadata.update(source_digest)
+            if document_date := _document_date_at(index):
+                # The only copy: extraction, rebuild and query context all
+                # read the date from this row.
+                metadata[DOCUMENT_DATE_METADATA_KEY] = document_date
             if metadata:
                 base["metadata"] = metadata
             return base
@@ -5840,6 +5870,16 @@ class _PipelineMixin:
                             ctx.pipeline_status,
                             ctx.pipeline_status_lock,
                             truncation_tally=truncation_tally,
+                            # From the status row already in hand: no read.
+                            document_dates=(
+                                {doc_id: document_date}
+                                if (
+                                    document_date := doc_status_document_date(
+                                        status_doc
+                                    )
+                                )
+                                else None
+                            ),
                         )
                     )
                     chunk_results = await entity_relation_task
@@ -6641,6 +6681,9 @@ class _PipelineMixin:
         assets, hashed with the body) and ``incomplete_drawings`` (the parser
         dropped an image, so this parse gets a document-scoped
         ``incomplete:<doc_id>`` marker and skips cross-filename content dedup).
+
+        A document date recorded on the doc_status row is folded into the
+        fingerprint, so equal text under another date is not a duplicate.
         """
         # Strip C0 control/separator chars (incl. \x1c-\x1f FS/GS/RS/US) from the
         # parsed body before it lands in full_docs — this is the single
@@ -6692,6 +6735,24 @@ class _PipelineMixin:
                 "no longer owns the pipeline"
             )
             return None
+
+        if content_hash and not incomplete_drawings:
+            # The parser has only the body; the date sits on the status row.
+            # Strict where the backend can tell an error from absence: a read
+            # failure taken for "undated" would store the undated fingerprint,
+            # and a dated document could then be dropped as a duplicate of an
+            # undated one. Failing the parse instead is retryable.
+            strict_reads = getattr(
+                self.doc_status, "supports_strict_point_reads", False
+            )
+            status_row = await (
+                self.doc_status.get_by_id_strict(doc_id)
+                if strict_reads
+                else self.doc_status.get_by_id(doc_id)
+            )
+            content_hash = fold_document_date_into_content_hash(
+                content_hash, doc_status_document_date(status_row)
+            )
 
         existing = await self.full_docs.get_by_id(doc_id)
         if isinstance(existing, dict):

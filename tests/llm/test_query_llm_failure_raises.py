@@ -70,6 +70,7 @@ def failing_rag(monkeypatch):
         relationships_vdb=None,
         chunk_kg_refs=None,
         text_chunks=SimpleNamespace(global_config=config),
+        doc_status=None,
         chunks_vdb=SimpleNamespace(
             cosine_better_than_threshold=0.0, query=AsyncMock(return_value=[chunk])
         ),

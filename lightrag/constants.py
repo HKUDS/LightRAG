@@ -468,6 +468,15 @@ PARSED_DIR_NAME = "__parsed__"  # Dir for parsed files (renamed from __enqueued_
 # include its staged chunk IDs. Lives here (not utils_pipeline) so that
 # base.py can derive the scheduling projection without an import cycle.
 CUSTOM_CHUNK_PATCH_METADATA_KEY = "custom_chunk_patch"
+# Public doc_status.metadata key holding the caller-supplied date the facts in
+# a document apply to (``YYYY``, ``YYYY-MM`` or ``YYYY-MM-DD``). Written once
+# at enqueue and stored nowhere else: extraction and query context read it
+# from the status row, and ``POST /documents/source_check`` compares a client's
+# date against it. It is part of what the document says, so ``content_hash``
+# folds it in (``fold_document_date_into_content_hash``); changing it means
+# deleting the document and inserting it again. Lives here for the same reason
+# as the key above.
+DOCUMENT_DATE_METADATA_KEY = "document_date"
 # Reserved doc_status.metadata key recording how far this document's KG write
 # has progressed (fail-closed purge). Stamped ``pre_graph`` when the
 # document enters PROCESSING and promoted to ``graph_mutation_started`` only
