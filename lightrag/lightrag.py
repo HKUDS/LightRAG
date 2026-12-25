@@ -161,6 +161,7 @@ from lightrag.query_validation import (
 from lightrag.chunker import chunking_by_token_size
 from lightrag.operate import (
     KGRebuildReport,
+    _append_file_paths,
     _truncate_vdb_content,
     collect_kg_merge_candidates,
     extract_entities,
@@ -5942,7 +5943,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         description, type and keywords but MERGES its provenance: the custom
         chunk joins the ``entity_chunks`` / ``relation_chunks`` row, the graph
         ``source_id`` and ``file_path``, and an existing relationship endpoint
-        gains the relationship's chunk. A merged relation keeps
+        gains the relationship's chunk and file. A merged relation keeps
         ``max(custom weight, stored weight, evidence count)``. Without the
         merge, deleting an earlier document would delete the curated object
         with it (see ``docs/ProgramingWithCore.md``, *Insert Custom KG*).
@@ -6253,8 +6254,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     Mutates ``entity_nodes`` / ``all_entities_data`` in place
                     and returns what the writes below need: the tracking rows,
                     the merged edge fields keyed by the sorted endpoint pair,
-                    the updated stored endpoints, and the ``source_id`` of each
-                    placeholder endpoint.
+                    the updated stored endpoints, and the ``source_id`` and
+                    relationship files of each placeholder endpoint.
                     """
                     limit_method = global_config["source_ids_limit_method"]
 
@@ -6278,19 +6279,32 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                         return full, changed
 
                     # Every chunk this call attributes to each entity: its own
-                    # declaration first, then each relationship naming it.
+                    # declaration first, then each relationship naming it. The
+                    # relationships' chunks are kept with their files, which
+                    # follow them into the entity's file_path.
                     entity_new_ids: dict[str, list[str]] = {
                         name: _real_graph_chunk_ids(node_data["source_id"])
                         for name, node_data in entity_nodes
                     }
                     first_relation_source: dict[str, str] = {}
+                    relation_chunk_files: dict[str, list[tuple[str, str]]] = {}
                     for relationship_data in deduped_relationships.values():
+                        relation_chunk_ids = _real_graph_chunk_ids(
+                            relationship_data["source_id"]
+                        )
+                        relation_file_path = normalize_document_file_path(
+                            relationship_data.get("file_path", "custom_kg")
+                        )
                         for name in (
                             relationship_data["src_id"],
                             relationship_data["tgt_id"],
                         ):
                             entity_new_ids.setdefault(name, []).extend(
-                                _real_graph_chunk_ids(relationship_data["source_id"])
+                                relation_chunk_ids
+                            )
+                            relation_chunk_files.setdefault(name, []).extend(
+                                (chunk_id, relation_file_path)
+                                for chunk_id in relation_chunk_ids
                             )
                             first_relation_source.setdefault(
                                 name, relationship_data["source_id"]
@@ -6316,6 +6330,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     entity_tracking: dict[str, dict[str, Any]] = {}
                     endpoint_updates: list[tuple[str, dict[str, Any]]] = []
                     placeholder_source_ids: dict[str, str] = {}
+                    placeholder_file_paths: dict[str, list[str]] = {}
                     for name in names:
                         stored = stored_nodes.get(name)
                         full, changed = _merge_tracking(
@@ -6336,6 +6351,19 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                         )
                         merged_source_id = GRAPH_FIELD_SEP.join(limited)
                         node_data = explicit.get(name)
+                        # Only a chunk that enters source_id brings its file: not
+                        # one past the cap, nor one the entity already cites.
+                        entering = set(limited)
+                        for cited in (node_data, stored):
+                            if cited is not None:
+                                entering.difference_update(
+                                    _real_graph_chunk_ids(cited.get("source_id"))
+                                )
+                        gained_paths = [
+                            path
+                            for chunk_id, path in relation_chunk_files.get(name, [])
+                            if chunk_id in entering
+                        ]
                         if node_data is not None:
                             if merged_source_id:
                                 node_data["source_id"] = merged_source_id
@@ -6343,21 +6371,36 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                                 node_data["file_path"] = _merge_paths(
                                     stored.get("file_path"), node_data["file_path"]
                                 )
+                            node_data["file_path"] = _append_file_paths(
+                                node_data["file_path"], gained_paths, global_config
+                            )
                             entity_vdb_data[name]["source_id"] = node_data["source_id"]
                             entity_vdb_data[name]["file_path"] = node_data["file_path"]
                         elif stored is not None:
                             # An existing endpoint keeps its own fields and
-                            # only gains the relationships' chunks.
+                            # only gains the relationships' chunks and files.
                             if merged_source_id and merged_source_id != stored.get(
                                 "source_id"
                             ):
                                 endpoint_updates.append(
-                                    (name, {**stored, "source_id": merged_source_id})
+                                    (
+                                        name,
+                                        {
+                                            **stored,
+                                            "source_id": merged_source_id,
+                                            "file_path": _append_file_paths(
+                                                stored.get("file_path"),
+                                                gained_paths,
+                                                global_config,
+                                            ),
+                                        },
+                                    )
                                 )
                         else:
                             placeholder_source_ids[name] = (
                                 merged_source_id or first_relation_source[name]
                             )
+                            placeholder_file_paths[name] = gained_paths
 
                     relation_tracking: dict[str, dict[str, Any]] = {}
                     merged_edges: dict[tuple[str, str], dict[str, Any]] = {}
@@ -6438,6 +6481,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                         "merged_edges": merged_edges,
                         "endpoint_updates": endpoint_updates,
                         "placeholder_source_ids": placeholder_source_ids,
+                        "placeholder_file_paths": placeholder_file_paths,
                     }
 
                 async def _do_graph_and_vdb_writes() -> None:
@@ -6455,6 +6499,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     merged_edges = provenance["merged_edges"]
                     endpoint_updates = provenance["endpoint_updates"]
                     placeholder_source_ids = provenance["placeholder_source_ids"]
+                    placeholder_file_paths = provenance["placeholder_file_paths"]
                     # Construct and verify the entity VDB payload BEFORE the
                     # first graph mutation below (entity_nodes batch upsert): if
                     # truncation fails (a deterministic, non-retryable
@@ -6585,6 +6630,14 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                                 node_source_id = placeholder_source_ids.get(
                                     need_insert_id, source_id
                                 )
+                                # This relationship's own file only when no
+                                # real chunk made it into source_id.
+                                node_file_path = _append_file_paths(
+                                    None,
+                                    placeholder_file_paths.get(need_insert_id)
+                                    or [file_path],
+                                    global_config,
+                                )
                                 missing_nodes.append(
                                     (
                                         need_insert_id,
@@ -6593,7 +6646,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                                             "source_id": node_source_id,
                                             "description": "UNKNOWN",
                                             "entity_type": "UNKNOWN",
-                                            "file_path": file_path,
+                                            "file_path": node_file_path,
                                             "created_at": int(time.time()),
                                         },
                                     )
@@ -6615,7 +6668,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                                     "source_id": node_source_id,
                                     "description": "UNKNOWN",
                                     "entity_type": "UNKNOWN",
-                                    "file_path": file_path,
+                                    "file_path": node_file_path,
                                 }
                                 existing_nodes.add(need_insert_id)
 

@@ -1870,9 +1870,9 @@ Writing an entity or relation that already exists replaces its `description`,
 `entity_type` and `keywords` with the custom values but **merges** its
 provenance: the custom chunk is added to the chunk tracking rows
 (`entity_chunks` / `relation_chunks`), to `source_id` and to `file_path`, and
-an existing relationship endpoint gains the relationship's chunk, as a document
-merge does. Deleting a document that contributed to the object therefore keeps
-it, attributed to the custom chunk.
+an existing relationship endpoint gains the relationship's chunk and file, as a
+document merge does. Deleting a document that contributed to the object
+therefore keeps it, attributed to the custom chunk.
 
 * Other Entity and Relation Operations
   - **create_entity**: Creates a new entity with specified attributes
