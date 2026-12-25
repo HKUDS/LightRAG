@@ -64,6 +64,12 @@ dependencies = [
 [project.optional-dependencies]
 hf-tokenizer = ["tokenizers>=0.20,<1"]
 
+# Optional accelerated split loop for the R chunker: a C++ implementation of the
+# same recursive algorithm that also reports exact source spans. Imported only
+# when installed; the built-in LangChain mirror stays the reference
+# implementation and the fallback, so chunk output is identical either way.
+fast-chunker = ["fast-text-splitter>=0.3.1,<0.4"]
+
 # Test framework dependencies (for CI/CD and testing)
 pytest = [
     "pytest>=8.4.2",

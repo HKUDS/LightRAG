@@ -14,6 +14,16 @@ Output cap is *not* enforced internally: oversized segments are produced
 when no separator can break them, and
 :func:`lightrag.utils.enforce_chunk_token_limit_before_embedding` does the
 final hard split before embedding.
+
+Optional accelerated split loop: when the MIT-licensed ``fast-text-splitter``
+package is installed, its C++ ``RecursiveSplitter.split_spans`` runs the same
+recursive algorithm and reports the same chunks with the same source offsets,
+so it replaces the inner loop without changing the output. The pure-Python
+mirror (:func:`_split_text_with_spans`) stays the reference implementation and
+the fallback; ``chunking_by_recursive_character(backend="langchain")`` forces
+it. LangChain remains required either way: its splitter still resolves the
+separator cascade, ``keep_separator`` and ``strip_whitespace`` defaults this
+function mirrors.
 """
 
 from __future__ import annotations
@@ -36,9 +46,38 @@ except ImportError:
     _LANGCHAIN_TEXT_SPLITTERS_AVAILABLE = False
     RecursiveCharacterTextSplitter = None  # type: ignore[assignment]
 
+# Optional accelerator, imported only when the operator installed it. It is a
+# C++ implementation of the algorithm mirrored below and its ``split_spans``
+# returns ``(chunk, start, end)`` with ``text[start:end] == chunk``, which is
+# exactly the span contract this module's own mirror produces.
+try:
+    from fast_text_splitter import RecursiveSplitter as _FastRecursiveSplitter
+except ImportError:
+    _FastRecursiveSplitter = None  # type: ignore[assignment]
+
+# ``chunking_by_recursive_character(backend=...)`` values.
+R_BACKEND_AUTO = "auto"
+R_BACKEND_LANGCHAIN = "langchain"
+
+# Set for the rest of the process the first time the optional backend raises.
+# One pathological text must not cost a failed attempt plus a warning per
+# document afterwards; the fallback is the reference implementation anyway.
+_fast_backend_disabled = False
+
 
 _SpanPiece = tuple[str, int, int]
 _SizedSpanPiece = tuple[_SpanPiece, int]
+
+
+def is_fast_backend_available() -> bool:
+    """Whether the optional accelerated split loop is in use for this process.
+
+    ``True`` only when ``fast-text-splitter`` imported and has not failed yet;
+    the chunker silently uses the built-in mirror otherwise, so this is for
+    diagnostics (startup logging, support questions), never for branching
+    behavior a caller depends on.
+    """
+    return _FastRecursiveSplitter is not None and not _fast_backend_disabled
 
 
 @dataclass(frozen=True)
@@ -319,6 +358,63 @@ def normalize_r_separators(separators: Sequence[str] | None) -> list[str] | None
     return inspect_r_separators(separators).separators
 
 
+def _split_text_with_fast_spans(
+    text: str,
+    *,
+    separators: Sequence[str],
+    chunk_size: int,
+    chunk_overlap: int,
+    length_function: Callable[[str], int],
+    keep_separator: bool | str,
+    strip_whitespace: bool,
+) -> list[_SpanPiece] | None:
+    """Run the optional C++ split loop, or return ``None`` for the mirror.
+
+    ``None`` means "use :func:`_split_text_with_spans`" and covers four cases:
+    the package is not installed, it already failed once in this process, it
+    failed just now, or it returned nothing for text the caller already
+    confirmed is not blank. A failure is logged once and then disables the
+    backend process-wide: chunking must never fail because an optional
+    accelerator misbehaves, but it must not be silent either.
+
+    An empty result is treated as a failure rather than passed on: the caller
+    would otherwise emit its degraded single-chunk fallback and lose the
+    split, which is exactly the kind of silent difference this backend is not
+    allowed to introduce.
+
+    The separators are passed explicitly rather than left to the backend's own
+    defaults, so the cascade LangChain resolved is the cascade that runs.
+    """
+    global _fast_backend_disabled
+    splitter_class = _FastRecursiveSplitter
+    if splitter_class is None or _fast_backend_disabled:
+        return None
+    try:
+        splitter = splitter_class(
+            chunk_size=chunk_size,
+            chunk_overlap=chunk_overlap,
+            separators=list(separators),
+            keep_separator=keep_separator,
+            strip_whitespace=strip_whitespace,
+            length_function=length_function,
+        )
+        pieces = [
+            (body, int(start), int(end))
+            for body, start, end in splitter.split_spans(text)
+        ]
+    except Exception as exc:
+        _fast_backend_disabled = True
+        logger.warning(
+            "[recursive_character] optional fast-text-splitter backend failed "
+            "(%s: %s); using the built-in splitter for the rest of this "
+            "process.",
+            type(exc).__name__,
+            exc,
+        )
+        return None
+    return pieces or None
+
+
 def _split_text_with_spans(
     text: str,
     *,
@@ -442,6 +538,7 @@ def chunking_by_recursive_character(
     *,
     chunk_overlap_token_size: int = 100,
     separators: list[str] | None = None,
+    backend: str = R_BACKEND_AUTO,
 ) -> list[dict[str, Any]]:
     """Recursive character splitter — the ``"R"`` chunking strategy.
 
@@ -459,6 +556,13 @@ def chunking_by_recursive_character(
             truncated; if nothing survives, the call behaves as ``None``.
             Bounding is silent — see :func:`inspect_r_separators` to obtain the
             correction detail yourself.
+        backend: Which implementation of the split loop to use. ``"auto"``
+            (default) uses the optional ``fast-text-splitter`` package when it
+            is installed and this process has not seen it fail, because it
+            produces the same chunks and spans faster. ``"langchain"`` forces
+            the built-in mirror. Both share the same LangChain-resolved
+            defaults, so the choice never changes the output — see
+            :func:`is_fast_backend_available` for the current state.
 
     Raises:
         ValueError: If ``chunk_token_size < 1``. This function does not apply
@@ -473,11 +577,18 @@ def chunking_by_recursive_character(
             re-checked here rather than left to surface as LangChain's own
             uncontrolled ``ValueError`` from deep inside the splitter
             constructor.
+        ValueError: If ``backend`` is neither ``"auto"`` nor ``"langchain"``.
 
     Returns:
         Ordered list of ``{"tokens", "content", "chunk_order_index"}``
         dicts.
     """
+    if backend not in (R_BACKEND_AUTO, R_BACKEND_LANGCHAIN):
+        raise ValueError(
+            f"backend must be {R_BACKEND_AUTO!r} or {R_BACKEND_LANGCHAIN!r}, "
+            f"got {backend!r}"
+        )
+
     if not _LANGCHAIN_TEXT_SPLITTERS_AVAILABLE:
         raise ImportError(
             "langchain-text-splitters is required for the 'R' chunking "
@@ -547,17 +658,32 @@ def chunking_by_recursive_character(
     # token-based ``length_function`` is in play, and text-search recovery is
     # ambiguous for repeated blocks. Instead we mirror LangChain's split/merge
     # control flow while carrying each split unit's source offsets through it.
-    pieces = _split_text_with_spans(
-        content,
-        base_offset=0,
-        separators=list(splitter._separators),
-        chunk_size=int(splitter._chunk_size),
-        chunk_overlap=int(splitter._chunk_overlap),
-        length_function=length_function,
-        keep_separator=splitter._keep_separator,
-        is_separator_regex=bool(splitter._is_separator_regex),
-        strip_whitespace=bool(splitter._strip_whitespace),
-    )
+    # The optional C++ backend implements that same loop and span contract; it
+    # is skipped when the cascade carries regex separators (the mirror's own
+    # regex handling must stay authoritative then).
+    pieces: list[_SpanPiece] | None = None
+    if backend == R_BACKEND_AUTO and not splitter._is_separator_regex:
+        pieces = _split_text_with_fast_spans(
+            content,
+            separators=list(splitter._separators),
+            chunk_size=int(splitter._chunk_size),
+            chunk_overlap=int(splitter._chunk_overlap),
+            length_function=length_function,
+            keep_separator=splitter._keep_separator,
+            strip_whitespace=bool(splitter._strip_whitespace),
+        )
+    if pieces is None:
+        pieces = _split_text_with_spans(
+            content,
+            base_offset=0,
+            separators=list(splitter._separators),
+            chunk_size=int(splitter._chunk_size),
+            chunk_overlap=int(splitter._chunk_overlap),
+            length_function=length_function,
+            keep_separator=splitter._keep_separator,
+            is_separator_regex=bool(splitter._is_separator_regex),
+            strip_whitespace=bool(splitter._strip_whitespace),
+        )
     results: list[dict[str, Any]] = []
     for raw_body, start_index, end_index in pieces:
         left = 0

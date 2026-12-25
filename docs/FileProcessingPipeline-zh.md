@@ -657,6 +657,8 @@ chunker(tokenizer, content, chunk_token_size, **strategy_kwargs)   (分块时按
 
   有一种修正并不是收敛：`addon_params['chunker']` 的 `separators` 若既不是 list/tuple 也不是 `None`，该键会被**整个移除**并单独告警。原因是裸 `str` 满足 `Sequence[str]`——对它做边界收敛会按字符迭代，把一处笔误改写成 64 个单字符的级联，此后看上去完全像是有意为之。移除该键则让切分器走它文档化的 `separators=None` 路径。**HTTP 请求体则是直接拒绝**：请求模型对两条上限都会抛出校验错误，因此 `/documents/text` 等接口返回 **422**，不会走丢弃、截断或回退中的任何一条。数值上限各处相同，但对越界的响应刻意不同——发起 HTTP 请求的调用方就在现场能读到错误，写环境变量的人不在。
 
+**可选更快的后端。** 安装 MIT 许可的 `fast-text-splitter` 包（`pip install lightrag-hku[fast-chunker]`）后，R 分块器会改用它的 C++ `RecursiveSplitter.split_spans` 执行切分循环，替代内置的纯 Python 实现。两者产出的 chunk 与 source span 完全一致，只是更快——在 `cl100k_base` 的真实文档上端到端约 1.2x，剩余时间主要是分词器本身，两种实现调用它的次数相同。配置无需改动，`chunk_options` 快照也不记录用的是哪一种实现，因此增删该包都不需要重新分块。后端若抛错，本进程后续一律回退到内置实现，并只告警一次。直接 SDK 调用方可用 `chunking_by_recursive_character(backend="langchain")` 强制走内置路径；`is_fast_backend_available()` 报告当前状态。
+
 #### V —— 语义向量
 
 - **`CHUNK_V_SIZE`** —— 未设，int。
