@@ -186,13 +186,28 @@ def get_embedding_prefix_config(env_key: str) -> tuple[str | None, bool]:
 
 
 def validate_auth_configuration(args: argparse.Namespace) -> None:
-    """Reject insecure JWT auth settings before the API starts."""
+    """Reject insecure JWT auth and login limiter settings before the API starts."""
     auth_accounts = (getattr(args, "auth_accounts", "") or "").strip()
     token_secret = (getattr(args, "token_secret", "") or "").strip()
 
     if auth_accounts and (not token_secret or token_secret == DEFAULT_TOKEN_SECRET):
         raise ValueError(
             "TOKEN_SECRET must be explicitly set to a non-default value when AUTH_ACCOUNTS is configured."
+        )
+
+    # LoginRateLimiter silently turns off when either bound is not positive.
+    # Only the documented LOGIN_MAX_FAILED_ATTEMPTS=0 may do that.
+    max_attempts = getattr(args, "login_max_failed_attempts", 5)
+    window_seconds = getattr(args, "login_lockout_window_seconds", 300)
+    if (
+        auth_accounts
+        and max_attempts != 0
+        and (max_attempts < 0 or window_seconds <= 0)
+    ):
+        raise ValueError(
+            "LOGIN_MAX_FAILED_ATTEMPTS and LOGIN_LOCKOUT_WINDOW_SECONDS must be "
+            f"positive (got {max_attempts} and {window_seconds}). Set "
+            "LOGIN_MAX_FAILED_ATTEMPTS=0 to disable the login rate limit."
         )
 
 

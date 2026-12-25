@@ -7,6 +7,7 @@ import pytest
 from fastapi import HTTPException
 from starlette.status import HTTP_403_FORBIDDEN
 
+from lightrag.api.config import DEFAULT_TOKEN_SECRET
 from lightrag.api.passwords import BCRYPT_PASSWORD_PREFIX, hash_password
 from lightrag.tools.hash_password import main as hash_password_main
 from lightrag.utils import logger as lightrag_logger
@@ -260,24 +261,67 @@ def test_auth_accounts_bcrypt_entry_after_comma_space(monkeypatch):
     assert handler.verify_password("user1", "user_pass")
 
 
-def test_initialize_config_rejects_default_token_secret_with_auth_accounts():
+@pytest.mark.parametrize(
+    ("settings", "message"),
+    [
+        pytest.param(
+            {"token_secret": DEFAULT_TOKEN_SECRET},
+            "TOKEN_SECRET must be explicitly set",
+            id="default-token-secret",
+        ),
+        # Either value turns the login limiter off, and neither is documented to.
+        pytest.param(
+            {"login_max_failed_attempts": -1, "login_lockout_window_seconds": 60.0},
+            r"LOGIN_LOCKOUT_WINDOW_SECONDS must be positive \(got -1 and 60\.0\)",
+            id="negative-login-attempts",
+        ),
+        pytest.param(
+            {"login_max_failed_attempts": 3, "login_lockout_window_seconds": 0.0},
+            r"LOGIN_LOCKOUT_WINDOW_SECONDS must be positive \(got 3 and 0\.0\)",
+            id="zero-login-window",
+        ),
+    ],
+)
+def test_initialize_config_rejects_insecure_auth_settings(settings, message):
     config = import_real_api_module("lightrag.api.config")
 
     insecure_args = SimpleNamespace(
-        auth_accounts="admin:admin_pass",
-        token_secret=config.DEFAULT_TOKEN_SECRET,
+        **{
+            "auth_accounts": "admin:admin_pass",
+            "token_secret": "custom-jwt-secret-that-is-at-least-32-bytes",
+            **settings,
+        }
     )
 
-    with pytest.raises(ValueError, match="TOKEN_SECRET must be explicitly set"):
+    with pytest.raises(ValueError, match=message):
         config.initialize_config(insecure_args, force=True)
 
 
-def test_initialize_config_allows_custom_token_secret_with_auth_accounts():
+@pytest.mark.parametrize(
+    "settings",
+    [
+        pytest.param({}, id="login-limits-unset"),
+        # LOGIN_MAX_FAILED_ATTEMPTS=0 is the documented off switch.
+        pytest.param(
+            {"login_max_failed_attempts": 0, "login_lockout_window_seconds": 0.0},
+            id="login-limit-disabled",
+        ),
+        # Without accounts /login checks no password, so the limiter is unused.
+        pytest.param(
+            {"auth_accounts": "", "login_lockout_window_seconds": 0.0},
+            id="login-limit-unused",
+        ),
+    ],
+)
+def test_initialize_config_allows_valid_auth_settings(settings):
     config = import_real_api_module("lightrag.api.config")
 
     secure_args = SimpleNamespace(
-        auth_accounts="admin:admin_pass",
-        token_secret="custom-jwt-secret-that-is-at-least-32-bytes",
+        **{
+            "auth_accounts": "admin:admin_pass",
+            "token_secret": "custom-jwt-secret-that-is-at-least-32-bytes",
+            **settings,
+        }
     )
 
     initialized = config.initialize_config(secure_args, force=True)
