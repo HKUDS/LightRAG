@@ -338,8 +338,8 @@ def _incomplete_reason(terminal: Any) -> str:
     return str(reason) if reason is not None else "unknown"
 
 
-def _extract_refusal(response: Any) -> str:
-    """Extract refusal text from a Responses payload.
+def _extract_refusal(response: Any) -> str | None:
+    """Return refusal text (possibly empty), or None if no refusal part exists.
 
     A refused turn carries ``refusal`` content parts instead of ``output_text``
     ones, so the body walk in :func:`_extract_text` sees nothing and the
@@ -351,10 +351,8 @@ def _extract_refusal(response: Any) -> str:
             continue
         for part in getattr(item, "content", None) or []:
             if getattr(part, "type", None) == "refusal":
-                text = getattr(part, "refusal", None)
-                if text:
-                    parts.append(text)
-    return "".join(parts)
+                parts.append(getattr(part, "refusal", None) or "")
+    return "".join(parts).strip() if parts else None
 
 
 def _usage_counts(usage: Any) -> dict[str, int]:
@@ -876,8 +874,8 @@ async def _stream_response(
             # Same fallback as `_extract_text`: a server that populates the
             # terminal payload but does not emit the refusal events would
             # otherwise end the iterator empty and successful.
-            refusal = _extract_refusal(final_terminal).strip()
-        if refusal or refusal_seen:
+            refusal = _extract_refusal(final_terminal)
+        if refusal is not None or refusal_seen:
             error_message = (
                 "OpenAI Responses stream refused the request: "
                 f"{refusal or 'no reason given'}"
@@ -1063,9 +1061,11 @@ async def _handle_non_streaming(
         # refused turn carries `refusal` content parts, which the body walk
         # skips, so without this the refusal would be reported as "model
         # produced no output" and its reason discarded.
-        refusal = _extract_refusal(response).strip()
-        if refusal:
-            error_message = f"OpenAI Responses request was refused: {refusal}"
+        refusal = _extract_refusal(response)
+        if refusal is not None:
+            error_message = (
+                f"OpenAI Responses request was refused: {refusal or 'no reason given'}"
+            )
             logger.error(error_message)
             raise ResponseRefusedError(error_message)
 
