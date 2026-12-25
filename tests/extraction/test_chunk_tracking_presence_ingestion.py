@@ -20,10 +20,18 @@ by twin tests so the guard is narrowed, not widened.
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 import lightrag.operate as operate
-from lightrag.operate import _merge_edges_then_upsert, _merge_nodes_then_upsert
+from lightrag.constants import GRAPH_FIELD_SEP
+from lightrag.kg.shared_storage import initialize_share_data
+from lightrag.operate import (
+    _merge_edges_then_upsert,
+    _merge_nodes_then_upsert,
+    merge_nodes_and_edges,
+)
 from lightrag.utils import make_relation_chunk_key
 
 pytestmark = pytest.mark.offline
@@ -322,3 +330,91 @@ async def test_edge_endpoint_update_seeds_from_graph_when_row_absent(
         assert g.nodes[name]["source_id"] == source_id
         assert g.nodes[name]["file_path"] == file_path
     assert [row["file_path"] for row in entity_vdb.rows.values()] == [file_path] * 2
+
+
+# --- description of an entity named only as a relation endpoint -------------
+
+
+async def _merge_document(
+    graph, entity_vdb, entity_chunks, source_id, edges, nodes=(), **config
+):
+    """Run one document through the whole merge. ``edges`` maps B to a text."""
+    initialize_share_data()
+    await merge_nodes_and_edges(
+        [
+            (
+                {name: [_node(source_id)] for name in nodes},
+                {
+                    ("A", name): [_rel(source_id) | {"description": text}]
+                    for name, text in edges.items()
+                },
+            )
+        ],
+        graph,
+        entity_vdb,
+        _MemVdb(),
+        _cfg() | config,
+        pipeline_status={"history_messages": []},
+        pipeline_status_lock=asyncio.Lock(),
+        entity_chunks_storage=entity_chunks,
+        relation_chunks_storage=_MemKV(),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("config", "stored_type", "second_nodes", "expected"),
+    [
+        # The second document repeats one relation and adds one.
+        ({}, None, (), ["A-B", "A-C", "A-D"]),
+        # Its chunk is past the entity's KEEP cap, so it adds nothing.
+        ({"max_source_ids_per_entity": 1}, None, (), ["A-B", "A-C"]),
+        # FIFO caps source_id only, as it does for entity records.
+        (
+            {"max_source_ids_per_entity": 1, "source_ids_limit_method": "FIFO"},
+            None,
+            (),
+            ["A-B", "A-C", "A-D"],
+        ),
+        # An entity with a real type has a description of its own.
+        ({}, "person", (), ["A-B", "A-C"]),
+        # So does one the document extracts as an entity.
+        ({}, None, ("A",), ["A-B", "A-C", "Entity A"]),
+    ],
+    ids=["new_relation", "keep_cap", "fifo_cap", "typed", "extracted"],
+)
+async def test_relation_only_entity_is_described_by_all_its_relations(
+    config, stored_type, second_nodes, expected
+):
+    """An entity named only as an endpoint has no record of its own, so its
+    description comes from its relations: every one of them, in the graph node
+    and in the text its vector is made from. A deletion rebuild already reads
+    them all."""
+    graph, vdb, entity_chunks = _MemGraph(), _MemVdb(), _MemKV()
+
+    await _merge_document(
+        graph, vdb, entity_chunks, "c1", {"B": "A-B", "C": "A-C"}, **config
+    )
+    assert sorted(graph.nodes["A"]["description"].split(GRAPH_FIELD_SEP)) == [
+        "A-B",
+        "A-C",
+    ]
+    assert graph.nodes["B"]["description"] == "A-B"
+
+    if stored_type:
+        graph.nodes["A"]["entity_type"] = stored_type
+    await _merge_document(
+        graph,
+        vdb,
+        entity_chunks,
+        "c2",
+        {"B": "A-B", "D": "A-D"},
+        second_nodes,
+        **config,
+    )
+
+    node = graph.nodes["A"]
+    assert sorted(node["description"].split(GRAPH_FIELD_SEP)) == expected
+    (row,) = [row for row in vdb.rows.values() if row["entity_name"] == "A"]
+    assert row["content"] == f"A\n{node['description']}"
+    assert row["source_id"] == node["source_id"]

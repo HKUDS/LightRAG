@@ -4071,6 +4071,105 @@ async def _merge_edges_then_upsert(
         )
 
 
+async def _merge_relation_only_description(
+    entity_name: str,
+    relations: list[tuple[str, set[str]]],
+    knowledge_graph_inst: BaseGraphStorage,
+    entity_vdb: BaseVectorStorage | None,
+    global_config: dict,
+    pipeline_status: dict | None = None,
+    pipeline_status_lock=None,
+    llm_response_cache: BaseKVStorage | None = None,
+    status_logger: PipelineStatusLogger | None = None,
+    truncation_tally: TokenLimitTruncationTally | None = None,
+    truncation_write_ahead: Callable[[TokenLimitTruncationTally], Awaitable[None]]
+    | None = None,
+) -> None:
+    """Add the descriptions of merged relations to an endpoint without a record.
+
+    ``relations`` holds each relation's merged description and the chunks this
+    batch extracted it from. Only an ``UNKNOWN`` node is changed: a typed one
+    has a description of its own. Call it with the entity's keyed lock held,
+    after the relations are merged. Rules and residues: *Endpoints kept by
+    their edges* in ``docs/design/PurgeRecoveryContract.md``.
+    """
+    node = await knowledge_graph_inst.get_node(entity_name)
+    if not node or str(node.get("entity_type") or "UNKNOWN").upper() != "UNKNOWN":
+        return
+
+    # Same rule as entity records: a chunk past the KEEP cap adds no text.
+    limit_method = (
+        global_config.get("source_ids_limit_method") or SOURCE_IDS_LIMIT_METHOD_KEEP
+    )
+    if limit_method == SOURCE_IDS_LIMIT_METHOD_KEEP:
+        kept_chunks = set((node.get("source_id") or "").split(GRAPH_FIELD_SEP))
+        relations = [item for item in relations if item[1] & kept_chunks]
+
+    stored = [
+        text
+        for text in (node.get("description") or "").split(GRAPH_FIELD_SEP)
+        if text.strip()
+    ]
+    description_list, already_fragment = _combine_descriptions_dedup(
+        stored,
+        [text for merged, _ in relations for text in merged.split(GRAPH_FIELD_SEP)],
+    )
+    if len(description_list) == already_fragment:
+        return
+
+    if pipeline_status is not None and pipeline_status_lock is not None:
+        async with pipeline_status_lock:
+            if pipeline_status.get("cancellation_requested", False):
+                raise PipelineCancelledException("User cancelled during entity summary")
+
+    description, llm_was_used = await _handle_entity_relation_summary(
+        "Entity",
+        entity_name,
+        description_list,
+        GRAPH_FIELD_SEP,
+        global_config,
+        llm_response_cache,
+        truncation_tally=truncation_tally,
+        truncation_write_ahead=truncation_write_ahead,
+    )
+
+    # Verify vector content before publishing the corresponding node.
+    vdb_data = None
+    if entity_vdb is not None:
+        vdb_data = {
+            compute_mdhash_id(entity_name, prefix="ent-"): {
+                "content": _truncate_vdb_content(
+                    f"{entity_name}\n{description}",
+                    global_config,
+                    f"entity:{entity_name}",
+                ),
+                "entity_name": entity_name,
+                "source_id": node.get("source_id", ""),
+                "entity_type": node.get("entity_type") or "UNKNOWN",
+                "file_path": node.get("file_path") or "unknown_source",
+            }
+        }
+    await knowledge_graph_inst.upsert_node(
+        entity_name, node_data={**node, "description": description}
+    )
+    if vdb_data is not None:
+        await safe_vdb_operation_with_exception(
+            operation=lambda payload=vdb_data: entity_vdb.upsert(payload),
+            operation_name="relation_only_entity_upsert",
+            entity_name=entity_name,
+            max_retries=3,
+            retry_delay=0.1,
+        )
+
+    message = (
+        f"{'LLMmrg' if llm_was_used else 'Merged'} from relations: `{entity_name}` | "
+        f"{already_fragment}+{len(description_list) - already_fragment}"
+    )
+    logger.info(message)
+    if status_logger is not None:
+        status_logger.log(message)
+
+
 def collect_kg_merge_candidates(
     chunk_results: list,
 ) -> tuple[set[str], set[tuple[str, str]]]:
@@ -4171,6 +4270,10 @@ async def merge_nodes_and_edges(
        when empty; a failure here aborts the merge before mutation.
     1. Phase 1: Process all entities concurrently
     2. Phase 2: Process all relationships concurrently (may add missing entities)
+    3. Phase 3: Describe the endpoints no chunk of the batch extracted as an
+       entity by all their merged relations. Phase 2 creates such an entity
+       from one relation; doing the rest here costs one summary per entity,
+       not one per relation.
 
     Args:
         chunk_results: List of tuples (maybe_nodes, maybe_edges) containing extracted entities and relationships
@@ -4365,6 +4468,7 @@ async def merge_nodes_and_edges(
 
     entity_tasks: list[asyncio.Task] = []
     edge_tasks: list[asyncio.Task] = []
+    description_tasks: list[asyncio.Task] = []
     try:
         # Get max async tasks limit from global_config for semaphore control
         graph_max_async = global_config.get("llm_model_max_async", 4) * 2
@@ -4460,6 +4564,8 @@ async def merge_nodes_and_edges(
             pipeline_status["latest_message"] = log_message
             append_pipeline_history(pipeline_status, log_message)
 
+        merged_descriptions: dict[tuple[str, str], str] = {}
+
         async def _locked_process_edges(edge_key, edges):
             async with semaphore:
                 # Check for cancellation before processing edges
@@ -4505,6 +4611,9 @@ async def merge_nodes_and_edges(
                         if edge_data is None:
                             return None, []
 
+                        merged_descriptions[edge_key] = (
+                            edge_data.get("description") or ""
+                        )
                         return edge_data, added_entities
 
                     except Exception as e:
@@ -4563,6 +4672,59 @@ async def merge_nodes_and_edges(
             )
             await asyncio.sleep(0)
 
+        # ===== Phase 3: Describe relation-only endpoints by their relations =====
+        endpoint_relations: dict[str, list[tuple[str, set[str]]]] = defaultdict(list)
+        for i, (edge_key, edges) in enumerate(all_edges.items(), start=1):
+            if edge_key in merged_descriptions:
+                relation = (
+                    merged_descriptions[edge_key],
+                    {edge["source_id"] for edge in edges if edge.get("source_id")},
+                )
+                for name in edge_key:
+                    if name not in all_nodes:
+                        endpoint_relations[name].append(relation)
+            await _cooperative_yield(i, every=32)
+        # An entity Phase 2 created from its only relation is complete.
+        for added_entity in all_added_entities:
+            if len(endpoint_relations.get(added_entity["entity_name"], ())) == 1:
+                del endpoint_relations[added_entity["entity_name"]]
+
+        async def _locked_describe_endpoint(entity_name, relations):
+            async with semaphore:
+                workspace = global_config.get("workspace", "")
+                namespace = f"{workspace}:GraphDB" if workspace else "GraphDB"
+                async with get_storage_keyed_lock(
+                    [entity_name], namespace=namespace, enable_logging=False
+                ):
+                    try:
+                        await _merge_relation_only_description(
+                            entity_name,
+                            relations,
+                            knowledge_graph_inst,
+                            entity_vdb,
+                            global_config,
+                            pipeline_status,
+                            pipeline_status_lock,
+                            llm_response_cache,
+                            status_logger=status_logger,
+                            truncation_tally=summary_tally,
+                            truncation_write_ahead=truncation_write_ahead,
+                        )
+                    except Exception as e:
+                        logger.error(f"Error describing entity `{entity_name}`: {e}")
+                        raise create_prefixed_exception(e, f"`{entity_name}`") from e
+
+        for i, (entity_name, relations) in enumerate(
+            endpoint_relations.items(), start=1
+        ):
+            description_tasks.append(
+                asyncio.create_task(_locked_describe_endpoint(entity_name, relations))
+            )
+            await _cooperative_yield(i, every=16)
+        await wait_tasks_with_drain(
+            description_tasks, context=f"relation-only entities {doc_id}"
+        )
+
         # NOTE: the recovery indexes are written (and flushed) in Phase 0, BEFORE
         # graph mutation. The historical post-merge "Phase 3" write — which
         # derived the rows from in-memory merge results and swallowed its own
@@ -4577,7 +4739,7 @@ async def merge_nodes_and_edges(
         # has begun. Same exit rule as extract_entities: stop and collect
         # every scheduled writer first. Tasks already drained by
         # wait_tasks_with_drain are done, so this is then a no-op.
-        await cancel_and_drain_tasks(entity_tasks + edge_tasks)
+        await cancel_and_drain_tasks(entity_tasks + edge_tasks + description_tasks)
         raise
     finally:
         # On EVERY exit — the inter-phase await points (sleep(0) yields,
