@@ -106,7 +106,13 @@ async def test_a_slow_call_is_cancelled_at_its_timeout():
     registry.emit([_event("doc-1")])
     await asyncio.wait_for(started.wait(), timeout=5)
 
-    await _wait_for(lambda: registry.stats()[0]["failed"] == 1)
+    # The timeout is real time: poll with a real (small) sleep so a fast event
+    # loop cannot spin through the bound before it expires.
+    for _ in range(100):
+        if registry.stats()[0]["failed"] == 1:
+            break
+        await asyncio.sleep(0.01)
+    assert registry.stats()[0]["failed"] == 1
     assert cancelled.is_set()
     assert registry.stats()[0]["delivered"] == 0
 
