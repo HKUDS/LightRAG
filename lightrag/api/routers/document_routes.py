@@ -1690,9 +1690,9 @@ class DocumentManager:
         with os.scandir(self.input_dir) as entries:
             for entry in entries:
                 file_path = Path(entry.path)
-                # Suffix comparison is case-sensitive, matching the per-suffix glob
-                # this replaced; ``__parsed__`` and any other directory is skipped.
-                if file_path.suffix not in suffixes or not file_path.is_file():
+                # Suffix case is ignored, as at upload (``parser_suffix``);
+                # ``__parsed__`` and any other directory is skipped.
+                if file_path.suffix.lower() not in suffixes or not file_path.is_file():
                     continue
                 if file_path in self.indexed_files:
                     continue

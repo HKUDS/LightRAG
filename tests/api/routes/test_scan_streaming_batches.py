@@ -274,6 +274,7 @@ def test_iter_new_files_is_lazy_and_skips_directories(tmp_path, monkeypatch):
     doc_manager = DocumentManager(str(tmp_path))
     (doc_manager.input_dir / "a.txt").write_text("a", encoding="utf-8")
     (doc_manager.input_dir / "b.txt").write_text("b", encoding="utf-8")
+    (doc_manager.input_dir / "SCAN.TXT").write_text("c", encoding="utf-8")
     (doc_manager.input_dir / "trap.txt").mkdir()
     (doc_manager.input_dir / "ignored.bin").write_text("x", encoding="utf-8")
 
@@ -307,8 +308,9 @@ def test_iter_new_files_is_lazy_and_skips_directories(tmp_path, monkeypatch):
         assert first.name == "a.txt"
         stream.close()
 
+    # An upper-case suffix is discovered too: upload accepts the same name.
     names = {path.name for path in doc_manager.iter_new_files()}
-    assert names == {"a.txt", "b.txt"}
+    assert names == {"a.txt", "b.txt", "SCAN.TXT"}
 
 
 def test_batch_size_falls_back_when_unconfigured(monkeypatch):
