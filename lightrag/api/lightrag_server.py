@@ -16,6 +16,7 @@ import os
 import re
 import logging
 import logging.config
+import math
 import sys
 import textwrap
 import time
@@ -1510,9 +1511,17 @@ async def validation_exception_handler(
     # carries the exception object itself in `ctx.error`, which json.dumps
     # cannot serialize — without the encoder this handler raises and the
     # client gets a 500 in place of the 422 the refusal actually is.
-    return JSONResponse(
-        status_code=422, content={"detail": jsonable_encoder(exc.errors())}
+    # The errors also echo the rejected input, which may hold what a JSON
+    # response cannot: NaN, Infinity, an unpaired surrogate or non-UTF-8 bytes.
+    detail = jsonable_encoder(
+        exc.errors(),
+        custom_encoder={
+            float: lambda v: v if math.isfinite(v) else str(v),
+            str: lambda v: v.encode("utf-8", "backslashreplace").decode("utf-8"),
+            bytes: lambda v: v.decode("utf-8", "backslashreplace"),
+        },
     )
+    return JSONResponse(status_code=422, content={"detail": detail})
 
 
 def create_app(args):

@@ -78,6 +78,48 @@ def test_query_refusals_are_422_with_a_serializable_body(client, body, expected_
     assert detail[0]["msg"].startswith("Value error, ")
 
 
+# Sent as raw bytes: httpx refuses to encode these values itself. A body with
+# no JSON content type reaches validation, and so the error, as bytes.
+@pytest.mark.parametrize(
+    "body,content_type,expected_input",
+    [
+        pytest.param(
+            b'{"query": "what is this", "top_k": NaN}',
+            "application/json",
+            "nan",
+            id="nan",
+        ),
+        pytest.param(
+            b'{"query": "what is this", "top_k": Infinity}',
+            "application/json",
+            "inf",
+            id="infinity",
+        ),
+        pytest.param(
+            b'{"query": "what is \\ud83d"}',
+            "application/json",
+            "what is \\ud83d",
+            id="unpaired-surrogate",
+        ),
+        pytest.param(
+            b'{"query": "caf\xe9"}',
+            "text/plain",
+            '{"query": "caf\\xe9"}',
+            id="non-utf8-body",
+        ),
+    ],
+)
+def test_refusal_echoes_input_that_json_cannot_carry(
+    client, body, content_type, expected_input
+):
+    response = client.post(
+        "/query", content=body, headers={"content-type": content_type}
+    )
+
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["input"] == expected_input
+
+
 @pytest.mark.parametrize("body", [{"query": "中"}, {"query": "   "}])
 def test_query_data_refusals_keep_their_own_400_envelope(client, body):
     response = client.post("/query/data", json=body)
