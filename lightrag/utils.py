@@ -8247,6 +8247,7 @@ async def pick_by_vector_similarity(
     entity_info: list[dict[str, Any]],
     embedding_func: callable,
     query_embedding=None,
+    chunk_scores: dict[str, float] | None = None,
 ) -> list[str]:
     """
     Vector similarity-based text chunk selection algorithm.
@@ -8298,6 +8299,16 @@ async def pick_by_vector_similarity(
     )
 
     all_chunk_ids = list(all_chunk_ids)
+
+    # Strict document queries already scored these candidates for extraction
+    # selection. As in _rank_chunk_vectors, any missing vector means WEIGHT.
+    if chunk_scores is not None:
+        if any(cid not in chunk_scores for cid in all_chunk_ids):
+            logger.warning("Missing strict query chunk vectors, falling back to WEIGHT")
+            return []
+        return sorted(all_chunk_ids, key=chunk_scores.__getitem__, reverse=True)[
+            :num_of_chunks
+        ]
 
     try:
         # Use pre-computed query embedding if provided, otherwise compute it

@@ -80,12 +80,14 @@ def _config(model):
     }
 
 
-async def _run(config, cache, mode="local", doc_ids=None):
+async def _run(config, cache, mode="local", doc_ids=None, strict=False):
     if mode == "naive":
         return await naive_query(
             "query",
             _ChunksVDB(),
-            QueryParam(mode="naive", enable_rerank=True, doc_ids=doc_ids),
+            QueryParam(
+                mode="naive", enable_rerank=True, doc_ids=doc_ids, doc_ids_strict=strict
+            ),
             config,
             hashing_kv=cache,
         )
@@ -96,7 +98,11 @@ async def _run(config, cache, mode="local", doc_ids=None):
         None,
         _TextChunks(config),
         QueryParam(
-            mode=mode, enable_rerank=True, ll_keywords=["topic"], doc_ids=doc_ids
+            mode=mode,
+            enable_rerank=True,
+            ll_keywords=["topic"],
+            doc_ids=doc_ids,
+            doc_ids_strict=strict,
         ),
         config,
         hashing_kv=cache,
@@ -117,6 +123,7 @@ def stub_query_context(monkeypatch):
             f"chunks={config['related_chunk_number']};"
             f"method={config['kg_chunk_pick_method']};"
             f"headings={config.get('enable_content_headings', False)}"
+            f"{config.get('description', '')}"
         )
         # What process_chunks_unified reports: a failing reranker falls back.
         applied = config["rerank_model_func"] is _rerank
@@ -327,3 +334,27 @@ async def test_graph_answer_cache_key_reads_chunk_top_k_none_as_top_k(
 
     assert model.calls == 1
     assert len([key for key in cache.store if ":query:" in key]) == 1
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["naive", "local"])
+async def test_strict_answers_never_hit_merged_entries(mode, stub_query_context):
+    model = _Model()
+    config, cache = _config(model), _Cache()
+    await _run(config, cache, mode, ["doc-1"])
+    await _run(config, cache, mode, ["doc-1"], strict=True)
+    await _run(config, cache, mode, ["doc-1"], strict=True)
+    assert model.calls == 2
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_strict_weight_answers_follow_extraction_availability(stub_query_context):
+    model = _Model()
+    config, cache = _config(model), _Cache()
+    config["description"] = "Cached description"
+    await _run(config, cache, "local", ["doc-1"], strict=True)
+    del config["description"]
+    await _run(config, cache, "local", ["doc-1"], strict=True)
+    assert model.calls == 2

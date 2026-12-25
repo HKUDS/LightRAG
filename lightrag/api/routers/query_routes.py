@@ -188,10 +188,19 @@ class QueryRequest(BaseModel):
             "Answer from these documents only (ids as in /documents). Every "
             "mode except bypass: every chunk and reference comes from them, "
             "and the graph modes show only entities and relations their "
-            "chunks name (descriptions are not filtered). Refused with 400 "
+            "chunks name (merged descriptions by default). Refused with 400 "
             "for mode='bypass', for an unknown or unprocessed id, or when the "
             "chunk vector storage cannot filter by document. A relevance "
             "filter, not access control. Omit to search all."
+        ),
+    )
+
+    doc_ids_strict: bool = Field(
+        default=False,
+        description=(
+            "Requires doc_ids. Rebuild graph descriptions from the selected "
+            "chunks' cached extractions. Omit objects without evidence, "
+            "except source-less objects, which keep their stored text."
         ),
     )
 

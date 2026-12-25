@@ -7,6 +7,7 @@ The filter handed to the chunk search, and the check that drops a chunk from
 outside the selection, are pinned with the other _get_vector_context tests in
 test_operate_vector_context.py."""
 
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -344,9 +345,10 @@ class _Refs:
 _Q = "what links them"
 
 
-async def _query_selection(graph, mode):
+async def _query_selection(
+    graph, mode, *, strict=False, cache=None, pick="WEIGHT", manual_edge=False
+):
     """A doc_ids=["doc-a"] context over a graph doc-z also contributed to."""
-    from lightrag.operate import _build_query_context
     from lightrag.utils import compute_mdhash_id, make_relation_vdb_ids
 
     _graph = graph
@@ -359,10 +361,20 @@ async def _query_selection(graph, mode):
             "entity_id": "Alpha",
             "source_id": f"pool-1{sep}far-1",
             "file_path": f"a.md{sep}z.md",
+            "description": "excluded entity",
+            "entity_type": "excluded type",
         },
     )
     await _graph.upsert_edge(
-        "Alpha", "Beta", {"weight": 1.0, "source_id": "far-1", "file_path": "z.md"}
+        "Alpha",
+        "Beta",
+        {
+            "weight": 1.0,
+            "source_id": "" if manual_edge else "far-1",
+            "file_path": "z.md",
+            "description": "Manual edge" if manual_edge else "excluded relation",
+            "keywords": "handwritten" if manual_edge else "excluded keywords",
+        },
     )
     entities_vdb = _Vdb(
         {
@@ -379,10 +391,19 @@ async def _query_selection(graph, mode):
     chunks_vdb = _FilteredChunksVdb()
     text_chunks = _ChunkStore()
 
-    result = await _build_query_context(
+    chunks_vdb.get_vectors_by_ids = AsyncMock(
+        side_effect=lambda ids: {cid: [1.0, 0.0] for cid in ids}
+    )
+    text_chunks.rows = {
+        cid: dict(row, llm_cache_list=[f"default:extract:{cid}"])
+        for cid, row in text_chunks.rows.items()
+    }
+    model = AsyncMock()
+    text_chunks.global_config.update(
+        kg_chunk_pick_method=pick, role_llm_funcs={"query": model, "keyword": model}
+    )
+    result = await kg_query(
         _Q,
-        "who",
-        "how",
         _graph,
         entities_vdb,
         relationships_vdb,
@@ -393,10 +414,17 @@ async def _query_selection(graph, mode):
             chunk_top_k=3,
             doc_ids=["doc-a"],
             include_retrieval_diagnostics=True,
+            ll_keywords=["who"],
+            hl_keywords=["how"],
+            only_need_context=True,
+            doc_ids_strict=strict,
         ),
-        chunks_vdb,
+        text_chunks.global_config,
+        hashing_kv=cache,
+        chunks_vdb=chunks_vdb,
         chunk_kg_refs=_Refs(),
     )
+    model.assert_not_awaited()
     assert not entities_vdb.searched and not relationships_vdb.searched
     return result, chunks_vdb
 
@@ -406,11 +434,12 @@ async def test_a_kg_query_answers_from_the_selected_documents_only(_graph, mode)
     result, chunks_vdb = await _query_selection(_graph, mode)
 
     data = result.raw_data["data"]
+    assert "excluded entity" in result.content and "excluded relation" in result.content
     # Alpha~Beta keeps its place through the pool chunk that names it; local
     # retrieval adds Alpha~Gamma, which a selected chunk names; doc-z's text,
     # file and edges (Alpha~Far, Beta~Gamma) never show.
     local = mode != "global"
-    assert "far text" not in result.context and "z.md" not in result.context
+    assert "far text" not in result.content and "z.md" not in result.content
     retrieved = result.raw_data["metadata"]["retrieval_diagnostics"]["retrieved"]
     if mode == "mix":
         # Its vector chunks: the question's own filtered search, cut to
@@ -454,3 +483,150 @@ async def test_a_chunk_from_outside_the_selection_never_reaches_the_context(
     assert "far text" not in {c["content"] for c in result.raw_data["data"]["chunks"]}
     errors = [r.getMessage() for r in lightrag_log_records if r.levelname == "ERROR"]
     assert len(errors) == 1 and "'far-1'" in errors[0]
+
+
+@pytest.mark.parametrize(
+    "mode,pick",
+    [
+        ("local", "WEIGHT"),
+        ("global", "VECTOR"),
+        ("hybrid", "VECTOR"),
+        ("mix", "WEIGHT"),
+    ],
+)
+async def test_strict_context_uses_only_selected_extractions(_graph, mode, pick):
+    # A shared extraction can carry a first-writer id outside the selection.
+    row = {
+        "cache_type": "extract",
+        "chunk_id": "far-1",
+        "return": (
+            "entity<|#|>Alpha<|#|>Person<|#|>Selected person\n"
+            "relation<|#|>Beta<|#|>Alpha<|#|>partners<|#|>Selected link\n<|COMPLETE|>"
+        ),
+    }
+    cache = SimpleNamespace(
+        get_by_ids=AsyncMock(
+            side_effect=lambda keys: [
+                row if k.endswith(":pool-1") else None for k in keys
+            ]
+        )
+    )
+    result, vdb = await _query_selection(
+        _graph, mode, strict=True, cache=cache, pick=pick
+    )
+    assert "excluded" not in result.content and "excluded" not in str(result.raw_data)
+    assert "Selected person" in result.content and "Selected link" in result.content
+    data = result.raw_data["data"]
+    assert [(e["entity_name"], e["entity_type"]) for e in data["entities"]] == [
+        ("Alpha", "person")
+    ]
+    assert [r["keywords"] for r in data["relationships"]] == ["partners"]
+    cache.get_by_ids.assert_awaited_once()
+    assert "default:extract:far-1" not in cache.get_by_ids.call_args.args[0]
+    vdb.get_vectors_by_ids.assert_awaited_once()
+
+
+@pytest.mark.parametrize("missing", ["disabled", "cleared", "invalid"])
+async def test_strict_missing_cache_keeps_chunks_only(
+    _graph, missing, lightrag_log_records
+):
+    cache = None
+    if missing != "disabled":
+        row = (
+            None if missing == "cleared" else {"cache_type": "extract", "return": None}
+        )
+        cache = SimpleNamespace(
+            get_by_ids=AsyncMock(side_effect=lambda keys: [row] * len(keys))
+        )
+    result, _ = await _query_selection(_graph, "local", strict=True, cache=cache)
+    assert "excluded" not in result.content
+    data = result.raw_data["data"]
+    assert data["entities"] == data["relationships"] == []
+    assert sorted(c["content"] for c in data["chunks"]) == [
+        "pool text",
+        "selected text",
+    ]
+    warnings = [
+        r.getMessage()
+        for r in lightrag_log_records
+        if r.getMessage().startswith("doc_ids_strict:")
+    ]
+    assert len(warnings) == 1 and "2 entities and 2 relations" in warnings[0]
+
+
+async def test_strict_preserves_manual_objects_reached_through_forward_support(_graph):
+    await _graph.upsert_node(
+        "Beta",
+        {
+            "entity_id": "Beta",
+            "source_id": "manual_creation<SEP>UNKNOWN",
+            "description": "Manual note",
+        },
+    )
+    result, _ = await _query_selection(_graph, "global", strict=True, manual_edge=True)
+    assert "Manual note" in result.content and "Manual edge" in result.content
+    assert "excluded" not in result.content
+    assert [e["entity_name"] for e in result.raw_data["data"]["entities"]] == ["Beta"]
+
+
+async def test_strict_nearest_five_join_unique_records_in_order():
+    from lightrag import query_doc_scope
+    from lightrag.operate import _rebuild_strict_descriptions
+
+    ids = list("abcdef")
+    scope = query_doc_scope.DocScope(
+        frozenset({"doc-a"}), ids, query_doc_scope.SubGraph()
+    )
+    search = {
+        "doc_scope": scope,
+        "query_embedding": [1.0, 0.0],
+        "final_entities": [{"entity_name": "Alpha", "source_id": "<SEP>".join(ids)}],
+        "final_relations": [],
+    }
+    vectors = SimpleNamespace(
+        get_vectors_by_ids=AsyncMock(
+            return_value={cid: [i, 1.0] for i, cid in enumerate(ids)}
+        )
+    )
+    chunks = SimpleNamespace(
+        get_by_ids=AsyncMock(
+            side_effect=lambda keys: [
+                {
+                    "full_doc_id": "doc-z" if cid == "e" else "doc-a",
+                    "llm_cache_list": [cid, "glean"] if cid == "f" else [cid],
+                }
+                for cid in keys
+            ]
+        )
+    )
+
+    def extract(key):
+        description = {
+            "f": "nearest",
+            "glean": "additional",
+            "d": "nearest",
+            "c": "third",
+            "b": "last",
+        }.get(key, "excluded")
+        return {
+            "cache_type": "extract",
+            "return": json.dumps(
+                {
+                    "entities": [
+                        {"name": "Alpha", "type": "Person", "description": description}
+                    ]
+                }
+            ),
+        }
+
+    cache = SimpleNamespace(
+        get_by_ids=AsyncMock(side_effect=lambda keys: [extract(k) for k in keys])
+    )
+    await _rebuild_strict_descriptions(search, vectors, chunks, cache)
+    assert set(chunks.get_by_ids.call_args.args[0]) == set("bcdef")
+    assert search["final_entities"][0]["description"].splitlines() == [
+        "nearest",
+        "additional",
+        "third",
+        "last",
+    ]
