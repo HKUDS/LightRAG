@@ -1219,7 +1219,7 @@ class _HtmlTextExtractor(HTMLParser):
         self._tabs = 0
         self._skipped_depth = 0
         self._ruby_depth = 0
-        self._annotation_at = 0  # depth of the ruby whose reading we are in
+        self._annotations: list[int] = []  # ruby depth of each open reading
         self._pre_depth = 0
         self._pre_opened = False
         self._in_rcdata = False
@@ -1275,9 +1275,11 @@ class _HtmlTextExtractor(HTMLParser):
             return
         if tag == "ruby":
             self._ruby_depth += 1
-        elif tag in ("rt", "rp") and not self._annotation_at:
-            self._annotation_at = self._ruby_depth
-        if self._annotation_at:
+        elif tag in ("rt", "rp") and self._ruby_depth:
+            # A new rt or rp at the same depth implicitly ends the previous one.
+            if not self._annotations or self._annotations[-1] < self._ruby_depth:
+                self._annotations.append(self._ruby_depth)
+        if self._annotations:
             return
         self._in_rcdata = tag in _HTML_RCDATA_TAGS
         if tag in ("td", "th"):
@@ -1315,13 +1317,14 @@ class _HtmlTextExtractor(HTMLParser):
             return
         if self._skipped_depth:
             return
-        # rt and rp may omit their end tags. A nested ruby inside a reading
-        # must not end the outer reading when it closes.
-        if tag in ("rt", "rp", "ruby") and self._ruby_depth == self._annotation_at:
-            self._annotation_at = 0
-        if tag == "ruby" and self._ruby_depth:
+        if tag in ("rt", "rp") and self._annotations:
+            # An explicit end also closes any unclosed ruby inside this reading.
+            self._ruby_depth = self._annotations.pop()
+        elif tag == "ruby" and self._ruby_depth:
+            if self._annotations and self._annotations[-1] == self._ruby_depth:
+                self._annotations.pop()
             self._ruby_depth -= 1
-        if self._annotation_at:
+        if self._annotations:
             return
         if tag in _HTML_RCDATA_TAGS:
             self._in_rcdata = False
@@ -1350,7 +1353,7 @@ class _HtmlTextExtractor(HTMLParser):
                 self._pre_depth = max(self._pre_depth - 1, 0)
 
     def handle_data(self, data: str) -> None:
-        if self._skipped_depth or self._annotation_at:
+        if self._skipped_depth or self._annotations:
             return
         if self._in_rcdata:
             data = unescape(data)

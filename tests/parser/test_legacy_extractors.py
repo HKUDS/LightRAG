@@ -1748,6 +1748,11 @@ _HTML_CASES = {
         "<ruby>首都<rt><ruby>東<rt>とう</rt>京</ruby>都</rt></ruby>圏",
         "首都圏",
     ),
+    "unclosed_ruby_in_a_reading_keeps_the_rest_of_the_page": (
+        "html",
+        "<ruby>首都<rt><ruby>東<rt>とう</rt>京</rt></ruby>圏<p>Next</p>",
+        "首都圏\nNext",
+    ),
     "page_without_text": ("html", "<body><script>app()</script></body>", ""),
 }
 
