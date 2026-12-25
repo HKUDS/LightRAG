@@ -9,6 +9,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 from xml.etree import ElementTree as ET
 
 import pytest
+import xlsxwriter
 from docx import Document
 from docx.oxml import parse_xml
 from docx.oxml.shared import OxmlElement
@@ -147,6 +148,21 @@ def _make_multi_sheet_xlsx_bytes() -> bytes:
         ),
         # Rows and cells without an ``r`` reference follow the one before.
         pytest.param("", "", lambda data: _drop_cell_refs(data), id="no-refs"),
+        # A cached string as Excel stores it: an escaped carriage return, the
+        # literal text "_x000D_" and a surrogate pair.
+        pytest.param(
+            "Tray 1_x000D_\nTray 2 _x005F_x000D_ _xD83D__xDE00_",
+            "Tray 1\\nTray 2 _x000D_ \U0001f600",
+            None,
+            id="escaped-result",
+        ),
+        # Formula text is not decoded: a name that looks escaped stays.
+        pytest.param(
+            None,
+            "=SUM(fact_x2024_sales)",
+            lambda data: _retype_b1_formula(data, {}, "SUM(fact_x2024_sales)"),
+            id="uncached-escape-lookalike",
+        ),
     ],
 )
 def test_extract_text_xlsx_falls_back_to_formula_text_when_cache_missing(
@@ -177,14 +193,15 @@ def _make_blank_xlsx_bytes(*, fill: object = None) -> bytes:
 @pytest.mark.offline
 @pytest.mark.parametrize(
     "fill",
-    [None, "   ", "\t\n"],
-    ids=["no-cells", "spaces", "tab-newline"],
+    [None, "   ", "\t\n", "_x000D__x0007__xD83D_"],
+    ids=["no-cells", "spaces", "tab-newline", "escaped-invisible"],
 )
 def test_extract_text_xlsx_without_any_cell_content_extracts_nothing(fill):
     # Sheet titles, separators and whitespace-only cells are formatting, not
     # body text: the extractor must return "" so LegacyParser's "no usable
     # text" guard fails the doc instead of persisting it. The tab/newline case
-    # must be judged before escaping, which turns it into visible text.
+    # must be judged before escaping, which turns it into visible text, and the
+    # escaped carriage return, bell and lone surrogate only once decoded.
     assert extract_text(_make_blank_xlsx_bytes(fill=fill), "xlsx") == ""
 
 
@@ -218,6 +235,43 @@ def test_extract_text_xlsx_handles_multiple_sheets_and_string_results():
     # String cached result preferred over the concatenation formula text.
     assert "foobar" in text
     assert '=A1&"bar"' not in text
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("typed", "expected"),
+    [
+        pytest.param(
+            "Tray reset.\r\nJam cleared.",
+            "Tray reset.\\nJam cleared.",
+            id="carriage-return",
+        ),
+        # openpyxl reads this the same as an escaped carriage return.
+        pytest.param(
+            "Field _x000D_ is empty", "Field _x000D_ is empty", id="escape-lookalike"
+        ),
+        pytest.param(
+            "Tray 1\vTray 2\fTray 3", "Tray 1\\nTray 2\\nTray 3", id="vt-and-ff"
+        ),
+        pytest.param("Beeped\x07 twice", "Beeped twice", id="control-character"),
+    ],
+)
+def test_extract_text_xlsx_reads_escaped_shared_strings(typed, expected):
+    """Excel keeps cell text in shared strings; openpyxl writes it inline.
+
+    xlsxwriter stores and escapes ``typed`` as Excel does. The formatted text
+    next to it has to survive the second read of the shared strings.
+    """
+    bio = BytesIO()
+    with xlsxwriter.Workbook(bio) as wb:
+        sheet = wb.add_worksheet()
+        sheet.write_string("A1", typed)
+        bold = wb.add_format({"bold": True})
+        sheet.write_rich_string("B1", bold, "Open", " since May")
+
+    text = extract_text(bio.getvalue(), "xlsx")
+
+    assert text.splitlines()[1] == f"{expected}\tOpen since May"
 
 
 def _make_ragged_rows_xlsx_bytes() -> bytes:
