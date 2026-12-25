@@ -47,6 +47,9 @@ Conversion rules:
   formula signal whenever text/orig/content is non-empty. Top-level formulas
   become block equations; formulas inside inline groups become inline
   equations.
+- ``checkbox_selected`` / ``checkbox_unselected`` texts keep their state as a
+  ``- [x]`` / ``- [ ]`` prefix, as Docling's own Markdown writes it: Docling
+  moves the state from the text into the label.
 """
 
 from __future__ import annotations
@@ -81,6 +84,9 @@ PREFACE_HEADING = "Preface/Uncategorized"
 # Docling JSON Pointer ``#/texts/3``, ``#/tables/2``, ``#/pictures/0``,
 # ``#/groups/5``, or ``#/body``.
 _REF_PATTERN = re.compile(r"^#/(?P<kind>[a-z_]+)(?:/(?P<index>\d+))?$")
+
+_CHECKBOX_MARKS = {"checkbox_selected": "- [x]", "checkbox_unselected": "- [ ]"}
+_CHECKBOX_GLYPHS = frozenset("☐☑☒")
 
 
 class DoclingIRBuilder:
@@ -405,6 +411,18 @@ class DoclingIRBuilder:
                 line = f"{marker} {text}".strip() if marker else text
                 if line and _append_text(line):
                     _record_positions(item)
+                _visit_children(item)
+                return
+
+            if label in _CHECKBOX_MARKS:
+                # A box without text is still written: its question is the item
+                # before it. A line holding several boxes keeps their glyphs and
+                # has one label for all of them, so the text already says more
+                # than the label.
+                if _CHECKBOX_GLYPHS.isdisjoint(text):
+                    text = f"{_CHECKBOX_MARKS[label]} {text}".rstrip()
+                _append_text(text)
+                _record_positions(item)
                 _visit_children(item)
                 return
 
