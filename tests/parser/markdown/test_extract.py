@@ -705,6 +705,16 @@ def test_pipe_table_stops_at_heading_or_fence_with_pipe(fence, heading_indent):
     assert "Confirm the shipment date." in ex.blocks[1]["content"]
 
 
+def test_pipe_table_stops_at_html_table_with_pipe():
+    html = "<table><tr><td>sort | uniq</td></tr></table>"
+    ex = _extract(f"| Tool | Count |\n| --- | --- |\n| <b>grep</b> | 2 |\n{html}\n")
+
+    pipe_table, html_table = ex.tables.values()
+    # A row that only holds inline HTML stays in the table.
+    assert pipe_table["rows"] == [["<b>grep</b>", "2"]]
+    assert html_table == {"kind": "html", "html": html}
+
+
 def test_pipe_table_requires_delimiter_row():
     # A pipe-containing line with no delimiter row underneath is plain text.
     md = "| just | text |\nnot a delimiter\n"
