@@ -403,7 +403,11 @@
       "refreshCurrentLabelTooltip": "Graphdaten der aktuellen Seite aktualisieren",
       "refreshingTooltip": "Daten werden aktualisiert..."
     },
-    "emptyGraph": "Leer (Bitte erneut laden)"
+    "emptyGraph": "Leer (Bitte erneut laden)",
+    "webglUnavailable": {
+      "title": "Die Graphansicht benötigt WebGL",
+      "description": "Dieser Browser konnte keinen WebGL-Kontext erstellen, daher kann der Wissensgraph nicht gezeichnet werden. Aktivieren Sie die Hardwarebeschleunigung in den Browsereinstellungen (z. B. chrome://settings/system) und laden Sie die Seite neu. Die anderen Tabs funktionieren weiterhin."
+    }
   },
   "retrievePanel": {
     "chatMessage": {

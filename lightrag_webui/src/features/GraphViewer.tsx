@@ -1,4 +1,6 @@
 import { useEffect, useState, useCallback, useMemo, useRef } from 'react'
+import { useTranslation } from 'react-i18next'
+import { AlertTriangleIcon } from 'lucide-react'
 // import { MiniMap } from '@react-sigma/minimap'
 import { SigmaContainer, useRegisterEvents, useSigma } from '@react-sigma/core'
 import { Settings as SigmaSettings } from 'sigma/settings'
@@ -30,6 +32,8 @@ import LegendButton from '@/components/graph/LegendButton'
 import { useSettingsStore } from '@/stores/settings'
 import { useGraphStore } from '@/stores/graph'
 import useIsDarkMode from '@/hooks/useIsDarkMode'
+import { hasWebGLSupport } from '@/lib/webgl'
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/Alert'
 import { labelColorDarkTheme, labelColorLightTheme, edgeColorDarkTheme, EDGE_PERF_LIMIT } from '@/lib/constants'
 
 import '@react-sigma/core/lib/style.css'
@@ -167,6 +171,11 @@ const GraphViewer = () => {
   // the limit auto-restores edge events.
   const effectiveEdgeEvents = enableEdgeEvents && graphEdgeCount <= EDGE_PERF_LIMIT
 
+  const { t } = useTranslation()
+  // Checked once per mount: sigma throws during render when no WebGL context
+  // can be created, which the ErrorBoundary would show as a raw TypeError.
+  const [webglSupported] = useState(hasWebGLSupport)
+
   const [isThemeSwitching, setIsThemeSwitching] = useState(false)
 
   // Resolve effective dark mode (handles theme === 'system' against the OS
@@ -249,6 +258,18 @@ const GraphViewer = () => {
     (): OptionItem | null => (selectedNode ? { type: 'nodes', id: selectedNode } : null),
     [selectedNode]
   )
+
+  if (!webglSupported) {
+    return (
+      <div className="flex h-full w-full items-center justify-center p-4">
+        <Alert variant="destructive" className="max-w-md">
+          <AlertTriangleIcon className="h-4 w-4" />
+          <AlertTitle>{t('graphPanel.webglUnavailable.title')}</AlertTitle>
+          <AlertDescription>{t('graphPanel.webglUnavailable.description')}</AlertDescription>
+        </Alert>
+      </div>
+    )
+  }
 
   // Always render SigmaContainer but control its visibility with CSS
   return (

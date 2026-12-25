@@ -403,7 +403,11 @@
       "refreshCurrentLabelTooltip": "Refresh data graf halaman saat ini",
       "refreshingTooltip": "Memperbarui data..."
     },
-    "emptyGraph": "Graf Kosong (Coba Muat Ulang)"
+    "emptyGraph": "Graf Kosong (Coba Muat Ulang)",
+    "webglUnavailable": {
+      "title": "Tampilan graf memerlukan WebGL",
+      "description": "Browser ini tidak dapat membuat konteks WebGL, sehingga graf pengetahuan tidak dapat digambar. Aktifkan akselerasi perangkat keras di pengaturan browser (misalnya chrome://settings/system), lalu muat ulang halaman. Tab lain tetap berfungsi."
+    }
   },
   "retrievePanel": {
     "chatMessage": {

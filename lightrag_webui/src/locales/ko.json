@@ -403,7 +403,11 @@
       "refreshCurrentLabelTooltip": "현재 페이지 그래프 데이터 새로고침",
       "refreshingTooltip": "데이터 새로고침 중..."
     },
-    "emptyGraph": "데이터 없음(새로고침을 시도해보세요)"
+    "emptyGraph": "데이터 없음(새로고침을 시도해보세요)",
+    "webglUnavailable": {
+      "title": "그래프 보기에는 WebGL이 필요합니다",
+      "description": "이 브라우저에서 WebGL 컨텍스트를 만들 수 없어 지식 그래프를 그릴 수 없습니다. 브라우저 설정에서 하드웨어 가속을 켠 뒤(예: chrome://settings/system) 페이지를 새로고침하세요. 다른 탭은 계속 사용할 수 있습니다."
+    }
   },
   "retrievePanel": {
     "chatMessage": {

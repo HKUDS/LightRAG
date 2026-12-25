@@ -403,7 +403,11 @@
       "refreshCurrentLabelTooltip": "Refresh current page graph data",
       "refreshingTooltip": "Refreshing data..."
     },
-    "emptyGraph": "Empty(Try Reload Again)"
+    "emptyGraph": "Empty(Try Reload Again)",
+    "webglUnavailable": {
+      "title": "Graph view needs WebGL",
+      "description": "This browser could not create a WebGL context, so the knowledge graph cannot be drawn. Turn on hardware acceleration in your browser settings (for example chrome://settings/system), then reload the page. Other tabs keep working."
+    }
   },
   "retrievePanel": {
     "chatMessage": {
