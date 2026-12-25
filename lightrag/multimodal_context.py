@@ -71,6 +71,7 @@ from html import unescape as html_unescape
 from pathlib import Path
 from lightrag.chunk_schema import strip_internal_multimodal_markup_for_extraction
 from lightrag.constants import DEFAULT_R_SEPARATORS
+from lightrag.file_atomic import atomic_write_text
 from lightrag.table_markup import (
     TABLE_TAG_RE,
     detect_table_format,
@@ -1086,7 +1087,8 @@ def enrich_sidecars_with_surrounding(
 
         counts[root_key] = updated
         try:
-            sidecar_path.write_text(
+            atomic_write_text(
+                str(sidecar_path),
                 json.dumps(payload, ensure_ascii=False, indent=2),
                 encoding="utf-8",
                 # LF on every platform: the sidecar is a byte-level interchange

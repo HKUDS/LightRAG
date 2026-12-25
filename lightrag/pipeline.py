@@ -52,6 +52,7 @@ from lightrag.constants import (
     KG_WRITE_STATE_PRE_GRAPH,
     PARSED_DIR_NAME,
 )
+from lightrag.file_atomic import atomic_write_text
 from lightrag.exceptions import (
     ChunkBlockMatchError,
     DocumentTextTooLargeError,
@@ -8076,7 +8077,12 @@ class _PipelineMixin:
                         )
 
                 try:
-                    sidecar_path.write_text(
+                    # Atomic replace: the sidecar is the only copy of the
+                    # analysis results and of every later retry's input, so a
+                    # write that fails part-way (disk full) must leave the
+                    # previous file, not a truncated one.
+                    atomic_write_text(
+                        str(sidecar_path),
                         json.dumps(payload, ensure_ascii=False, indent=2),
                         encoding="utf-8",
                         # LF on every platform: the sidecar is a byte-level

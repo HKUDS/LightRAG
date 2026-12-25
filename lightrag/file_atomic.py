@@ -189,3 +189,27 @@ def atomic_write(
                 f"[{workspace}] Failed to remove tmp after failed atomic write: {exc}"
             )
         raise
+
+
+def atomic_write_text(
+    file_name: str,
+    text: str,
+    *,
+    encoding: str = "utf-8",
+    newline: str | None = None,
+    workspace: str = "_",
+) -> None:
+    """Replace ``file_name`` with ``text`` without ever truncating it in place.
+
+    ``Path.write_text`` opens the destination with ``"w"`` first, so a write
+    that fails part-way (disk full, quota) leaves a truncated file and no copy
+    of the previous content. This writes a tmp sibling and renames it over
+    ``file_name`` (see :func:`atomic_write`), so a failed write leaves the
+    previous file untouched. ``newline`` is passed to ``open`` unchanged.
+    """
+
+    def _write(tmp: str) -> None:
+        with open(tmp, "w", encoding=encoding, newline=newline) as fh:
+            fh.write(text)
+
+    atomic_write(file_name, _write, workspace)
