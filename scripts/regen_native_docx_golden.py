@@ -51,9 +51,6 @@ async def _regen() -> None:
 
     for scenario in SCENARIOS:
         scenario_dir = fixtures_root / scenario.name
-        if scenario_dir.exists():
-            shutil.rmtree(scenario_dir)
-        scenario_dir.mkdir(parents=True, exist_ok=True)
 
         def _stub_extract(
             file_path,
@@ -106,6 +103,9 @@ async def _regen() -> None:
                 )
 
             produced_dir = input_dir / PARSED_DIR_NAME / f"{scenario.file_path}.parsed"
+            if scenario_dir.exists():
+                shutil.rmtree(scenario_dir)
+            scenario_dir.mkdir(parents=True, exist_ok=True)
             for item in produced_dir.rglob("*"):
                 rel = item.relative_to(produced_dir)
                 target = scenario_dir / rel
