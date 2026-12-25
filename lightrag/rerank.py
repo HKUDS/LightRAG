@@ -257,6 +257,13 @@ _RERANK_RETRY = RateLimitAwareRetry(
 )
 
 
+def _normalize_api_key(api_key: Optional[str]) -> Optional[str]:
+    """Treat empty or whitespace-only API keys as unset."""
+    if api_key is None or not api_key.strip():
+        return None
+    return api_key
+
+
 @retry(
     stop=_RERANK_RETRY.stop,
     wait=_RERANK_RETRY.wait,
@@ -331,8 +338,9 @@ async def generic_rerank_api(
         raise ValueError(f"Unsupported response format: {response_format}")
 
     headers = {"Content-Type": "application/json"}
-    if api_key is not None:
-        headers["Authorization"] = f"Bearer {api_key}"
+    normalized_api_key = _normalize_api_key(api_key)
+    if normalized_api_key is not None:
+        headers["Authorization"] = f"Bearer {normalized_api_key}"
 
     # Handle document chunking if enabled
     original_documents = documents
@@ -587,8 +595,11 @@ async def cohere_rerank(
         ...     max_tokens_per_doc=480
         ... )
     """
-    if api_key is None:
-        api_key = os.getenv("COHERE_API_KEY") or os.getenv("RERANK_BINDING_API_KEY")
+    api_key = (
+        _normalize_api_key(api_key)
+        or _normalize_api_key(os.getenv("COHERE_API_KEY"))
+        or _normalize_api_key(os.getenv("RERANK_BINDING_API_KEY"))
+    )
 
     return await generic_rerank_api(
         query=query,
@@ -632,8 +643,11 @@ async def jina_rerank(
     Returns:
         List of dictionary of ["index": int, "relevance_score": float]
     """
-    if api_key is None:
-        api_key = os.getenv("JINA_API_KEY") or os.getenv("RERANK_BINDING_API_KEY")
+    api_key = (
+        _normalize_api_key(api_key)
+        or _normalize_api_key(os.getenv("JINA_API_KEY"))
+        or _normalize_api_key(os.getenv("RERANK_BINDING_API_KEY"))
+    )
 
     return await generic_rerank_api(
         query=query,
@@ -675,8 +689,11 @@ async def ali_rerank(
     Returns:
         List of dictionary of ["index": int, "relevance_score": float]
     """
-    if api_key is None:
-        api_key = os.getenv("DASHSCOPE_API_KEY") or os.getenv("RERANK_BINDING_API_KEY")
+    api_key = (
+        _normalize_api_key(api_key)
+        or _normalize_api_key(os.getenv("DASHSCOPE_API_KEY"))
+        or _normalize_api_key(os.getenv("RERANK_BINDING_API_KEY"))
+    )
 
     return await generic_rerank_api(
         query=query,
