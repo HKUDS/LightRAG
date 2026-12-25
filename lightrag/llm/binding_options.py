@@ -39,6 +39,18 @@ class _Unset:
 _UNSET = _Unset()
 
 
+def mask_extra_headers(options: dict[str, Any]) -> dict[str, Any]:
+    """Return ``options`` for logging, with every ``extra_headers`` value hidden.
+
+    A gateway header can hold a credential under any name, so the names are
+    kept and no value is. ``options`` itself is not changed.
+    """
+    headers = options.get("extra_headers")
+    if not headers:
+        return options
+    return {**options, "extra_headers": {name: "***" for name in headers}}
+
+
 def _parse_role_json(env_name: str, raw: str, field_type: Any) -> Any:
     """Parse a JSON role override, or warn and return ``_UNSET``."""
     expected = dict if field_type is dict else list
@@ -51,7 +63,7 @@ def _parse_role_json(env_name: str, raw: str, field_type: Any) -> Any:
     logger.warning(
         "Environment variable %s=%r is not a valid JSON %s, using default %r",
         env_name,
-        raw,
+        "***" if env_name.endswith("_EXTRA_HEADERS") else raw,
         "object" if expected is dict else "array",
         _UNSET,
     )
@@ -786,6 +798,7 @@ class OpenAILLMOptions(BindingOptions):
     top_p: float = 1.0  # Nucleus sampling parameter (0.0 to 1.0)
     max_tokens: int = None  # Maximum number of tokens to generate(deprecated, use max_completion_tokens instead)
     extra_body: dict = None  # Extra body parameters for OpenRouter of vLLM
+    extra_headers: dict = None  # Extra HTTP headers for compatible gateways
 
     # Help descriptions
     _help: ClassVar[dict[str, str]] = {
@@ -800,6 +813,7 @@ class OpenAILLMOptions(BindingOptions):
         "top_p": "Nucleus sampling parameter (0.0-1.0, lower = more focused)",
         "max_tokens": "Maximum number of tokens to generate (deprecated, use max_completion_tokens instead)",
         "extra_body": 'Extra body parameters for OpenRouter of vLLM (JSON dict, e.g., \'"reasoning": {"reasoning": {"enabled": false}}\')',
+        "extra_headers": 'Extra HTTP headers for OpenAI-compatible gateways (JSON dict of strings, e.g., \'{"X-Session-Id": "lightrag"}\')',
     }
 
 
@@ -831,6 +845,7 @@ class OpenAIResponsesLLMOptions(BindingOptions):
     top_p: float = 1.0  # Nucleus sampling parameter (0.0 to 1.0)
     truncation: str = ""  # Context-overflow strategy (auto, disabled)
     extra_body: dict = None  # Extra body parameters for compatible gateways
+    extra_headers: dict = None  # Extra HTTP headers for compatible gateways
 
     # Help descriptions
     _help: ClassVar[dict[str, str]] = {
@@ -843,6 +858,7 @@ class OpenAIResponsesLLMOptions(BindingOptions):
         "top_p": "Nucleus sampling parameter (0.0-1.0, lower = more focused)",
         "truncation": "Context-overflow strategy (auto, disabled)",
         "extra_body": 'Extra body parameters for OpenAI-compatible gateways (JSON dict, e.g., \'{"foo": "bar"}\')',
+        "extra_headers": 'Extra HTTP headers for OpenAI-compatible gateways (JSON dict of strings, e.g., \'{"X-Session-Id": "lightrag"}\')',
     }
 
 

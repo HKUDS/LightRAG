@@ -566,21 +566,27 @@ async def test_error_log_does_not_contain_the_system_prompt(
     monkeypatch, lightrag_caplog
 ):
     """The system prompt carries retrieved document context; a provider 5xx
-    must not dump it into ordinary ERROR (or DEBUG) logs."""
+    must not dump it into ordinary ERROR (or DEBUG) logs. The same holds for
+    the values of ``extra_headers``, which can be gateway credentials."""
     request = httpx.Request("POST", _URL)
     error = InternalServerError(
         "Error code: 500",
         response=httpx.Response(status_code=500, request=request),
         body=None,
     )
-    _install(monkeypatch, [error])
+    responses, _ = _install(monkeypatch, [error])
     secret = "CONFIDENTIAL-DOCUMENT-CONTEXT-1234"
+    headers = {"X-Gateway-Key": "gateway-secret"}
 
     with lightrag_caplog.at_level("DEBUG", logger="lightrag"):
         with pytest.raises(InternalServerError):
             await openai_responses_complete_if_cache(
-                "gpt-5.6", "hi", system_prompt=f"Context:\n{secret}"
+                "gpt-5.6",
+                "hi",
+                system_prompt=f"Context:\n{secret}",
+                extra_headers=headers,
             )
+    assert responses.calls[0]["extra_headers"] == headers
 
     # `verbose_debug("System prompt: ...")` is the sanctioned prompt channel,
     # shared with the Chat Completions driver; only parameter dumps are pinned.
@@ -593,4 +599,5 @@ async def test_error_log_does_not_contain_the_system_prompt(
     assert any("OpenAI Responses API Call Failed" in m for m in param_dumps)
     assert any(m.startswith("Additional kwargs:") for m in param_dumps)
     assert all(secret not in m for m in param_dumps)
+    assert all("'extra_headers': {'X-Gateway-Key': '***'}" in m for m in param_dumps)
     assert all(f"<{len('Context:') + 1 + len(secret)} chars>" in m for m in param_dumps)

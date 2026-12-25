@@ -233,6 +233,8 @@ class _RoleLLMMixin:
         "pwd",
         "auth",
         "session",
+        # Any header may hold a gateway credential, whatever its name.
+        "extra_headers",
     )
     # Non-secret keys whose names collide with a secret marker substring
     # (e.g. "thinking_token_budget" contains "token"). Matched globally at

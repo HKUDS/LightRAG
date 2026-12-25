@@ -2,6 +2,7 @@
 
 import httpx
 import pytest
+from openai import PermissionDeniedError
 
 from lightrag.llm import openai as openai_module
 from lightrag.llm.openai import (
@@ -318,3 +319,37 @@ async def test_caller_headers_override_defaults_case_insensitively(monkeypatch):
         "user-agent": "caller-agent",
         "x-dashscope-workspace": "caller-workspace",
     }
+
+
+@pytest.mark.asyncio
+async def test_extra_headers_reach_the_request_but_not_the_logs(lightrag_caplog):
+    """A header value can be a gateway credential; a failed call dumps its
+    parameters into the ERROR log, where only the header names may appear."""
+    captured = []
+
+    def respond(request):
+        captured.append(request)
+        return httpx.Response(403, json={"error": {"message": "denied"}})
+
+    headers = {"X-Gateway-Key": "gateway-secret"}
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    try:
+        with lightrag_caplog.at_level("DEBUG", logger="lightrag"):
+            with pytest.raises(PermissionDeniedError):
+                await openai_complete_if_cache(
+                    "test-model",
+                    "hello",
+                    api_key="test-key",
+                    base_url="https://example.invalid/v1",
+                    openai_client_configs={"http_client": http_client},
+                    extra_headers=headers,
+                )
+    finally:
+        await http_client.aclose()
+
+    assert [r.headers["X-Gateway-Key"] for r in captured] == ["gateway-secret"]
+    log = [r.getMessage() for r in lightrag_caplog.records]
+    dumps = [m for m in log if "Params:" in m or m.startswith("Additional kwargs:")]
+    assert len(dumps) == 2
+    assert all("'extra_headers': {'X-Gateway-Key': '***'}" in m for m in dumps)
+    assert not [m for m in log if "gateway-secret" in m]

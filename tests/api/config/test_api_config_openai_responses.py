@@ -23,8 +23,10 @@ pytestmark = pytest.mark.offline
 _AMBIENT_ENV = (
     "LLM_BINDING",
     "VLM_PROCESS_ENABLE",
+    "OPENAI_LLM_EXTRA_HEADERS",
     "OPENAI_LLM_MAX_COMPLETION_TOKENS",
     "OPENAI_LLM_REASONING_EFFORT",
+    "OPENAI_RESPONSES_LLM_EXTRA_HEADERS",
     "OPENAI_RESPONSES_LLM_MAX_OUTPUT_TOKENS",
     "OPENAI_RESPONSES_LLM_REASONING_EFFORT",
 )
@@ -73,6 +75,35 @@ def test_chat_completions_options_do_not_leak_into_responses(clean_env):
 
     assert "max_completion_tokens" not in options
     assert options.get("max_output_tokens") != 999
+
+
+@pytest.mark.parametrize(
+    ("binding", "env_name", "options_attr"),
+    [
+        ("openai", "OPENAI_LLM_EXTRA_HEADERS", "openai_llm_options"),
+        (
+            "openai_responses",
+            "OPENAI_RESPONSES_LLM_EXTRA_HEADERS",
+            "openai_responses_llm_options",
+        ),
+    ],
+    ids=["chat-completions", "responses"],
+)
+def test_extra_headers_are_loaded_but_hidden_in_the_startup_log(
+    clean_env, lightrag_log_records, binding, env_name, options_attr
+):
+    """The startup log lists the options; a header value can be a credential."""
+    from lightrag.api.lightrag_server import LLMConfigCache
+
+    clean_env.setenv("LLM_BINDING", binding)
+    clean_env.setenv(env_name, '{"X-Gateway-Key": "gateway-secret"}')
+
+    options = getattr(LLMConfigCache(parse_args()), options_attr)
+
+    assert options["extra_headers"] == {"X-Gateway-Key": "gateway-secret"}
+    log = "\n".join(r.getMessage() for r in lightrag_log_records)
+    assert "'extra_headers': {'X-Gateway-Key': '***'}" in log
+    assert "gateway-secret" not in log
 
 
 def test_startup_routes_the_binding_to_the_responses_driver(clean_env, prepare_startup):

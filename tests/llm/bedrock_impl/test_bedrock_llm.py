@@ -811,6 +811,9 @@ async def test_create_app_keyword_openai_role_forwards_nested_extra_body(
         "KEYWORD_OPENAI_LLM_EXTRA_BODY",
         '{"chat_template_kwargs": {"enable_thinking": false}}',
     )
+    monkeypatch.setenv(
+        "KEYWORD_OPENAI_LLM_EXTRA_HEADERS", '{"X-Session-Id": "keyword-session"}'
+    )
     args = _make_args(tmp_path)
     args.keyword_llm_binding = "openai"
     args.keyword_llm_model = "xhd/Qwen3.5-35B-A3B"
@@ -848,6 +851,7 @@ async def test_create_app_keyword_openai_role_forwards_nested_extra_body(
     assert kwargs["api_key"] == "keyword-secret"
     assert kwargs["response_format"] == {"type": "json_object"}
     assert kwargs["extra_body"] == {"chat_template_kwargs": {"enable_thinking": False}}
+    assert kwargs["extra_headers"] == {"X-Session-Id": "keyword-session"}
 
     messages = "\n".join(record.getMessage() for record in caplog.records)
     assert "Role LLM Option:" in messages

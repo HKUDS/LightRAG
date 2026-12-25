@@ -1054,6 +1054,7 @@ def test_get_llm_role_config_strips_bedrock_and_password_fields(tmp_path):
         password="proxy-password",
         provider_options={
             "temperature": 0.1,
+            "extra_headers": {"X-Gateway-Route": "gateway-secret"},
             "extra_body": {
                 "safe_option": True,
                 "api_key": "nested-api-key",
@@ -1079,6 +1080,7 @@ def test_get_llm_role_config_strips_bedrock_and_password_fields(tmp_path):
     assert "password" not in snapshot["metadata"]
     provider_options = snapshot["metadata"]["provider_options"]
     assert provider_options["temperature"] == 0.1
+    assert "extra_headers" not in provider_options
     extra_body = provider_options["extra_body"]
     assert extra_body["safe_option"] is True
     assert "api_key" not in extra_body

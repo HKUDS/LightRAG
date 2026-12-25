@@ -600,21 +600,30 @@ class LLMConfigCache:
 
         # Only initialize and log OpenAI options when using OpenAI-related bindings
         if args.llm_binding in ["openai", "azure_openai"]:
-            from lightrag.llm.binding_options import OpenAILLMOptions
+            from lightrag.llm.binding_options import (
+                OpenAILLMOptions,
+                mask_extra_headers,
+            )
 
             self.openai_llm_options = OpenAILLMOptions.options_dict(args)
-            logger.info(f"OpenAI LLM Options: {self.openai_llm_options}")
+            logger.info(
+                f"OpenAI LLM Options: {mask_extra_headers(self.openai_llm_options)}"
+            )
 
         # Responses keeps its own namespace so Chat Completions options
         # (max_completion_tokens, flat reasoning_effort) cannot leak into it.
         if args.llm_binding == "openai_responses":
-            from lightrag.llm.binding_options import OpenAIResponsesLLMOptions
+            from lightrag.llm.binding_options import (
+                OpenAIResponsesLLMOptions,
+                mask_extra_headers,
+            )
 
             self.openai_responses_llm_options = OpenAIResponsesLLMOptions.options_dict(
                 args
             )
             logger.info(
-                f"OpenAI Responses LLM Options: {self.openai_responses_llm_options}"
+                "OpenAI Responses LLM Options: "
+                f"{mask_extra_headers(self.openai_responses_llm_options)}"
             )
 
         if args.llm_binding == "gemini":
