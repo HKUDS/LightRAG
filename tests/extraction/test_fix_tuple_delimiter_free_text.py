@@ -46,9 +46,20 @@ def test_spaced_angle_pipe_in_description_does_not_split_entity(description, mar
     assert marker in entity["description"]
 
 
-def test_spaced_double_pipe_in_description_does_not_split_entity():
-    """Prose/code that mentions ``<||`` must not become an extra delimiter."""
-    description = "Pseudocode guard: if (x <|| y) then skip"
+@pytest.mark.parametrize(
+    "description",
+    [
+        pytest.param("Pseudocode guard: if (x <|| y) then skip", id="double-pipe"),
+        pytest.param(
+            ">100 units, guard if (x <|| y)", id="leading-greater-than-double-pipe"
+        ),
+    ],
+)
+def test_spaced_double_pipe_in_description_does_not_split_entity(description):
+    """Prose/code that mentions ``<||`` must not become an extra delimiter.
+
+    Nor does it end the last field: a comparison before it keeps its ``>``.
+    """
     record = f"entity{_DELIM}Guard{_DELIM}concept{_DELIM}{description}"
     fixed = fix_tuple_delimiter_corruption(record, _CORE, _DELIM)
     attrs = split_string_by_multi_markers(fixed, [_DELIM])
@@ -56,6 +67,7 @@ def test_spaced_double_pipe_in_description_does_not_split_entity():
     entity = _handle_single_entity_extraction(attrs, "chunk-2", 1, "docs.md")
     assert entity is not None
     assert "<||" in entity["description"]
+    assert attrs[3] == description
 
 
 @pytest.mark.parametrize(
@@ -92,9 +104,16 @@ def test_glued_missing_core_delimiter_still_repaired(broken):
     assert entity["description"] == "Kept description"
 
 
-def test_leading_greater_than_in_a_name_is_still_dropped():
+@pytest.mark.parametrize(
+    "after_name",
+    [
+        pytest.param(_DELIM, id="healthy-delimiter"),
+        pytest.param("<||", id="glued-double-pipe"),
+    ],
+)
+def test_leading_greater_than_in_a_name_is_still_dropped(after_name):
     """Stored names were parsed without the ``>``; keeping it would split them."""
-    record = f"entity{_DELIM}>90% uptime{_DELIM}concept{_DELIM}>99% is the goal"
+    record = f"entity{_DELIM}>90% uptime{after_name}concept{_DELIM}>99% is the goal"
     fixed = fix_tuple_delimiter_corruption(record, _CORE, _DELIM)
     attrs = split_string_by_multi_markers(fixed, [_DELIM])
     assert attrs == ["entity", "90% uptime", "concept", ">99% is the goal"]

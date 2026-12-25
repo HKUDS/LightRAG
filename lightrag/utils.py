@@ -9133,7 +9133,7 @@ def fix_tuple_delimiter_corruption(
     # docs/design/PurgeRecoveryContract.md.
     leading_comparison = (
         r">>=?\s*[^\w\s|<>]?\d"
-        rf"(?!.*?(?:<\|\||[<|]{escaped_delimiter_core}|{escaped_delimiter_core}\|))"
+        rf"(?!.*?(?:(?<=\S)<\|\|(?!>)|[<|]{escaped_delimiter_core}|{escaped_delimiter_core}\|))"
     )
     record = re.sub(
         rf"<.?\|{escaped_delimiter_core}\|(?:(?!{leading_comparison}).)?>",
