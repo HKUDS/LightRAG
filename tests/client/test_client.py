@@ -551,14 +551,30 @@ async def test_client_maps_http_and_timeout_errors_and_respects_external_session
     async def handle_bad_gateway(_request: web.Request) -> web.Response:
         return web.Response(status=502, body=b"upstream: caf\xe9")
 
+    other_host_requests: list[tuple[str | None, bytes]] = []
+
+    async def handle_other_host(request: web.Request) -> web.Response:
+        other_host_requests.append(
+            (request.headers.get("X-API-Key"), await request.read())
+        )
+        return web.json_response({"status": "success"})
+
+    async def handle_redirect(_request: web.Request) -> web.Response:
+        # 307 keeps the method and the body.
+        return web.Response(status=307, headers={"Location": redirect_target})
+
     app = web.Application()
     app.router.add_get("/health", handle_401)
     app.router.add_post("/query", handle_422)
     app.router.add_post("/query/data", handle_empty)
     app.router.add_get("/documents/status_counts", handle_bad_json)
     app.router.add_get("/documents/pipeline_status", handle_bad_gateway)
+    app.router.add_post("/documents/text", handle_redirect)
+    other_app = web.Application()
+    other_app.router.add_post("/landing", handle_other_host)
 
-    async with TestServer(app) as server:
+    async with TestServer(app) as server, TestServer(other_app) as other_server:
+        redirect_target = str(other_server.make_url("/landing"))
         cfg = LightRAGClientConfig(
             base_url=f"http://{server.host}:{server.port}",
             api_key="super-secret-key",
@@ -583,6 +599,12 @@ async def test_client_maps_http_and_timeout_errors_and_respects_external_session
             assert gateway.value.status == 502
             assert gateway.value.path == "/documents/pipeline_status"
             assert gateway.value.detail == "upstream: caf\ufffd"
+
+            with pytest.raises(LightRAGAPIError) as redirect:
+                await client.insert_text("private text", file_source="a.md")
+            assert redirect.value.status == 307
+            assert redirect_target in redirect.value.detail
+            assert other_host_requests == []
 
         async with aiohttp.ClientSession(raise_for_status=True) as external_session:
             async with LightRAGClient(cfg, session=external_session) as client:
