@@ -88,8 +88,6 @@ class FakeModel:
     def __init__(self, device, max_position_embeddings=None):
         self.device = FakeDevice(device)
         if max_position_embeddings is not None:
-            # The only context limit these fakes expose: FakeTokenizer has no
-            # model_max_length, so the model's config decides.
             self.config = types.SimpleNamespace(
                 max_position_embeddings=max_position_embeddings
             )
@@ -263,30 +261,51 @@ async def test_prompt_length_slicing_excludes_prompt_tokens(monkeypatch, structu
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("generation_kwargs", "context_limit", "expected_max_new_tokens", "truncated"),
+    (
+        "generation_kwargs",
+        "context_limit",
+        "tokenizer_limit",
+        "expected_max_new_tokens",
+        "truncated",
+    ),
     [
         # The no-options default is asserted by the CPU generation test.
-        ({"max_tokens": 37}, None, 37, False),
-        ({"max_tokens": 37, "max_new_tokens": 41}, None, 41, False),
+        ({"max_tokens": 37}, None, None, 37, False),
+        ({"max_tokens": 37, "max_new_tokens": 41}, None, None, 41, False),
         # The prompt is 3 tokens. A request that exactly fills the context is
         # passed through; a larger one is cut to the room that is left, and
         # the 2 generated tokens that fill that room are reported truncated.
-        ({"max_new_tokens": 20}, 23, 20, False),
-        ({"max_new_tokens": 20}, 4, 1, True),
+        ({"max_new_tokens": 20}, 23, None, 20, False),
+        ({"max_new_tokens": 20}, 4, None, 1, True),
+        pytest.param(
+            {"max_new_tokens": 131072},
+            32768,
+            131072,
+            131069,
+            False,
+            id="tokenizer-window-above-position-limit",
+        ),
     ],
 )
 async def test_generation_token_limit_precedence(
-    monkeypatch, generation_kwargs, context_limit, expected_max_new_tokens, truncated
+    monkeypatch,
+    generation_kwargs,
+    context_limit,
+    tokenizer_limit,
+    expected_max_new_tokens,
+    truncated,
 ):
     """The HF-native setting wins over LightRAG's generic alias, while
     preserving the existing 512-token default when neither is supplied; the
-    model's context limit caps whichever one applies."""
-    hf_module, fake_model, _ = make_hf_module(
+    tokenizer's context limit takes precedence over the model's position limit."""
+    hf_module, fake_model, fake_tokenizer = make_hf_module(
         monkeypatch,
         model_device="cpu",
         host_has_cuda=False,
         max_position_embeddings=context_limit,
     )
+    if tokenizer_limit is not None:
+        fake_tokenizer.model_max_length = tokenizer_limit
 
     result = await hf_module.hf_model_if_cache(
         "fake-model", "hello world", **generation_kwargs

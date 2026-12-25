@@ -43,35 +43,33 @@ os.environ["TOKENIZERS_PARALLELISM"] = "false"
 _UNSET_TOKENIZER_MAX_LENGTH = 10**7
 
 
-def _resolve_tokenizer_max_length(tokenizer, model) -> int | None:
-    """Resolve the real token limit for this model's forward pass.
+def _resolve_tokenizer_max_length(
+    tokenizer, model, *, for_embedding: bool = False
+) -> int | None:
+    """Resolve the embedding truncation limit or generation context window.
 
-    `tokenizer.model_max_length` alone is unreliable: when the tokenizer's
-    own config never set one, transformers reports the huge unset sentinel
-    above instead of `None`, so checking it directly would treat an
-    unbounded-looking model as having no limit rather than falling back to
-    the model's own `config.max_position_embeddings`. Composite models
-    can instead keep that limit on `config.text_config`.
-    `hf_embed` passes the result as `max_length` so truncation=True caps an embedding
-    input; `hf_model_if_cache` never truncates a chat prompt and uses it to
-    refuse a prompt that fills the context and to bound max_new_tokens.
-    `model` is whichever model runs that pass. Returns None when neither
-    source gives a limit; callers then apply none.
+    Embeddings must fit both the tokenizer limit and the model's position
+    table. For generation, prefer a finite tokenizer limit: rotary models
+    can support a longer context than `max_position_embeddings` suggests.
+    Ignore the tokenizer's unset sentinel and fall back to the model or
+    its nested text config. Return None when neither provides a limit.
     """
-    model_max_length = getattr(tokenizer, "model_max_length", None)
-    if (
-        isinstance(model_max_length, int)
-        and 0 < model_max_length < _UNSET_TOKENIZER_MAX_LENGTH
+    tokenizer_limit = getattr(tokenizer, "model_max_length", None)
+    if not (
+        isinstance(tokenizer_limit, int)
+        and 0 < tokenizer_limit < _UNSET_TOKENIZER_MAX_LENGTH
     ):
-        return model_max_length
+        tokenizer_limit = None
+    elif not for_embedding:
+        return tokenizer_limit
 
     config = getattr(model, "config", None)
     for candidate in (config, getattr(config, "text_config", None)):
         limit = getattr(candidate, "max_position_embeddings", None)
         if isinstance(limit, int) and limit > 0:
-            return limit
+            return min(limit, tokenizer_limit) if tokenizer_limit is not None else limit
 
-    return None
+    return tokenizer_limit
 
 
 @lru_cache(maxsize=1)
@@ -410,7 +408,9 @@ async def hf_embed(
     # which is a huge sentinel (not a real limit) when unset -- so an
     # explicit max_length is required to actually cap oversized inputs
     # before they reach the model's position embeddings.
-    max_length = _resolve_tokenizer_max_length(tokenizer, embed_model)
+    max_length = _resolve_tokenizer_max_length(
+        tokenizer, embed_model, for_embedding=True
+    )
     encoded_texts = tokenizer(
         texts,
         return_tensors="pt",

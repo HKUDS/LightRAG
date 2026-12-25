@@ -11,10 +11,8 @@ no predefined maximum length. Default to no truncation."
 That happens because truncation=True alone is a no-op when the tokenizer's
 own model_max_length is unset -- transformers then falls back to a sentinel
 value like int(1e30) rather than a real limit, and nothing gets truncated.
-The fix resolves a real max_length -- preferring a sanely bounded
-tokenizer.model_max_length, falling back to
-embed_model.config.max_position_embeddings when the tokenizer's value is
-that huge unset sentinel -- and passes it into the tokenizer call.
+The tokenizer's bound and the model's position limit can differ. The
+smaller known limit must be passed into the tokenizer call.
 
 lightrag/llm/hf.py imports transformers and torch at module level; neither
 is installed in the offline test job, so both are stubbed here following the
@@ -224,16 +222,19 @@ async def test_oversized_input_with_unset_tokenizer_limit_does_not_crash(hf_modu
 
 
 @pytest.mark.asyncio
-async def test_sanely_bounded_tokenizer_limit_is_used_directly(hf_module):
-    """When the tokenizer already reports a sane, bounded model_max_length,
-    that value is used rather than falling back to the model config."""
-    tokenizer = _OversizedTokenizer(raw_token_count=900, model_max_length=384)
+@pytest.mark.parametrize(("tokenizer_limit", "expected"), [(384, 384), (1024, 512)])
+async def test_shorter_tokenizer_or_model_limit_is_used(
+    hf_module, tokenizer_limit, expected
+):
+    tokenizer = _OversizedTokenizer(
+        raw_token_count=900, model_max_length=tokenizer_limit
+    )
     embed_model = _PositionLimitedEmbedModel(max_position_embeddings=512)
 
     result = await hf_module.hf_embed(["x" * 5000], tokenizer, embed_model)
 
     assert result.shape == (1, 1024)
-    assert tokenizer.last_kwargs["max_length"] == 384
+    assert tokenizer.last_kwargs["max_length"] == expected
 
 
 @pytest.mark.asyncio
