@@ -1623,7 +1623,8 @@ class NanoVectorDBStorage(BaseVectorStorage):
         if remaining:
             client = await self._get_client()
             resident_map: dict[str, dict[str, Any]] = {}
-            for dp in client.get(remaining):
+            # A set: the client tests every stored row against this container.
+            for dp in client.get(set(remaining)):
                 if not dp:
                     continue
                 doc_id = dp.get("__id__")
@@ -1768,7 +1769,8 @@ class NanoVectorDBStorage(BaseVectorStorage):
             client = await self._get_client()
             resident_map: dict[str, dict[str, Any]] = {}
             matrix_only_ids: list[str] = []
-            for result in client.get(remaining):
+            # A set: the client tests every stored row against this container.
+            for result in client.get(set(remaining)):
                 if not result:
                     continue
                 doc_id = result.get("__id__")
