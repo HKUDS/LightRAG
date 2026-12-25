@@ -56,10 +56,11 @@ def test_omitted_switch_falls_back_to_the_queryparam_default():
     assert param.disable_user_prompt_prefix is False
 
 
-# include_retrieval_diagnostics rides the same model_dump: a field missing from
-# QueryRequest is ignored silently, so the request would lose it without error.
+# include_retrieval_diagnostics and hyde ride the same model_dump: a field
+# missing from QueryRequest is ignored silently, so the request would lose it
+# without error.
 @pytest.mark.parametrize(
-    "field", ["disable_user_prompt_prefix", "include_retrieval_diagnostics"]
+    "field", ["disable_user_prompt_prefix", "include_retrieval_diagnostics", "hyde"]
 )
 @pytest.mark.parametrize("value", [True, False])
 def test_explicit_switch_is_forwarded(field, value):

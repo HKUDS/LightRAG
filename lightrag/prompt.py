@@ -523,6 +523,25 @@ PROMPTS["keywords_extraction_examples"] = [
 ]
 
 
+PROMPTS["hyde_passage"] = """---Role---
+You write short reference passages for a document retrieval system.
+
+---Goal---
+Write one passage that could plausibly appear in a document answering the user query below. The passage is never shown to the user: it is embedded and compared with indexed document chunks, so it should read like source text (facts, terminology and phrasing a relevant document would use), not like a reply to the user.
+
+---Instructions---
+1. Write a single passage of at most {max_words} words in {language}. Keep proper nouns in their original language.
+2. State the content directly, as a document would. Do not address the reader, restate the question, hedge, or mention that the passage is hypothetical.
+3. If you do not know the facts, write a passage with the structure and vocabulary such a document would use; precise facts are not required.
+4. Output the passage only: no title, list markers, quotes, markdown or explanation.
+
+---User Query---
+{query}
+
+---Passage---
+"""
+
+
 class EntityExtractionPromptProfile(TypedDict):
     entity_types_guidance: str
     entity_extraction_examples: list[str]

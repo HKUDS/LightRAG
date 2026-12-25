@@ -195,6 +195,20 @@ class QueryRequest(BaseModel):
         ),
     )
 
+    hyde: Optional[bool] = Field(
+        default=None,
+        description=(
+            "If True, naive and mix queries search the chunk vector store with a "
+            "Hypothetical Document Embedding: the query LLM writes a short "
+            "passage that could answer the question, and chunks are searched "
+            "with the mean of that passage's embedding and the question's. "
+            "Entity and relation retrieval are unchanged, and the other modes "
+            "ignore the flag. /query/data reports the passage in "
+            "metadata.hyde. Costs one LLM call (cached) and one embedding. "
+            "Omit to use the server default (HYDE_BY_DEFAULT, false)."
+        ),
+    )
+
     stream: Optional[bool] = Field(
         default=None,
         description="If True, enables streaming output. Defaults to False for /query, True for /query/stream.",

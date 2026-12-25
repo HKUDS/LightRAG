@@ -237,6 +237,20 @@ class QueryParam:
     retrieved, and workspaces remain the isolation mechanism.
     """
 
+    # Declared last for the same reason as ``disable_user_prompt_prefix``.
+    hyde: bool = get_env_value("HYDE_BY_DEFAULT", False, bool)
+    """Search the chunk vector store with a Hypothetical Document Embedding.
+
+    When True, ``naive`` and ``mix`` queries ask the query LLM for a short
+    passage that could answer the question, embed it as a document, and search
+    the chunk store with the normalized mean of that vector and the question's
+    own query vector. Graph retrieval (entities and relations) is unchanged,
+    and the other modes ignore the flag. The passage is cached like keywords
+    and reported in ``raw_data["metadata"]["hyde"]``. Costs one extra LLM call
+    (on a cache miss) and one extra embedding per query. Default False, or the
+    ``HYDE_BY_DEFAULT`` environment variable. See docs/HyDE.md.
+    """
+
 
 @dataclass
 class StorageNameSpace(ABC):

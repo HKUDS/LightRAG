@@ -9,6 +9,7 @@ import json
 import logging
 import re
 import json_repair
+import numpy as np
 from typing import Any, AsyncIterator, overload, Literal, Callable, Awaitable
 from collections import Counter, defaultdict
 
@@ -5598,9 +5599,26 @@ async def kg_query(
 
     if progress_callback:
         await progress_callback(QueryProgress.EXTRACTING_KEYWORDS)
-    hl_keywords, ll_keywords = await get_keywords_from_query(
-        query, query_param, global_config, hashing_kv
-    )
+    chunk_query_embedding = None
+    hyde_metadata = None
+    if _hyde_applies(query_param, chunks_vdb):
+        # Independent of the keywords, so both LLM calls run at once.
+        keywords, hyde = await asyncio.gather(
+            get_keywords_from_query(query, query_param, global_config, hashing_kv),
+            hyde_chunk_query_embedding(
+                query,
+                query_param,
+                global_config,
+                chunks_vdb.embedding_func,
+                hashing_kv,
+            ),
+        )
+        hl_keywords, ll_keywords = keywords
+        chunk_query_embedding, hyde_metadata = hyde
+    else:
+        hl_keywords, ll_keywords = await get_keywords_from_query(
+            query, query_param, global_config, hashing_kv
+        )
 
     logger.debug(f"High-level keywords: {hl_keywords}")
     logger.debug(f"Low-level  keywords: {ll_keywords}")
@@ -5648,6 +5666,7 @@ async def kg_query(
         user_prompt_prefix=global_config.get("user_prompt_prefix", ""),
         diagnostics=diagnostics,
         chunk_kg_refs=chunk_kg_refs,
+        chunk_query_embedding=chunk_query_embedding,
     )
 
     if context_result is None:
@@ -5660,6 +5679,8 @@ async def kg_query(
         "high_level": list(hl_keywords) if hl_keywords else [],
         "low_level": list(ll_keywords) if ll_keywords else [],
     }
+    if hyde_metadata is not None:
+        context_result.raw_data["metadata"]["hyde"] = hyde_metadata
 
     # Return different content based on query parameters
     if query_param.only_need_context and not query_param.only_need_prompt:
@@ -5817,6 +5838,8 @@ async def kg_query(
         *(("\n<kg_keyword_fallback>\n", keyword_fallback) if keyword_fallback else ()),
         # Present only with doc_ids, so every other key is unchanged.
         *(("\n<doc_ids>\n", *doc_ids) if doc_ids else ()),
+        # Present only when HyDE searched the chunks -- see naive_query.
+        *_hyde_cache_key(hyde_metadata),
         *evidence_key,
         # The corpus version, so an answer computed against an older corpus is
         # never looked up again. Keywords stay unversioned: they depend on the
@@ -6292,6 +6315,158 @@ async def extract_keywords_only(
     return hl_keywords, ll_keywords
 
 
+# The longest hypothetical passage the HyDE prompt asks for. A passage longer
+# than the chunks it is compared with only dilutes its vector; the HyDE paper's
+# passages are a paragraph long.
+HYDE_PASSAGE_MAX_WORDS = 120
+
+
+def _hyde_cache_key(hyde_metadata: dict[str, Any] | None) -> tuple[str, ...]:
+    """Answer-cache key components for a query that searched with HyDE."""
+    if hyde_metadata and hyde_metadata.get("applied"):
+        return ("\n<hyde>\n", hyde_metadata["passage"])
+    return ()
+
+
+def _hyde_applies(query_param: QueryParam, chunks_vdb: Any) -> bool:
+    """Whether this query searches the chunk store with a HyDE vector."""
+    return (
+        bool(query_param.hyde)
+        and query_param.mode in ("naive", "mix")
+        and chunks_vdb is not None
+    )
+
+
+async def generate_hyde_passage(
+    query: str,
+    param: QueryParam,
+    global_config: dict[str, Any],
+    hashing_kv: BaseKVStorage | None = None,
+) -> str:
+    """Ask the query LLM for a passage that could answer ``query``.
+
+    Returns the passage with think tags removed, or ``""`` when the LLM wrote
+    none. LLM errors propagate, as keyword extraction's do. The passage is
+    cached under ``{mode}:hyde:<hash>`` when the query cache is enabled;
+    a truncated or empty passage is never cached.
+    """
+    addon_params = global_config.get("addon_params") or {}
+    language = global_config.get("_resolved_summary_language")
+    if language is None:
+        language = addon_params.get("language", DEFAULT_SUMMARY_LANGUAGE)
+
+    llm_cache_identity = get_llm_cache_identity(global_config, "query")
+    args_hash = compute_args_hash(
+        param.mode,
+        query,
+        language,
+        HYDE_PASSAGE_MAX_WORDS,
+        "\n<llm_identity>\n",
+        serialize_llm_cache_identity(llm_cache_identity),
+    )
+    cached_result = await handle_cache(
+        hashing_kv, args_hash, query, param.mode, cache_type="hyde"
+    )
+    if cached_result is not None:
+        cached_passage, _ = cached_result
+        if isinstance(cached_passage, str) and cached_passage.strip():
+            return cached_passage
+
+    prompt = PROMPTS["hyde_passage"].format(
+        query=query, language=language, max_words=HYDE_PASSAGE_MAX_WORDS
+    )
+    use_model_func = partial(
+        global_config["role_llm_funcs"]["query"], _priority=DEFAULT_QUERY_PRIORITY
+    )
+    result = await use_model_func(prompt)
+    if not isinstance(result, str):
+        logger.warning(
+            "HyDE: the query LLM returned %s instead of text; no passage used",
+            type(result).__name__,
+        )
+        return ""
+    passage = remove_think_tags(result)
+    truncated = is_truncated_response(passage)
+    passage = str(passage).strip()
+
+    if (
+        passage
+        and not truncated
+        and hashing_kv is not None
+        and hashing_kv.global_config.get("enable_llm_cache")
+    ):
+        await save_to_cache(
+            hashing_kv,
+            CacheData(
+                args_hash=args_hash,
+                content=passage,
+                prompt=query,
+                mode=param.mode,
+                cache_type="hyde",
+                queryparam={"mode": param.mode, "hyde": True},
+            ),
+        )
+    return passage
+
+
+def combine_hyde_embeddings(query_vector: Any, passage_vector: Any) -> np.ndarray:
+    """The HyDE search vector: the mean of the two L2-normalized vectors.
+
+    Normalizing first weighs the question and the passage equally whatever
+    their raw norms. The mean is normalized again, so a store that compares
+    raw inner products ranks exactly as one that computes cosine similarity.
+    A zero vector carries no direction and is left out of the mean.
+    """
+    vectors = []
+    for vector in (query_vector, passage_vector):
+        array = np.asarray(vector, dtype=np.float32).reshape(-1)
+        norm = float(np.linalg.norm(array))
+        if norm > 0.0 and np.isfinite(norm):
+            vectors.append(array / norm)
+    if not vectors:
+        return np.asarray(query_vector, dtype=np.float32).reshape(-1)
+    if len(vectors) == 2 and vectors[0].shape != vectors[1].shape:
+        raise ValueError(
+            "HyDE: query and passage embeddings have different dimensions "
+            f"({vectors[0].shape[0]} vs {vectors[1].shape[0]})"
+        )
+    mean = np.mean(vectors, axis=0)
+    norm = float(np.linalg.norm(mean))
+    return mean / norm if norm > 0.0 else mean
+
+
+async def hyde_chunk_query_embedding(
+    query: str,
+    query_param: QueryParam,
+    global_config: dict[str, Any],
+    embedding_func: Any,
+    hashing_kv: BaseKVStorage | None = None,
+) -> tuple[np.ndarray | None, dict[str, Any]]:
+    """The chunk-search vector for a HyDE query, and the metadata to report.
+
+    The passage is embedded with ``context="document"`` (it stands in for a
+    chunk) and the question with ``context="query"``, so an asymmetric
+    embedding model sees each as what it is. Returns ``(None, metadata)``
+    when the LLM wrote no passage: the caller then searches with the plain
+    question, and the metadata says the passage was empty.
+    """
+    passage = await generate_hyde_passage(query, query_param, global_config, hashing_kv)
+    if not passage:
+        logger.warning(
+            "HyDE: the query LLM wrote no passage; searching chunks with the "
+            "question alone"
+        )
+        return None, {"applied": False, "passage": ""}
+
+    query_vectors, passage_vectors = await asyncio.gather(
+        embedding_func([query], context="query", _priority=DEFAULT_QUERY_PRIORITY),
+        embedding_func([passage], context="document", _priority=DEFAULT_QUERY_PRIORITY),
+    )
+    vector = combine_hyde_embeddings(query_vectors[0], passage_vectors[0])
+    logger.info("HyDE: searching chunks with a %d-word passage", len(passage.split()))
+    return vector, {"applied": True, "passage": passage}
+
+
 def normalize_query_doc_ids(doc_ids: Any) -> tuple[str, ...] | None:
     """``QueryParam.doc_ids`` deduplicated and sorted; ``None`` if unset.
 
@@ -6502,10 +6677,15 @@ async def _perform_kg_search(
     chunks_vdb: BaseVectorStorage = None,
     progress_callback: ProgressCallback | None = None,
     chunk_kg_refs: BaseKVStorage | None = None,
+    chunk_query_embedding: Any = None,
 ) -> dict[str, Any]:
     """
     Pure search logic that retrieves raw entities, relations, and vector chunks.
     No token truncation or formatting - just raw search results.
+
+    ``chunk_query_embedding`` (a HyDE vector) replaces the question's own
+    embedding wherever chunks are compared with the question; the entity and
+    relation searches are unchanged.
 
     With ``query_param.doc_ids`` the search starts from the selected
     documents' chunks: local and global retrieval run on the sub-graph those
@@ -6535,12 +6715,17 @@ async def _perform_kg_search(
     entity_query, relation_query = _resolve_kg_search_queries(
         mode, ll_keywords, hl_keywords
     )
+    if chunk_query_embedding is not None:
+        query_embedding = chunk_query_embedding
     if actual_embedding_func:
         chunk_query = (
             query
-            if kg_chunk_pick_method == "VECTOR"
-            or search_vector_chunks
-            or doc_ids is not None
+            if chunk_query_embedding is None
+            and (
+                kg_chunk_pick_method == "VECTOR"
+                or search_vector_chunks
+                or doc_ids is not None
+            )
             else None
         )
         # Short-query fallback or explicit keywords can send the same text to
@@ -6563,7 +6748,8 @@ async def _perform_kg_search(
                     texts_to_embed, context="query", _priority=DEFAULT_QUERY_PRIORITY
                 )
                 by_text = dict(zip(texts_to_embed, all_embeddings, strict=True))
-                query_embedding = by_text.get(chunk_query)
+                if chunk_query is not None:
+                    query_embedding = by_text.get(chunk_query)
                 ll_embedding = by_text.get(entity_query)
                 hl_embedding = by_text.get(relation_query)
                 logger.debug(
@@ -7599,6 +7785,7 @@ async def _build_query_context(
     *,
     diagnostics: dict | None = None,
     chunk_kg_refs: BaseKVStorage | None = None,
+    chunk_query_embedding: Any = None,
 ) -> QueryContextResult | None:
     """
     Main query context building function using the new 4-stage architecture:
@@ -7624,6 +7811,7 @@ async def _build_query_context(
         chunks_vdb,
         progress_callback=progress_callback,
         chunk_kg_refs=chunk_kg_refs,
+        chunk_query_embedding=chunk_query_embedding,
     )
 
     diagnostics = _start_retrieval_diagnostics(query_param, diagnostics)
@@ -8566,8 +8754,14 @@ async def naive_query(
     # Storage kwargs can override the top-level threshold.
     cosine_threshold = chunks_vdb.cosine_better_than_threshold
     doc_ids = normalize_query_doc_ids(query_param.doc_ids)
+    chunk_query_embedding = None
+    hyde_metadata = None
+    if _hyde_applies(query_param, chunks_vdb):
+        chunk_query_embedding, hyde_metadata = await hyde_chunk_query_embedding(
+            query, query_param, global_config, chunks_vdb.embedding_func, hashing_kv
+        )
     chunks = await _get_vector_context(
-        query, chunks_vdb, query_param, None, doc_ids=doc_ids
+        query, chunks_vdb, query_param, chunk_query_embedding, doc_ids=doc_ids
     )
 
     diagnostics = _start_retrieval_diagnostics(query_param, diagnostics)
@@ -8706,6 +8900,8 @@ async def naive_query(
         "final_chunks_count": len(processed_chunks_with_ref_ids),
         "rerank_applied": rerank_applied,
     }
+    if hyde_metadata is not None:
+        raw_data["metadata"]["hyde"] = hyde_metadata
     if diagnostics is not None:
         raw_data["metadata"]["retrieval_diagnostics"] = diagnostics
 
@@ -8761,6 +8957,9 @@ async def naive_query(
         # key carries no marker, which is why _ANSWER_CACHE_POLICY_VERSION does
         # not need a bump.
         *(("\n<naive_total_budget>\n",) if budget_dropped_chunks else ()),
+        # Present only when HyDE searched the chunks, so every other key is
+        # unchanged. The passage, not the flag: it is what chose the chunks.
+        *_hyde_cache_key(hyde_metadata),
         *(("\n<system_prompt>\n", system_prompt) if system_prompt else ()),
         *_rerank_cache_key(rerank_applied, global_config, context_content),
         # Present only with doc_ids, so every other key is unchanged.

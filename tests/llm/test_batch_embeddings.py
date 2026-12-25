@@ -140,3 +140,44 @@ async def test_embedding_failure_falls_back_gracefully():
     rel_call = relationships_vdb.query.call_args
     assert rel_call is not None
     assert rel_call.kwargs.get("query_embedding") is None
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pick_method", ["VECTOR", "WEIGHT"])
+async def test_hyde_vector_replaces_the_question_embedding_for_chunks(pick_method):
+    """A HyDE vector stands in for the question wherever chunks are compared.
+
+    The question itself is then not embedded, while the keyword searches keep
+    their own vectors.
+    """
+    from lightrag.operate import _perform_kg_search
+
+    embed_func = _make_mock_embedding_func(dim=4)
+    text_chunks_db = _make_mock_kv_storage(
+        embed_func, {"kg_chunk_pick_method": pick_method}
+    )
+    entities_vdb = _make_mock_vdb()
+    relationships_vdb = _make_mock_vdb()
+    chunks_vdb = _make_mock_vdb()
+    hyde_vector = np.array([0.5, -0.5, 0.5, -0.5], dtype=np.float32)
+
+    result = await _perform_kg_search(
+        query="question",
+        ll_keywords="entity",
+        hl_keywords="theme",
+        knowledge_graph_inst=_make_mock_graph(),
+        entities_vdb=entities_vdb,
+        relationships_vdb=relationships_vdb,
+        text_chunks_db=text_chunks_db,
+        query_param=QueryParam(mode="mix", top_k=5),
+        chunks_vdb=chunks_vdb,
+        chunk_query_embedding=hyde_vector,
+    )
+
+    assert embed_func.await_args.args[0] == ["entity", "theme"]
+    assert np.all(entities_vdb.query.await_args.kwargs["query_embedding"] == 1)
+    assert np.all(relationships_vdb.query.await_args.kwargs["query_embedding"] == 2)
+    assert chunks_vdb.query.await_args.kwargs["query_embedding"] is hyde_vector
+    # The chunk picker reads it from here.
+    assert result["query_embedding"] is hyde_vector
