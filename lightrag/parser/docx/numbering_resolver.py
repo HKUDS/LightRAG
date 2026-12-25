@@ -42,6 +42,22 @@ def _parse_lvl_restart(lvl, ilvl: int) -> tuple[int | None, bool]:
     return value, False
 
 
+def _parse_level_format(lvl) -> dict:
+    """Return the start value and label format a ``w:lvl`` defines."""
+
+    def val(tag: str, default: str) -> str | None:
+        elem = lvl.find(f"w:{tag}", NSMAP)
+        return default if elem is None else elem.get(f"{{{NSMAP['w']}}}val")
+
+    is_lgl = lvl.find("w:isLgl", NSMAP)
+    return {
+        "start": int(val("start", "1")),
+        "numFmt": val("numFmt", "decimal"),
+        "lvlText": val("lvlText", "%1."),
+        "isLgl": is_lgl is not None and is_on(is_lgl),
+    }
+
+
 # Hangul readings of the ideographs ``_to_chinese`` emits (koreanCounting).
 _SINO_KOREAN_READINGS = str.maketrans("一二三四五六七八九十", "일이삼사오육칠팔구십")
 # ASCII digits -> their full-width forms (decimalFullWidth).
@@ -291,6 +307,10 @@ class NumberingResolver:
         self.start_overrides: Dict[
             str, Dict[int, int]
         ] = {}  # numId -> {ilvl -> start_value}
+        # numId -> {ilvl -> level format} from w:lvlOverride/w:lvl.
+        self.level_overrides: Dict[str, Dict[int, dict]] = {}
+        # abstractNumId -> numbering style whose list it uses (w:numStyleLink).
+        self.num_style_links: Dict[str, str] = {}
         # numIds whose w:startOverride restart has happened (see get_label).
         self.restarted_nums: set[str] = set()
         # numId -> {ilvl -> number shown for that level in deeper labels} when
@@ -345,6 +365,30 @@ class NumberingResolver:
         self._warnings = warnings
         self._parse_numbering_xml(docx_path)
         self._parse_styles_xml(docx_path)
+        self._resolve_num_style_links()
+
+    def _resolve_num_style_links(self) -> None:
+        """Give each abstractNum that only names a list style that style's levels.
+
+        A list with a Word list style applied writes ``w:numStyleLink`` in place
+        of its levels. The style's numPr names the numId that has them.
+        """
+        for abstract_id, style_id in self.num_style_links.items():
+            entry = self._get_numbering_from_style(style_id) or {}
+            target = self.num_to_abstract.get(entry.get("numId"))
+            if target in self.abstract_nums:
+                self.abstract_nums[abstract_id] = self.abstract_nums[target]
+                if target in self.abstract_pstyle:
+                    self.abstract_pstyle[abstract_id] = self.abstract_pstyle[target]
+
+    def _levels_of(self, num_id: str, abstract_id: str) -> dict:
+        """The levels ``num_id`` numbers with: its abstractNum's, with the
+        format of each level that a ``w:lvlOverride/w:lvl`` redefines."""
+        levels = self.abstract_nums[abstract_id]
+        overrides = self.level_overrides.get(num_id)
+        if not overrides:
+            return levels
+        return levels | {i: levels.get(i, {}) | o for i, o in overrides.items()}
 
     def _note_unsupported_format(self, num_fmt: str) -> None:
         """Record an unrenderable numFmt once. Must never raise: the callers
@@ -421,37 +465,9 @@ class NumberingResolver:
                             if pstyle_val and pstyle_val not in pstyle_map:
                                 pstyle_map[pstyle_val] = ilvl
 
-                        start_elem = lvl.find("w:start", NSMAP)
-                        start = (
-                            int(start_elem.get(f"{{{NSMAP['w']}}}val"))
-                            if start_elem is not None
-                            else 1
-                        )
-
-                        num_fmt_elem = lvl.find("w:numFmt", NSMAP)
-                        num_fmt = (
-                            num_fmt_elem.get(f"{{{NSMAP['w']}}}val")
-                            if num_fmt_elem is not None
-                            else "decimal"
-                        )
-
-                        lvl_text_elem = lvl.find("w:lvlText", NSMAP)
-                        lvl_text = (
-                            lvl_text_elem.get(f"{{{NSMAP['w']}}}val")
-                            if lvl_text_elem is not None
-                            else "%1."
-                        )
-
                         restart_after, hidden = _parse_lvl_restart(lvl, ilvl)
-
-                        is_lgl_elem = lvl.find("w:isLgl", NSMAP)
-                        is_lgl = is_lgl_elem is not None and is_on(is_lgl_elem)
-
                         levels[ilvl] = {
-                            "start": start,
-                            "numFmt": num_fmt,
-                            "lvlText": lvl_text,
-                            "isLgl": is_lgl,
+                            **_parse_level_format(lvl),
                             "restartAfter": restart_after,
                             "hidden": hidden,
                         }
@@ -459,6 +475,11 @@ class NumberingResolver:
                     self.abstract_nums[abstract_id] = levels
                     if pstyle_map:
                         self.abstract_pstyle[abstract_id] = pstyle_map
+                    link = abstract.find("w:numStyleLink", NSMAP)
+                    if link is not None and not levels:
+                        self.num_style_links[abstract_id] = link.get(
+                            f"{{{NSMAP['w']}}}val"
+                        )
 
                 # Parse num -> abstractNum mapping and startOverride
                 for num in root.findall(".//w:num", NSMAP):
@@ -469,7 +490,8 @@ class NumberingResolver:
                             f"{{{NSMAP['w']}}}val"
                         )
 
-                    # Parse lvlOverride/startOverride for this num
+                    # Parse lvlOverride for this num: a start value, a new
+                    # definition of the level, or both
                     for lvl_override in num.findall("w:lvlOverride", NSMAP):
                         ilvl = int(lvl_override.get(f"{{{NSMAP['w']}}}ilvl"))
                         start_override = lvl_override.find("w:startOverride", NSMAP)
@@ -478,6 +500,11 @@ class NumberingResolver:
                             if num_id not in self.start_overrides:
                                 self.start_overrides[num_id] = {}
                             self.start_overrides[num_id][ilvl] = start_val
+                        lvl = lvl_override.find("w:lvl", NSMAP)
+                        if lvl is not None:
+                            self.level_overrides.setdefault(num_id, {})[ilvl] = (
+                                _parse_level_format(lvl)
+                            )
         except Exception:
             # Silently ignore parsing errors - document may not have numbering
             pass
@@ -762,7 +789,7 @@ class NumberingResolver:
                 self.last_abstract_id = None
                 return ""
 
-            levels = self.abstract_nums[abstract_id]
+            levels = self._levels_of(num_id, abstract_id)
             if ilvl not in levels:
                 # Clear state for invalid level
                 self.last_numId = None
