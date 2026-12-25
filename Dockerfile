@@ -17,7 +17,7 @@ RUN --mount=type=cache,target=/root/.bun/install/cache \
     && bun run build
 
 # Python build stage - using uv for faster package installation
-FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim AS builder
+FROM ghcr.io/astral-sh/uv:python3.12-trixie-slim AS builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV UV_SYSTEM_PYTHON=1
@@ -85,10 +85,10 @@ RUN /app/.venv/bin/python -m pip install --no-index --no-cache-dir \
         --find-links=/app/spacy_models zh_core_web_sm en_core_web_sm
 
 # Final stage
-# Pin to bookworm: keeps Python 3.12 (venv compat with the builder stage) while
-# avoiding Debian trixie's perl 5.40.x exposure (CVE-2026-12087, no patch yet),
-# and aligns the final Debian release with the builder (also bookworm).
-FROM python:3.12-slim-bookworm
+# Pin to trixie: keeps Python 3.12 (venv compat with the builder stage) and
+# aligns the final Debian release with the builder (also trixie). bookworm is
+# under LTS and carries unfixed findings; trixie's perl has the CVE-2026-12087 fix.
+FROM python:3.12-slim-trixie
 
 WORKDIR /app
 
