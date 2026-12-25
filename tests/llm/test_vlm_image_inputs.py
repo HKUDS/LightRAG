@@ -202,6 +202,17 @@ def test_non_jpeg_dimensions_from_file_header(tmp_path, raw, expected):
     assert read_image_dimensions(path) == expected
 
 
+@pytest.mark.parametrize("length", [67, 68], ids=["two-pad", "one-pad"])
+def test_normalize_accepts_unpadded_base64_data_url(length):
+    raw = PNG_BYTES[:length]
+    padded = _b64(raw)
+    assert padded.endswith("=")
+    [image] = normalize_image_inputs([f"data:image/png;base64,{padded.rstrip('=')}"])
+    assert image.mime_type == "image/png"
+    assert image.raw_bytes == raw
+    assert image.base64_str == padded
+
+
 def test_normalize_rejects_invalid_base64():
     with pytest.raises(ValueError):
         normalize_image_inputs(["this is not base64@@@!!"])
