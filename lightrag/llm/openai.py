@@ -276,6 +276,18 @@ def _get_tiktoken_encoding_for_model(model: str) -> Any:
     return _TIKTOKEN_ENCODING_CACHE[model]
 
 
+def _nonblank(value: Any) -> Any:
+    """Return ``value``, or None for a blank string, so "" counts as unset."""
+    return (value.strip() or None) if isinstance(value, str) else value
+
+
+def _azure_configs_endpoint(configs: dict[str, Any]) -> Any:
+    """Endpoint from ``client_configs`` (azure_endpoint, then base_url); outranks env."""
+    return _nonblank(configs.get("azure_endpoint")) or _nonblank(
+        configs.get("base_url")
+    )
+
+
 def create_openai_async_client(
     api_key: str | None = None,
     base_url: str | None = None,
@@ -1569,19 +1581,21 @@ async def azure_openai_complete_if_cache(
     """
     # Handle Azure-specific environment variables and parameters
     deployment = os.getenv("AZURE_OPENAI_DEPLOYMENT") or model or os.getenv("LLM_MODEL")
-    base_url = (
-        base_url or os.getenv("AZURE_OPENAI_ENDPOINT") or os.getenv("LLM_BINDING_HOST")
-    )
-    # A key in openai_client_configs outranks the environment, as in
+    configs = kwargs.get("openai_client_configs") or {}
+    # Parameters in openai_client_configs outrank the environment, as in
     # create_openai_async_client.
+    base_url = _nonblank(base_url)
+    if base_url is None and not _azure_configs_endpoint(configs):
+        base_url = os.getenv("AZURE_OPENAI_ENDPOINT") or os.getenv("LLM_BINDING_HOST")
     api_key = (
         api_key
-        or (kwargs.get("openai_client_configs") or {}).get("api_key")
+        or configs.get("api_key")
         or os.getenv("AZURE_OPENAI_API_KEY")
         or os.getenv("LLM_BINDING_API_KEY")
     )
     api_version = (
-        api_version
+        _nonblank(api_version)
+        or _nonblank(configs.get("api_version"))
         or os.getenv("AZURE_OPENAI_API_VERSION")
         or os.getenv("OPENAI_API_VERSION")
         or "2024-08-01-preview"
@@ -1705,21 +1719,23 @@ async def azure_openai_embed(
         or model
         or os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")
     )
-    base_url = (
-        base_url
-        or os.getenv("AZURE_EMBEDDING_ENDPOINT")
-        or os.getenv("EMBEDDING_BINDING_HOST")
-    )
-    # A key in client_configs outranks the environment, as in
+    configs = client_configs or {}
+    # Parameters in client_configs outrank the environment, as in
     # create_openai_async_client.
+    base_url = _nonblank(base_url)
+    if base_url is None and not _azure_configs_endpoint(configs):
+        base_url = os.getenv("AZURE_EMBEDDING_ENDPOINT") or os.getenv(
+            "EMBEDDING_BINDING_HOST"
+        )
     api_key = (
         api_key
-        or (client_configs or {}).get("api_key")
+        or configs.get("api_key")
         or os.getenv("AZURE_EMBEDDING_API_KEY")
         or os.getenv("EMBEDDING_BINDING_API_KEY")
     )
     api_version = (
-        api_version
+        _nonblank(api_version)
+        or _nonblank(configs.get("api_version"))
         or os.getenv("AZURE_EMBEDDING_API_VERSION")
         or os.getenv("AZURE_OPENAI_API_VERSION")
         or os.getenv("OPENAI_API_VERSION")
