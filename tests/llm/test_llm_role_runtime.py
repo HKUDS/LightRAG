@@ -13,7 +13,12 @@ from lightrag import LightRAG, ROLES, RoleLLMConfig
 from lightrag.base import StoragesStatus
 from lightrag.llm.binding_options import OpenAILLMOptions
 from lightrag.llm_roles import apply_llm_timeout
-from lightrag.utils import EmbeddingFunc, TokenTracker, Tokenizer
+from lightrag.utils import (
+    EmbeddingFunc,
+    TokenTracker,
+    Tokenizer,
+    resolve_token_tracker,
+)
 
 
 pytestmark = pytest.mark.offline
@@ -400,7 +405,9 @@ async def test_active_token_tracker_reaches_role_calls(tmp_path):
     The wrapper injects the active tracker only into functions that
     declare ``token_tracker``; an explicit tracker bound in the role
     kwargs wins over the active one, and a function taking only
-    ``**kwargs`` never receives the keyword.
+    ``**kwargs`` never receives the keyword -- but when it forwards to
+    a binding, the binding resolves the active tracker itself, which
+    is how the default ``**kwargs`` wrappers collect.
     """
     seen: dict[str, object] = {}
 
@@ -415,9 +422,18 @@ async def test_active_token_tracker_reaches_role_calls(tmp_path):
 
         return func
 
+    async def binding(prompt, token_tracker=None):
+        # Stands in for a ``*_complete_if_cache`` binding.
+        tracker = resolve_token_tracker(token_tracker)
+        if tracker is not None:
+            tracker.add_usage(
+                {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+            )
+        return "extract"
+
     async def opaque(prompt, hashing_kv=None, **kwargs):
         seen["extract"] = kwargs
-        return "extract"
+        return await binding(prompt, **kwargs)
 
     explicit = TokenTracker()
     rag = _make_rag(
@@ -438,8 +454,10 @@ async def test_active_token_tracker_reaches_role_calls(tmp_path):
         await rag.role_llm_funcs["extract"]("inside")
 
     assert seen["keyword"] is active
-    assert active.call_count == 1
-    assert active.total_tokens == 5
+    # The declaring keyword call and the opaque extract call both land
+    # on the active tracker, once each.
+    assert active.call_count == 2
+    assert active.total_tokens == 10
     assert seen["query"] is explicit
     assert explicit.call_count == 1
     assert "token_tracker" not in seen["extract"]

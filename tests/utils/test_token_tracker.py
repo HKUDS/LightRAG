@@ -6,9 +6,16 @@ tests cover what it passes in; this pins the tracker's own fallback and how
 it sums the optional cache counts.
 """
 
+import copy
+import pickle
+
 import pytest
 
-from lightrag.utils import TokenTracker, get_active_token_tracker
+from lightrag.utils import (
+    TokenTracker,
+    get_active_token_tracker,
+    resolve_token_tracker,
+)
 
 pytestmark = pytest.mark.offline
 
@@ -74,3 +81,45 @@ def test_context_manager_activates_tracker_and_restores_outer(capsys):
         assert get_active_token_tracker() is outer
     assert get_active_token_tracker() is None
     capsys.readouterr()  # the exit summaries are not under test here
+
+
+def test_resolve_token_tracker_prefers_explicit_over_active(capsys):
+    """Bindings resolve through this: explicit wins, else the active one.
+
+    The fallback is what lets a ``**kwargs`` wrapper that never names
+    ``token_tracker`` (the default bindings) still collect into the
+    enclosing ``with`` block.
+    """
+    explicit = TokenTracker()
+    active = TokenTracker()
+
+    assert resolve_token_tracker(None) is None
+    assert resolve_token_tracker(explicit) is explicit
+    with active:
+        assert resolve_token_tracker(None) is active
+        assert resolve_token_tracker(explicit) is explicit
+    capsys.readouterr()
+
+
+def test_tracker_in_llm_model_kwargs_survives_deepcopy_inside_with(capsys):
+    """The documented explicit-plus-``with`` combination must not break.
+
+    ``_build_global_config`` deep-copies ``llm_model_kwargs`` via
+    ``asdict`` while the block is open; a ``contextvars.Token`` held on
+    the instance made that raise ``cannot pickle`` and fail every
+    document. The reset tokens live in a context variable instead.
+    """
+    tracker = TokenTracker()
+
+    with tracker:
+        tracker.add_usage(
+            {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+        )
+        copied = copy.deepcopy({"token_tracker": tracker})["token_tracker"]
+        restored = pickle.loads(pickle.dumps(tracker))
+
+    assert copied is not tracker
+    assert copied.get_usage() == tracker.get_usage()
+    assert restored.get_usage() == tracker.get_usage()
+    assert get_active_token_tracker() is None
+    capsys.readouterr()

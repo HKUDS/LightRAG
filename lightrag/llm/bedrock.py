@@ -41,6 +41,7 @@ from lightrag.utils import (
     format_response_diagnostics,
     logger,
     wrap_embedding_func_with_attrs,
+    resolve_token_tracker,
 )
 
 # Import botocore exceptions for proper exception handling
@@ -422,6 +423,7 @@ async def bedrock_complete_if_cache(
     - For streaming responses the read timeout bounds the wait for the next
       chunk of network data, not the total duration of the whole response.
     """
+    token_tracker = resolve_token_tracker(token_tracker)
     if enable_cot:
         logging.debug(
             "enable_cot=True is not supported for Bedrock and will be ignored."

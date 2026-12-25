@@ -30,6 +30,7 @@ from lightrag.utils import (
     StreamingUnicodeDecoder,
     logger,
     TruncatedResponse,
+    resolve_token_tracker,
 )
 from lightrag.api import __api_version__
 
@@ -167,6 +168,7 @@ async def anthropic_complete_if_cache(
     - Deprecated ``keyword_extraction`` and ``entity_extraction`` booleans are
       accepted only as compatibility shims; they emit warnings and are ignored.
     """
+    token_tracker = resolve_token_tracker(token_tracker)
     if history_messages is None:
         history_messages = []
     if enable_cot:
