@@ -102,6 +102,22 @@ def test_unresolvable_home_fails_instead_of_using_temp_dir(
     assert seen_cache_dirs == []
 
 
+def test_empty_configured_cache_dir_is_not_replaced_by_home_cache(
+    home, monkeypatch, seen_cache_dirs
+):
+    # TIKTOKEN_CACHE_DIR="" is tiktoken's "disable caching" switch, not an
+    # unset variable; the downloader must not silently adopt ~/.tiktoken_cache.
+    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", "")
+
+    with pytest.raises(SystemExit) as excinfo:
+        download_cache.download_tiktoken_cache(models=["cl100k_base"])
+
+    assert excinfo.value.code == 1
+    assert seen_cache_dirs == []
+    assert os.environ["TIKTOKEN_CACHE_DIR"] == ""
+    assert not (home / ".tiktoken_cache").exists()
+
+
 def test_cli_reports_on_stdout_that_cannot_encode_status_marks(
     home, monkeypatch, tmp_path, seen_cache_dirs
 ):

@@ -271,11 +271,21 @@ def download_tiktoken_cache(cache_dir: str = None, models: list = None):
     # tiktoken resolves its cache directory from the environment on every
     # cache lookup, so exporting it here steers the downloads below.
     using_default = False
+    configured = configured_tiktoken_cache_dir()
     if cache_dir is not None:
         cache_dir = os.path.abspath(os.path.expanduser(cache_dir))
         print(f"Using specified cache directory: {cache_dir}")
-    elif configured_tiktoken_cache_dir():
-        cache_dir = configured_tiktoken_cache_dir()
+    elif configured is not None:
+        # An empty value is tiktoken's "caching disabled" switch, not an unset
+        # variable: falling through to the home cache would undo that opt-out.
+        if configured == "":
+            print(
+                "Error: the configured tiktoken cache directory is empty "
+                "(caching disabled); pass --cache-dir or unset "
+                "TIKTOKEN_CACHE_DIR / DATA_GYM_CACHE_DIR."
+            )
+            sys.exit(1)
+        cache_dir = configured
         print(f"Using cache directory from environment: {cache_dir}")
     else:
         cache_dir = default_tiktoken_cache_dir()
