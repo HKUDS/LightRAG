@@ -1294,7 +1294,7 @@ def compute_file_content_hash(path_str: str) -> str | None:
                 path = blocks_path
             else:
                 return None
-        h = hashlib.md5()
+        h = hashlib.md5(usedforsecurity=False)
         with path.open("rb") as f:
             for chunk in iter(lambda: f.read(65536), b""):
                 h.update(chunk)

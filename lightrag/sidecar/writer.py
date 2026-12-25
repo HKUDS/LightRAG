@@ -206,7 +206,8 @@ def write_sidecar(
             continue
 
         blockid = hashlib.md5(
-            f"{doc_id}:{block_index}:{block.heading}:{rendered}".encode("utf-8")
+            f"{doc_id}:{block_index}:{block.heading}:{rendered}".encode("utf-8"),
+            usedforsecurity=False,
         ).hexdigest()
 
         # Realize per-block sidecar item dicts now that blockid is known.
