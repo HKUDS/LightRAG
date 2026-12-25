@@ -8,11 +8,9 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import Any, Dict, List, Literal, Optional
 import anyio
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import params  # noqa: F401 — isinstance target for direct-call fallback
 from fastapi.responses import JSONResponse
-from lightrag.base import QueryParam
-from lightrag.exceptions import QueryDocFilterError
-from lightrag.api.input_limits import count_conversation_input_chars
 from lightrag.api.utils_api import (
     ManagedStreamingResponse,
     get_combined_auth_dependency,
@@ -21,6 +19,16 @@ from lightrag.api.utils_api import (
     make_once_stream_closer,
     stream_error_message,
 )
+from lightrag.api.workspace_registry import (
+    WORKSPACE_HEADER,
+    InvalidWorkspaceError,
+    WorkspaceRegistry,
+    resolve_workspace,
+    workspace_rejection,
+)
+from lightrag.base import QueryParam
+from lightrag.exceptions import QueryDocFilterError
+from lightrag.api.input_limits import count_conversation_input_chars
 from lightrag.constants import (
     MAX_KEYWORD_CHARS,
     MAX_KEYWORDS_PER_LIST,
@@ -438,14 +446,68 @@ def _enrich_references_with_chunks(
     return enriched_references
 
 
-def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
+def create_query_routes(
+    rag: Any,
+    api_key: Optional[str] = None,
+    top_k: int = 60,
+    workspace_registry: Optional[WorkspaceRegistry] = None,
+):
+    combined_auth = get_combined_auth_dependency(api_key)
+
+    async def resolve_query_workspace_rag(request: Request) -> Any:
+        """Resolve this request's rag for its workspace, once.
+
+        A handler parameter dependency, so it runs after auth (the route's
+        decorator dependencies resolve before the handler's own parameters)
+        and before any handler-body await — ingress and namespace handles
+        are never lazily resolved inside a lock critical section.
+
+        The workspace is resolved fail-closed: a header naming an illegal
+        workspace is a 400, a missing or blank header falls back to the
+        factory rag's workspace. The registry — passed in via
+        ``workspace_registry`` or read from ``app.state``, where the server's
+        lifespan constructs it — supplies the workspace's rag through
+        ``get_or_create``: a legal but never-seen workspace is created
+        transparently (the data endpoints' lazy auto-create; an unknown one
+        is never a 404). Without a registry the factory rag serves every
+        request: the previous single-workspace behavior, unchanged.
+        """
+        try:
+            workspace = resolve_workspace(
+                request.headers.get(WORKSPACE_HEADER), getattr(rag, "workspace", "")
+            )
+        except InvalidWorkspaceError as exc:
+            raise workspace_rejection(exc) from exc
+        registry = workspace_registry or getattr(request.app.state, "registry", None)
+        if registry is None:
+            resolved_rag: Any = rag
+        else:
+            try:
+                resolved_rag = (await registry.get_or_create(workspace)).rag
+            except ValueError as exc:
+                # The registry re-validates the name fail-closed; its
+                # InvalidWorkspaceError (a ValueError) maps to the same 400
+                # resolve_workspace's rejection takes.
+                raise workspace_rejection(exc) from exc
+        return resolved_rag
+
+    def _adopt_workspace_rag(resolved: Any) -> Any:
+        """Normalize a handler's ``workspace_rag`` parameter.
+
+        Through FastAPI the parameter is the resolved rag. A DIRECT call of
+        the endpoint function (test rigs resolve no dependencies) leaves the
+        ``Depends`` default in place, and that call is served the factory
+        rag — the single-workspace behavior.
+        """
+        if isinstance(resolved, params.Depends):
+            return rag
+        return resolved
+
     # Fresh router per call. A module-level instance would accumulate
     # duplicate routes when the factory is invoked more than once in the
     # same process (e.g. across tests), which triggers FastAPI's
     # "Duplicate Operation ID" warnings.
     router = APIRouter(tags=["query"])
-
-    combined_auth = get_combined_auth_dependency(api_key)
 
     @router.post(
         "/query",
@@ -596,7 +658,10 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
             },
         },
     )
-    async def query_text(request: QueryRequest):
+    async def query_text(
+        request: QueryRequest,
+        workspace_rag: Any = Depends(resolve_query_workspace_rag),
+    ):
         """
         Comprehensive RAG query endpoint with non-streaming response. Parameter "stream" is ignored.
 
@@ -672,6 +737,8 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                 - 422: Request validation failed (e.g., query empty or too short)
                 - 500: Internal processing error (e.g., LLM service unavailable)
         """
+        rag = _adopt_workspace_rag(workspace_rag)
+
         try:
             param = request.to_query_params(
                 False
@@ -911,7 +978,10 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
             },
         },
     )
-    async def query_text_stream(request: QueryRequest):
+    async def query_text_stream(
+        request: QueryRequest,
+        workspace_rag: Any = Depends(resolve_query_workspace_rag),
+    ):
         """
         Advanced RAG query endpoint with flexible streaming response.
 
@@ -1062,6 +1132,8 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
             This endpoint is ideal for applications requiring flexible response delivery.
             Use streaming mode for real-time interfaces and non-streaming for batch processing.
         """
+        rag = _adopt_workspace_rag(workspace_rag)
+
         try:
             # Use the stream parameter from the request, defaulting to True if not specified
             stream_mode = request.stream if request.stream is not None else True
@@ -1579,7 +1651,10 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
             },
         },
     )
-    async def query_data(request: QueryRequest):
+    async def query_data(
+        request: QueryRequest,
+        workspace_rag: Any = Depends(resolve_query_workspace_rag),
+    ):
         """
         Advanced data retrieval endpoint for structured RAG analysis.
 
@@ -1682,6 +1757,8 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
             This endpoint always includes references regardless of the include_references parameter,
             as structured data analysis typically requires source attribution.
         """
+        rag = _adopt_workspace_rag(workspace_rag)
+
         try:
             param = request.to_query_params(False)  # No streaming for data endpoint
             response = await rag.aquery_data(request.query, param=param)

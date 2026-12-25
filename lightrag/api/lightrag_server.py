@@ -98,6 +98,10 @@ from lightrag.utils_pipeline import describe_doc_status_capabilities
 from fastapi.security import OAuth2PasswordRequestForm
 from lightrag.api.auth import auth_handler
 from lightrag.api.login_rate_limit import LoginRateLimiter
+from lightrag.api.workspace_registry import (
+    WorkspaceEntry,
+    WorkspaceRegistry,
+)
 
 # use the .env that is inside the current folder
 # allows to use different .env file for each lightrag instance
@@ -1717,8 +1721,8 @@ def create_app(args):
     # Check if API key is provided either through env var or args
     api_key = os.getenv("LIGHTRAG_API_KEY") or args.key
 
-    # Initialize document manager with workspace support for data isolation
-    doc_manager = DocumentManager(args.input_dir, workspace=args.workspace)
+    # Optional LRU cap on live workspaces (MAX_WORKSPACES); unset = unbounded.
+    max_workspaces = get_env_value("MAX_WORKSPACES", None, int)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -1726,22 +1730,45 @@ def create_app(args):
         # Store background tasks
         app.state.background_tasks = set()
 
+        registry = None
         try:
+            # The workspace registry is constructed HERE, not in create_app:
+            # it is per-worker state (gunicorn preload_app=True forks the
+            # preloaded app, the lifespan runs in every worker), and every
+            # entry it holds must belong to this process. It adopts the
+            # default workspace's instance built below in create_app — route
+            # registration needs a concrete rag before any lifespan runs —
+            # so the registry never builds a second one for it.
+            registry = WorkspaceRegistry(
+                rag_factory=create_rag_instance,
+                doc_manager_factory=create_doc_manager,
+                max_workspaces=max_workspaces,
+                initial_entries={
+                    args.workspace: WorkspaceEntry(rag=rag, doc_manager=doc_manager)
+                },
+            )
+            app.state.registry = registry
+
+            # Preheat the default workspace — the initialize + migrate this
+            # server ran on its single rag before the registry existed.
+            # initialize_storages() auto-initializes pipeline_status for the
+            # workspace and sets it as the default, preserving that.
+            entry = await registry.get_or_create(args.workspace)
+
             # Initialize database connections
-            # Note: initialize_storages() now auto-initializes pipeline_status for rag.workspace
-            await rag.initialize_storages()
+            await entry.rag.initialize_storages()
 
             # Data migration regardless of storage implementation
-            await rag.check_and_migrate_data()
+            await entry.rag.check_and_migrate_data()
 
             # Admission control needs a doc_status backend that can count
             # strictly (LR2 §9.1). Probe once here so an unsupported backend
             # fails at startup instead of turning every upload into a 503.
-            if getattr(rag, "max_pending_documents", 0) > 0:
+            if getattr(entry.rag, "max_pending_documents", 0) > 0:
                 from lightrag.utils_pipeline import count_active_documents
 
                 try:
-                    active_now = await count_active_documents(rag.doc_status)
+                    active_now = await count_active_documents(entry.rag.doc_status)
                 except Exception as admission_probe_error:
                     raise RuntimeError(
                         "MAX_PENDING_DOCUMENTS is set but the configured "
@@ -1750,7 +1777,7 @@ def create_app(args):
                     ) from admission_probe_error
                 logger.info(
                     f"Admission control enabled: capacity "
-                    f"{rag.max_pending_documents}, {active_now} document(s) "
+                    f"{entry.rag.max_pending_documents}, {active_now} document(s) "
                     "currently active"
                 )
 
@@ -1767,8 +1794,14 @@ def create_app(args):
                 app.state.background_tasks
             )
 
-            # Clean up database connections
-            await rag.finalize_storages()
+            # Clean up database connections, workspace by workspace. The
+            # default workspace's instance is in the registry too, so this
+            # covers every rag the process ever built.
+            if registry is not None:
+                for workspace in registry.list_workspaces():
+                    entry = registry.get(workspace)
+                    if entry is not None:
+                        await entry.rag.finalize_storages()
 
             if "LIGHTRAG_GUNICORN_MODE" not in os.environ:
                 # Only perform cleanup in Uvicorn single-process mode
@@ -2678,87 +2711,108 @@ def create_app(args):
         for spec in ROLES
     }
 
-    # Initialize RAG with unified configuration
-    try:
-        rag = LightRAG(
-            **({"chunking_func": selected_chunker} if selected_chunker else {}),
-            working_dir=args.working_dir,
-            workspace=args.workspace,
-            llm_model_func=create_llm_model_func(args.llm_binding),
-            llm_model_name=args.llm_model,
-            llm_model_max_async=args.max_async,
-            summary_max_tokens=args.summary_max_tokens,
-            summary_context_size=args.summary_context_size,
-            chunk_token_size=int(args.chunk_size),
-            chunk_overlap_token_size=int(args.chunk_overlap_size),
-            embedding_chunk_overlap_token_size=int(
-                args.embedding_chunk_overlap_token_size
-            ),
-            llm_model_kwargs=_create_llm_model_kwargs(
-                args.llm_binding, args, llm_timeout
-            ),
-            embedding_func=embedding_func,
-            default_llm_timeout=llm_timeout,
-            default_embedding_timeout=embedding_timeout,
-            kv_storage=args.kv_storage,
-            graph_storage=args.graph_storage,
-            vector_storage=args.vector_storage,
-            doc_status_storage=args.doc_status_storage,
-            config_storage=args.config_storage,
-            vector_db_storage_cls_kwargs={
-                "cosine_better_than_threshold": args.cosine_threshold
-            },
-            enable_llm_cache_for_entity_extract=args.enable_llm_cache_for_extract,
-            enable_llm_cache=args.enable_llm_cache,
-            vlm_process_enable=args.vlm_process_enable,
-            rerank_model_func=rerank_model_func,
-            rerank_model_max_async=args.rerank_max_async,
-            default_rerank_timeout=args.rerank_timeout,
-            max_parallel_insert=args.max_parallel_insert,
-            pipeline_scheduling_page_size=args.pipeline_scheduling_page_size,
-            pipeline_require_strict_storage_reads=args.pipeline_require_strict_storage_reads,
-            max_pending_documents=args.max_pending_documents,
-            max_graph_nodes=args.max_graph_nodes,
-            addon_params=addon_params,
-            ollama_server_infos=ollama_server_infos,
-            role_llm_configs={
-                spec.name: RoleLLMConfig(
-                    func=role_llm_configs[spec.name]["func"],
-                    kwargs=role_llm_configs[spec.name]["kwargs"],
-                    max_async=role_llm_configs[spec.name]["max_async"],
-                    timeout=role_llm_configs[spec.name]["timeout"],
-                    metadata={
-                        "base_binding": args.llm_binding,
-                        "binding": role_llm_configs[spec.name]["binding"],
-                        "model": role_llm_configs[spec.name]["model"],
-                        "host": role_llm_configs[spec.name]["host"],
-                        "api_key": role_llm_configs[spec.name]["api_key"],
-                        "provider_options": role_llm_configs[spec.name][
-                            "provider_options"
-                        ],
-                        "bedrock_aws_options": role_llm_configs[spec.name][
-                            "bedrock_aws_options"
-                        ],
-                        "is_cross_provider": role_llm_configs[spec.name][
-                            "is_cross_provider"
-                        ],
-                    },
-                )
-                for spec in ROLES
-            },
-        )
-    except Exception as e:
-        logger.error(f"Failed to initialize LightRAG: {e}")
-        raise
+    def create_rag_instance(workspace: str) -> LightRAG:
+        """Build one LightRAG for a workspace, sharing every workspace-independent object.
 
-    _log_role_provider_options(rag)
+        The construction kwargs are captured ONCE by this closure: embedding_func,
+        role_llm_configs, addon_params, ollama_server_infos and the rest are
+        workspace-independent singletons — rebuilding them per workspace would
+        fork unrelated caches and LLM connection pools for no isolation gain.
+        Only ``workspace`` varies between instances.
+        """
+        try:
+            rag = LightRAG(
+                **({"chunking_func": selected_chunker} if selected_chunker else {}),
+                working_dir=args.working_dir,
+                workspace=workspace,
+                llm_model_func=create_llm_model_func(args.llm_binding),
+                llm_model_name=args.llm_model,
+                llm_model_max_async=args.max_async,
+                summary_max_tokens=args.summary_max_tokens,
+                summary_context_size=args.summary_context_size,
+                chunk_token_size=int(args.chunk_size),
+                chunk_overlap_token_size=int(args.chunk_overlap_size),
+                embedding_chunk_overlap_token_size=int(
+                    args.embedding_chunk_overlap_token_size
+                ),
+                llm_model_kwargs=_create_llm_model_kwargs(
+                    args.llm_binding, args, llm_timeout
+                ),
+                embedding_func=embedding_func,
+                default_llm_timeout=llm_timeout,
+                default_embedding_timeout=embedding_timeout,
+                kv_storage=args.kv_storage,
+                graph_storage=args.graph_storage,
+                vector_storage=args.vector_storage,
+                doc_status_storage=args.doc_status_storage,
+                config_storage=args.config_storage,
+                vector_db_storage_cls_kwargs={
+                    "cosine_better_than_threshold": args.cosine_threshold
+                },
+                enable_llm_cache_for_entity_extract=args.enable_llm_cache_for_extract,
+                enable_llm_cache=args.enable_llm_cache,
+                vlm_process_enable=args.vlm_process_enable,
+                rerank_model_func=rerank_model_func,
+                rerank_model_max_async=args.rerank_max_async,
+                default_rerank_timeout=args.rerank_timeout,
+                max_parallel_insert=args.max_parallel_insert,
+                pipeline_scheduling_page_size=args.pipeline_scheduling_page_size,
+                pipeline_require_strict_storage_reads=args.pipeline_require_strict_storage_reads,
+                max_pending_documents=args.max_pending_documents,
+                max_graph_nodes=args.max_graph_nodes,
+                addon_params=addon_params,
+                ollama_server_infos=ollama_server_infos,
+                role_llm_configs={
+                    spec.name: RoleLLMConfig(
+                        func=role_llm_configs[spec.name]["func"],
+                        kwargs=role_llm_configs[spec.name]["kwargs"],
+                        max_async=role_llm_configs[spec.name]["max_async"],
+                        timeout=role_llm_configs[spec.name]["timeout"],
+                        metadata={
+                            "base_binding": args.llm_binding,
+                            "binding": role_llm_configs[spec.name]["binding"],
+                            "model": role_llm_configs[spec.name]["model"],
+                            "host": role_llm_configs[spec.name]["host"],
+                            "api_key": role_llm_configs[spec.name]["api_key"],
+                            "provider_options": role_llm_configs[spec.name][
+                                "provider_options"
+                            ],
+                            "bedrock_aws_options": role_llm_configs[spec.name][
+                                "bedrock_aws_options"
+                            ],
+                            "is_cross_provider": role_llm_configs[spec.name][
+                                "is_cross_provider"
+                            ],
+                        },
+                    )
+                    for spec in ROLES
+                },
+            )
+        except Exception as e:
+            logger.error(f"Failed to initialize LightRAG: {e}")
+            raise
 
-    rag.register_role_llm_builder(
-        lambda role, meta: (
-            create_role_llm_func(role, meta),
-            create_role_llm_model_kwargs(role, meta),
+        _log_role_provider_options(rag)
+
+        rag.register_role_llm_builder(
+            lambda role, meta: (
+                create_role_llm_func(role, meta),
+                create_role_llm_model_kwargs(role, meta),
+            )
         )
-    )
+        return rag
+
+    def create_doc_manager(workspace: str) -> DocumentManager:
+        """Build the workspace's document manager over the shared input dir."""
+        return DocumentManager(args.input_dir, workspace=workspace)
+
+    # The default workspace's instance is built eagerly (as before): route
+    # registration below needs a concrete rag, and the per-worker registry
+    # constructed in lifespan adopts it via initial_entries, so the registry
+    # never builds a second one for it. Per-request workspace resolution
+    # (Wave 2) will resolve through the registry instead of these closures.
+    rag = create_rag_instance(args.workspace)
+    doc_manager = create_doc_manager(args.workspace)
 
     # Add routes
     # root_path is set on the app for reverse proxy support;
