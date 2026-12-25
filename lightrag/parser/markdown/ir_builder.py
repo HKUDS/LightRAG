@@ -231,6 +231,7 @@ def _build_drawing(
 ) -> IRDrawing:
     fmt = str(spec.get("fmt") or "")
     src = str(spec.get("src") or "")
+    caption = str(spec.get("caption") or "")
     if spec.get("kind") == "external":
         # No bytes were materialized (download failed), so path stays empty
         # (asset_ref="" resolves to path="" in the writer) and the original
@@ -239,6 +240,7 @@ def _build_drawing(
             placeholder_key=placeholder,
             asset_ref="",
             fmt=fmt,
+            caption=caption,
             src=src or str(spec.get("url") or ""),
         )
     asset_ref = str(spec.get("asset_ref") or "")
@@ -256,6 +258,7 @@ def _build_drawing(
         placeholder_key=placeholder,
         asset_ref=asset_ref,
         fmt=fmt,
+        caption=caption,
         src=src,
     )
 

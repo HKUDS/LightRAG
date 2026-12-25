@@ -15,7 +15,7 @@ pytestmark = pytest.mark.offline
 
 def _resolved(line: str) -> tuple[list[str], str]:
     calls: list[str] = []
-    out = _replace_inline_images(line, lambda src: calls.append(src) or "<img>")
+    out = _replace_inline_images(line, lambda src, alt: calls.append(src) or "<img>")
     return calls, out
 
 

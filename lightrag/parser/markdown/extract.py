@@ -377,8 +377,29 @@ class _ForwardFinder:
         return None
 
 
-def _replace_inline_images(line: str, replace: Callable[[str], str]) -> str:
+_INLINE_PARSER = MarkdownIt("commonmark")
+
+
+def _alt_plain_text(alt: str) -> str:
+    """The alt text of an image as a renderer shows it: no inline markup.
+
+    Unlike MarkdownIt's own ``renderInlineAsText``, this keeps the text of a
+    code span, and a raw HTML tag as written: ``<k>`` may be a plain word.
+    """
+
+    def _text(tokens: Iterable[Token]) -> str:
+        return "".join(
+            _text(token.children or ()) if token.type == "image" else token.content
+            for token in tokens
+        )
+
+    return _text(_INLINE_PARSER.parseInline(alt)[0].children or ()).strip()
+
+
+def _replace_inline_images(line: str, replace: Callable[[str, str], str]) -> str:
     """Replace supported inline images without retrying a regex at each ``![``.
+
+    ``replace`` gets the source and the alt text of an image, both as written.
 
     The native Markdown subset accepts ``![alt](src "optional title")`` with
     either an angle-bracketed or whitespace-free source; as in CommonMark, a
@@ -732,8 +753,9 @@ def _replace_inline_images(line: str, replace: Callable[[str], str]) -> str:
             cursor = start + 2
             continue
         end, src = matched
+        alt = line[start + 2 : close_bracket.find(start + 2)]
         parts.append(line[position:start])
-        parts.append(replace(src))
+        parts.append(replace(src, alt))
         position = cursor = end
     parts.append(line[position:])
     return "".join(parts)
@@ -800,7 +822,7 @@ def extract_markdown(
             if ref not in source_refs:
                 return ref
 
-    def _resolve_image(src: str) -> str:
+    def _resolve_image(src: str, alt: str) -> str:
         src = src.strip()
         if src.startswith("<") and src.endswith(">"):
             # Strip only a well-formed angle destination: the first unescaped
@@ -826,6 +848,7 @@ def extract_markdown(
         # bloat the sidecar (the bytes are already materialized as an asset),
         # so it is not echoed into ``src``.
         display_src = "" if src.lower().startswith("data:") else src
+        caption = _alt_plain_text(alt)
         ref = _next_ref("d")
         if resolved.kind == "local":
             asset_ref = resolved.asset_ref
@@ -840,6 +863,7 @@ def extract_markdown(
                 "asset_ref": asset_ref,
                 "fmt": resolved.fmt,
                 "src": display_src,
+                "caption": caption,
             }
         else:  # external
             out.drawings[ref] = {
@@ -847,6 +871,7 @@ def extract_markdown(
                 "url": resolved.url or src,
                 "fmt": resolved.fmt,
                 "src": display_src,
+                "caption": caption,
             }
         return drawing_marker(ref)
 

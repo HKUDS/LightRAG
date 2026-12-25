@@ -22,6 +22,7 @@ from lightrag.parser.markdown.extract import (
     PREFACE_HEADING,
     ResolvedImage,
     _PAREN_SOURCE_MAX_CHARS,
+    _alt_plain_text,
     _has_unescaped_pipe,
     _replace_inline_images,
     _split_pipe_row,
@@ -171,7 +172,7 @@ def _scan_time_ratio(
     small: str,
     large: str,
     scan: Callable[[str], object] = lambda line: _replace_inline_images(
-        line, lambda src: src
+        line, lambda src, alt: src
     ),
 ) -> float:
     """How much longer ``large`` takes to ``scan`` than ``small``.
@@ -1166,14 +1167,15 @@ def test_reference_style_image_not_recognized():
 @pytest.mark.parametrize(
     ("line", "expected"),
     [
-        ("before ![alt](image.png) after", "before <image.png> after"),
-        ('![alt](<a b.png> "caption")', "<<a b.png>>"),
-        ("![](<a>suffix)", "<<a>suffix>"),
-        ("![broken ![nested](ok.png)", "<ok.png>"),
+        ("before ![alt](image.png) after", "before <alt|image.png> after"),
+        ("![one](1.png)![two](2 b.png)", "<one|1.png><two|2 b.png>"),
+        ('![alt](<a b.png> "caption")', "<alt|<a b.png>>"),
+        ("![](<a>suffix)", "<|<a>suffix>"),
+        ("![broken ![nested](ok.png)", "<broken ![nested|ok.png>"),
     ],
 )
 def test_inline_image_scanner_preserves_supported_image_grammar(line, expected):
-    assert _replace_inline_images(line, lambda src: f"<{src}>") == expected
+    assert _replace_inline_images(line, lambda src, alt: f"<{alt}|{src}>") == expected
 
 
 @pytest.mark.parametrize(
@@ -1194,7 +1196,7 @@ def test_inline_image_scanner_preserves_supported_image_grammar(line, expected):
     ],
 )
 def test_inline_image_scanner_accepts_bare_source_with_spaces(line, expected):
-    assert _replace_inline_images(line, lambda src: f"<{src}>") == expected
+    assert _replace_inline_images(line, lambda src, alt: f"<{src}>") == expected
 
 
 @pytest.mark.parametrize(
@@ -1217,7 +1219,7 @@ def test_inline_image_scanner_accepts_bare_source_with_spaces(line, expected):
     ],
 )
 def test_inline_image_scanner_lenient_retry_leaves_non_images_alone(line):
-    assert _replace_inline_images(line, lambda src: f"<{src}>") == line
+    assert _replace_inline_images(line, lambda src, alt: f"<{src}>") == line
 
 
 def test_lenient_retry_sees_an_image_inside_an_earlier_tail():
@@ -1225,7 +1227,7 @@ def test_lenient_retry_sees_an_image_inside_an_earlier_tail():
     # quoted title, and that title spans the real image. Looking for source
     # ends with one non-overlapping scan of the line hid the image's own end.
     line = '(old.png "![x](my pic.png)")'
-    assert _replace_inline_images(line, lambda src: f"<{src}>") == (
+    assert _replace_inline_images(line, lambda src, alt: f"<{src}>") == (
         '(old.png "<my pic.png>")'
     )
     ex = _extract(line)
@@ -1237,7 +1239,7 @@ def test_lenient_retry_does_not_reach_into_the_next_candidate():
     # The first candidate is rejected; its retry must stop at the next ``![``
     # so the second image is matched on its own, by the strict grammar.
     line = "![a](two words ![b](ok.png)"
-    assert _replace_inline_images(line, lambda src: f"<{src}>") == (
+    assert _replace_inline_images(line, lambda src, alt: f"<{src}>") == (
         "![a](two words <ok.png>"
     )
 
@@ -1245,7 +1247,7 @@ def test_lenient_retry_does_not_reach_into_the_next_candidate():
 def test_strict_grammar_wins_over_the_lenient_retry():
     # ``a.png`` already is a complete image; the retry must not extend it.
     line = "![x](a.png) trailing (b c.png)"
-    assert _replace_inline_images(line, lambda src: f"<{src}>") == (
+    assert _replace_inline_images(line, lambda src, alt: f"<{src}>") == (
         "<a.png> trailing (b c.png)"
     )
 
@@ -1270,7 +1272,21 @@ def test_strict_grammar_wins_over_the_lenient_retry():
     ],
 )
 def test_inline_image_scanner_keeps_balanced_parentheses_in_source(line, expected):
-    assert _replace_inline_images(line, lambda src: f"<{src}>") == expected
+    assert _replace_inline_images(line, lambda src, alt: f"<{src}>") == expected
+
+
+@pytest.mark.parametrize(
+    ("alt", "caption"),
+    [
+        ("Fig. 3 **bold** and `code` alt", "Fig. 3 bold and code alt"),
+        ("see [Table 1](t.md) and ![_x_](y.png)", "see Table 1 and x"),
+        ("snake_case, 2 * 3, R\\_1 &lt; `a_b`", "snake_case, 2 * 3, R_1 < a_b"),
+        ('A "quoted" <alt> & more', 'A "quoted" <alt> & more'),
+        ("ends in \\\\", "ends in \\"),
+    ],
+)
+def test_image_caption_is_alt_text_without_inline_markup(alt, caption):
+    assert _alt_plain_text(alt) == caption
 
 
 def test_image_path_with_spaces_becomes_a_drawing():
@@ -1334,18 +1350,18 @@ def test_parenthesised_source_is_limited_in_length():
     limit = _PAREN_SOURCE_MAX_CHARS
     fits = "a(1)" + "x" * (limit - 4)
     assert len(fits) == limit
-    assert _replace_inline_images(f"![x]({fits})", lambda src: f"<{src}>") == (
+    assert _replace_inline_images(f"![x]({fits})", lambda src, alt: f"<{src}>") == (
         f"<{fits}>"
     )
-    assert _replace_inline_images(f'![x]({fits} "t")', lambda src: "<>") == "<>"
+    assert _replace_inline_images(f'![x]({fits} "t")', lambda src, alt: "<>") == "<>"
     too_long = f"![x]({fits}x)"
-    assert _replace_inline_images(too_long, lambda src: "<>") == too_long
+    assert _replace_inline_images(too_long, lambda src, alt: "<>") == too_long
     too_long = f'![x]({fits}x "t")'
-    assert _replace_inline_images(too_long, lambda src: "<>") == too_long
+    assert _replace_inline_images(too_long, lambda src, alt: "<>") == too_long
     # The limit is on sources WITH parentheses only: a base64 data URL has
     # none and may be any length.
     data_url = "data:image/png;base64," + "QUJD" * limit
-    assert _replace_inline_images(f"![x]({data_url})", lambda src: "<>") == "<>"
+    assert _replace_inline_images(f"![x]({data_url})", lambda src, alt: "<>") == "<>"
 
 
 @pytest.mark.parametrize(
@@ -1386,7 +1402,7 @@ def test_parenthesised_source_is_limited_in_length():
 def test_inline_image_scanner_memory_stays_bounded(line):
     tracemalloc.start()
     try:
-        _replace_inline_images(line, lambda src: "")
+        _replace_inline_images(line, lambda src, alt: "")
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
@@ -1503,7 +1519,7 @@ def test_rejected_alt_text_does_not_copy_the_source_per_candidate(alt_end, sourc
     # Nested candidates share one literal ``]`` and a long source. Matching
     # the source before rejecting copied it once per candidate.
     line = _CopyCountingLine("![" * 2_048 + alt_end + "(" + source + ") `")
-    assert _replace_inline_images(line, lambda src: "<>") == line
+    assert _replace_inline_images(line, lambda src, alt: "<>") == line
     assert line.copied <= 2 * len(line)
 
 
@@ -1527,7 +1543,7 @@ def test_inline_image_scanner_matches_reference_grammar_for_short_inputs():
     )
     for line in corpus:
         assert _replace_inline_images(
-            line, lambda src: f"<{src}>"
+            line, lambda src, alt: f"<{src}>"
         ) == _reference_replace_inline_images(line), line
 
 
@@ -1544,7 +1560,7 @@ def test_code_spans_and_escapes_match_reference_for_short_inputs():
     )
     for line in corpus:
         assert _replace_inline_images(
-            line, lambda src: f"<{src}>"
+            line, lambda src, alt: f"<{src}>"
         ) == _reference_replace_inline_images(line), line
 
 
@@ -1554,7 +1570,7 @@ def test_code_spans_and_escapes_match_reference_for_random_lines():
     for _ in range(20_000):
         line = "".join(rng.choice(pieces) for _ in range(rng.randint(1, 24)))
         assert _replace_inline_images(
-            line, lambda src: f"<{src}>"
+            line, lambda src, alt: f"<{src}>"
         ) == _reference_replace_inline_images(line), line
 
 
@@ -1563,7 +1579,7 @@ def test_inline_image_scanner_scales_linearly_for_malformed_candidates():
         line = "![](" * repetitions
         started = time.perf_counter()
         for _ in range(5):
-            assert _replace_inline_images(line, lambda src: src) == line
+            assert _replace_inline_images(line, lambda src, alt: src) == line
         return time.perf_counter() - started
 
     small = elapsed(1_024)

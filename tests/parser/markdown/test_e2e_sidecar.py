@@ -26,7 +26,7 @@ from lightrag.utils_pipeline import compute_text_content_hash, make_lightrag_doc
 
 pytestmark = pytest.mark.offline
 
-_MD = """# Doc Title{before_image}![x](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==)
+_MD = """# Doc Title{before_image}![ Fig. 1: R\\_1 &lt; "A" ](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==)
 
 ## <mddrawing ref="d1"/> Press # ![key](key.png)
 
@@ -113,6 +113,9 @@ def test_sidecar_files_and_payload(tmp_path: Path, before_image: str):
     (drawing,) = drawings.values()
     assert drawing["path"].startswith("doc.blocks.assets/")
     assert drawing["format"] == "png"
+    # The alt text is the caption: decoded in the sidecar, escaped in the tag.
+    assert drawing["caption"] == 'Fig. 1: R_1 < "A"'
+    assert 'caption="Fig. 1: R_1 &lt; &quot;A&quot;"' in title["content"]
 
 
 class _CharTokenizer(TokenizerInterface):
@@ -302,7 +305,7 @@ async def test_parser_persists_literal_examples_verbatim(tmp_path: Path):
 
 _MD_EXTERNAL = """# T
 
-See ![x](http://host/y.png) inline.
+See ![Chart of recall](http://host/y.png) inline.
 """
 
 
@@ -338,6 +341,11 @@ def test_external_image_download_failure_renders_empty_path_with_src(
     assert drawing["path"] == ""
     assert drawing["src"] == "http://host/y.png"
     assert drawing["format"] == "png"
+    # The caption is all that is left of the image for entity extraction.
+    assert drawing["caption"] == "Chart of recall"
+    assert strip_internal_multimodal_markup_for_extraction(tag_content).endswith(
+        'See <drawing caption="Chart of recall" /> inline.'
+    )
 
     # Identity anchoring: the new rendering is deterministic — blockids and
     # the dedup content hash reproduce across rebuilds (the migration off
