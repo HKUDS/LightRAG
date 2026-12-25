@@ -499,6 +499,8 @@ def test_carry_over_keys_grouped_by_stage():
         "is_duplicate",
         "duplicate_kind",
         "original_doc_id",
+        # Document expiry — an operator directive, not a stage field.
+        "expires_at",
     )
 
 

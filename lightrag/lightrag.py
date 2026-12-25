@@ -180,6 +180,7 @@ from lightrag.utils_pipeline import (
     custom_chunk_token_size,
     doc_status_custom_chunk_patch,
     doc_status_field,
+    doc_status_value,
     doc_status_kg_purge_journal,
     doc_status_kg_write_state,
     enforce_strict_storage_capabilities,
@@ -3411,6 +3412,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         ids: str | list[str] | None = None,
         file_paths: str | list[str] | None = None,
         track_id: str | None = None,
+        expires_at: str | datetime | list[str | datetime | None] | None = None,
     ) -> str:
         """Async insert documents with checkpoint support (fixed-token chunking only).
 
@@ -3441,6 +3443,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             ids: list of unique document IDs, if not provided, MD5 hash IDs will be generated
             file_paths: list of file paths corresponding to each document, used for citation
             track_id: tracking ID for monitoring processing status, if not provided, will be generated
+            expires_at: optional retention deadline per document (ISO-8601 or
+                ``datetime``; one value or a list aligned with ``input``),
+                stored as ``doc_status.metadata['expires_at']``. See
+                :meth:`aget_expired_doc_ids` and ``docs/DocumentExpiry.md``.
 
         Returns:
             str: tracking ID for monitoring processing status
@@ -3467,6 +3473,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             file_paths,
             track_id,
             chunk_options=chunk_opts,
+            expires_at=expires_at,
         )
         await self.apipeline_process_enqueue_documents()
 
@@ -10474,6 +10481,147 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             Dict with document id as keys and document status as values
         """
         return await self.doc_status.get_docs_by_track_id(track_id)
+
+    async def aget_expired_doc_ids(
+        self,
+        now: datetime | None = None,
+        *,
+        limit: int | None = None,
+        page_size: int = 500,
+    ) -> dict[str, str]:
+        """Return ``{doc_id: expires_at}`` for finished documents that expired.
+
+        Only ``processed`` and ``failed`` documents are considered; a document
+        still in the pipeline is never selected, even past its expiry. The
+        sweep pages through those statuses (``strict=True``, so a backend error
+        raises instead of returning a partial list) and reads each page's rows
+        for ``metadata.expires_at``. ``now`` defaults to the current UTC time
+        (a naive value is read as UTC); ``limit`` caps the number of ids
+        returned, earliest expiry first. Nothing is deleted here: pass the ids
+        to ``adelete_by_doc_id`` (or the REST delete flow). See
+        ``docs/DocumentExpiry.md``.
+        """
+        from lightrag.utils_pipeline import read_document_expiry
+
+        if limit is not None and limit <= 0:
+            raise ValueError("limit must be a positive integer")
+        if page_size <= 0:
+            raise ValueError("page_size must be a positive integer")
+        if now is None:
+            now = datetime.now(timezone.utc)
+        elif now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+
+        finished = {DocStatus.PROCESSED, DocStatus.FAILED}
+        expired: list[tuple[datetime, str]] = []
+        position = CURSOR_START
+        while position is not CURSOR_END:
+            page = await self.doc_status.get_docs_by_statuses_page(
+                list(finished),
+                limit=page_size,
+                position=position,
+                strict=True,
+            )
+            position = page.next_position
+            if not page.docs:
+                continue
+            doc_ids = list(page.docs)
+            rows = await self.doc_status.get_by_ids(doc_ids)
+            for doc_id, row in zip(doc_ids, rows):
+                # A row deleted or moved back into the pipeline after the page
+                # was read is skipped; the next sweep sees its current state.
+                if row is None or doc_status_value(row) not in {
+                    status.value for status in finished
+                }:
+                    continue
+                expiry = read_document_expiry(row)
+                if expiry is not None and expiry <= now:
+                    expired.append((expiry, doc_id))
+
+        expired.sort()
+        if limit is not None:
+            expired = expired[:limit]
+        return {doc_id: expiry.isoformat() for expiry, doc_id in expired}
+
+    async def aset_document_expiry(
+        self, doc_id: str, expires_at: str | datetime | None
+    ) -> str | None:
+        """Set, change or clear (``None``) one finished document's expiry.
+
+        Returns the stored UTC ISO-8601 value, or ``None`` when cleared.
+
+        Rules:
+
+        * ``ValueError`` for a value ``normalize_document_expiry`` rejects;
+          nothing is written.
+        * ``StorageRecordNotFoundError`` when the document does not exist.
+        * ``DocumentExpiryConflictError`` unless the document is ``processed``
+          or ``failed`` AND the pipeline is not busy, scanning, or clearing /
+          deleting. The metadata write is a read-modify-write, so it runs
+          under the document's source lock and the ``pipeline_status`` lock:
+          no pipeline run, deletion or source-conflict repair can rewrite the
+          same metadata between the read and the write. Retry the 409 later.
+
+        For a new document, pass ``expires_at`` to ``ainsert`` /
+        ``apipeline_enqueue_documents`` instead. See
+        ``docs/DocumentExpiry.md``.
+        """
+        import unicodedata
+
+        from lightrag.exceptions import (
+            DocumentExpiryConflictError,
+            StorageRecordNotFoundError,
+        )
+        from lightrag.utils_pipeline import (
+            DOC_EXPIRES_AT_METADATA_KEY,
+            normalize_document_expiry,
+            source_candidate_set_lock,
+        )
+
+        normalized = normalize_document_expiry(expires_at)
+        row = await self.doc_status.get_by_id(doc_id)
+        if row is None:
+            raise StorageRecordNotFoundError(doc_id)
+        source_key = unicodedata.normalize(
+            "NFC", str(doc_status_field(row, "file_path", "") or "")
+        )
+        pipeline_status = await get_namespace_data(
+            "pipeline_status", workspace=self.workspace
+        )
+        pipeline_status_lock = get_namespace_lock(
+            "pipeline_status", workspace=self.workspace
+        )
+        # Lock order: keyed source lock outside, pipeline_status innermost
+        # (the order ``source_candidate_set_lock`` documents).
+        async with source_candidate_set_lock(self.workspace, source_key):
+            async with pipeline_status_lock:
+                for flag in ("destructive_busy", "scanning", "busy"):
+                    if pipeline_status.get(flag):
+                        raise DocumentExpiryConflictError(
+                            f"Cannot change a document's expiry while the "
+                            f"pipeline is {flag.replace('_', ' ')}; retry when "
+                            "it is idle."
+                        )
+                row = await self.doc_status.get_by_id(doc_id)
+                if row is None:
+                    raise StorageRecordNotFoundError(doc_id)
+                status = doc_status_value(row)
+                if status not in (DocStatus.PROCESSED.value, DocStatus.FAILED.value):
+                    raise DocumentExpiryConflictError(
+                        f"Document {doc_id} is {status}; only processed or "
+                        "failed documents can have their expiry changed."
+                    )
+                raw_metadata = doc_status_field(row, "metadata", {})
+                metadata = dict(raw_metadata) if isinstance(raw_metadata, dict) else {}
+                if normalized is None:
+                    metadata.pop(DOC_EXPIRES_AT_METADATA_KEY, None)
+                else:
+                    metadata[DOC_EXPIRES_AT_METADATA_KEY] = normalized
+                await self.doc_status.update_doc_status_fields(
+                    doc_id, {"metadata": metadata}
+                )
+        await self._flush_storages([self.doc_status])
+        return normalized
 
     async def get_entity_info(
         self, entity_name: str, include_vector_data: bool = False

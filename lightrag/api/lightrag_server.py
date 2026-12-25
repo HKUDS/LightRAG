@@ -1725,6 +1725,7 @@ def create_app(args):
         """Lifespan context manager for startup and shutdown events"""
         # Store background tasks
         app.state.background_tasks = set()
+        expiry_sweeper: asyncio.Task | None = None
 
         try:
             # Initialize database connections
@@ -1754,11 +1755,39 @@ def create_app(args):
                     "currently active"
                 )
 
+            expiry_interval = getattr(args, "document_expiry_sweep_interval", 0)
+            if expiry_interval and expiry_interval > 0:
+                from lightrag.api.routers.document_routes import (
+                    run_document_expiry_sweeper,
+                )
+
+                expiry_sweeper = asyncio.create_task(
+                    run_document_expiry_sweeper(
+                        document_router.delete_expired_documents_once,
+                        app.state.background_tasks,
+                        expiry_interval,
+                        delete_file=bool(
+                            getattr(args, "document_expiry_delete_file", False)
+                        ),
+                    )
+                )
+                logger.info(
+                    f"Document expiry sweeper enabled: every {expiry_interval}s"
+                )
+
             ASCIIColors.green("\nServer is ready to accept connections! 🚀\n")
 
             yield
 
         finally:
+            # Stop the sweeper before draining, so it cannot start a deletion
+            # the drain below would then have to cancel.
+            if expiry_sweeper is not None:
+                expiry_sweeper.cancel()
+                # asyncio.wait never raises the task's CancelledError, so a
+                # shutdown cancellation of this lifespan is not swallowed.
+                await asyncio.wait([expiry_sweeper])
+
             # Cancel and join all reserved background tasks FIRST, so each
             # child's finally releases its reservation while shared state is
             # still alive. Resists repeated cancellation; a deferred shutdown
@@ -2763,7 +2792,8 @@ def create_app(args):
     # Add routes
     # root_path is set on the app for reverse proxy support;
     # routes stay at their natural paths and are prefixed by the proxy or uvicorn --root-path
-    app.include_router(create_document_routes(rag, doc_manager, api_key))
+    document_router = create_document_routes(rag, doc_manager, api_key)
+    app.include_router(document_router)
     app.include_router(create_query_routes(rag, api_key, args.top_k))
     app.include_router(create_graph_routes(rag, api_key))
     # Public read-only customization surface — registered unconditionally:

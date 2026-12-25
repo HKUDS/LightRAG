@@ -18,6 +18,7 @@ import sys
 import time
 import unicodedata
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import unquote, urlsplit
@@ -500,6 +501,13 @@ def hash_source_file(path: Path) -> dict[str, Any]:
     return {"sha256": digest.hexdigest(), "size": size}
 
 
+# Document expiry: an ISO-8601 UTC timestamp after which the document is
+# selected by ``LightRAG.aget_expired_doc_ids`` for deletion. It is an operator
+# directive, so it is carried across every status transition and a retry
+# reset. See docs/DocumentExpiry.md.
+DOC_EXPIRES_AT_METADATA_KEY = "expires_at"
+
+
 _DOC_STATUS_METADATA_CARRY_OVER_KEYS: tuple[str, ...] = (
     "process_options",
     "source_file",
@@ -547,6 +555,9 @@ _DOC_STATUS_METADATA_CARRY_OVER_KEYS: tuple[str, ...] = (
     # and since a repair deliberately keeps the row's content and status, that
     # row is a normal document the pipeline will happily transition.
     *DUPLICATE_DEMOTION_METADATA_KEYS,
+    # Retention deadline: an operator directive, not a stage field, so it
+    # joins the non-stage tail.
+    DOC_EXPIRES_AT_METADATA_KEY,
 )
 
 
@@ -860,6 +871,9 @@ def doc_status_transition_metadata(
 _DOC_STATUS_METADATA_DIRECTIVE_KEYS: tuple[str, ...] = (
     "process_options",
     "source_file",
+    # A retention deadline is an operator decision, not a per-attempt result:
+    # a retry must not make the document permanent.
+    DOC_EXPIRES_AT_METADATA_KEY,
     # Defense in depth: journaled custom-chunk patch rows are excluded from
     # pipeline processing/reset entirely, but if one ever reaches a reset the
     # journal must survive — stripping it would orphan the operation's staged
@@ -1048,6 +1062,61 @@ def doc_status_metadata_has_attempt_fields(status_doc: Any) -> bool:
     if not isinstance(raw_metadata, dict):
         return False
     return not _DOC_STATUS_METADATA_ATTEMPT_KEYS.isdisjoint(raw_metadata)
+
+
+def normalize_document_expiry(value: Any) -> str | None:
+    """Validate a document expiry and return it as a UTC ISO-8601 string.
+
+    Accepts ``None`` / ``""`` (no expiry, returns ``None``), an aware or naive
+    ``datetime``, or an ISO-8601 string (a trailing ``Z`` is accepted). A value
+    without a time zone is read as UTC. Anything else raises ``ValueError``,
+    so callers validate before the first write. A past timestamp is allowed:
+    the document is simply selected by the next expiry sweep.
+    """
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        moment = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        if text.endswith(("Z", "z")):
+            text = text[:-1] + "+00:00"
+        try:
+            moment = datetime.fromisoformat(text)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid expires_at {value!r}: expected an ISO-8601 timestamp "
+                "such as 2027-01-31T00:00:00Z"
+            ) from exc
+    else:
+        raise ValueError(
+            f"Invalid expires_at {value!r}: expected an ISO-8601 string or datetime"
+        )
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc).isoformat()
+
+
+def read_document_expiry(status_doc: Any) -> datetime | None:
+    """Return a doc_status row's expiry as an aware UTC datetime, or ``None``.
+
+    A stored value that does not parse (an external edit) is treated as no
+    expiry: the sweep must never delete a document on a value it cannot read.
+    """
+    raw_metadata = doc_status_field(status_doc, "metadata", {})
+    if not isinstance(raw_metadata, dict):
+        return None
+    try:
+        normalized = normalize_document_expiry(
+            raw_metadata.get(DOC_EXPIRES_AT_METADATA_KEY)
+        )
+    except ValueError:
+        return None
+    if normalized is None:
+        return None
+    return datetime.fromisoformat(normalized)
 
 
 def doc_status_value(doc: Any) -> str:

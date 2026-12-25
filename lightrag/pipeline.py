@@ -149,6 +149,7 @@ from lightrag.utils_pipeline import (
     INCOMPLETE_CONTENT_HASH_PREFIX,
     compute_parsed_content_hash,
     compute_text_content_hash,
+    DOC_EXPIRES_AT_METADATA_KEY,
     doc_status_custom_chunk_patch,
     doc_status_field,
     doc_status_parse_failure_fields,
@@ -157,6 +158,7 @@ from lightrag.utils_pipeline import (
     get_existing_doc_by_content_hash,
     has_known_document_source,
     input_dir_path,
+    normalize_document_expiry,
     normalize_document_file_path,
     doc_status_metadata_has_attempt_fields,
     doc_status_reset_metadata,
@@ -775,9 +777,9 @@ class _PipelineMixin:
         admission_token: str | None = None,
         from_scan: bool = False,
         source_digests: list[dict[str, Any] | None] | None = None,
+        expires_at: Any = None,
     ) -> str:
-        """
-        Pipeline for Processing Documents
+        """Pipeline for Processing Documents
 
         1. Validate inputs and prepare candidates in submission order.
         2. Check for duplicates against storage and earlier admitted candidates.
@@ -825,6 +827,7 @@ class _PipelineMixin:
                 :func:`lightrag.utils_pipeline.apply_trusted_sentence_split_regex`
                 and GHSA-32jh-39m7-8x84.  See
                 ``docs/FileProcessingPipeline.md`` for the schema.
+            expires_at: retention deadline(s) for new documents; see docs/DocumentExpiry.md.
             admission_token: the pending-enqueue reservation the caller already
                 holds (endpoints reserve one before reading the request body).
                 With ``MAX_PENDING_DOCUMENTS > 0`` the admission guard
@@ -955,6 +958,13 @@ class _PipelineMixin:
             process_options = [process_options] * len(input)
         if isinstance(chunk_options, dict):
             chunk_options = [chunk_options] * len(input)
+        if expires_at is None or isinstance(expires_at, (str, datetime)):
+            expires_at = [expires_at] * len(input)
+        elif len(expires_at) != len(input):
+            raise ValueError(
+                "Number of expires_at values must match the number of documents"
+            )
+        expiries = [normalize_document_expiry(value) for value in expires_at]
         # If file_paths is provided, ensure it matches the number of documents
         if file_paths is not None:
             if isinstance(file_paths, str):
@@ -1227,6 +1237,9 @@ class _PipelineMixin:
                     # relative to it would name another file: no location.
                     metadata[SOURCE_LOCATION_METADATA_KEY] = source_file
             metadata.update(source_digest)
+            expiry = expiries[index]
+            if expiry:
+                metadata[DOC_EXPIRES_AT_METADATA_KEY] = expiry
             if metadata:
                 base["metadata"] = metadata
             return base

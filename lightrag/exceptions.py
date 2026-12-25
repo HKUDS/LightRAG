@@ -613,6 +613,17 @@ class KGPurgeOperationConflictError(RuntimeError):
         self.requested_operation_id = requested_operation_id
 
 
+class DocumentExpiryConflictError(RuntimeError):
+    """A document's expiry cannot be changed right now.
+
+    Raised by ``LightRAG.aset_document_expiry`` when the document is not
+    finished (only ``processed`` and ``failed`` documents can be changed) or
+    when the pipeline is busy, scanning, or clearing/deleting documents. The
+    REST layer maps it to HTTP 409; retry once the document or the pipeline is
+    idle.
+    """
+
+
 class StorageRecordNotFoundError(KeyError):
     """A targeted doc_status field update referenced a non-existent record.
 
