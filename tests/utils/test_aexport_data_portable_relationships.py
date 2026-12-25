@@ -55,9 +55,17 @@ class _VdbWithoutClientStorage:
 class _VdbWithAsyncClientStorage(_VdbWithoutClientStorage):
     """Stands in for NanoVectorDBStorage: client_storage is an async property."""
 
+    def __init__(self) -> None:
+        self.row = {
+            "__id__": "rel-1",
+            "__write_seq__": 1,
+            "weight": 1.0,
+            "vector": "compressed-embedding",
+        }
+
     @property
     async def client_storage(self) -> dict[str, Any]:
-        return {"data": [{"__id__": "rel-1", "weight": 1.0}]}
+        return {"data": [self.row]}
 
 
 class _VdbCountingAsyncClientStorage(_VdbWithoutClientStorage):
@@ -97,8 +105,7 @@ class _VdbWithVectorBearingRows(_VdbWithoutClientStorage):
 
     `FaissVectorDBStorage` writes `__vector__` into `_id_to_meta` at flush and
     reconstructs it from the index on load, and `client_storage` hands those
-    rows back unfiltered. NanoVectorDB keeps vectors in a separate `matrix`,
-    so only this shape can leak them into the raw dump.
+    rows back unfiltered.
     """
 
     @property
@@ -150,13 +157,22 @@ async def test_export_includes_relationships_dump_for_async_client_storage(
     caplog: pytest.LogCaptureFixture,
     lightrag_caplog: None,
 ) -> None:
+    vdb = _VdbWithAsyncClientStorage()
     with caplog.at_level("WARNING", logger="lightrag"):
-        content = await _run_export(tmp_path, _VdbWithAsyncClientStorage())
+        content = await _run_export(tmp_path, vdb)
 
     assert "# ENTITIES" in content
     assert "# RELATIONS" in content
     assert "# RELATIONSHIPS" in content
     assert "rel-1" in content
+    assert "compressed-embedding" not in content
+    # Filtering the live row in place would lose the vector on the next export.
+    with_vectors = await _run_export(tmp_path, vdb, include_vector_data=True)
+    assert "compressed-embedding" in with_vectors
+    # The write-order token is bookkeeping, not payload, with or without vectors.
+    assert "__write_seq__" not in content
+    assert "__write_seq__" not in with_vectors
+    assert "__write_seq__" in vdb.row
     # The async shape awaits a reload-if-stale path: nothing to warn about.
     assert not [
         record

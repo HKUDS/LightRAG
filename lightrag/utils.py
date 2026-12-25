@@ -73,6 +73,7 @@ from lightrag.constants import (
     DEFAULT_COMPACT_BATCH_LIMIT,
     DEFAULT_QUEUE_STATS_MIN_PUBLISH_INTERVAL,
 )
+from lightrag.kg.write_seq import WRITE_SEQ_FIELD
 
 # Precompile regex pattern for JSON sanitization (module-level, compiled once)
 _SURROGATE_PATTERN = re.compile(r"[\uD800-\uDFFF\uFFFE\uFFFF]")
@@ -5801,19 +5802,15 @@ async def aexport_data(
                 "records committed by another process."
             )
         for rel in client_storage["data"]:
-            # Faiss materializes the embedding INTO its metadata rows -- at
-            # flush time, and again by reconstruction when loading a
-            # persisted index -- so a raw `str(rel)` would carry the full
-            # vector even for the default vector-free export, inflating the
-            # file by orders of magnitude and emitting embeddings the caller
-            # asked to leave out. Faiss's own read paths filter the key for
-            # exactly this reason. NanoVectorDB is unaffected either way: it
-            # keeps vectors in a separate `matrix`, not in these rows.
-            #
-            # Build a new dict rather than popping: these rows are live
-            # references into the backend's own metadata store.
+            # Faiss stores the embedding in __vector__. NanoVectorDB keeps a
+            # compressed copy in vector alongside its separate search matrix.
+            # The write-order token is storage bookkeeping, never payload, so it
+            # is dropped whatever the flag says.
+            # Filter a copy because these rows are live backend metadata.
+            omitted = {WRITE_SEQ_FIELD}
             if not include_vector_data:
-                rel = {k: v for k, v in rel.items() if k != "__vector__"}
+                omitted |= {"__vector__", "vector"}
+            rel = {k: v for k, v in rel.items() if k not in omitted}
             relationships_data.append(
                 {
                     "relationship_id": rel["__id__"],
