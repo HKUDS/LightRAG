@@ -272,6 +272,81 @@ def test_cleaner_does_not_pair_markup_with_a_later_real_tag(
     assert strip_internal_multimodal_markup_for_extraction(chunk) == expected
 
 
+@pytest.mark.parametrize(
+    ("chunk", "expected"),
+    [
+        pytest.param(
+            'Pass refid="order-42" to API and see '
+            '<cite type="table" refid="tb-1">Table 1</cite>.',
+            'Pass refid="order-42" to API and see <cite type="table">Table 1</cite>.',
+            id="preserves-prose-refid",
+        ),
+        pytest.param(
+            '<table id="tb-1" format="json">'
+            + dumps_json_table_body([["use refid=", "next cell"]])
+            + "</table>",
+            '<table format="json">'
+            + dumps_json_table_body([["use refid=", "next cell"]])
+            + "</table>",
+            id="preserves-json-cell-boundary",
+        ),
+        pytest.param(
+            '<table id="tb-1" format="json">'
+            + dumps_json_table_body([["<cite refid=", ">2025"]])
+            + "</table>",
+            '<table format="json">'
+            + dumps_json_table_body([["<cite refid=", ">2025"]])
+            + "</table>",
+            id="preserves-json-cell-after-cite-opener",
+        ),
+        pytest.param(
+            '<table id="tb-1" format="json">'
+            + dumps_json_table_body(
+                [['See <cite type="table" refid="tb-2">Table 2</cite>']]
+            )
+            + "</table>",
+            '<table format="json">'
+            + dumps_json_table_body([['See <cite type="table">Table 2</cite>']])
+            + "</table>",
+            id="strips-json-escaped-cite-refid",
+        ),
+        pytest.param(
+            "Use <cite for notes.\n"
+            '<cite data-refid="keep" type="table" refid="tb-1">Table 1</cite>',
+            'Use <cite for notes.\n<cite data-refid="keep" type="table">Table 1</cite>',
+            id="skips-stray-opener-and-keeps-data-refid",
+        ),
+        pytest.param(
+            'Use <cite for notes. Pass refid="order-42" when x > 3.',
+            'Use <cite for notes. Pass refid="order-42" when x > 3.',
+            id="stray-cite-does-not-strip-prose-refid-before-gt",
+        ),
+        pytest.param(
+            '<table id="tb-1" format="json">'
+            + dumps_json_table_body(
+                [["Use <cite here", 'Pass refid="order-42" when x > 3']]
+            )
+            + "</table>",
+            '<table format="json">'
+            + dumps_json_table_body(
+                [["Use <cite here", 'Pass refid="order-42" when x > 3']]
+            )
+            + "</table>",
+            id="stray-cite-does-not-strip-refid-in-next-json-cell",
+        ),
+    ],
+)
+def test_cleaner_keep_cite_tag_scopes_refid_to_cite_openers(
+    chunk: str, expected: str
+) -> None:
+    from lightrag.chunk_schema import strip_internal_multimodal_markup_for_extraction
+
+    assert (
+        strip_internal_multimodal_markup_for_extraction(chunk, keep_cite_tag=True)
+        == expected
+    )
+
+
 def test_detect_table_format_explicit_attr() -> None:
     assert detect_table_format('id="t1" format="json"', "[]") == "json"
     assert detect_table_format("format='html'", "<tr></tr>") == "html"

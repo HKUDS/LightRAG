@@ -281,14 +281,26 @@ _CITE_RE = re.compile(
     flags=re.IGNORECASE | re.DOTALL,
 )
 
-# Inner attribute stripper used when the caller wants to *preserve* the
-# `<cite type="…">…</cite>` wrapper but drop the parser-internal `refid`.
-# Matches ` refid="…"` (leading whitespace + quoted value) so the
-# surrounding attribute layout (e.g. `type="table"`) stays intact.
-_CITE_REFID_ATTR_RE = re.compile(
-    r'\s+refid\s*=\s*"[^"]*"',
+# Opening ``<cite ...>`` tag matching the same ``_CITE_OPEN`` grammar used by
+# ``_CITE_RE``. Used when ``keep_cite_tag=True`` wants to keep the wrapper
+# while dropping only its parser-internal ``refid`` attribute. Requiring a
+# syntactically valid opener keeps stray ``<cite`` text in prose or JSON table
+# cells from stripping unrelated ``refid="..."`` text further down, while
+# reusing ``_TAG_ATTR_RE`` preserves lookalike attributes like ``data-refid``
+# and strips JSON-escaped ``refid=\"...\"`` inside cells.
+_CITE_OPEN_RE = re.compile(
+    rf"<(cite)((?:\s+{_TAG_ATTR})+\s*)>",
     flags=re.IGNORECASE,
 )
+
+
+def _strip_cite_refid(match: re.Match[str]) -> str:
+    cleaned = _TAG_ATTR_RE.sub(
+        lambda attr: "" if attr.group(1).lower() == "refid" else attr.group(0),
+        match.group(2),
+    )
+    return f"<{match.group(1)}{cleaned}>"
+
 
 # A span shaped like the opening tag of a container, ``<table id="tb-..."
 # format="json" caption="...">`` or ``<equation id="eq-..." format="latex">``,
@@ -370,7 +382,7 @@ def strip_internal_multimodal_markup_for_extraction(
     if not content:
         return content
     if keep_cite_tag:
-        cleaned = _CITE_REFID_ATTR_RE.sub("", content)
+        cleaned = _CITE_OPEN_RE.sub(_strip_cite_refid, content)
     else:
         cleaned = _CITE_RE.sub(lambda m: m.group(1), content)
     return _TAG_SPAN_RE.sub(_clean_tag_span, cleaned)
