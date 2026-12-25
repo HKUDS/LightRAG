@@ -197,3 +197,30 @@ async def test_zhipu_cancel_closes_after_inflight_request(offline_sdk, operation
     assert len(requests) == 1
     assert len(close_threads) == 1
     assert close_threads[0] != threading.get_ident()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [{"data": None}, {"data": []}, {"data": None, "error": "bad gateway"}],
+    ids=["null-data", "empty-data", "null-data-with-error"],
+)
+async def test_zhipu_embedding_rejects_missing_data(offline_sdk, payload):
+    """A 200 response with null or empty ``data`` raises ValueError directly.
+
+    ``test_zhipu_closes_every_attempt`` cannot take these cases: it branches
+    on HTTP status and checks ``error.status_code`` for failures, whereas this
+    response is HTTP 200 and raises ``ValueError``.
+    """
+    zhipu, install = offline_sdk
+
+    def respond(_request):
+        return httpx.Response(200, json=payload)
+
+    clients = install(respond)
+    with pytest.raises(ValueError, match="Zhipu API returned no embeddings") as exc:
+        await _call(zhipu, "embedding")
+
+    if "error" in payload:
+        assert payload["error"] in str(exc.value)
+    assert all(client.is_closed() for client in clients)
+    assert len(clients) == 1
