@@ -680,7 +680,7 @@ class RAGEvaluator:
             pbar_creation_lock: Lock to serialize tqdm creation and prevent race conditions
 
         Returns:
-            Evaluation result dictionary
+            Evaluation result dictionary, including the dataset project even on failure.
         """
         # rag_semaphore controls the entire evaluation process to prevent
         # all RAG responses from being generated at once when eval is slow
@@ -688,6 +688,7 @@ class RAGEvaluator:
             question = test_case["question"]
             ground_truth = test_case["ground_truth"]
             case_id = test_case.get("case_id")
+            project = test_case.get("project", "unknown")
 
             # Stage 1: Generate RAG response
             try:
@@ -700,6 +701,7 @@ class RAGEvaluator:
                 result = {
                     "test_number": idx,
                     "question": question,
+                    "project": project,
                     "error": str(e),
                     "metrics": {},
                     "ragas_score": 0,
@@ -783,7 +785,7 @@ class RAGEvaluator:
                         "ground_truth": ground_truth[:200] + "..."
                         if len(ground_truth) > 200
                         else ground_truth,
-                        "project": test_case.get("project", "unknown"),
+                        "project": project,
                         "metrics": {
                             "faithfulness": float(scores_row.get("faithfulness", 0)),
                             "answer_relevance": float(
@@ -828,6 +830,7 @@ class RAGEvaluator:
                     result = {
                         "test_number": idx,
                         "question": question,
+                        "project": project,
                         "error": str(e),
                         "metrics": {},
                         "ragas_score": 0,

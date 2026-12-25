@@ -323,11 +323,12 @@ async def test_generation_error_keeps_the_dataset_case_id(monkeypatch):
     result = await _evaluate_one_case(
         monkeypatch,
         dict.fromkeys(_METRIC_COLUMNS, 0.8),
-        {"question": "q", "ground_truth": "gt", "case_id": "case-007"},
+        {"question": "q", "ground_truth": "gt", "case_id": "case-007", "project": "p"},
         generate_response=fail_generation,
     )
 
     assert result["case_id"] == "case-007"
+    assert result["project"] == "p"
     assert result["error"] == "generation failed"
     assert result["metrics"] == {}
 
@@ -512,6 +513,10 @@ async def test_run_completes_and_writes_valid_json_when_metrics_are_nan(
     assert written["results"][0]["metrics"] == written_metrics
     # Both the scored and the failed (all-NaN) result keep the dataset ID.
     assert written["results"][0]["case_id"] == "case-007"
+    assert written["results"][0]["project"] == "p"
+    (csv_path,) = tmp_path.glob("results_*.csv")
+    with csv_path.open(encoding="utf-8", newline="") as file:
+        assert next(csv.DictReader(file))["project"] == "p"
 
     # Only the file is rewritten: the returned summary still reports an
     # unscored metric as NaN, which the table, CSV and statistics read.
