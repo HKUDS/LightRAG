@@ -209,8 +209,9 @@ class BindingOptions:
     def add_args(cls, parser: ArgumentParser):
         group = parser.add_argument_group(f"{cls._binding_name} binding options")
         for arg_item in cls.args_env_name_type_value():
-            # Handle JSON parsing for list types
-            if arg_item["type"] is List[str]:
+            # Handle JSON parsing for list types (use equality/get_origin, not
+            # `is`, because typing._tp_cache cleanup breaks GenericAlias identity)
+            if arg_item["type"] == List[str] or get_origin(arg_item["type"]) is list:
 
                 def json_list_parser(value):
                     try:
@@ -444,7 +445,11 @@ class BindingOptions:
                     sample_stream.write(f"# {arg_item['help']}\n")
 
                 # Handle JSON formatting for list and dict types
-                if arg_item["type"] is List[str] or arg_item["type"] is dict:
+                if (
+                    arg_item["type"] == List[str]
+                    or get_origin(arg_item["type"]) is list
+                    or arg_item["type"] is dict
+                ):
                     default_value = json.dumps(arg_item["default"])
                 else:
                     default_value = arg_item["default"]
@@ -843,6 +848,39 @@ class OpenAIResponsesLLMOptions(BindingOptions):
         "top_p": "Nucleus sampling parameter (0.0-1.0, lower = more focused)",
         "truncation": "Context-overflow strategy (auto, disabled)",
         "extra_body": 'Extra body parameters for OpenAI-compatible gateways (JSON dict, e.g., \'{"foo": "bar"}\')',
+    }
+
+
+# =============================================================================
+# Binding Options for Anthropic Messages API
+# =============================================================================
+#
+# These map onto the parameters ``anthropic_complete_if_cache`` forwards to
+# ``AsyncAnthropic.messages.create``. Unset fields stay out of the request:
+# newer Claude models reject a request carrying both ``temperature`` and
+# ``top_p``, and ``max_tokens`` is required by the driver (it defaults to 8192
+# when no option is set).
+# =============================================================================
+@dataclass
+class AnthropicLLMOptions(BindingOptions):
+    """Options for the Anthropic Messages API."""
+
+    _binding_name: ClassVar[str] = "anthropic_llm"
+
+    temperature: float = DEFAULT_TEMPERATURE
+    max_tokens: int | None = None
+    top_p: float | None = None
+    top_k: int | None = None
+    stop_sequences: List[str] = field(default_factory=list)
+    cache_system_prompt: bool = False
+
+    _help: ClassVar[dict[str, str]] = {
+        "temperature": "Controls randomness (0.0-1.0; leave top_p unset when this is set)",
+        "max_tokens": "Maximum tokens generated in the response (leave empty for the binding's 8192 default)",
+        "top_p": "Nucleus sampling parameter (0.0-1.0); leave unset when temperature is set, newer Claude models reject both",
+        "top_k": "Top-k sampling parameter (leave empty for the provider default; only Anthropic-compatible gateways accept it)",
+        "stop_sequences": "Stop sequences (JSON array of strings, e.g., '[\"</s>\"]')",
+        "cache_system_prompt": "Put an ephemeral cache_control breakpoint on the system prompt (Anthropic prompt caching). Enable it for the extract role only via EXTRACT_ANTHROPIC_LLM_CACHE_SYSTEM_PROMPT=true",
     }
 
 

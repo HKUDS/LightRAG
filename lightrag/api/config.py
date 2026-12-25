@@ -9,6 +9,7 @@ from dotenv import load_dotenv
 from lightrag import ROLES
 from lightrag.utils import get_env_value, logger, normalize_server_workspace
 from lightrag.llm.binding_options import (
+    AnthropicLLMOptions,
     BedrockLLMOptions,
     GeminiEmbeddingOptions,
     GeminiLLMOptions,
@@ -101,7 +102,9 @@ def get_default_host(binding_type: str, *, use_llm_host: bool = True) -> str:
         "azure_openai": os.getenv("AZURE_OPENAI_ENDPOINT", "https://api.openai.com/v1"),
         "openai": "https://api.openai.com/v1",
         "openai_responses": "https://api.openai.com/v1",
-        # Let the SDK choose its regional endpoint unless explicitly overridden.
+        # Let the SDK choose its endpoint unless explicitly overridden.
+        # AsyncAnthropic appends /v1/messages to base_url.
+        "anthropic": "DEFAULT_ANTHROPIC_ENDPOINT",
         "bedrock": "DEFAULT_BEDROCK_ENDPOINT",
         "gemini": "DEFAULT_GEMINI_ENDPOINT",
         "voyageai": "DEFAULT_VOYAGEAI_ENDPOINT",
@@ -584,6 +587,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "openai-ollama",
             "openai_responses",
             "azure_openai",
+            "anthropic",
             "bedrock",
             "gemini",
         ],
@@ -652,6 +656,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         OpenAILLMOptions.add_args(parser)
     elif llm_binding_value == "openai_responses":
         OpenAIResponsesLLMOptions.add_args(parser)
+    elif llm_binding_value == "anthropic":
+        AnthropicLLMOptions.add_args(parser)
     elif llm_binding_value == "gemini":
         GeminiLLMOptions.add_args(parser)
     elif llm_binding_value == "bedrock":
@@ -900,6 +906,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
         # Cross-provider validation
         if role_binding and role_binding != args.llm_binding:
+            # An Anthropic role can use the SDK's own ANTHROPIC_API_KEY instead
+            # of a role-specific key. Never fall back to the base provider's
+            # LLM_BINDING_API_KEY here: that key belongs to another provider.
+            if role_binding == "anthropic" and not role_apikey:
+                anthropic_api_key = os.getenv("ANTHROPIC_API_KEY")
+                if anthropic_api_key:
+                    role_apikey = anthropic_api_key
+                    setattr(args, f"{attr_prefix}_llm_binding_api_key", role_apikey)
             missing = []
             if not role_model:
                 missing.append(model_key)
@@ -938,7 +952,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                 f"VLM_PROCESS_ENABLE=true but the effective VLM binding "
                 f"'{effective_vlm_binding}' does not support image inputs. "
                 "Configure VLM_LLM_BINDING (or LLM_BINDING) to one of: "
-                "openai, openai_responses, azure_openai, gemini, bedrock, ollama."
+                "openai, openai_responses, azure_openai, anthropic, gemini, bedrock, ollama."
             )
 
     # Add environment variables that were previously read directly

@@ -1,7 +1,7 @@
 # LLM and Embedding Provider Options Reference
 
 This document is the complete reference for **provider-specific generation options** —
-the `OPENAI_LLM_*`, `OLLAMA_LLM_*`, `GEMINI_LLM_*`, `BEDROCK_LLM_*`,
+the `OPENAI_LLM_*`, `OLLAMA_LLM_*`, `ANTHROPIC_LLM_*`, `GEMINI_LLM_*`, `BEDROCK_LLM_*`,
 `OLLAMA_EMBEDDING_*`, and `GEMINI_EMBEDDING_*` families. These control sampling,
 output length, thinking/reasoning behavior, and provider pass-through payloads.
 
@@ -23,6 +23,7 @@ technical reference, not a tutorial.
 - [4. Ollama LLM options](#4-ollama-llm-options)
 - [5. Gemini LLM options](#5-gemini-llm-options)
 - [6. Bedrock LLM options](#6-bedrock-llm-options)
+- [6.1 Anthropic LLM options](#61-anthropic-llm-options)
 - [7. Ollama embedding options](#7-ollama-embedding-options)
 - [8. Gemini embedding options](#8-gemini-embedding-options)
 - [9. Where the values end up](#9-where-the-values-end-up)
@@ -110,6 +111,7 @@ accept no generation options at all.
 | `openai` | `OPENAI_LLM_*` | none | Also the binding for OpenAI-compatible servers: vLLM, SGLang, OpenRouter, and similar. |
 | `azure_openai` | `OPENAI_LLM_*` (same option set) | none | `AZURE_OPENAI_API_VERSION` / `AZURE_OPENAI_DEPLOYMENT` are separate process-level variables, not provider options. |
 | `ollama` | `OLLAMA_LLM_*` | `OLLAMA_EMBEDDING_*` | |
+| `anthropic` | `ANTHROPIC_LLM_*` | none | `ANTHROPIC_API_KEY` is used when `LLM_BINDING_API_KEY` is unset. Leave the host empty or set `DEFAULT_ANTHROPIC_ENDPOINT` to let the SDK choose its endpoint. |
 | `gemini` | `GEMINI_LLM_*` | `GEMINI_EMBEDDING_*` | |
 | `bedrock` | `BEDROCK_LLM_*` | none | The legacy alias `aws_bedrock` is normalized to `bedrock`. |
 | `lollms` | see note | none | **Base level: no options at all.** `lightrag-server --llm-binding lollms --help` prints no option group, and the base binding is wired with an empty options payload. Role level maps lollms to the Ollama option set, so `{ROLE}_OLLAMA_LLM_*` is read — but the lollms driver only consumes `temperature`, `top_k`, `top_p`, `repeat_penalty`, `repeat_last_n`, and `seed`; every other field is ignored. |
@@ -263,6 +265,23 @@ Bedrock authentication uses SigV4 or `AWS_BEARER_TOKEN_BEDROCK`, never
 `LLM_BINDING_API_KEY`; see
 [RoleSpecificLLMConfiguration.md](./RoleSpecificLLMConfiguration.md#bedrock-authentication-rules).
 
+## 6.1 Anthropic LLM options
+
+Prefix `ANTHROPIC_LLM_`. These are forwarded to
+`AsyncAnthropic.messages.create` as keyword arguments.
+
+| Environment variable | Type | Description |
+| --- | --- | --- |
+| `ANTHROPIC_LLM_TEMPERATURE` | float | Controls randomness (0.0-1.0). |
+| `ANTHROPIC_LLM_MAX_TOKENS` | int | Maximum tokens generated in the response. When unset the binding uses 8192, as the Messages API requires `max_tokens`. |
+| `ANTHROPIC_LLM_TOP_P` | float | Nucleus sampling parameter (0.0-1.0). Leave unset when `temperature` is set: newer Claude models reject a request that passes both. |
+| `ANTHROPIC_LLM_TOP_K` | int | Top-k sampling. Only accepted by Anthropic-compatible gateways; leave unset for the Messages API. |
+| `ANTHROPIC_LLM_STOP_SEQUENCES` | JSON list | Stop sequences, e.g. `'["</s>"]'`. An empty array is omitted. |
+| `ANTHROPIC_LLM_CACHE_SYSTEM_PROMPT` | bool | Put an ephemeral `cache_control` breakpoint on the system prompt. Set it for the extract role only, e.g. `EXTRACT_ANTHROPIC_LLM_CACHE_SYSTEM_PROMPT=true`; the Bedrock equivalent is `EXTRACT_BEDROCK_LLM_CACHE_SYSTEM_PROMPT`. |
+
+Unset optional fields (`max_tokens`, `top_p`, `top_k`) and an empty
+`stop_sequences` are omitted from the request rather than sent as `None` or `[]`.
+
 ## 7. Ollama embedding options
 
 Prefix `OLLAMA_EMBEDDING_`. The field set is identical to §4 **minus `think`** —
@@ -304,6 +323,7 @@ embedding relies on; see [Asymmetric Embedding Configuration](./AsymmetricEmbedd
 | `openai`, `azure_openai` | Merged into the Chat Completions request as keyword arguments. | Nothing — unsupported fields reach the provider and become provider errors. |
 | `ollama` | The request's `options` payload, plus top-level `think`. | Nothing. |
 | `gemini` | `GenerateContentConfig(**options)`. | Entries whose value is `None` or `""`. |
+| `anthropic` | Keyword arguments to `messages.create`; `cache_system_prompt` instead turns the system prompt into a list of blocks with an ephemeral `cache_control` breakpoint. | `None` optional fields and an empty `stop_sequences`. |
 | `bedrock` | `inferenceConfig` (`temperature`, `maxTokens`, `topP`, `stopSequences`) plus `additionalModelRequestFields` from `extra_fields`. | Any field outside that set. |
 | `lollms` | Top-level request fields. | Every field except `temperature`, `top_k`, `top_p`, `repeat_penalty`, `repeat_last_n`, `seed`. |
 

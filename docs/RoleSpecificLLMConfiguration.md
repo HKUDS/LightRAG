@@ -38,9 +38,9 @@ Common fields:
 
 | Variable | Description |
 | --- | --- |
-| `LLM_BINDING` | Base LLM provider. Supported values are `openai`, `openai_responses`, `ollama`, `lollms`, `azure_openai`, `bedrock`, and `gemini`. |
+| `LLM_BINDING` | Base LLM provider. Supported values are `openai`, `openai_responses`, `ollama`, `lollms`, `azure_openai`, `anthropic`, `bedrock`, and `gemini`. |
 | `LLM_MODEL` | Base model name. For Azure OpenAI, this is usually the deployment name. |
-| `LLM_BINDING_HOST` | Base provider endpoint. For SDK default endpoints, use the corresponding sentinel, such as `DEFAULT_GEMINI_ENDPOINT` or `DEFAULT_BEDROCK_ENDPOINT`. |
+| `LLM_BINDING_HOST` | Base provider endpoint. For SDK default endpoints, use the corresponding sentinel, such as `DEFAULT_ANTHROPIC_ENDPOINT`, `DEFAULT_GEMINI_ENDPOINT` or `DEFAULT_BEDROCK_ENDPOINT`. |
 | `LLM_BINDING_API_KEY` | Base API key. Bedrock does not use this field. |
 | `LLM_TIMEOUT` | Base LLM timeout. A role inherits it when no role timeout is set. `0` leaves the provider SDK's default timeout in place. |
 | `MAX_ASYNC_LLM` | Base maximum LLM concurrency. A role inherits it when `{ROLE}_MAX_ASYNC_LLM` is not set. `MAX_ASYNC` is still accepted as a deprecated alias. |
@@ -106,6 +106,7 @@ Common provider prefixes:
 | `openai_responses` | `OPENAI_RESPONSES_LLM_*` (separate namespace; `OPENAI_LLM_*` does not apply) | `QUERY_OPENAI_RESPONSES_LLM_REASONING_EFFORT` |
 | `ollama` | `OLLAMA_LLM_*` | `EXTRACT_OLLAMA_LLM_NUM_PREDICT` |
 | `lollms` | Uses the Ollama-compatible option set | `QUERY_OLLAMA_LLM_TEMPERATURE` |
+| `anthropic` | `ANTHROPIC_LLM_*` | `EXTRACT_ANTHROPIC_LLM_CACHE_SYSTEM_PROMPT` |
 | `bedrock` | `BEDROCK_LLM_*` | `EXTRACT_BEDROCK_LLM_MAX_TOKENS` |
 | `gemini` | `GEMINI_LLM_*` | `VLM_GEMINI_LLM_THINKING_CONFIG` |
 
@@ -145,7 +146,7 @@ QUERY_OPENAI_LLM_REASONING_EFFORT=low
 If a role's `{ROLE}_LLM_BINDING` differs from the base `LLM_BINDING`, it is a cross-provider configuration. The current rules are:
 
 - `{ROLE}_LLM_MODEL` must be set.
-- Non-Bedrock providers must set `{ROLE}_LLM_BINDING_API_KEY`.
+- Non-Bedrock providers must set `{ROLE}_LLM_BINDING_API_KEY`. An `anthropic` role may instead use the SDK-level `ANTHROPIC_API_KEY`; the base `LLM_BINDING_API_KEY` is never inherited by a cross-provider role.
 - If `{ROLE}_LLM_BINDING_HOST` is not set, LightRAG uses that provider's default host and never inherits `LLM_BINDING_HOST`, even between `openai` and `openai_responses` on the same gateway; startup logs a warning whenever it falls back to that default.
 - Provider options do not inherit base provider options. They start empty and only apply role-specific provider options.
 
@@ -202,6 +203,7 @@ EXTRACT_BEDROCK_LLM_MAX_TOKENS=2048
 | `ollama` | Supported, passed to the Ollama client through `{ROLE}_LLM_BINDING_HOST`. | Supports `{ROLE}_LLM_BINDING_API_KEY`; when unset within the same provider, it inherits the base key. If no key reaches the lower layer, it falls back to `OLLAMA_API_KEY`. | Bearer header. |
 | `lollms` | Supported, using `{ROLE}_LLM_BINDING_HOST` as `base_url`. | Supports `{ROLE}_LLM_BINDING_API_KEY`; when unset within the same provider, it inherits the base key. | Bearer header. |
 | `azure_openai` | Supported, using `{ROLE}_LLM_BINDING_HOST` as the Azure endpoint. | Supports `{ROLE}_LLM_BINDING_API_KEY`; when unset within the same provider, it inherits the base key and may also fall back to `AZURE_OPENAI_API_KEY`. | `AZURE_OPENAI_API_VERSION` is a global environment variable and does not support role-level overrides. |
+| `anthropic` | Supported, passed to the Anthropic SDK as `base_url`; `DEFAULT_ANTHROPIC_ENDPOINT` (or an empty host) means letting the SDK choose, and the SDK appends `/v1/messages`. | Supports `{ROLE}_LLM_BINDING_API_KEY`; when unset within the same provider, it inherits the base `LLM_BINDING_API_KEY`. A cross-provider `anthropic` role does not inherit the base key and may use `ANTHROPIC_API_KEY` instead. | `EXTRACT_ANTHROPIC_LLM_CACHE_SYSTEM_PROMPT=true` puts an ephemeral `cache_control` breakpoint on the extract system prompt; the Bedrock equivalent is `EXTRACT_BEDROCK_LLM_CACHE_SYSTEM_PROMPT`. |
 | `bedrock` | Supported, using `{ROLE}_LLM_BINDING_HOST` as `endpoint_url`; `DEFAULT_BEDROCK_ENDPOINT` means letting the AWS SDK choose. | Generic API keys are not supported. | Uses global or role-level SigV4. `AWS_BEARER_TOKEN_BEDROCK` is process-level and cannot be overridden per role. |
 | `gemini` | Supported, passed to the Google GenAI client through `{ROLE}_LLM_BINDING_HOST`; `DEFAULT_GEMINI_ENDPOINT` means using the SDK default endpoint. | AI Studio mode supports `{ROLE}_LLM_BINDING_API_KEY`. | Vertex AI is controlled by `GOOGLE_GENAI_USE_VERTEXAI`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`, and `GOOGLE_APPLICATION_CREDENTIALS`; all are process-level settings. |
 
