@@ -327,3 +327,51 @@ def test_redis_default_claims_json_configuration_directory(
     gunicorn_config.on_starting(object())
     capsys.readouterr()
     assert holds_working_dir_lock(json_config_dir(str(tmp_path), workspace)) is True
+
+
+@pytest.mark.parametrize("level", ["debug", "warning", "error"])
+def test_logconfig_dict_follows_the_configured_log_level(
+    monkeypatch, tmp_path, gunicorn_config, level
+):
+    """Gunicorn applies ``logconfig_dict`` AFTER it sets its own loggers from
+    ``loglevel``, so the dict decides the level that stays. ``loglevel`` is
+    ``None`` when the module is imported, so the dict starts pinned to INFO;
+    ``run_with_gunicorn`` applies the configured level once it is known."""
+    import copy
+    import logging
+
+    from gunicorn.app.base import BaseApplication
+    from gunicorn.glogging import Logger
+
+    assert gunicorn_config.logconfig_dict["loggers"]["gunicorn.error"]["level"] == (
+        "INFO"
+    )  # the import-time fallback
+
+    monkeypatch.setattr(gunicorn_config, "log_file_path", str(tmp_path / "l.log"))
+    config = copy.deepcopy(gunicorn_config.logconfig_dict)
+    monkeypatch.setattr(gunicorn_config, "logconfig_dict", config)
+    gunicorn_config.apply_log_level(level)
+    config["handlers"]["file"]["filename"] = str(tmp_path / "l.log")
+
+    class App(BaseApplication):
+        def load_config(self):
+            self.cfg.set("loglevel", level)
+            self.cfg.set("logconfig_dict", config)
+
+        def load(self):
+            return None
+
+    names = ("gunicorn", "gunicorn.error", "gunicorn.access", "lightrag")
+    saved = {n: logging.getLogger(n).level for n in names}
+    try:
+        app = App()
+        Logger(app.cfg)
+        for name in names:
+            assert logging.getLogger(name).level == getattr(logging, level.upper())
+    finally:
+        for name, lvl in saved.items():
+            lg = logging.getLogger(name)
+            lg.setLevel(lvl)
+            for h in list(lg.handlers):
+                lg.removeHandler(h)
+                h.close()

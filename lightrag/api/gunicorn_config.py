@@ -101,6 +101,20 @@ logconfig_dict = {
 }
 
 
+def apply_log_level(level: str | None) -> None:
+    """Set every logger in ``logconfig_dict`` to ``level`` (default INFO).
+
+    Gunicorn applies ``logconfig_dict`` after it sets its own loggers from
+    ``loglevel``, so the levels written here are the ones that stay. The dict
+    is built at import time, when ``loglevel`` is still ``None`` (it is set by
+    ``run_with_gunicorn`` afterwards), so the levels above are all INFO until
+    this is called with the configured one.
+    """
+    level_name = level.upper() if level else "INFO"
+    for logger_config in logconfig_dict["loggers"].values():
+        logger_config["level"] = level_name
+
+
 def resolved_working_dir() -> str:
     """The working directory the WORKERS will use.
 
