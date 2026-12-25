@@ -1,8 +1,9 @@
+import asyncio
 import os
 from lightrag import LightRAG
-from lightrag.llm.openai import gpt_4o_mini_complete
+from lightrag.llm.openai import gpt_4o_mini_complete, openai_embed
 #########
-# Uncomment the below two lines if running in a jupyter notebook to handle the async nature of rag.insert()
+# Uncomment the below two lines if running in a jupyter notebook to handle the async nature of asyncio.run()
 # import nest_asyncio
 # nest_asyncio.apply()
 #########
@@ -11,12 +12,6 @@ WORKING_DIR = "./custom_kg"
 
 if not os.path.exists(WORKING_DIR):
     os.mkdir(WORKING_DIR)
-
-rag = LightRAG(
-    working_dir=WORKING_DIR,
-    llm_model_func=gpt_4o_mini_complete,  # Use gpt_4o_mini_complete LLM model
-    # llm_model_func=gpt_4o_complete  # Optionally, use a stronger model
-)
 
 custom_kg = {
     "entities": [
@@ -115,4 +110,20 @@ custom_kg = {
     ],
 }
 
-rag.insert_custom_kg(custom_kg)
+
+async def main():
+    rag = LightRAG(
+        working_dir=WORKING_DIR,
+        embedding_func=openai_embed,
+        llm_model_func=gpt_4o_mini_complete,  # Use gpt_4o_mini_complete LLM model
+        # llm_model_func=gpt_4o_complete  # Optionally, use a stronger model
+    )
+    try:
+        await rag.initialize_storages()  # Auto-initializes pipeline_status
+        await rag.ainsert_custom_kg(custom_kg)
+    finally:
+        await rag.finalize_storages()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
