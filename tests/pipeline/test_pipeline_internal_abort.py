@@ -35,7 +35,11 @@ import lightrag.pipeline as pipeline_module
 from lightrag import LightRAG
 from lightrag.base import DocProcessingStatus, DocStatus
 from lightrag.exceptions import PipelineCancelledException
-from lightrag.kg.shared_storage import get_namespace_data, get_namespace_lock
+from lightrag.kg.shared_storage import (
+    get_namespace_data,
+    get_namespace_lock,
+    get_pipeline_ingress,
+)
 from lightrag.pipeline import _BatchRunContext
 from lightrag.parser.registry import parser_specs_snapshot
 from lightrag.utils import EmbeddingFunc, Tokenizer, compute_mdhash_id
@@ -222,20 +226,74 @@ async def test_run_pipeline_batch_discards_pending_on_internal_abort(
         )
         _fail_flush(monkeypatch, rag.chunks_vdb)
 
-        discard_calls = 0
+        discard_kwargs: list[bool] = []
         orig_discard = rag._discard_pending_index_ops
 
         async def spy_discard(*, skip_enqueue_owned=True):
-            nonlocal discard_calls
-            discard_calls += 1
+            discard_kwargs.append(skip_enqueue_owned)
             await orig_discard(skip_enqueue_owned=skip_enqueue_owned)
 
         monkeypatch.setattr(rag, "_discard_pending_index_ops", spy_discard)
 
         await rag.apipeline_process_enqueue_documents()
 
-        # _run_pipeline_batch discards the shared buffers once on internal abort.
-        assert discard_calls >= 1
+        # _run_pipeline_batch discards the shared buffers once on internal abort,
+        # skipping the enqueue-owned buffers.
+        assert discard_kwargs
+        assert set(discard_kwargs) == {True}
+    finally:
+        await rag.finalize_storages()
+
+
+@pytest.mark.asyncio
+async def test_unhandled_batch_error_discards_after_ctx_restore_and_logs_cleanup_error(
+    tmp_path, monkeypatch, lightrag_caplog
+):
+    """An unhandled exception escaping the batch body must still clean up the
+    shared buffers in ``finally``, strictly after ``_active_run_ctx`` is
+    restored; a failing cleanup is logged and never replaces the original
+    exception."""
+    rag = await _build_rag(tmp_path)
+    try:
+        _ctx, pipeline_status, pipeline_status_lock = await _make_ctx(rag)
+        doc_id = "doc-unhandled"
+        status_doc = _make_status_doc(doc_id)
+        previous_ctx = object()
+        rag._active_run_ctx = previous_ctx
+
+        async def _boom(*args, **kwargs):
+            raise RuntimeError("original boom")
+
+        monkeypatch.setattr(rag.full_docs, "get_by_id", _boom)
+        monkeypatch.setattr(rag, "_finalize_doc_failure", _boom)
+
+        seen: list[dict] = []
+
+        async def _failing_discard(*, skip_enqueue_owned=True):
+            seen.append(
+                {
+                    "skip_enqueue_owned": skip_enqueue_owned,
+                    "ctx_restored": rag._active_run_ctx is previous_ctx,
+                }
+            )
+            raise RuntimeError("cleanup boom")
+
+        monkeypatch.setattr(rag, "_discard_pending_index_ops", _failing_discard)
+
+        with lightrag_caplog.at_level("ERROR", logger="lightrag"):
+            with pytest.raises(RuntimeError, match="original boom"):
+                await rag._run_pipeline_batch(
+                    {doc_id: status_doc},
+                    pipeline_status=pipeline_status,
+                    pipeline_status_lock=pipeline_status_lock,
+                    ingress=await get_pipeline_ingress(rag.workspace),
+                )
+
+        assert seen == [{"skip_enqueue_owned": True, "ctx_restored": True}]
+        assert any(
+            record.levelname == "ERROR" and "cleanup boom" in record.message
+            for record in lightrag_caplog.records
+        )
     finally:
         await rag.finalize_storages()
 

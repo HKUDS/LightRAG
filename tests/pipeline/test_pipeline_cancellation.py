@@ -38,6 +38,7 @@ from lightrag.kg.shared_storage import (
     get_namespace_lock,
     get_pipeline_ingress,
 )
+import lightrag.pipeline as pipeline_module
 from lightrag.pipeline import _BatchRunContext
 from lightrag.parser.exceptions import ParsePipelineCancelled
 from lightrag.parser.llm_bridge import SyncLLMBridge
@@ -353,6 +354,237 @@ async def test_pipeline_cancel_interrupts_inflight_native_parser_llm(
         assert row is not None
         assert row["status"] == DocStatus.FAILED.value
         assert "User cancelled during parse" in (row.get("error_msg") or "")
+    finally:
+        await rag.finalize_storages()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancellation_reason", ["user_requested", None])
+async def test_run_pipeline_batch_discards_pending_on_user_cancellation(
+    tmp_path, monkeypatch, cancellation_reason
+):
+    """A cooperative cancellation for any reason discards the shared write
+    buffers after teardown and run-context restore."""
+    rag = _build_rag(tmp_path)
+    await rag.initialize_storages()
+    try:
+        _ctx, pipeline_status, pipeline_status_lock = await _make_ctx(rag)
+        doc_id = "doc-user-cancel"
+        status_doc = _make_status_doc(doc_id)
+        await rag.full_docs.upsert(
+            {doc_id: {"content": "x", "file_path": status_doc.file_path}}
+        )
+        pipeline_status["cancellation_requested"] = True
+        pipeline_status["cancellation_reason"] = cancellation_reason
+
+        previous_ctx = object()
+        rag._active_run_ctx = previous_ctx
+        ingress = await get_pipeline_ingress(rag.workspace)
+
+        spawned: list[asyncio.Task] = []
+        original_create_task = asyncio.create_task
+
+        def _track_create_task(coro, *args, **kwargs):
+            task = original_create_task(coro, *args, **kwargs)
+            spawned.append(task)
+            return task
+
+        monkeypatch.setattr(asyncio, "create_task", _track_create_task)
+
+        calls: list[dict] = []
+
+        async def _spy_discard(*, skip_enqueue_owned=True):
+            calls.append(
+                {
+                    "skip_enqueue_owned": skip_enqueue_owned,
+                    "ctx_restored": rag._active_run_ctx is previous_ctx,
+                    "teardown_done": bool(spawned)
+                    and all(task.done() for task in spawned),
+                }
+            )
+
+        monkeypatch.setattr(rag, "_discard_pending_index_ops", _spy_discard)
+
+        await rag._run_pipeline_batch(
+            {doc_id: status_doc},
+            pipeline_status=pipeline_status,
+            pipeline_status_lock=pipeline_status_lock,
+            ingress=ingress,
+        )
+
+        assert len(spawned) >= 4
+        assert calls == [
+            {
+                "skip_enqueue_owned": True,
+                "ctx_restored": True,
+                "teardown_done": True,
+            }
+        ]
+    finally:
+        await rag.finalize_storages()
+
+
+async def _spawn_blocked_batch(rag: LightRAG, monkeypatch):
+    """Start ``_run_pipeline_batch`` on a document that never drains so the
+    test can cancel the task deterministically, tracking the batch-owned tasks."""
+    _ctx, pipeline_status, pipeline_status_lock = await _make_ctx(rag)
+    doc_id = "doc-cancel-target"
+    status_doc = _make_status_doc(doc_id)
+    await rag.full_docs.upsert(
+        {doc_id: {"content": "x", "file_path": status_doc.file_path}}
+    )
+
+    async def _stalled_worker(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(rag, "_parse_worker", _stalled_worker)
+    monkeypatch.setattr(rag, "_analyze_worker", _stalled_worker)
+    monkeypatch.setattr(rag, "_process_worker", _stalled_worker)
+
+    feeder_started = asyncio.Event()
+
+    async def _blocking_feeder(_ctx, _ingress):
+        feeder_started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(rag, "_pipeline_feeder", _blocking_feeder)
+
+    previous_ctx = object()
+    rag._active_run_ctx = previous_ctx
+    ingress = await get_pipeline_ingress(rag.workspace)
+    batch_task = asyncio.create_task(
+        rag._run_pipeline_batch(
+            {doc_id: status_doc},
+            pipeline_status=pipeline_status,
+            pipeline_status_lock=pipeline_status_lock,
+            ingress=ingress,
+        )
+    )
+
+    spawned: list[asyncio.Task] = []
+    original_create_task = asyncio.create_task
+
+    def _track_create_task(coro, *args, **kwargs):
+        task = original_create_task(coro, *args, **kwargs)
+        spawned.append(task)
+        return task
+
+    monkeypatch.setattr(asyncio, "create_task", _track_create_task)
+    await asyncio.wait_for(feeder_started.wait(), timeout=5.0)
+    return batch_task, spawned, previous_ctx
+
+
+@pytest.mark.asyncio
+async def test_run_pipeline_batch_external_cancel_discards_and_reraises(
+    tmp_path, monkeypatch
+):
+    """An external task cancellation discards the shared buffers via
+    ``run_to_completion`` in ``finally`` after teardown and run-context
+    restore; a second cancellation during cleanup cannot interrupt it."""
+    rag = _build_rag(tmp_path)
+    await rag.initialize_storages()
+    try:
+        batch_task, spawned, previous_ctx = await _spawn_blocked_batch(rag, monkeypatch)
+        assert len(spawned) >= 4
+
+        rtc_calls = 0
+        original_rtc = pipeline_module.run_to_completion
+
+        async def _spy_run_to_completion(factory, **kwargs):
+            nonlocal rtc_calls
+            rtc_calls += 1
+            return await original_rtc(factory, **kwargs)
+
+        monkeypatch.setattr(
+            pipeline_module, "run_to_completion", _spy_run_to_completion
+        )
+
+        cleanup_started = asyncio.Event()
+        release_cleanup = asyncio.Event()
+        cleanup_finished = asyncio.Event()
+        calls: list[dict] = []
+
+        async def _slow_discard(*, skip_enqueue_owned=True):
+            calls.append(
+                {
+                    "skip_enqueue_owned": skip_enqueue_owned,
+                    "ctx_restored": rag._active_run_ctx is previous_ctx,
+                    "teardown_done": bool(spawned)
+                    and all(task.done() for task in spawned),
+                }
+            )
+            cleanup_started.set()
+            await release_cleanup.wait()
+            cleanup_finished.set()
+
+        monkeypatch.setattr(rag, "_discard_pending_index_ops", _slow_discard)
+
+        batch_task.cancel()
+        await asyncio.wait_for(cleanup_started.wait(), timeout=5.0)
+
+        batch_task.cancel()
+        await asyncio.sleep(0)
+        assert not cleanup_finished.is_set()
+        release_cleanup.set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await batch_task
+
+        assert cleanup_finished.is_set()
+        assert rtc_calls == 1
+        assert calls == [
+            {
+                "skip_enqueue_owned": True,
+                "ctx_restored": True,
+                "teardown_done": True,
+            }
+        ]
+    finally:
+        await rag.finalize_storages()
+
+
+@pytest.mark.asyncio
+async def test_run_pipeline_batch_cancel_logs_cleanup_failure_without_masking(
+    tmp_path, monkeypatch, lightrag_caplog
+):
+    """A cleanup exception is logged and the original ``CancelledError`` still
+    propagates."""
+    rag = _build_rag(tmp_path)
+    await rag.initialize_storages()
+    try:
+        batch_task, spawned, previous_ctx = await _spawn_blocked_batch(rag, monkeypatch)
+        assert len(spawned) >= 4
+        calls: list[dict] = []
+
+        async def _failing_discard(*, skip_enqueue_owned=True):
+            calls.append(
+                {
+                    "skip_enqueue_owned": skip_enqueue_owned,
+                    "ctx_restored": rag._active_run_ctx is previous_ctx,
+                    "teardown_done": bool(spawned)
+                    and all(task.done() for task in spawned),
+                }
+            )
+            raise RuntimeError("cleanup boom")
+
+        monkeypatch.setattr(rag, "_discard_pending_index_ops", _failing_discard)
+
+        with lightrag_caplog.at_level("ERROR", logger="lightrag"):
+            batch_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await batch_task
+
+        assert calls == [
+            {
+                "skip_enqueue_owned": True,
+                "ctx_restored": True,
+                "teardown_done": True,
+            }
+        ]
+        assert any(
+            record.levelname == "ERROR" and "cleanup boom" in record.message
+            for record in lightrag_caplog.records
+        )
     finally:
         await rag.finalize_storages()
 

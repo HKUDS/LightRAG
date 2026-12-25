@@ -132,6 +132,7 @@ from lightrag.kg.shared_storage import (
     get_pipeline_ingress,
     get_storage_keyed_lock,
     release_owned_reservation,
+    run_to_completion,
     with_reservation_lock,
 )
 
@@ -5280,7 +5281,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         ``skip_enqueue_owned`` controls whether ``full_docs`` / ``doc_status``
         are cleared:
 
-        * ``True`` (the file pipeline) — skip them. They are written by the
+        * ``True`` (the file pipeline, ``ainsert_custom_kg``) — skip them. They are written by the
           concurrent ``apipeline_enqueue_documents`` path (under
           ``enqueue_serialize_lock``, which this cleanup does not hold), as
           ``full_docs.upsert -> index_done_callback -> doc_status.upsert``.
@@ -5873,9 +5874,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     ):
                         raise
 
-    async def _insert_done_with_cleanup(self) -> None:
+    async def _insert_done_with_cleanup(
+        self, *, skip_enqueue_owned: bool = False
+    ) -> None:
         """``_insert_done`` for UPSERT-oriented direct (non-pipeline) callers,
-        discarding the pending buffers on a flush failure.
+        discarding the pending buffers on any flush failure or cancellation.
 
         The file pipeline aborts and calls ``_discard_pending_index_ops()``
         centrally, but direct insert callers (custom KG / chunks insert) have
@@ -5883,9 +5886,20 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         poisoned op buffered — OpenSearch keeps a non-retryable bulk item;
         milvus/qdrant/postgres/mongo keep the whole buffer — and every later
         ``_insert_done()`` replays it, even after the caller submits otherwise
-        valid work. Discard pending on ``IndexFlushError`` so the buffer is
-        clean for the next attempt, then re-raise so the failure still
-        surfaces to the caller.
+        valid work. A cancellation interrupting the flush (the admin hold
+        ceiling's, a disconnected client's) leaves the same partial buffer
+        behind, so cleanup covers EVERY exit of the flush — ``IndexFlushError``,
+        any other exception, and ``CancelledError``. It runs through
+        ``run_to_completion`` so a secondary cancellation during cleanup cannot
+        interrupt it, then re-raises the original exception so the failure
+        still surfaces to the caller.
+
+        ``skip_enqueue_owned`` defaults to ``False`` for callers that write
+        ``full_docs`` (``ainsert_custom_chunks``). Callers that never write
+        ``full_docs`` while concurrent enqueue remains allowed (such as
+        ``ainsert_custom_kg`` under ``_admin_write_gate``) must pass
+        ``skip_enqueue_owned=True`` so an in-flight upload's body is not
+        dropped ahead of its PENDING ``doc_status`` row.
 
         WARNING: do NOT use this on deletion paths. ``_discard_pending_index_ops``
         drops pending DELETES too, but deletes are not regenerable by
@@ -5896,12 +5910,22 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         """
         try:
             await self._insert_done()
-        except IndexFlushError:
-            # Direct callers have no concurrent-enqueue contract, so clear
-            # full_docs too (skip_enqueue_owned=False) — otherwise a permanent
-            # full_docs bulk failure stays buffered and replays on every later
-            # _insert_done().
-            await self._discard_pending_index_ops(skip_enqueue_owned=False)
+        except BaseException:
+            # Callers that write full_docs pass skip_enqueue_owned=False so a
+            # permanent full_docs bulk failure does not stay buffered and
+            # replay; callers that never touch full_docs while enqueue stays
+            # allowed pass True so concurrent uploads keep their buffered body.
+            try:
+                await run_to_completion(
+                    lambda: self._discard_pending_index_ops(
+                        skip_enqueue_owned=skip_enqueue_owned
+                    )
+                )
+            except Exception as cleanup_exc:
+                logger.error(
+                    "Failed to discard pending index ops after an insert flush "
+                    f"failure: {cleanup_exc}"
+                )
             raise
 
     def insert_custom_kg(
@@ -6746,7 +6770,21 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     # own is known to have completed" over a custom KG that is
                     # on disk. Stamp the very exception that is propagating --
                     # only after the flush returns, so the claim is true.
-                    await self._insert_done_with_cleanup()
+                    if self._admin_write_gate_required():
+                        # Inside the admin gate a failed or cancelled write's
+                        # buffered ops must not outlive the reservation for a
+                        # later flush to replay over newer data. _admin_write_gate
+                        # holds busy without destructive_busy, so concurrent
+                        # enqueue stays allowed and ainsert_custom_kg never
+                        # writes full_docs — skip enqueue-owned buffers.
+                        await self._insert_done_with_cleanup(skip_enqueue_owned=True)
+                    else:
+                        # Outside the admin gate this write may share the
+                        # process with a live pipeline or an in-flight enqueue.
+                        # Discarding pending buffers would wipe their writes;
+                        # flush only our own writes and leave cleanup to the
+                        # holders that own those buffers.
+                        await self._insert_done()
                     if interrupted is not None:
                         mark_cancellation_deferred(interrupted)
             # Success path only: every failure exit has already propagated, and

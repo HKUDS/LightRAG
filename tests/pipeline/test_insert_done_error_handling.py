@@ -457,9 +457,16 @@ async def test_insert_done_with_cleanup_success_no_discard(tmp_path, monkeypatch
         await rag.finalize_storages()
 
 
+@pytest.mark.parametrize(
+    ("call_kwargs", "expected_skip_enqueue_owned"),
+    [
+        pytest.param({}, False, id="default-false"),
+        pytest.param({"skip_enqueue_owned": True}, True, id="skip-enqueue-owned-true"),
+    ],
+)
 @pytest.mark.asyncio
 async def test_insert_done_with_cleanup_index_flush_error_discards_and_reraises(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, call_kwargs, expected_skip_enqueue_owned
 ):
     rag = await _make_rag(tmp_path)
     try:
@@ -473,33 +480,122 @@ async def test_insert_done_with_cleanup_index_flush_error_discards_and_reraises(
         monkeypatch.setattr(rag, "_discard_pending_index_ops", spy_discard)
 
         with pytest.raises(IndexFlushError):
-            await rag._insert_done_with_cleanup()
-        # Direct callers clear full_docs too.
-        assert seen_kwargs == {"skip_enqueue_owned": False}
+            await rag._insert_done_with_cleanup(**call_kwargs)
+        assert seen_kwargs == {"skip_enqueue_owned": expected_skip_enqueue_owned}
     finally:
         await rag.finalize_storages()
 
 
+@pytest.mark.parametrize(
+    ("call_kwargs", "expected_skip_enqueue_owned"),
+    [
+        pytest.param({}, False, id="default-false"),
+        pytest.param({"skip_enqueue_owned": True}, True, id="skip-enqueue-owned-true"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_insert_done_with_cleanup_cancelled_propagates_no_discard(
-    tmp_path, monkeypatch
+async def test_insert_done_with_cleanup_cancelled_discards_and_reraises(
+    tmp_path, monkeypatch, call_kwargs, expected_skip_enqueue_owned
+):
+    import lightrag.lightrag as lightrag_module
+
+    rag = await _make_rag(tmp_path)
+    try:
+        insert_started = asyncio.Event()
+
+        async def _blocking_insert_done():
+            insert_started.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(rag, "_insert_done", _blocking_insert_done)
+
+        cleanup_started = asyncio.Event()
+        release_cleanup = asyncio.Event()
+        cleanup_finished = asyncio.Event()
+        seen_kwargs: dict = {}
+
+        async def wait_discard(*, skip_enqueue_owned=True):
+            seen_kwargs["skip_enqueue_owned"] = skip_enqueue_owned
+            cleanup_started.set()
+            await release_cleanup.wait()
+            cleanup_finished.set()
+
+        monkeypatch.setattr(rag, "_discard_pending_index_ops", wait_discard)
+
+        rtc_calls = 0
+        original_rtc = lightrag_module.run_to_completion
+
+        async def spy_run_to_completion(factory, **kwargs):
+            nonlocal rtc_calls
+            rtc_calls += 1
+            return await original_rtc(factory, **kwargs)
+
+        monkeypatch.setattr(lightrag_module, "run_to_completion", spy_run_to_completion)
+
+        task = asyncio.create_task(rag._insert_done_with_cleanup(**call_kwargs))
+        await asyncio.wait_for(insert_started.wait(), timeout=5.0)
+        task.cancel()
+        await asyncio.wait_for(cleanup_started.wait(), timeout=5.0)
+
+        # Cancelled again while cleanup is awaiting: it must still finish.
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not cleanup_finished.is_set()
+        release_cleanup.set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert cleanup_finished.is_set()
+        assert seen_kwargs == {"skip_enqueue_owned": expected_skip_enqueue_owned}
+        assert rtc_calls == 1
+    finally:
+        await rag.finalize_storages()
+
+
+@pytest.mark.parametrize(
+    ("flush_error", "expected_error"),
+    [
+        pytest.param(
+            RuntimeError("flush boom"),
+            IndexFlushError,
+            id="index-flush-error",
+        ),
+        pytest.param(
+            asyncio.CancelledError(),
+            asyncio.CancelledError,
+            id="cancelled",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_insert_done_with_cleanup_logs_cleanup_failure_and_reraises_original(
+    tmp_path, monkeypatch, caplog, flush_error, expected_error
 ):
     rag = await _make_rag(tmp_path)
     try:
-        spy = _SpyStorage("cancel", flush_error=asyncio.CancelledError())
+        spy = _SpyStorage("bad", flush_error=flush_error)
         monkeypatch.setattr(rag, "_index_storages", lambda: [spy])
         discard_calls = 0
 
-        async def spy_discard(*, skip_enqueue_owned=True):
+        async def failing_discard(*, skip_enqueue_owned=True):
             nonlocal discard_calls
             discard_calls += 1
+            raise RuntimeError("cleanup boom")
 
-        monkeypatch.setattr(rag, "_discard_pending_index_ops", spy_discard)
+        monkeypatch.setattr(rag, "_discard_pending_index_ops", failing_discard)
 
-        # CancelledError is not an IndexFlushError, so cleanup must NOT run.
-        with pytest.raises(asyncio.CancelledError):
-            await rag._insert_done_with_cleanup()
-        assert discard_calls == 0
+        with caplog.at_level("ERROR", logger="lightrag"):
+            with pytest.raises(expected_error) as excinfo:
+                await rag._insert_done_with_cleanup()
+
+        if expected_error is IndexFlushError:
+            assert "flush boom" in str(excinfo.value)
+        assert discard_calls == 1
+        assert any(
+            "cleanup boom" in record.message and record.levelname == "ERROR"
+            for record in caplog.records
+        )
     finally:
         await rag.finalize_storages()
 

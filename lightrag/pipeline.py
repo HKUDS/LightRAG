@@ -2799,6 +2799,7 @@ class _PipelineMixin:
         # an escape here would orphan the workers — they keep draining the queues and
         # appending to history_messages while the caller's finally has already cleared
         # ``busy`` — leaving busy=False while processing visibly continues.
+        batch_failed = True
         try:
             # Add pending files to the correct parsing queue
             for current_file_number, (doc_id, status_doc) in enumerate(
@@ -2872,6 +2873,7 @@ class _PipelineMixin:
             await asyncio.gather(*(q.join() for q in ctx.parse_queues.values()))
             await ctx.q_analyze.join()
             await ctx.q_process.join()
+            batch_failed = False
         finally:
             # Wake native parser bridges before cancelling worker tasks. Their
             # underlying worker thread then stops waiting for an in-flight LLM
@@ -2890,20 +2892,40 @@ class _PipelineMixin:
             # no further ``_persist_parsed_full_docs`` call belongs to this run.
             self._active_run_ctx = previous_run_ctx
 
-        # If the batch aborted on an internal storage error, the shared
-        # cross-file flush buffers may still hold records from the documents
-        # that were marked FAILED. Discard them now (workers are stopped, so
-        # this does not race a flush) so they are neither re-flushed nor
-        # carried into the next batch — every affected document is reprocessed
-        # on retry. See _discard_pending_index_ops / drop_pending_index_ops.
-        async with pipeline_status_lock:
-            status_snapshot = pipeline_status.copy()
-            internal_abort = (
-                status_snapshot.get("cancellation_requested", False)
-                and status_snapshot.get("cancellation_reason") == "internal_error"
-            )
-        if internal_abort:
-            await self._discard_pending_index_ops()
+            # Every failed, abnormal or cancelled batch leaves the shared
+            # cross-file flush buffers potentially holding records from
+            # documents that were not marked PROCESSED. Discard them after the
+            # teardown above (no worker or parser can race a flush any more,
+            # and the run context is restored) so they are neither re-flushed
+            # by a later batch nor carried into it. This covers an external
+            # cancellation or any unhandled exception (batch_failed) as well as
+            # a cooperative cancellation request for any reason (user or
+            # internal error). Skip enqueue-owned buffers: concurrent enqueue
+            # writes are not this batch's to drop. See
+            # _discard_pending_index_ops / drop_pending_index_ops.
+            discard_pending = batch_failed
+            if not discard_pending:
+                try:
+                    discard_pending = await run_to_completion(
+                        lambda: self._cancellation_requested(
+                            pipeline_status, pipeline_status_lock
+                        )
+                    )
+                except Exception as exc:
+                    logger.error(
+                        "[pipeline] Failed to read cancellation state after "
+                        f"batch teardown: {exc}"
+                    )
+            if discard_pending:
+                try:
+                    await run_to_completion(
+                        lambda: self._discard_pending_index_ops(skip_enqueue_owned=True)
+                    )
+                except Exception as exc:
+                    logger.error(
+                        "[pipeline] Failed to discard pending index ops after "
+                        f"batch teardown: {exc}"
+                    )
 
     def _build_pending_reset_update(
         self,
