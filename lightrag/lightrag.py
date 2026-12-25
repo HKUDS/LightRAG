@@ -8574,6 +8574,26 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         # ---- 2. Classify entities/relations into delete vs rebuild ----
         try:
+            # One tracking read per storage instead of one per object: the loops
+            # below run it for every affected entity and relation of the document.
+            entity_tracking: dict[str, Any] = {}
+            if self.entity_chunks:
+                tracked_labels = list(
+                    dict.fromkeys(
+                        label
+                        for node_data in affected_nodes
+                        if (label := node_data.get("entity_id"))
+                    )
+                )
+                if tracked_labels:
+                    entity_tracking = dict(
+                        zip(
+                            tracked_labels,
+                            await self.entity_chunks.get_by_ids(tracked_labels),
+                            strict=True,
+                        )
+                    )
+
             for node_data in affected_nodes:
                 node_label = node_data.get("entity_id")
                 if not node_label:
@@ -8582,7 +8602,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 existing_sources: list[str] = []
                 graph_sources: list[str] = []
                 if self.entity_chunks:
-                    stored_chunks = await self.entity_chunks.get_by_id(node_label)
+                    stored_chunks = entity_tracking.get(node_label)
                     # NOTE: this deliberately keeps truthiness semantics and
                     # does NOT distinguish a present-but-empty tracking row from an
                     # absent one. Here an empty `existing_sources` falls back to the
@@ -8652,6 +8672,28 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 pipeline_status["latest_message"] = log_message
                 append_pipeline_history(pipeline_status, log_message)
 
+            relation_tracking: dict[str, Any] = {}
+            if self.relation_chunks:
+                tracked_keys = list(
+                    dict.fromkeys(
+                        make_relation_chunk_key(
+                            edge_data["source"], edge_data["target"]
+                        )
+                        for edge_data in affected_edges
+                        if edge_data.get("source")
+                        and edge_data.get("target")
+                        and "source_id" in edge_data
+                    )
+                )
+                if tracked_keys:
+                    relation_tracking = dict(
+                        zip(
+                            tracked_keys,
+                            await self.relation_chunks.get_by_ids(tracked_keys),
+                            strict=True,
+                        )
+                    )
+
             for edge_data in affected_edges:
                 src = edge_data.get("source")
                 tgt = edge_data.get("target")
@@ -8669,7 +8711,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 graph_sources = []
                 if self.relation_chunks:
                     storage_key = make_relation_chunk_key(src, tgt)
-                    stored_chunks = await self.relation_chunks.get_by_id(storage_key)
+                    stored_chunks = relation_tracking.get(storage_key)
                     # NOTE: as with the entity branch above, truthiness is
                     # kept here on purpose — a present-but-empty relation tracking
                     # row falls back to the graph `source_id` rather than being

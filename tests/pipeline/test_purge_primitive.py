@@ -39,11 +39,15 @@ class _KV:
     def __init__(self, data: dict | None = None):
         self.data = dict(data or {})
         self.deleted: list[str] = []
+        self.point_reads = 0
+        self.batch_reads: list[list[str]] = []
 
     async def get_by_id(self, key):
+        self.point_reads += 1
         return self.data.get(key)
 
     async def get_by_ids(self, keys):
+        self.batch_reads.append(list(keys))
         return [self.data.get(k) for k in keys]
 
     async def upsert(self, data):
@@ -283,6 +287,11 @@ async def test_whole_doc_purge_from_recovery_rows():
         compute_mdhash_id("ALICE", prefix="ent-"),
         compute_mdhash_id("ACME", prefix="ent-"),
     }
+    # The classification reads each tracking store once for the whole candidate
+    # set (a point read per object is a round trip per object on a remote KV).
+    assert rag.entity_chunks.point_reads == 0
+    assert rag.entity_chunks.batch_reads == [["ALICE", "ACME", "CURATED", "BOB"]]
+    assert rag.relation_chunks.point_reads == 0
     # Recovery rows removed last (whole-doc mode).
     assert rag.full_entities.deleted == ["d1"]
     assert rag.full_relations.deleted == ["d1"]
