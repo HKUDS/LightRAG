@@ -126,6 +126,8 @@ class MyExternalParser(ExternalParserBase):
 ## 3. 声明 `ParserSpec`(能力元数据)
 
 ```python
+import os
+
 from lightrag.parser.registry import ParserSpec, register_parser
 
 register_parser(ParserSpec(
