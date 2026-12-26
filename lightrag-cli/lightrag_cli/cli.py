@@ -708,13 +708,16 @@ def _read_stdin_text(stream: TextIO | None) -> str:
         raise LightRAGValidationError(
             "stdin is unavailable for documents insert-text -"
         )
-    raw = getattr(stream, "buffer", None)
-    if raw is None:  # an in-memory text stream: already decoded
-        return stream.read()
     try:
+        raw = getattr(stream, "buffer", None)
+        if raw is None:  # an in-memory text stream: already decoded
+            return stream.read()
         return raw.read().decode("utf-8-sig")
     except UnicodeDecodeError as exc:
         raise LightRAGValidationError(f"stdin is not valid UTF-8: {exc}") from exc
+    except (OSError, ValueError) as exc:
+        # Reading a closed Python stream raises ValueError.
+        raise LightRAGValidationError(f"Cannot read stdin: {exc}") from exc
 
 
 def _emit_json(payload: Any, *, compact: bool) -> None:
