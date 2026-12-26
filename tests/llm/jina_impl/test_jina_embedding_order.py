@@ -14,14 +14,9 @@ pytestmark = [pytest.mark.offline, pytest.mark.asyncio]
 
 @pytest.fixture
 def serve_embeddings(monkeypatch):
-    def serve(rows):
+    def serve_payload(payload):
         response = MagicMock(status=200)
-        response.json = AsyncMock(
-            return_value={
-                "data": rows,
-                "usage": {"prompt_tokens": 11, "total_tokens": 13},
-            }
-        )
+        response.json = AsyncMock(return_value=payload)
         session = MagicMock()
         session.post.return_value.__aenter__.return_value = response
         factory = MagicMock()
@@ -29,6 +24,15 @@ def serve_embeddings(monkeypatch):
         monkeypatch.setattr(jina.aiohttp, "ClientSession", factory)
         return session.post
 
+    def serve(rows):
+        return serve_payload(
+            {
+                "data": rows,
+                "usage": {"prompt_tokens": 11, "total_tokens": 13},
+            }
+        )
+
+    serve.payload = serve_payload
     return serve
 
 
@@ -82,6 +86,43 @@ async def test_invalid_indices_do_not_return_misaligned_vectors(
     serve_embeddings([embedding(1, index=0), second])
 
     with pytest.raises(ValueError, match="embedding indices"):
+        await jina.jina_embed.func(
+            ["first", "second"], api_key="test-key", embedding_dim=2
+        )
+
+
+@pytest.mark.parametrize(
+    "payload, message",
+    [
+        pytest.param(
+            {"error": {"message": "No endpoints found", "code": 404}},
+            "No endpoints found",
+            id="error-body-without-data",
+        ),
+        pytest.param(
+            {"data": None, "error": {"message": "model overloaded"}},
+            "model overloaded",
+            id="null-data-with-error",
+        ),
+        pytest.param(["oops"], "non-object", id="non-object-body"),
+        pytest.param({"data": {"a": 1, "b": 2}}, "not a list", id="data-not-a-list"),
+        pytest.param({"data": ["x", "y"]}, "malformed embedding row", id="row-string"),
+        pytest.param(
+            {"data": [{"index": 0}, {"index": 1}]},
+            "malformed embedding row",
+            id="row-without-embedding",
+        ),
+        pytest.param(
+            {"data": [{"embedding": {"0": 1.0}}, {"embedding": {"0": 2.0}}]},
+            "malformed embedding row",
+            id="embedding-not-list-or-string",
+        ),
+    ],
+)
+async def test_malformed_responses_name_the_problem(serve_embeddings, payload, message):
+    serve_embeddings.payload(payload)
+
+    with pytest.raises(ValueError, match=message):
         await jina.jina_embed.func(
             ["first", "second"], api_key="test-key", embedding_dim=2
         )
