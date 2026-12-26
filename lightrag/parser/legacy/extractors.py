@@ -1296,9 +1296,9 @@ class _HtmlTextExtractor(HTMLParser):
             elif tag in _HTML_ROW_GROUPS:
                 self._spanned.clear()
             self._break_line(tag)
-            if tag == "pre":
-                self._pre_depth += 1
-                self._pre_opened = True
+        if tag in ("pre", "textarea"):
+            self._pre_depth += 1
+            self._pre_opened = True
 
     def handle_endtag(self, tag: str) -> None:
         self._pre_opened = False
@@ -1330,8 +1330,8 @@ class _HtmlTextExtractor(HTMLParser):
                     self._row_has_text = row_has_text
                     if tabs:
                         self._separator, self._tabs = separator, tabs
-            if tag == "pre":
-                self._pre_depth = max(self._pre_depth - 1, 0)
+        if tag in ("pre", "textarea"):
+            self._pre_depth = max(self._pre_depth - 1, 0)
 
     def handle_data(self, data: str) -> None:
         if self._skipped_depth:
@@ -1342,7 +1342,7 @@ class _HtmlTextExtractor(HTMLParser):
             return
         if self._pre_depth:
             if self._pre_opened and data[0] == "\n":
-                # A newline right after <pre> is not part of its content.
+                # Ignore one newline immediately after <pre> or <textarea>.
                 data = data[1:]
             text, trailing = data, ""
         else:
@@ -1364,7 +1364,8 @@ def _extract_html(file_bytes: bytes) -> str:
 
     The page title comes first. Each block element and table row is on its own
     line, and the cells of a row are joined by tabs; the columns and rows a merged
-    cell covers stay empty. Whitespace is collapsed as a browser does, except inside ``<pre>``.
+    cell covers stay empty. Whitespace is collapsed as a browser does, except
+    inside ``<pre>`` and ``<textarea>``.
 
     Blocks inside one table cell keep their line breaks instead of being
     escaped like a DOCX cell: pages laid out with tables hold whole documents

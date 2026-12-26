@@ -1732,6 +1732,11 @@ _HTML_CASES = {
         "<textarea>t &amp; <p>u</p> <!-- v</textarea><p>after</p>",
         "A & B <x> &lt;\nt & <p>u</p> <!-- v\nafter",
     ),
+    "textarea_keeps_multiline_input": (
+        "html",
+        "<textarea>\r\n  A &amp; B\r\n\tsecond  line</textarea><p>after   text</p>",
+        "  A & B\n\tsecond  line\nafter text",
+    ),
     # html.unescape drops an invalid reference, which leaves no title text.
     "title_of_an_invalid_reference_is_empty": (
         "html",
