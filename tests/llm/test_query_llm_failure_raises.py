@@ -10,6 +10,7 @@ exactly where the issue reported it: after context was built, in the call to
 the answering LLM.
 """
 
+import asyncio
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -81,6 +82,57 @@ def failing_rag(monkeypatch):
 
 def _param(mode: str, stream: bool) -> QueryParam:
     return QueryParam(mode=mode, ll_keywords=["evidence"], stream=stream)
+
+
+@pytest.fixture
+def streaming_rag(failing_rag):
+    rag, model = failing_rag
+    model.side_effect = None
+    rag._query_done = partial(LightRAG._query_done, rag)
+    rag.text_chunks.index_done_callback = AsyncMock(return_value=True)
+    rag.llm_response_cache.index_done_callback = AsyncMock()
+    return rag, model.return_value, rag.llm_response_cache.index_done_callback
+
+
+@pytest.mark.parametrize(
+    "mode, failure",
+    [("naive", OSError("cache flush")), ("mix", asyncio.CancelledError("disconnect"))],
+    ids=["cache-error", "disconnect"],
+)
+async def test_aquery_closes_an_answer_it_cannot_return(streaming_rag, mode, failure):
+    rag, stream, flush = streaming_rag
+    flush.side_effect = failure
+    closed_before_return = []
+
+    async def close():
+        if isinstance(failure, asyncio.CancelledError):
+            # A second cancellation must neither interrupt nor detach the close.
+            query.cancel()
+            await asyncio.sleep(0)
+        closed_before_return.append(not query.done())
+        if isinstance(failure, OSError):
+            raise RuntimeError("close failed")
+
+    stream.aclose.side_effect = close
+    query = asyncio.create_task(
+        LightRAG.aquery(rag, "Find evidence", param=_param(mode, True))
+    )
+    with pytest.raises(type(failure), match=str(failure)):
+        await query
+
+    flush.assert_awaited_once()
+    assert closed_before_return == [True]
+
+
+async def test_aquery_hands_off_the_open_stream_on_a_deferred_commit(streaming_rag):
+    rag, stream, flush = streaming_rag
+    flush.return_value = False
+
+    result = await LightRAG.aquery(rag, "Find evidence", param=_param("mix", True))
+
+    flush.assert_awaited_once()
+    assert result is stream
+    stream.aclose.assert_not_called()
 
 
 @pytest.mark.parametrize("stream", [False, True])

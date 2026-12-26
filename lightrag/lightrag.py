@@ -642,6 +642,25 @@ class _PurgeRecoveryProof:
         ) >= _KG_PURGE_PHASE_ORDER.index(phase)
 
 
+async def _close_unreturned_stream(stream: AsyncIterator[str] | None) -> None:
+    """Finish closing a provider stream without replacing the query failure."""
+    try:
+        close = getattr(stream, "aclose", None)
+        if not callable(close):
+            return
+        # A second cancellation can interrupt the wait even under shield.
+        # Join the same close until it finishes, including a raced exception.
+        closing = asyncio.ensure_future(close())
+        while not closing.done():
+            try:
+                await asyncio.shield(closing)
+            except asyncio.CancelledError:
+                continue
+        closing.result()
+    except (Exception, asyncio.CancelledError) as exc:
+        logger.warning(f"Failed to close unreturned query stream: {exc}")
+
+
 async def _drain_detached_releases(
     detached: list[asyncio.Future], *, workspace: str
 ) -> None:
@@ -7122,7 +7141,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             timeout, a connection or provider error). A failed query is never
             returned as a result, so it cannot be mistaken for an empty answer.
             A streamed answer can still fail while it is being iterated; that
-            error is raised by the iterator.
+            error is raised by the iterator. If the final cache flush raises
+            or is cancelled before handoff, we close the stream when it
+            supports ``aclose``.
         """
         # `bypass` skips retrieval, so the RAG minimum does not apply to it —
         # but no mode may forward an empty prompt to the LLM.
@@ -7222,7 +7243,13 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         else:
             raise ValueError(f"Unknown mode {param.mode}")
 
-        await self._query_done()
+        try:
+            await self._query_done()
+        except BaseException:
+            # The caller cannot close a stream it never received.
+            if query_result is not None and query_result.is_streaming:
+                await _close_unreturned_stream(query_result.response_iterator)
+            raise
 
         # A result without raw_data is the canned fail_response that
         # kg_query and naive_query return before any retrieval runs (e.g.
