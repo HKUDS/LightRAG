@@ -1014,6 +1014,254 @@ class InsertResponse(BaseModel):
     )
 
 
+def _reject_nonfinite_price(v: Any) -> Any:
+    """Map NaN/Inf floats to a JSON-safe marker so FastAPI returns 422, not 500."""
+    if isinstance(v, float) and not math.isfinite(v):
+        return "non-finite"
+    return v
+
+
+def _validate_nonnegative_price(value: Optional[float], field_name: str) -> Optional[float]:
+    """Ensure an optional per-million-token price is finite and non-negative."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field_name} must be a non-negative finite number")
+    numeric = float(value)
+    if not math.isfinite(numeric) or numeric < 0:
+        raise ValueError(f"{field_name} must be a non-negative finite number")
+    return numeric
+
+
+class EstimateDocumentsRequest(BaseModel):
+    """Request model for dry-run indexing cost estimation.
+
+    Matches ``InsertTextsRequest`` (``texts``, optional ``file_sources``,
+    optional ``chunking``) plus optional per-million-token prices.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    texts: list[str] = Field(
+        min_length=1,
+        description="The texts to estimate indexing cost for",
+    )
+    file_sources: Optional[list[str]] = Field(
+        default=None,
+        min_length=0,
+        description="Optional file sources aligned with texts",
+    )
+    chunking: Optional[TextChunkingConfig] = Field(
+        default=None,
+        description="Optional deterministic chunking strategy and params (fixed_token or recursive_character)",
+    )
+    llm_input_price_per_million: Optional[float] = Field(
+        default=None,
+        description="Optional LLM extraction input price per 1M tokens (>= 0)",
+    )
+    llm_cached_input_price_per_million: Optional[float] = Field(
+        default=None,
+        description="Optional LLM cached input price per 1M prompt-cacheable tokens (>= 0)",
+    )
+    embedding_price_per_million: Optional[float] = Field(
+        default=None,
+        description="Optional embedding model price per 1M tokens (>= 0)",
+    )
+
+    @field_validator("texts", mode="after")
+    @classmethod
+    def strip_texts_after(cls, texts: list[str]) -> list[str]:
+        stripped = [text.strip() for text in texts]
+        if any(not text for text in stripped):
+            raise ValueError("texts cannot contain empty or whitespace-only entries")
+        return stripped
+
+    @field_validator("file_sources", mode="after")
+    @classmethod
+    def normalize_sources_after(
+        cls, file_sources: Optional[list[str]]
+    ) -> Optional[list[str]]:
+        if file_sources is None:
+            return None
+        for file_source in file_sources:
+            reject_unsafe_document_source(file_source)
+        return [normalize_file_path(file_source) for file_source in file_sources]
+
+    @field_validator(
+        "llm_input_price_per_million",
+        "llm_cached_input_price_per_million",
+        "embedding_price_per_million",
+        mode="before",
+    )
+    @classmethod
+    def reject_invalid_price_types(cls, v: Any) -> Any:
+        if v is None:
+            return None
+        if isinstance(v, bool) or isinstance(v, str):
+            raise ValueError("price must be a non-negative finite number")
+        return _reject_nonfinite_price(v)
+
+    @model_validator(mode="after")
+    def validate_estimate_request(self) -> "EstimateDocumentsRequest":
+        if self.file_sources is not None and len(self.file_sources) != len(self.texts):
+            raise ValueError("file_sources length must match texts length")
+        self.llm_input_price_per_million = _validate_nonnegative_price(
+            self.llm_input_price_per_million, "llm_input_price_per_million"
+        )
+        self.llm_cached_input_price_per_million = _validate_nonnegative_price(
+            self.llm_cached_input_price_per_million,
+            "llm_cached_input_price_per_million",
+        )
+        self.embedding_price_per_million = _validate_nonnegative_price(
+            self.embedding_price_per_million, "embedding_price_per_million"
+        )
+        if (
+            self.llm_cached_input_price_per_million is not None
+            and self.llm_input_price_per_million is None
+        ):
+            raise ValueError(
+                "llm_input_price_per_million is required when "
+                "llm_cached_input_price_per_million is provided"
+            )
+        return self
+
+
+class DuplicateMatchInfo(BaseModel):
+    """Details of an existing or earlier-in-batch duplicate that causes skipping."""
+
+    doc_id: str = Field(description="Document ID of the existing or batch owner")
+    status: str = Field(description="Status of the matched document record")
+    match_kind: Literal["file_path", "content_hash"] = Field(
+        description="Whether deduplication matched by file_path or content_hash"
+    )
+
+
+class DocumentEstimateItem(BaseModel):
+    """Per-document dry-run indexing estimate."""
+
+    doc_id: str
+    file_path: str
+    duplicate_of: Optional[DuplicateMatchInfo] = None
+    content_tokens: int
+    chunk_count: int
+    min_chunk_tokens: int
+    max_chunk_tokens: int
+    extraction_calls: int
+    max_gleaning_calls: int
+    extraction_input_tokens: int
+    cacheable_prompt_tokens: int
+    embedding_tokens: int
+
+
+class EstimateTotals(BaseModel):
+    """Aggregated totals over non-duplicate documents that would be indexed."""
+
+    document_count: int
+    new_document_count: int
+    duplicate_document_count: int
+    content_tokens: int
+    chunk_count: int
+    extraction_calls: int
+    max_gleaning_calls: int
+    extraction_input_tokens: int
+    cacheable_prompt_tokens: int
+    embedding_tokens: int
+
+
+class EstimatedCostBreakdown(BaseModel):
+    """Estimated indexing cost derived from caller-supplied per-million-token prices."""
+
+    currency_note: str = Field(
+        default="Calculated in the same currency unit as the supplied per-million-token prices."
+    )
+    llm_input_cost: Optional[float] = Field(
+        default=None,
+        description="Total estimated LLM initial extraction input cost",
+    )
+    llm_uncached_input_cost: Optional[float] = Field(
+        default=None,
+        description="Estimated cost for uncached LLM extraction input tokens",
+    )
+    llm_cached_input_cost: Optional[float] = Field(
+        default=None,
+        description="Estimated cost for cacheable system-prompt prefix tokens when cached price is given",
+    )
+    embedding_cost: Optional[float] = Field(
+        default=None,
+        description="Estimated cost for chunk embedding tokens",
+    )
+    total_cost: float = Field(
+        description="Sum of the computed estimated cost components"
+    )
+
+
+class EstimateDocumentsResponse(BaseModel):
+    """Response model for dry-run indexing cost estimation."""
+
+    documents: list[DocumentEstimateItem]
+    totals: EstimateTotals
+    tokenizer: str
+    chunking_strategy: Literal["fixed_token", "recursive_character"]
+    system_prompt_tokens: int
+    caveats: list[str]
+    estimated_cost: Optional[EstimatedCostBreakdown] = None
+
+
+def _compute_estimated_cost(
+    totals: dict[str, int],
+    *,
+    llm_input_price_per_million: Optional[float],
+    llm_cached_input_price_per_million: Optional[float],
+    embedding_price_per_million: Optional[float],
+) -> Optional[EstimatedCostBreakdown]:
+    """Compute estimated cost breakdown from dry-run totals and unit prices."""
+    if (
+        llm_input_price_per_million is None
+        and llm_cached_input_price_per_million is None
+        and embedding_price_per_million is None
+    ):
+        return None
+
+    llm_uncached_input_cost: Optional[float] = None
+    llm_cached_input_cost: Optional[float] = None
+    llm_input_cost: Optional[float] = None
+    embedding_cost: Optional[float] = None
+
+    total_extraction_input_tokens = totals["extraction_input_tokens"]
+    total_cacheable_prompt_tokens = totals["cacheable_prompt_tokens"]
+    total_embedding_tokens = totals["embedding_tokens"]
+
+    if llm_input_price_per_million is not None:
+        if llm_cached_input_price_per_million is not None:
+            uncached_tokens = max(
+                0, total_extraction_input_tokens - total_cacheable_prompt_tokens
+            )
+            llm_uncached_input_cost = (
+                uncached_tokens / 1_000_000
+            ) * llm_input_price_per_million
+            llm_cached_input_cost = (
+                total_cacheable_prompt_tokens / 1_000_000
+            ) * llm_cached_input_price_per_million
+            llm_input_cost = llm_uncached_input_cost + llm_cached_input_cost
+        else:
+            llm_uncached_input_cost = (
+                total_extraction_input_tokens / 1_000_000
+            ) * llm_input_price_per_million
+            llm_input_cost = llm_uncached_input_cost
+
+    if embedding_price_per_million is not None:
+        embedding_cost = (total_embedding_tokens / 1_000_000) * embedding_price_per_million
+
+    total_cost = (llm_input_cost or 0.0) + (embedding_cost or 0.0)
+    return EstimatedCostBreakdown(
+        llm_input_cost=llm_input_cost,
+        llm_uncached_input_cost=llm_uncached_input_cost,
+        llm_cached_input_cost=llm_cached_input_cost,
+        embedding_cost=embedding_cost,
+        total_cost=total_cost,
+    )
+
+
 class ClearDocumentsResponse(BaseModel):
     """Response model for document clearing operation
 
@@ -6486,6 +6734,78 @@ def create_document_routes(
         finally:
             if not handed_off:
                 await _release_enqueue_slot(rag, enqueue_token)
+
+    @router.post(
+        "/estimate",
+        response_model=EstimateDocumentsResponse,
+        dependencies=[Depends(combined_auth)],
+    )
+    async def estimate_documents(
+        request: EstimateDocumentsRequest,
+    ) -> EstimateDocumentsResponse:
+        """Estimate indexing token counts and optional cost without writing data.
+
+        Read-only dry run matching ``/documents/texts`` chunking resolution and
+        validation. Writes nothing to storage and makes no LLM or embedding calls.
+        Unsupported non-deterministic chunking strategies return HTTP 422.
+        """
+        try:
+            _enforce_texts_per_request(len(request.texts))
+            _enforce_document_text_bytes(request.texts, _document_text_limit(rag))
+
+            if request.chunking is not None and request.chunking.strategy not in (
+                "fixed_token",
+                "recursive_character",
+            ):
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        "Invalid chunking configuration: strategy "
+                        f"'{request.chunking.strategy}' is not supported for "
+                        "dry-run estimation; only 'fixed_token' and "
+                        "'recursive_character' are supported."
+                    ),
+                )
+
+            try:
+                process_options, chunk_options = _resolve_text_chunking(
+                    request.chunking, rag
+                )
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Invalid chunking configuration: {exc}",
+                )
+
+            try:
+                estimate = await rag.aestimate_insert(
+                    request.texts,
+                    file_paths=request.file_sources,
+                    process_options=process_options,
+                    chunk_options=chunk_options,
+                )
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Invalid chunking configuration: {exc}",
+                )
+
+            estimated_cost = _compute_estimated_cost(
+                estimate["totals"],
+                llm_input_price_per_million=request.llm_input_price_per_million,
+                llm_cached_input_price_per_million=request.llm_cached_input_price_per_million,
+                embedding_price_per_million=request.embedding_price_per_million,
+            )
+            return EstimateDocumentsResponse(
+                **estimate,
+                estimated_cost=estimated_cost,
+            )
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.error(f"Error /documents/estimate: {str(e)}")
+            logger.error(traceback.format_exc())
+            raise internal_server_error(e)
 
     @router.delete(
         "", response_model=ClearDocumentsResponse, dependencies=[Depends(combined_auth)]

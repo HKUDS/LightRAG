@@ -3472,6 +3472,65 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         return track_id
 
+    def estimate_insert(
+        self,
+        input: str | list[str],
+        file_paths: str | list[str] | None = None,
+        *,
+        process_options: str = "F",
+        chunk_options: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Sync dry-run wrapper of :meth:`aestimate_insert`.
+
+        Chunks documents and renders entity-extraction prompts locally without
+        mutating any storage or calling any LLM or embedding model.
+        """
+        return _run_sync(
+            lambda: self.aestimate_insert(
+                input,
+                file_paths=file_paths,
+                process_options=process_options,
+                chunk_options=chunk_options,
+            ),
+            sync_name="estimate_insert",
+            async_name="aestimate_insert",
+            owning_loop=self._owning_loop,
+        )
+
+    async def aestimate_insert(
+        self,
+        input: str | list[str],
+        file_paths: str | list[str] | None = None,
+        *,
+        process_options: str = "F",
+        chunk_options: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Estimate indexing tokens and call counts without writing or calling models.
+
+        Strict dry run: never writes to ``doc_status``, KV, vector, or graph
+        storages and never invokes any LLM or embedding function. Supports
+        deterministic local chunking strategies only: ``"F"`` (fixed-token) and
+        ``"R"`` (recursive-character). Raises ``ValueError`` for ``"V"``,
+        ``"P"``, ``"C"``, custom callbacks, or unknown options.
+
+        Args:
+            input: Single document string or list of document strings.
+            file_paths: Optional single file path or list aligned with ``input``.
+            process_options: Pipeline processing options string (default ``"F"``).
+            chunk_options: Optional per-document chunking parameter snapshot.
+
+        Returns:
+            dict[str, Any]: Per-document breakdown (``documents``), non-duplicate
+            ``totals``, ``tokenizer``, ``chunking_strategy``,
+            ``system_prompt_tokens``, and explicit estimation ``caveats``.
+        """
+        return await self._aestimate_insert_impl(
+            input,
+            file_paths=file_paths,
+            process_options=process_options,
+            chunk_options=chunk_options,
+        )
+
     # TODO: deprecated, use insert instead
     def insert_custom_chunks(
         self,

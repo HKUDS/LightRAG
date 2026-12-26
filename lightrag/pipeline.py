@@ -90,7 +90,12 @@ from lightrag.chunker.registry import (
     invoke_chunker,
 )
 from lightrag.kg.pipeline_ingress import PipelineIngressMessage
-from lightrag.operate import collect_chunk_kg_refs, merge_nodes_and_edges
+from lightrag.operate import (
+    build_entity_extraction_prompt_context,
+    collect_chunk_kg_refs,
+    merge_nodes_and_edges,
+    render_entity_extraction_user_prompt,
+)
 from lightrag.parser.base import ParseContext
 from lightrag.parser.exceptions import (
     ParsePipelineCancelled,
@@ -153,6 +158,7 @@ from lightrag.utils_pipeline import (
     doc_status_field,
     doc_status_parse_failure_fields,
     doc_status_transition_metadata,
+    doc_status_value,
     get_duplicate_doc_by_content_hash,
     get_existing_doc_by_content_hash,
     has_known_document_source,
@@ -8446,3 +8452,489 @@ class _PipelineMixin:
                 order += 1
 
         return mm_chunks
+
+    async def _aestimate_insert_impl(
+        self,
+        input: str | list[str],
+        file_paths: str | list[str] | None = None,
+        *,
+        process_options: str = "F",
+        chunk_options: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Dry-run indexing cost estimator shared by ``LightRAG.aestimate_insert``.
+
+        Performs zero storage mutations and zero LLM or embedding calls while
+        reusing the pipeline's document identity, deduplication, deterministic
+        chunking, and entity-extraction prompt rendering rules.
+        """
+        from lightrag.chunker import (
+            chunking_by_fixed_token,
+            chunking_by_recursive_character,
+            chunking_by_token_size,
+        )
+        from lightrag.chunker.recursive_character import normalize_r_separators
+        from lightrag.constants import (
+            PROCESS_OPTION_CHUNK_CUSTOM,
+            PROCESS_OPTION_CHUNK_FIXED,
+            PROCESS_OPTION_CHUNK_PARAGRAH,
+            PROCESS_OPTION_CHUNK_RECURSIVE,
+            PROCESS_OPTION_CHUNK_VECTOR,
+        )
+        from lightrag.parser.routing import (
+            chunk_strategy_key,
+            parse_process_options,
+            resolve_chunk_options,
+            sanitize_process_options,
+            slim_chunk_options,
+            validate_chunk_token_sizes,
+            validate_process_options,
+        )
+
+        if not isinstance(process_options, str):
+            raise ValueError(
+                f"process_options must be a string, got {type(process_options).__name__}"
+            )
+        option_errors = validate_process_options(
+            process_options, label="process_options"
+        )
+        if option_errors:
+            raise ValueError("; ".join(option_errors))
+
+        sanitized_options = sanitize_process_options(process_options)
+        doc_process_opts = parse_process_options(sanitized_options)
+
+        unsupported_reasons = {
+            PROCESS_OPTION_CHUNK_VECTOR: (
+                "chunking strategy 'semantic_vector' ('V') requires embedding "
+                "calls and is not supported for dry-run estimation"
+            ),
+            PROCESS_OPTION_CHUNK_PARAGRAH: (
+                "chunking strategy 'paragraph_semantic' ('P') depends on parsed "
+                "document blocks and is not supported for dry-run estimation"
+            ),
+            PROCESS_OPTION_CHUNK_CUSTOM: (
+                "chunking strategy 'custom' ('C') executes external code and is "
+                "not supported for dry-run estimation"
+            ),
+        }
+        if doc_process_opts.chunking in unsupported_reasons:
+            raise ValueError(unsupported_reasons[doc_process_opts.chunking])
+
+        if (
+            not doc_process_opts.chunking_explicit
+            and getattr(self, "chunking_func", chunking_by_token_size)
+            is not chunking_by_token_size
+        ):
+            raise ValueError(
+                "custom chunking_func is not supported for dry-run estimation; "
+                "pass process_options='F' or 'R' to estimate with a "
+                "deterministic local chunker"
+            )
+
+        strategy = doc_process_opts.chunking
+        if strategy not in (PROCESS_OPTION_CHUNK_FIXED, PROCESS_OPTION_CHUNK_RECURSIVE):
+            raise ValueError(
+                f"Unsupported chunking strategy {strategy!r} for dry-run estimation; "
+                "only 'F' (fixed_token) and 'R' (recursive_character) are supported"
+            )
+
+        if chunk_options is not None:
+            if not isinstance(chunk_options, Mapping):
+                raise ValueError(
+                    f"chunk_options must be a mapping, got {type(chunk_options).__name__}"
+                )
+            chunk_opts = slim_chunk_options(chunk_options, sanitized_options)
+        else:
+            chunk_opts = resolve_chunk_options(
+                self.addon_params, process_options=sanitized_options
+            )
+        validate_chunk_token_sizes(chunk_opts)
+
+        strategy_key = chunk_strategy_key(doc_process_opts)
+        resolved_chunk_size = int(
+            chunk_opts.get("chunk_token_size") or self.chunk_token_size
+        )
+
+        # Normalize input and file_paths identically to apipeline_enqueue_documents.
+        docs_input = [input] if isinstance(input, str) else list(input)
+        if file_paths is not None:
+            raw_paths = (
+                [file_paths] if isinstance(file_paths, str) else list(file_paths)
+            )
+            if len(raw_paths) != len(docs_input):
+                raise ValueError(
+                    "Number of file paths must match the number of documents"
+                )
+            cleaned_paths = [
+                path.strip() if isinstance(path, str) else "" for path in raw_paths
+            ]
+            normalized_paths = [
+                normalize_document_file_path(path if path else "unknown_source")
+                for path in cleaned_paths
+            ]
+        else:
+            normalized_paths = ["unknown_source"] * len(docs_input)
+
+        # Prepare candidates using the exact RAW text cleanup and ID derivation.
+        candidates: list[tuple[str, str, str, str]] = []
+        for idx, raw_doc in enumerate(docs_input):
+            cleaned_content = strip_control_characters(raw_doc).strip()
+            file_path_canonical = normalized_paths[idx]
+            content_hash = compute_text_content_hash(cleaned_content or "")
+            if has_known_document_source(file_path_canonical):
+                doc_id = compute_mdhash_id(file_path_canonical, prefix="doc-")
+            else:
+                doc_id = compute_mdhash_id(cleaned_content or "", prefix="doc-")
+            candidates.append(
+                (doc_id, file_path_canonical, cleaned_content, content_hash)
+            )
+
+        # Render the extraction system prompt once using the shared helper.
+        global_config = self._build_global_config()
+        context_base, system_prompt, use_json_extraction = (
+            build_entity_extraction_prompt_context(global_config)
+        )
+        system_prompt_tokens = len(self.tokenizer.encode(system_prompt))
+        gleaning_enabled = int(self.entity_extract_max_gleaning) > 0
+
+        # Pre-check existing doc_ids in storage (read-only).
+        doc_status_store = getattr(self, "doc_status", None)
+        missing_ids: set[str]
+        if doc_status_store is not None and candidates:
+            missing_ids = await doc_status_store.filter_keys(
+                {doc_id for doc_id, _, _, _ in candidates}
+            )
+        else:
+            missing_ids = {doc_id for doc_id, _, _, _ in candidates}
+
+        stored_id_rows: dict[str, dict[str, Any] | None] = {}
+        stored_rejections: dict[tuple[str, str, str], dict[str, str]] = {}
+
+        async def _check_stored_duplicate(
+            doc_id: str,
+            file_path: str,
+            content_hash: str,
+            *,
+            id_exists: bool,
+        ) -> dict[str, str] | None:
+            if doc_status_store is None:
+                return None
+            if id_exists:
+                if doc_id not in stored_id_rows:
+                    stored_id_rows[doc_id] = await doc_status_store.get_by_id(doc_id)
+                existing_doc = stored_id_rows[doc_id]
+                stored_path = str(doc_status_field(existing_doc, "file_path") or "")
+                existing_status = doc_status_value(existing_doc) or "unknown"
+                if has_known_document_source(file_path) and unicodedata.normalize(
+                    "NFC", file_path
+                ) == unicodedata.normalize("NFC", stored_path):
+                    match_kind = "file_path"
+                elif content_hash and content_hash == doc_status_field(
+                    existing_doc, "content_hash"
+                ):
+                    match_kind = "content_hash"
+                else:
+                    match_kind = (
+                        "file_path"
+                        if has_known_document_source(file_path)
+                        else "content_hash"
+                    )
+                return {
+                    "doc_id": doc_id,
+                    "status": existing_status,
+                    "match_kind": match_kind,
+                }
+
+            resolution = None
+            if has_known_document_source(file_path):
+                resolution = await resolve_source_key_spellings(
+                    doc_status_store, file_path
+                )
+            if isinstance(resolution, SourceConflict):
+                sample_id = (
+                    resolution.sample_doc_ids[0]
+                    if resolution.sample_doc_ids
+                    else doc_id
+                )
+                return {
+                    "doc_id": sample_id,
+                    "status": "source_conflict",
+                    "match_kind": "file_path",
+                }
+            if isinstance(resolution, SourceUnique):
+                return {
+                    "doc_id": resolution.doc_id,
+                    "status": doc_status_value(resolution.doc) or "unknown",
+                    "match_kind": "file_path",
+                }
+            if not content_hash:
+                return None
+            match = await get_existing_doc_by_content_hash(
+                doc_status_store, content_hash, candidate_doc_id=doc_id
+            )
+            if match is None:
+                return None
+            owner, existing_doc = match
+            return {
+                "doc_id": owner,
+                "status": doc_status_value(existing_doc) or "unknown",
+                "match_kind": "content_hash",
+            }
+
+        def _chunk_and_measure(
+            doc_id: str, file_path: str, cleaned_content: str
+        ) -> tuple[int, list[dict[str, Any]], int]:
+            content_tokens = (
+                len(self.tokenizer.encode(cleaned_content)) if cleaned_content else 0
+            )
+            if not cleaned_content:
+                return content_tokens, [], 0
+
+            if strategy == PROCESS_OPTION_CHUNK_RECURSIVE:
+                r_opts = dict(chunk_opts.get("recursive_character") or {})
+                r_chunk_size = int(
+                    r_opts.pop("chunk_token_size", resolved_chunk_size)
+                )
+                if "separators" in r_opts:
+                    bounded_seps = normalize_r_separators(r_opts["separators"])
+                    if bounded_seps:
+                        r_opts["separators"] = bounded_seps
+                    else:
+                        r_opts.pop("separators")
+                chunking_result = chunking_by_recursive_character(
+                    self.tokenizer,
+                    cleaned_content,
+                    r_chunk_size,
+                    **r_opts,
+                )
+            else:
+                f_opts = dict(chunk_opts.get("fixed_token") or {})
+                f_chunk_size = int(
+                    f_opts.pop("chunk_token_size", resolved_chunk_size)
+                )
+                chunking_result = chunking_by_fixed_token(
+                    self.tokenizer,
+                    cleaned_content,
+                    f_chunk_size,
+                    **f_opts,
+                )
+
+            if (
+                self.embedding_token_limit is not None
+                and self.embedding_token_limit > 0
+            ):
+                embed_counter = (
+                    self.embedding_func
+                    if hasattr(self.embedding_func, "split_by_token_limit")
+                    and hasattr(self.embedding_func, "check_limit_risk")
+                    else None
+                )
+                chunking_result = enforce_chunk_token_limit_before_embedding(
+                    chunking_result=chunking_result,
+                    tokenizer=self.tokenizer,
+                    max_tokens=self.embedding_token_limit,
+                    overlap_tokens=self.embedding_chunk_overlap_token_size,
+                    source_content=cleaned_content,
+                    embedding_func=embed_counter,
+                )
+
+            chunks_dict = build_chunks_dict_from_chunking_result(
+                chunking_result, doc_id=doc_id, file_path=file_path
+            )
+            chunk_list = list(chunks_dict.values())
+
+            user_prompt_tokens_total = 0
+            if not doc_process_opts.skip_kg:
+                for chunk_dp in chunk_list:
+                    user_prompt, _ = render_entity_extraction_user_prompt(
+                        chunk_dp,
+                        context_base,
+                        use_json_extraction=use_json_extraction,
+                        tokenizer=self.tokenizer,
+                    )
+                    user_prompt_tokens_total += len(self.tokenizer.encode(user_prompt))
+
+            return content_tokens, chunk_list, user_prompt_tokens_total
+
+        admitted_doc_ids: set[str] = set()
+        source_to_doc_id: dict[str, str] = {}
+        content_hash_to_doc_id: dict[str, str] = {}
+
+        documents: list[dict[str, Any]] = []
+        totals: dict[str, int] = {
+            "document_count": len(candidates),
+            "new_document_count": 0,
+            "duplicate_document_count": 0,
+            "content_tokens": 0,
+            "chunk_count": 0,
+            "extraction_calls": 0,
+            "max_gleaning_calls": 0,
+            "extraction_input_tokens": 0,
+            "cacheable_prompt_tokens": 0,
+            "embedding_tokens": 0,
+        }
+
+        for doc_id, file_path, cleaned_content, content_hash in candidates:
+            source_key = unicodedata.normalize("NFC", file_path)
+            duplicate_of: dict[str, str] | None = None
+
+            # Batch-level deduplication (mirrors apipeline_enqueue_documents).
+            if has_known_document_source(file_path) and source_key in source_to_doc_id:
+                duplicate_of = {
+                    "doc_id": source_to_doc_id[source_key],
+                    "status": "batch_duplicate",
+                    "match_kind": "file_path",
+                }
+            elif content_hash and content_hash in content_hash_to_doc_id:
+                duplicate_of = {
+                    "doc_id": content_hash_to_doc_id[content_hash],
+                    "status": "batch_duplicate",
+                    "match_kind": "content_hash",
+                }
+            elif doc_id in admitted_doc_ids:
+                duplicate_of = {
+                    "doc_id": doc_id,
+                    "status": "batch_duplicate",
+                    "match_kind": (
+                        "file_path"
+                        if has_known_document_source(file_path)
+                        else "content_hash"
+                    ),
+                }
+            else:
+                identity = (doc_id, file_path, content_hash)
+                duplicate_of = stored_rejections.get(identity)
+                if duplicate_of is None:
+                    duplicate_of = await _check_stored_duplicate(
+                        doc_id,
+                        file_path,
+                        content_hash,
+                        id_exists=doc_id not in missing_ids,
+                    )
+                    if duplicate_of is not None:
+                        stored_rejections[identity] = duplicate_of
+
+            if duplicate_of is not None:
+                dup_content_tokens = (
+                    await run_in_chunking_executor(
+                        lambda text: len(self.tokenizer.encode(text)),
+                        cleaned_content,
+                    )
+                    if cleaned_content
+                    else 0
+                )
+                documents.append(
+                    {
+                        "doc_id": doc_id,
+                        "file_path": file_path,
+                        "duplicate_of": dict(duplicate_of),
+                        "content_tokens": dup_content_tokens,
+                        "chunk_count": 0,
+                        "min_chunk_tokens": 0,
+                        "max_chunk_tokens": 0,
+                        "extraction_calls": 0,
+                        "max_gleaning_calls": 0,
+                        "extraction_input_tokens": 0,
+                        "cacheable_prompt_tokens": 0,
+                        "embedding_tokens": 0,
+                    }
+                )
+                totals["duplicate_document_count"] += 1
+                continue
+
+            # Admitted non-duplicate document: record ownership for later batch items.
+            admitted_doc_ids.add(doc_id)
+            if has_known_document_source(file_path):
+                source_to_doc_id[source_key] = doc_id
+            if content_hash:
+                content_hash_to_doc_id[content_hash] = doc_id
+
+            content_tokens, chunk_list, user_prompt_tokens_total = (
+                await run_in_chunking_executor(
+                    _chunk_and_measure, doc_id, file_path, cleaned_content
+                )
+            )
+            chunk_tokens_list = [
+                int(
+                    ch.get("tokens")
+                    if ch.get("tokens") is not None
+                    else len(self.tokenizer.encode(ch.get("content", "")))
+                )
+                for ch in chunk_list
+            ]
+            chunk_count = len(chunk_tokens_list)
+            min_chunk_tokens = min(chunk_tokens_list) if chunk_tokens_list else 0
+            max_chunk_tokens = max(chunk_tokens_list) if chunk_tokens_list else 0
+            embedding_tokens = sum(chunk_tokens_list)
+
+            if doc_process_opts.skip_kg:
+                extraction_calls = 0
+                max_gleaning_calls = 0
+                extraction_input_tokens = 0
+                cacheable_prompt_tokens = 0
+            else:
+                extraction_calls = chunk_count
+                max_gleaning_calls = chunk_count if gleaning_enabled else 0
+                cacheable_prompt_tokens = extraction_calls * system_prompt_tokens
+                extraction_input_tokens = (
+                    cacheable_prompt_tokens + user_prompt_tokens_total
+                )
+
+            documents.append(
+                {
+                    "doc_id": doc_id,
+                    "file_path": file_path,
+                    "duplicate_of": None,
+                    "content_tokens": content_tokens,
+                    "chunk_count": chunk_count,
+                    "min_chunk_tokens": min_chunk_tokens,
+                    "max_chunk_tokens": max_chunk_tokens,
+                    "extraction_calls": extraction_calls,
+                    "max_gleaning_calls": max_gleaning_calls,
+                    "extraction_input_tokens": extraction_input_tokens,
+                    "cacheable_prompt_tokens": cacheable_prompt_tokens,
+                    "embedding_tokens": embedding_tokens,
+                }
+            )
+
+            totals["new_document_count"] += 1
+            totals["content_tokens"] += content_tokens
+            totals["chunk_count"] += chunk_count
+            totals["extraction_calls"] += extraction_calls
+            totals["max_gleaning_calls"] += max_gleaning_calls
+            totals["extraction_input_tokens"] += extraction_input_tokens
+            totals["cacheable_prompt_tokens"] += cacheable_prompt_tokens
+            totals["embedding_tokens"] += embedding_tokens
+
+        tokenizer_name = (
+            getattr(self.tokenizer, "model_name", None)
+            or type(self.tokenizer).__name__
+        )
+        caveats = [
+            (
+                "Token counts come from LightRAG's configured tokenizer and are "
+                "estimates of provider token counts rather than exact billing figures."
+            ),
+            (
+                "LLM output tokens, entity/relation description summary calls, and "
+                "entity/relation embedding calls depend on LLM output and are not estimated."
+            ),
+            (
+                "max_gleaning_calls is an upper bound; gleaning may be skipped when "
+                "a chunk's initial response pushes combined input over MAX_EXTRACT_INPUT_TOKENS."
+            ),
+            (
+                "cacheable_prompt_tokens counts the shared extraction system-prompt "
+                "prefix across initial extraction calls; actual prompt-cache hits "
+                "depend on provider cache TTL, minimum prefix thresholds, and cold-cache first calls."
+            ),
+        ]
+
+        return {
+            "documents": documents,
+            "totals": totals,
+            "tokenizer": str(tokenizer_name),
+            "chunking_strategy": strategy_key,
+            "system_prompt_tokens": system_prompt_tokens,
+            "caveats": caveats,
+        }
