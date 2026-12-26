@@ -554,3 +554,44 @@ def test_nary_operator_keeps_its_meaning(chr_val, operator):
         "<m:e><m:r><m:t>x</m:t></m:r></m:e></m:nary></m:oMath>"
     )
     assert convert_omml_to_latex(math) == operator + "_{i=1}^{n}{x}"
+
+
+@pytest.mark.parametrize(
+    ("chr_val", "latex"),
+    [
+        # Combining marks the map lacked used to fall back to \hat, so a mean
+        # x̄ was indexed as an estimate x̂.
+        ("\u0304", r"\bar{x}"),
+        ("\u030a", r"\mathring{x}"),
+        ("\u20dc", r"\ddddot{x}"),
+        # Spacing forms of the accents: pandoc writes U+203E for \bar, and
+        # LibreOffice Math writes its accents as spacing characters.
+        ("\u203e", r"\bar{x}"),
+        ("\u00af", r"\bar{x}"),
+        ("\u02da", r"\mathring{x}"),
+        ("~", r"\tilde{x}"),
+        ("^", r"\hat{x}"),
+        ("\u02c7", r"\check{x}"),
+        ("\u0330", r"\utilde{x}"),
+        # An accent with no command keeps its own glyph over the base...
+        ("\u2605", "\\overset{\u2605}{x}"),
+        # ...escaped where the glyph is LaTeX syntax.
+        ("{", r"\overset{\{}{x}"),
+        # ...and named by code point where KaTeX would glue a combining mark
+        # onto the brace before it.
+        ("\u0311", r'\overset{\char"0311}{x}'),
+        # Without m:chr the accent is the circumflex.
+        (None, r"\hat{x}"),
+    ],
+)
+@pytest.mark.offline
+def test_accent_keeps_its_meaning(chr_val, latex):
+    # No existing test covers m:acc; test_nary_operator_keeps_its_meaning
+    # builds m:nary and test_omml_bar.py builds m:bar, neither of which can
+    # take an accent character.
+    pr = "" if chr_val is None else f"<m:accPr>{_chr('chr', chr_val)}</m:accPr>"
+    math = ET.fromstring(
+        f"<m:oMath {MATH_NS}><m:acc>{pr}"
+        "<m:e><m:r><m:t>x</m:t></m:r></m:e></m:acc></m:oMath>"
+    )
+    assert convert_omml_to_latex(math) == latex
