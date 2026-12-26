@@ -1229,23 +1229,29 @@ def _indented_code_lines(
     list item or a quote depends on the block structure around it, which only
     a block parser gets right; the extractor's own line rules do not model it.
     ``lines`` must be ``text.splitlines()``. The parser runs only when some
-    line holds an image or a block payload after four spaces or a tab, so a
-    document without one is extracted exactly as before, and only those lines
-    are returned. The parse costs time and memory linear in the document,
+    line holds an image or a block payload after four spaces or a tab, or
+    an image continues a line across a separator as described below.
+    The parse costs time and memory linear in the document,
     roughly ten times what the extraction itself takes.
 
     ``str.splitlines`` also breaks at U+2028, form feed and other separators
     that CommonMark keeps inside a line, so the parser reads the original text
-    and each candidate is mapped to the CommonMark line it starts in. A
-    candidate that starts after such a separator is judged by that whole
-    line; an image after the separator in an indented code line, with no
-    indent of its own, is not a candidate and still resolves.
+    and each candidate is mapped to the CommonMark line it starts in.
+    An image after such a separator can belong to indented code even if
+    its own fragment has no indent. Judge it by the whole CommonMark line.
     """
+    continuations: set[int] = set()
+    if re.search(r"[\x0b\x0c\x1c-\x1e\x85\u2028\u2029]", text):
+        _, cm_lines = _commonmark_line_map(text, lines, start)
+        continuations = {
+            start + k for k in range(1, len(cm_lines)) if cm_lines[k] == cm_lines[k - 1]
+        }
     candidates = [
         index
         for index in range(start, len(lines))
         if _may_hold_indented_code_image(lines[index])
         or _may_hold_indented_code_block(lines[index])
+        or (index in continuations and "![" in lines[index])
     ]
     if not candidates:
         return frozenset()

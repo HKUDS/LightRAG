@@ -357,8 +357,10 @@ def test_skipped_heading_levels_keep_same_level_headings_as_siblings():
     ]
 
 
-def test_content_before_first_heading_is_preface():
-    ex = _extract("loose intro line\n\n# Real")
+@pytest.mark.parametrize("boundary", ["\n\n", "\n\f"])
+def test_content_before_first_heading_is_preface(boundary):
+    ex = _extract(f"loose intro line{boundary}# Real")
+    assert ex.blocks[1]["heading"] == "Real"
     assert ex.blocks[0]["heading"] == PREFACE_HEADING
     assert ex.blocks[0]["level"] == 0
     assert "loose intro line" in ex.blocks[0]["content"]

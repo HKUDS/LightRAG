@@ -34,6 +34,8 @@ def _resolved(line: str) -> tuple[list[str], str]:
         r"![a\](example.png)",
         # Indented code, which the ``" and"`` line after the blank line ends.
         "    ![code](code.png)\n\n",
+        "    example\u2028![code](code.png)\n\n",
+        "    example\f![code](code.png)\n\n",
         "\t![tab](tab.png)\n\n",
         # Code in a quote: the indent follows the container marker.
         ">     ![q](q.png)\n\n",
@@ -75,7 +77,8 @@ def test_literal_examples_are_preserved_without_resolving(literal):
     assert len(result.drawings) == 1
     assert not result.equations
     assert not result.tables
-    assert literal in result.blocks[0]["content"]
+    expected = literal.replace("\u2028", "\n").replace("\f", "\n")
+    assert expected in result.blocks[0]["content"]
 
 
 @pytest.mark.parametrize(
@@ -174,6 +177,8 @@ def test_a_document_without_an_indented_image_is_not_block_parsed(monkeypatch):
         # not: ``x``/``y`` are one line, so the extractor's fourth line is
         # CommonMark's third, the code line.
         pytest.param("x\u2028y\n\n    ![c](c.png)\n", {3}, id="separator-before-code"),
+        pytest.param("x\r\n\r    ![c](c.png)\r", {2}, id="mixed-line-endings"),
+        pytest.param("para\u2028![x](x.png)", set(), id="paragraph-continuation"),
         # One CommonMark line, a paragraph: the indented part is no code
         # (the reproducer of the old ``"\\n".join(lines)`` parse).
         pytest.param(
