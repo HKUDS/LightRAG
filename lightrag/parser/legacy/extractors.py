@@ -136,13 +136,14 @@ def _docx_paragraph_text(paragraph) -> str:
     its own pieces. Of an ``mc:AlternateContent``, only the branch a reader
     shows is read: the first ``mc:Choice``, or the ``mc:Fallback`` without one.
     A field nested inside another field's code has its cached result hidden:
-    Word shows the outer result alone. An OMML equation is read as the LaTeX
-    the native walkers write, without their ``<equation>`` tag.
+    Word shows the outer result alone. A run formatted as hidden text is left
+    out too. An OMML equation is read as the LaTeX the native walkers write,
+    without their ``<equation>`` tag.
     """
-    from lightrag.parser.docx.fields import nested_field_results
+    from lightrag.parser.docx.fields import hidden_content
 
     parts: list[str] = []
-    _collect_docx_inline_text(paragraph, parts, nested_field_results(paragraph))
+    _collect_docx_inline_text(paragraph, parts, hidden_content(paragraph))
     return "".join(parts)
 
 

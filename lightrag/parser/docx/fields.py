@@ -1,4 +1,5 @@
-"""Which runs of a paragraph sit inside the code of a complex field.
+"""Which runs of a paragraph Word does not show: hidden text, and the runs
+that sit inside the code of a complex field.
 
 A complex field is ``w:fldChar`` begin, its code, separate, the result Word
 shows, then end. The code may hold a whole nested field, as in
@@ -9,7 +10,7 @@ is part of the outer code, and Word shows only the outer result (``one``).
 from __future__ import annotations
 
 from .content_controls import is_hidden_inline_control
-from .ooxml import MC_NS, W_NS, select_alternate_content_branch
+from .ooxml import MC_NS, W_NS, is_on, select_alternate_content_branch
 
 _M_NS = "http://schemas.openxmlformats.org/officeDocument/2006/math"
 
@@ -17,6 +18,9 @@ _FLD_CHAR = f"{{{W_NS}}}fldChar"
 _FLD_CHAR_TYPE = f"{{{W_NS}}}fldCharType"
 _FLD_SIMPLE = f"{{{W_NS}}}fldSimple"
 _RUN = f"{{{W_NS}}}r"
+_MATH_RUN = f"{{{_M_NS}}}r"
+_RUN_TAGS = (_RUN, _MATH_RUN)
+_VANISH = f"{{{W_NS}}}vanish"
 _OMATH = f"{{{_M_NS}}}oMath"
 _OMATH_PARA = f"{{{_M_NS}}}oMathPara"
 _MC_ALTERNATE_CONTENT = f"{{{MC_NS}}}AlternateContent"
@@ -36,6 +40,36 @@ _RUN_NON_CONTENT = frozenset(
 
 # Not part of the paragraph's final text: tracked deletions, and properties.
 _SKIP = frozenset(f"{{{W_NS}}}{tag}" for tag in ("del", "moveFrom", "pPr", "rPr"))
+
+
+def hidden_content(paragraph) -> frozenset:
+    """The runs, ``m:oMath`` and ``m:oMathPara`` elements of ``paragraph`` that
+    Word does not show: what :func:`nested_field_results` names, and each run
+    formatted as hidden text.
+
+    A run is hidden text when its own ``w:rPr`` turns ``w:vanish`` on, in a
+    paragraph or in an equation (``m:r``). Hidden text inherited from a style
+    is not read. A run that holds only field characters or field code is kept,
+    so the walkers still see the fields around hidden text. An equation is
+    never hidden as a whole here: the converter leaves out its hidden runs and
+    keeps what its structure shows.
+    """
+    hidden = nested_field_results(paragraph)
+    if next(paragraph.iter(_VANISH), None) is None:
+        return hidden
+    vanished = {
+        run
+        for run in paragraph.iter()
+        if run.tag in _RUN_TAGS
+        and _is_vanished(run)
+        and any(child.tag not in _RUN_NON_CONTENT for child in run)
+    }
+    return hidden.union(vanished)
+
+
+def _is_vanished(run) -> bool:
+    vanish = run.find(f"{{{W_NS}}}rPr/{_VANISH}")
+    return vanish is not None and is_on(vanish)
 
 
 def nested_field_results(paragraph) -> frozenset:

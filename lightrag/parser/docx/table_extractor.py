@@ -11,7 +11,7 @@ from docx.oxml.ns import qn
 from typing import List
 
 from .content_controls import is_hidden_inline_control, iter_blocks, iter_cells
-from .fields import nested_field_results
+from .fields import hidden_content
 from .ooxml import (
     MC_ALTERNATE_CONTENT,
     is_on,
@@ -150,8 +150,8 @@ def extract_paragraph_content_table(
         Text string with equations wrapped in <equation> tags
     """
     parts = []
-    # A nested field's result inside another field's code is not shown.
-    hidden = nested_field_results(para_elem)
+    # Hidden text and a nested field's result in a field's code are not shown.
+    hidden = hidden_content(para_elem)
 
     def append_from(node) -> None:
         if not isinstance(node.tag, str):

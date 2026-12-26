@@ -3,7 +3,7 @@ import unicodedata
 from xml.etree.cElementTree import Element
 
 from ..content_controls import is_hidden_inline_control
-from ..fields import nested_field_results
+from ..fields import hidden_content
 from ..ooxml import select_alternate_content_branch
 from .utils import qn
 
@@ -257,7 +257,7 @@ class OMMLParser:
         step, :meth:`_parse_element`, leaves text specials unescaped and emits
         alignment tabs and literal text braces as internal sentinels.
         """
-        self._hidden = nested_field_results(root)
+        self._hidden = hidden_content(root)
         try:
             return restore_text_braces(
                 restore_alignment_tabs(escape_text_specials(self._parse_element(root)))
@@ -672,7 +672,7 @@ class OMMLParser:
         func_name = ""
         for child in root:
             if child.tag == qn("m:fName"):
-                for child2 in child:
+                for child2 in self._iter_content(child):
                     if child2.tag in [
                         qn("m:sSup"),
                         qn("m:sSub"),

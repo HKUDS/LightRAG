@@ -972,13 +972,19 @@ def test_extract_text_docx_leaves_out_runs_that_are_not_the_paragraph_text():
         '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
         f"{_run(' two')}"
         '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+        # Hidden text, in the paragraph or in an equation, is not shown; a
+        # w:vanish switched off is.
+        "<w:r><w:rPr><w:vanish/></w:rPr><w:t>HIDDEN</w:t></w:r>"
+        f"<m:oMath {_M_DECL}><m:r><w:rPr><w:vanish/></w:rPr><m:t>y</m:t></m:r>"
+        "</m:oMath>"
+        '<w:r><w:rPr><w:vanish w:val="0"/></w:rPr><w:t> shown</w:t></w:r>'
     )
 
     def build(document):
         _append_xml(document, f"<w:p {_W_DECL}>{content}</w:p>")
 
     assert extract_text(_built_docx_bytes(build), "docx") == (
-        "NEW PLACE漢CHOICEone tail two"
+        "NEW PLACE漢CHOICEone tail two shown"
     )
 
 

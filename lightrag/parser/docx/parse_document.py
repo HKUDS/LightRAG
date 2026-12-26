@@ -26,7 +26,7 @@ from lightrag.parser._markdown import (
 from lightrag.table_markup import dumps_json_table_body
 from lightrag.utils import logger
 from .numbering_resolver import NumberingResolver
-from .fields import nested_field_results
+from .fields import hidden_content
 from .ooxml import (
     MC_ALTERNATE_CONTENT,
     is_on,
@@ -566,8 +566,8 @@ def extract_paragraph_content(
         Text string with equations wrapped in <equation> tags
     """
     parts = []
-    # A nested field's result inside another field's code is not shown.
-    hidden = nested_field_results(element)
+    # Hidden text and a nested field's result in a field's code are not shown.
+    hidden = hidden_content(element)
 
     def append_from(node) -> None:
         if not isinstance(node.tag, str):

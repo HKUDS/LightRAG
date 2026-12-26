@@ -464,14 +464,19 @@ def test_nested_field_result_in_field_code_is_not_measured(nested_result) -> Non
     """{ IF { PAGE } = 1 "one" "many" } shows "one"; the PAGE result "1" sits
     in the IF code and the body extractor leaves it out, so the feature walks
     must too. test_run_text_matches_body_extractor compares one run at a time
-    and cannot see which field a run belongs to."""
+    and cannot see which field a run belongs to. Hidden text around the field
+    is left out the same way, from the text, the size and the first line."""
     from lightrag.parser.docx.smart_heading.features import _visible_first_line
 
     def fld(kind: str) -> str:
         return f'<w:r><w:fldChar w:fldCharType="{kind}"/></w:r>'
 
+    hidden = (
+        '<w:r><w:rPr><w:vanish/><w:sz w:val="48"/></w:rPr><w:tab/><w:t>x</w:t></w:r>'
+    )
     para = _xml_para(
-        fld("begin")
+        hidden
+        + fld("begin")
         + "<w:r><w:instrText> IF </w:instrText></w:r>"
         + fld("begin")
         + "<w:r><w:instrText> PAGE </w:instrText></w:r>"
@@ -482,9 +487,11 @@ def test_nested_field_result_in_field_code_is_not_measured(nested_result) -> Non
         + fld("separate")
         + "<w:r><w:t>one</w:t></w:r>"
         + fld("end")
+        + hidden
     )
     feats = extract_paragraph_physical_features(para, StyleAttributes())
     assert "".join(rf.text for rf in feats.run_features) == "one"
+    assert feats.font_size_pt is None
     assert _visible_first_line(para) == (False, "one")
 
 
@@ -640,6 +647,8 @@ def test_toc_field_and_link_evidence(tmp_path) -> None:
 
     p1 = doc.add_paragraph()
     run = p1.add_run()
+    # Field code formatted as hidden text is still TOC evidence.
+    run.font.hidden = True
     instr = OxmlElement("w:instrText")
     instr.text = ' TOC \\o "1-3" '
     run._r.append(instr)
