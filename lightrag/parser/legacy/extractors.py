@@ -238,11 +238,16 @@ def _extract_docx(file_bytes: bytes) -> str:
     """Extract DOCX content including tables in document order (synchronous)."""
     from docx import Document  # type: ignore
 
+    from lightrag.parser.docx.footnotes import inline_footnotes, resolve_footnotes
     from lightrag.parser.docx.zip_budget import DocxTableExpansionBudget
 
     docx_file = BytesIO(file_bytes)
     doc = Document(docx_file)
     budget = DocxTableExpansionBudget()
+    notes = resolve_footnotes(
+        doc, _docx_paragraph_text, lambda tbl: _docx_table_grid_rows(tbl, budget)
+    )
+    inline_footnotes(doc.element.body, notes)
 
     content_parts = []
     in_table = False

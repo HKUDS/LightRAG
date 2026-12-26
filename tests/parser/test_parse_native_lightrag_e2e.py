@@ -106,6 +106,247 @@ class _MiniRag:
         return file_path
 
 
+def _attach_footnote(doc, paragraph, note_id, content):
+    from docx.opc.constants import CONTENT_TYPE as CT, RELATIONSHIP_TYPE as RT
+    from docx.opc.packuri import PackURI
+    from docx.opc.part import Part
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import nsdecls, qn
+
+    ref = OxmlElement("w:footnoteReference")
+    ref.set(qn("w:id"), str(note_id))
+    paragraph.add_run()._r.append(ref)
+    xml = (
+        f"<w:footnotes {nsdecls('w')}>"
+        '<w:footnote w:id="9"><w:p><w:r><w:t>Unused</w:t></w:r></w:p></w:footnote>'
+        f'<w:footnote w:id="{int(note_id)}">{content}</w:footnote></w:footnotes>'
+    )
+    part = Part(PackURI("/word/footnotes.xml"), CT.WML_FOOTNOTES, xml.encode())
+    doc.part.relate_to(part, RT.FOOTNOTES)
+    return part
+
+
+async def _parse_docx(rag, engine, doc, path):
+    doc.save(path)
+    doc_id = compute_mdhash_id(path.name, prefix="doc-")
+    result = await _parse_via_registry(
+        rag,
+        engine,
+        doc_id,
+        str(path),
+        {"parse_format": FULL_DOCS_FORMAT_PENDING_PARSE, "content": ""},
+    )
+    return rag.full_docs.data[doc_id], result
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize("smart", [False, True])
+def test_docx_heading_footnote_stays_in_its_section(tmp_path, monkeypatch, smart):
+    from types import SimpleNamespace
+
+    from docx import Document
+
+    from lightrag.constants import MAX_HEADING_LENGTH
+    from lightrag.parser.docx.parse_document import extract_docx_blocks
+
+    doc = Document()
+    doc.add_heading("Terms", level=1)
+    heading = doc.add_heading("Refunds", level=1)
+    note = "x" * (MAX_HEADING_LENGTH + 1)
+    _attach_footnote(doc, heading, 1, f"<w:p><w:r><w:t>{note}</w:t></w:r></w:p>")
+    heading.runs[-1].font.superscript = True
+    doc.add_paragraph("Conditions apply.")
+    path = tmp_path / "terms.docx"
+    doc.save(path)
+    runtime = None
+    if smart:
+        from lightrag.parser.docx.smart_heading import heading_flow
+
+        def classify(records, **kwargs):
+            assert records[1].text == records[1].full_text_raw == "Refunds"
+            assert records[1].visible_char_count == len("Refunds")
+            decisions = {
+                i: heading_flow.HeadingDecision(
+                    i, records[i].text, is_heading=True, level=1
+                )
+                for i in (0, 1)
+            }
+            return heading_flow.SmartHeadingResult(decisions, set(), None, {})
+
+        monkeypatch.setattr(heading_flow, "run_smart_heading", classify)
+        runtime = SimpleNamespace(engine_params={"smart_heading": True})
+    metadata = {}
+    blocks = extract_docx_blocks(
+        str(path), parse_metadata=metadata, smart_heading_runtime=runtime
+    )
+    if smart:
+        assert "smart_audit" in metadata
+    assert [block["heading"] for block in blocks] == ["Terms", "Refunds"]
+    assert blocks[1]["content"] == f"# Refunds\n[Footnote: {note}]\nConditions apply."
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize("engine", ["native", "legacy"])
+@pytest.mark.parametrize("location", ["paragraph", "body_table", "note_table"])
+async def test_docx_footnote_text_affects_content_hash(
+    tmp_path, monkeypatch, engine, location
+):
+    from docx import Document
+
+    monkeypatch.setenv("INPUT_DIR", str(tmp_path))
+    rag = _MiniRag(tmp_path / "work")
+
+    async def parse(days, note_id):
+        doc = Document()
+        container = doc.add_table(1, 1).cell(0, 0) if location == "body_table" else doc
+        paragraph = container.add_paragraph("Full refund")
+        note = f"<w:p><w:r><w:t>within {days} days</w:t></w:r></w:p>"
+        if location == "note_table":
+            note = f"<w:tbl><w:tr><w:tc>{note}</w:tc></w:tr></w:tbl>"
+        note = (
+            "<w:p><w:r><w:footnoteRef/><w:t>Only</w:t></w:r></w:p>"
+            + note
+            + "<w:p><w:r><w:t>of purchase.</w:t></w:r></w:p>"
+        )
+        _attach_footnote(doc, paragraph, note_id, note)
+        paragraph.add_run(" applies.")
+        path = tmp_path / f"refund-{days}-{note_id}.docx"
+        row, _ = await _parse_docx(rag, engine, doc, path)
+        assert (
+            f"Full refund [Footnote: Only within {days} days of purchase.] applies."
+            in row["content"]
+        )
+        assert "Unused" not in row["content"]
+        return row["content_hash"]
+
+    original = await parse(7, 1)
+    assert await parse(30, 1) != original
+    assert await parse(7, "02") == original
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize("engine", ["native", "legacy"])
+async def test_footnote_table_keeps_empty_columns(tmp_path, monkeypatch, engine):
+    from docx import Document
+
+    monkeypatch.setenv("INPUT_DIR", str(tmp_path))
+    rag = _MiniRag(tmp_path / "work")
+
+    def row(left, right):
+        return (
+            f"<w:tr><w:tc><w:p><w:r><w:t>{left}</w:t></w:r></w:p></w:tc>"
+            f"<w:tc><w:p><w:r><w:t>{right}</w:t></w:r></w:p></w:tc></w:tr>"
+        )
+
+    async def parse(left, right):
+        doc = Document()
+        table = row("Allowed", "Prohibited") + row(left, right)
+        _attach_footnote(doc, doc.add_paragraph("Policy"), 1, f"<w:tbl>{table}</w:tbl>")
+        saved, _ = await _parse_docx(
+            rag, engine, doc, tmp_path / f"{left}-{right}.docx"
+        )
+        assert f"Allowed\tProhibited\n{left}\t{right}]" in saved["content"]
+        return saved["content_hash"]
+
+    assert await parse("X", "") != await parse("", "X")
+
+
+@pytest.mark.offline
+async def test_footnote_after_heading_break_stays_with_clause(tmp_path, monkeypatch):
+    from docx import Document
+
+    from lightrag.constants import MAX_HEADING_LENGTH
+
+    monkeypatch.setenv("INPUT_DIR", str(tmp_path))
+    rag = _MiniRag(tmp_path / "work")
+
+    async def parse(clause):
+        doc = Document()
+        heading = doc.add_heading("Terms", level=1)
+        heading.add_run().add_break()
+        for name in ("Refund", "Exchange"):
+            heading.add_run(name)
+            if name == clause:
+                _attach_footnote(
+                    doc, heading, 1, "<w:p><w:r><w:t>7 days</w:t></w:r></w:p>"
+                )
+            heading.add_run(" applies. ")
+        heading.add_run("x" * MAX_HEADING_LENGTH)
+        saved, _ = await _parse_docx(rag, "native", doc, tmp_path / f"{clause}.docx")
+        assert f"{clause} [Footnote: 7 days] applies." in saved["content"]
+        return saved["content_hash"]
+
+    assert await parse("Refund") != await parse("Exchange")
+
+
+@pytest.mark.offline
+def test_footnote_preserves_table_cover_candidate(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from docx import Document
+    from docx.shared import Pt
+
+    from lightrag.parser.docx.parse_document import extract_docx_blocks
+    from lightrag.parser.docx.smart_heading import heading_flow
+    from lightrag.parser.docx.smart_heading.title_block import (
+        find_title_block_candidates,
+    )
+
+    doc = Document()
+    cover = doc.add_table(1, 1).cell(0, 0).paragraphs[0]
+    cover.add_run("Annual Report").font.size = Pt(22)
+    note = "Important " * 30 + "notice"
+    _attach_footnote(doc, cover, 1, f"<w:p><w:r><w:t>{note}</w:t></w:r></w:p>")
+    path = tmp_path / "cover.docx"
+    doc.save(path)
+
+    def classify(records, **kwargs):
+        assert records[0].table_cell_features == [[("Annual Report", 22, False)]]
+        assert note in records[0].text
+        candidates = find_title_block_candidates(
+            records, fs_base_pt=12, strong_body=lambda text: None
+        )
+        assert [c.trigger for c in candidates] == ["table_window"]
+        title = heading_flow.HeadingDecision(
+            0, "Annual Report", is_title_block=True, member_indices=(0,)
+        )
+        return heading_flow.SmartHeadingResult({0: title}, set(), "Annual Report", {})
+
+    monkeypatch.setattr(heading_flow, "run_smart_heading", classify)
+    blocks = extract_docx_blocks(
+        str(path),
+        smart_heading_runtime=SimpleNamespace(engine_params={"smart_heading": True}),
+    )
+    assert blocks[0]["is_title_block"]
+    assert blocks[0]["content"] == f"Annual Report [Footnote: {note}]"
+
+
+@pytest.mark.offline
+async def test_footnote_image_prevents_false_duplicate(tmp_path, monkeypatch):
+    from docx import Document
+    from docx.opc.constants import RELATIONSHIP_TYPE as RT
+    from docx.opc.packuri import PackURI
+    from docx.opc.part import Part
+    from docx.oxml.ns import nsdecls
+
+    monkeypatch.setenv("INPUT_DIR", str(tmp_path))
+    doc = Document()
+    note = _attach_footnote(
+        doc,
+        doc.add_paragraph("See figure"),
+        1,
+        f"<w:p><w:r><w:drawing {nsdecls('a', 'r')}>"
+        '<a:blip r:embed="rId1"/></w:drawing></w:r></w:p>',
+    )
+    image = Part(PackURI("/word/media/note.png"), "image/png", b"PNG-BYTES")
+    assert note.relate_to(image, RT.IMAGE) == "rId1"
+    row, result = await _parse_docx(
+        _MiniRag(tmp_path / "work"), "native", doc, tmp_path / "figure.docx"
+    )
+    assert row["content_hash"] == f"incomplete:{result['doc_id']}"
+    assert result["parse_warnings"]["docx_footnote_image_skipped_count"] == 1
+
+
 @pytest.mark.offline
 def test_native_lightrag_path_produces_stable_merged_text(tmp_path, monkeypatch):
     """Re-parsing the same docx must yield byte-identical merged_text and

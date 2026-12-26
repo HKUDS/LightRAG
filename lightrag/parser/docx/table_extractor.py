@@ -12,6 +12,7 @@ from typing import List
 
 from .content_controls import is_hidden_inline_control, iter_blocks, iter_cells
 from .fields import nested_field_results
+from .footnotes import inline_footnotes
 from .ooxml import (
     MC_ALTERNATE_CONTENT,
     is_on,
@@ -352,6 +353,7 @@ class TableExtractor:
         style_attributes=None,
         styles_outline=None,
         expansion_budget: DocxTableExpansionBudget | None = None,
+        footnotes: dict | None = None,
     ) -> dict:
         """
         Extract table to 2D string array with metadata (paraIds, header info).
@@ -398,6 +400,7 @@ class TableExtractor:
             expansion_budget: The document's ``DocxTableExpansionBudget``,
                 charged for each grid row and each repeated merged text; pass
                 one per document. Without it the table gets its own.
+            footnotes: Resolved notes, expanded only after measuring each cell.
 
         Returns:
             Dict with:
@@ -413,6 +416,8 @@ class TableExtractor:
               ``(text, effective_size_pt, has_outline)`` tuples (one entry per
               ``w:tc`` — a gridSpan-merged full-width row is ONE cell), or
               None when ``style_attributes`` was not provided
+            - title_cells: physical cell texts with notes restored for output
+              when a cover table becomes a title block
         """
         tbl = table._tbl
         collect_features = style_attributes is not None
@@ -441,6 +446,7 @@ class TableExtractor:
                 "para_ids_end": [],
                 "header_indices": [],
                 "cell_features": [] if collect_features else None,
+                "title_cells": None,
             }
 
         # Repeating header rows (w:tblHeader): only the run of marked rows that
@@ -459,6 +465,7 @@ class TableExtractor:
         para_ids_grid = []
         para_ids_end_grid = []  # Track last paraId in each cell
         cell_features_grid = [] if collect_features else None
+        title_cells = [] if collect_features and footnotes else None
         vmerge_content = {}  # Track vertical merge by column: {col: {'text': str, 'para_id': str, 'para_id_end': str}}
 
         for tr in iter_blocks(tbl, _ROW_TAGS):
@@ -481,6 +488,8 @@ class TableExtractor:
                             tc, qn, style_attributes, styles_outline
                         )
                     )
+                # Measure the original text and font sizes before expanding notes.
+                expanded = not hidden and inline_footnotes(tc, footnotes)
                 # Reset numbering state when cell changes to prevent incorrect continuation
                 if numbering_resolver is not None:
                     numbering_resolver.reset_tracking_state()
@@ -653,6 +662,11 @@ class TableExtractor:
                     row_para_ids[grid_col] = cell_para_id
                     row_para_ids_end[grid_col] = cell_para_id_end
 
+                if title_cells is not None:
+                    title_cells.append(
+                        cell_text if expanded else row_cell_features[-1][0]
+                    )
+
                 # Move grid position by gridSpan
                 grid_col += grid_span
 
@@ -673,4 +687,5 @@ class TableExtractor:
             "para_ids_end": para_ids_end_grid,
             "header_indices": header_indices,
             "cell_features": cell_features_grid,
+            "title_cells": title_cells,
         }

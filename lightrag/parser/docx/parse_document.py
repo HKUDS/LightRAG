@@ -27,6 +27,7 @@ from lightrag.table_markup import dumps_json_table_body
 from lightrag.utils import logger
 from .numbering_resolver import NumberingResolver
 from .fields import nested_field_results
+from .footnotes import resolve_footnotes
 from .ooxml import (
     MC_ALTERNATE_CONTENT,
     is_on,
@@ -453,6 +454,7 @@ def extract_text_from_run(
     run,
     ns: dict,
     drawing_context: DrawingExtractionContext = None,
+    footnotes: dict | None = None,
 ) -> str:
     """
     Extract text from a run element, preserving superscript/subscript with markup.
@@ -486,6 +488,10 @@ def extract_text_from_run(
         tag = child.tag.split("}")[-1]  # Remove namespace
         if tag == "t" and child.text:
             text += child.text
+        elif tag == "footnoteReference" and footnotes and child in footnotes:
+            # NUL cannot occur in XML. Delimit only notes the visible run walk
+            # actually reaches, including those nested inside inline controls.
+            text += f"\0{footnotes[child]}\0"
         elif tag in ("tab", "ptab"):
             # w:ptab is an absolute position tab, e.g. the one that moves a
             # footer's page number to the right margin.
@@ -533,8 +539,13 @@ def extract_text_from_run(
             base = child.find("w:rubyBase", ns)
             if base is not None:
                 text += extract_paragraph_content(
-                    base, ns, drawing_context=drawing_context
+                    base, ns, drawing_context=drawing_context, footnotes=footnotes
                 )
+
+    # Word often superscripts the reference alone. Its formatting must not
+    # leave an empty <sup> in the heading when the note moves below it.
+    if vert_align and "\0" in text and not any(text.split("\0")[::2]):
+        return text
 
     # Apply superscript/subscript markup if needed
     if text and vert_align == "superscript":
@@ -549,6 +560,7 @@ def extract_paragraph_content(
     element,
     ns,
     drawing_context: DrawingExtractionContext = None,
+    footnotes: dict | None = None,
 ) -> str:
     """
     Extract text and equations from a paragraph element in document order.
@@ -584,7 +596,9 @@ def extract_paragraph_content(
             return
         if tag == "r":
             parts.append(
-                extract_text_from_run(node, ns, drawing_context=drawing_context)
+                extract_text_from_run(
+                    node, ns, drawing_context=drawing_context, footnotes=footnotes
+                )
             )
             return
         if tag == "oMath":
@@ -700,6 +714,7 @@ class ParagraphRecord:
     para_id_end: str | None = None  # table only
     outline_level: int | None = None  # post-policy, 0-based
     demoted_body_text: str | None = None  # oversize soft-break remainder
+    footnote_parts: list[str] | None = None  # alternating source text and notes
     table_header_rows: list | None = None
     ends_section: bool = False  # paragraph-level w:pPr/w:sectPr
     # Inside a bibliography content control: the assemblers give such records
@@ -751,6 +766,7 @@ class ParagraphRecord:
     # gridSpan-merged full-width row is ONE cell. Feeds the title-block
     # table channel; None when smart is off.
     table_cell_features: list | None = None
+    table_title_cells: list[str] | None = None  # cover text with footnotes
 
 
 def _read_document_records(
@@ -795,6 +811,16 @@ def _read_document_records(
             half_points_to_pt,
         )
 
+    from docx.table import Table
+
+    footnotes = resolve_footnotes(
+        doc,
+        lambda p: extract_paragraph_content(p, ns),
+        lambda tbl: TableExtractor.extract_with_metadata(
+            Table(tbl, doc), expansion_budget=table_expansion_budget
+        )["rows"],
+        parse_warnings=parse_warnings,
+    )
     body = doc._element.body
 
     # Blocks inside content controls and custom XML markup count like direct
@@ -820,9 +846,14 @@ def _read_document_records(
                 element,
                 ns,
                 drawing_context=drawing_context,
+                footnotes=footnotes,
             )
+            parts = None
+            if "\0" in para_text:
+                parts = para_text.split("\0")
+                para_text = "".join(parts[::2])
             para_text = para_text.strip()
-            if not para_text:
+            if not para_text and not parts:
                 # A blank line still carries page/section-boundary evidence
                 # the smart title-block pass reads (page breaks often live on
                 # empty paragraphs). No visible text, so any w:br page here
@@ -851,7 +882,9 @@ def _read_document_records(
             label = resolver.get_label(element)
             full_text = f"{label} {para_text}".strip() if label else para_text
 
-            outline_level = get_heading_level(element, styles_outline)
+            outline_level = (
+                get_heading_level(element, styles_outline) if para_text else None
+            )
             outline_level_raw = outline_level
             full_text_raw = full_text
 
@@ -905,12 +938,13 @@ def _read_document_records(
                 para_id=para_id,
                 outline_level=outline_level,
                 demoted_body_text=demoted_body_text,
+                footnote_parts=parts,
+                label=label or "",
             )
 
             if style_attributes is not None:
                 phys = extract_paragraph_physical_features(element, style_attributes)
                 rec.full_text_raw = full_text_raw
-                rec.label = label or ""
                 rec.numbering_format = resolver.last_label_format
                 rec.shadow_label = resolver.last_shadow_label
                 rec.letter_shadow_source = resolver.last_letter_shadow_source
@@ -957,8 +991,6 @@ def _read_document_records(
 
             # Directly create Table object from XML element to avoid index mismatch
             # (doc.tables may have different order due to nested tables)
-            from docx.table import Table
-
             table = Table(element, doc)
             table_metadata = TableExtractor.extract_with_metadata(
                 table,
@@ -967,6 +999,7 @@ def _read_document_records(
                 style_attributes=style_attributes,
                 styles_outline=styles_outline,
                 expansion_budget=table_expansion_budget,
+                footnotes=footnotes,
             )
 
             table_rows = table_metadata["rows"]
@@ -1018,6 +1051,7 @@ def _read_document_records(
                     para_id_end=find_last_valid_para_id(para_ids_end),
                     table_header_rows=header_rows_or_none,
                     table_cell_features=table_metadata.get("cell_features"),
+                    table_title_cells=table_metadata.get("title_cells"),
                 )
             )
 
@@ -1033,6 +1067,34 @@ def _mark_references(records: list, start: int | None) -> None:
     if start is not None:
         for rec in records[start:]:
             rec.in_references = True
+
+
+def _render_footnotes(rec: ParagraphRecord, heading: bool) -> ParagraphRecord:
+    """Keep notes inline in body text and below headings, after classification."""
+    parts = rec.footnote_parts
+    if not parts:
+        return rec
+    if not heading:
+        text = "".join(parts).strip()
+        if rec.label:
+            text = f"{rec.label} {text}"
+        return replace(rec, text=text, full_text_raw=text, demoted_body_text=None)
+
+    # Only a break in source text can split the heading. Notes can contain
+    # their own line breaks, and references after the split stay in place.
+    tail = []
+    leading = True
+    for i, part in enumerate(parts):
+        if i % 2:
+            tail.append(part.strip())
+        elif rec.demoted_body_text:
+            if leading:
+                part = part.lstrip()
+                leading = not part
+            if "\n" in part:
+                tail.append((part.partition("\n")[2] + "".join(parts[i + 1 :])).strip())
+                break
+    return replace(rec, demoted_body_text="\n".join(tail) or None)
 
 
 def _assemble_blocks_legacy(
@@ -1088,6 +1150,7 @@ def _assemble_blocks_legacy(
             continue
 
         # rec.kind == "para"
+        rec = _render_footnotes(rec, rec.outline_level is not None)
         if rec.outline_level is not None:
             # This is a heading (outline level 0-8)
             # Convert 0-based to 1-based level
@@ -1292,9 +1355,18 @@ def extract_docx_blocks(
         return _assemble_blocks_legacy(records, parse_warnings, parse_metadata)
 
     _restore_display_labels(read_records, smart_result)
+    # The preservation check must see the same rendering as smart assembly.
+    # Keep the originals for the independent outline-only fallback.
+    smart_records = []
+    for i, rec in enumerate(records):
+        d = smart_result.decisions.get(i)
+        heading = (
+            d is not None and (d.is_heading or d.absorbed) and not d.is_title_block
+        )
+        smart_records.append(_render_footnotes(rec, heading))
     joined_heading_indices: set[int] = set()
     smart_blocks = _assemble_blocks_smart(
-        records,
+        smart_records,
         smart_result,
         parse_warnings,
         parse_metadata,
@@ -1309,7 +1381,7 @@ def extract_docx_blocks(
     baseline_blocks = _assemble_blocks_legacy(records, None, shadow_meta)
     all_decisions = list(smart_result.decisions.values())
     i1_missing = _guards.verify_content_preservation(
-        records,
+        smart_records,
         smart_blocks,
         toc_indices=smart_result.toc_indices,
         # Retained TOC body + the ellipsis are output lines that come from no
@@ -1855,6 +1927,14 @@ def _assemble_blocks_smart(
 
         d = decisions.get(i)
         if d is not None and d.absorbed:
+            if rec.footnote_parts and rec.demoted_body_text:
+                current_paragraphs.append(
+                    {
+                        "text": rec.demoted_body_text,
+                        "para_id": rec.para_id,
+                        "is_table": False,
+                    }
+                )
             continue  # text already merged into a preceding heading
 
         # The title-block lead branch must run BEFORE the plain-table branch:
@@ -1881,12 +1961,12 @@ def _assemble_blocks_smart(
                     # verbatim and the <table> placeholder is dropped. I1
                     # only audits kind=="para" records — this explicit
                     # carry-over is what keeps absorption lossless.
-                    cell_texts = [
-                        t.strip()
+                    cells = mrec.table_title_cells or (
+                        t
                         for row in mrec.table_cell_features
                         for (t, _size, _outline) in row
-                        if t and t.strip()
-                    ]
+                    )
+                    cell_texts = [t.strip() for t in cells if t and t.strip()]
                     if cell_texts:
                         member_paras.append(
                             {
