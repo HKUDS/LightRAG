@@ -272,6 +272,26 @@ _TRACES = {"snapshot_id": "v1", "responses": []}
             id="string-chunk-labels",
         ),
         pytest.param(
+            dict(
+                _LABELS,
+                test_cases=[dict(_LABELED, expected_evidence_groups={"g": ["x"]})],
+            ),
+            _TRACES,
+            "a: use either expected_chunk_ids or expected_evidence_groups",
+            id="ambiguous-labels",
+        ),
+        pytest.param(
+            dict(
+                _LABELS,
+                test_cases=[
+                    {"question_id": "a", "expected_evidence_groups": {"g": []}}
+                ],
+            ),
+            _TRACES,
+            "a: expected_evidence_groups needs non-blank group IDs and non-empty lists of chunk IDs",
+            id="empty-alternatives",
+        ),
+        pytest.param(
             _DATASET, [], "oracle.json must contain an oracle list", id="array-root"
         ),
         pytest.param(
@@ -431,6 +451,7 @@ def test_batch_diagnostics(tmp_path, capsys):
     output = capsys.readouterr().out
     assert "private text" not in output
     report = json.loads(output)
+    assert "evidence_groups" not in report
     results = report["results"]
     assert results["a"]["evidence"] == {
         "x": "after_rerank_top_n",
@@ -459,6 +480,51 @@ def test_batch_diagnostics(tmp_path, capsys):
     }
     assert report["stages"]["after_rerank"]["entered"] == 5
     assert report["stages"]["final_context"]["loss_rate"] == 0.5
+
+
+def test_evidence_groups():
+    # The same two retained slots can cover one fact or both.
+    groups = {"dependency": ["x", "y", "x"], "supplier": ["z"]}
+    cases = [
+        {"question_id": q, "expected_evidence_groups": groups}
+        for q in ("a", "b", "c", "d", "e")
+    ]
+    cases.append(dict(_LABELED, question_id="flat"))
+    hits = ["x", "y", "z"]
+    captures = [
+        _response("a", hits, final_context=["x", "y"], after_top_k=["x", "y"]),
+        _response("b", hits, final_context=["y", "z"]),
+        _response("e", ["x"], final_context=["x"]),
+        _response(
+            "c",
+            hits,
+            after_top_k=["y", "z"],
+            after_token_truncation=["z"],
+            final_context=["z"],
+        ),
+    ]
+    report = diagnose_evidence(
+        dict(_LABELS, test_cases=cases), dict(_TRACES, responses=captures)
+    )
+    results = report["results"]
+    assert results["a"]["evidence_groups"] == {
+        "dependency": "retained",
+        "supplier": "after_top_k",
+    }
+    assert results["a"]["group_recall"] == 0.5
+    assert results["b"]["group_recall"] == 1
+    assert results["b"]["evidence"]["x"] == "final_context"
+    assert results["c"]["evidence_groups"]["dependency"] == "after_token_truncation"
+    assert results["d"]["group_recall"] is None
+    assert results["e"]["evidence_groups"]["supplier"] == "not_retrieved"
+    assert report["evidence"]["total"] == 16
+    assert "evidence_groups" not in results["flat"]
+    assert report["evidence_groups"] == {
+        "complete": 1,
+        "incomplete": 3,
+        "unknown": 1,
+        "complete_rate": 1 / 4,
+    }
 
 
 @pytest.mark.parametrize(
