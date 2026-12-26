@@ -1170,6 +1170,34 @@ def test_main_exits_nonzero_on_failure(monkeypatch):
     assert excinfo.value.code == 1
 
 
+def test_main_reports_on_stdout_that_cannot_encode_status_marks(monkeypatch):
+    # A cp936 (GBK) stdout, which is what redirected output uses on a zh-CN
+    # Windows, cannot encode the status marks. The header's first one used to
+    # raise, so the run stopped with a traceback and status 1 before the
+    # warning to stop the server reached the file.
+    import io
+    import sys
+
+    import lightrag.kg.shared_storage as shared
+
+    monkeypatch.setattr(shared, "initialize_share_data", lambda workers=1: None)
+    monkeypatch.setattr(shared, "finalize_share_data", lambda: None)
+    monkeypatch.setattr("builtins.input", lambda *a: "no")
+    monkeypatch.setattr(rebuild_vdb, "load_dotenv", lambda **k: None)
+    monkeypatch.setattr(rebuild_vdb, "setup_logger", lambda *a, **k: None)
+    stdout = io.TextIOWrapper(io.BytesIO(), encoding="cp936", write_through=True)
+    monkeypatch.setattr(sys, "stdout", stdout)
+
+    # A deliberate cancellation: the tool returns, no SystemExit.
+    rebuild_vdb.main([])
+
+    output = stdout.buffer.getvalue().decode("cp936")
+    # Escaped, not raised: the header was shown, and the answer took the
+    # cancellation branch.
+    assert "\\u26a0\\ufe0f  IMPORTANT" in output
+    assert "\\u2713 Operation cancelled" in output
+
+
 # ---------------------------------------------------------------------------
 # Embedding-space refusal: the tool must tolerate it, and only it
 # ---------------------------------------------------------------------------
