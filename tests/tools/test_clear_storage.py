@@ -16,6 +16,7 @@ Covers what the operator relies on:
 """
 
 import asyncio
+import io
 import os
 import re
 import sys
@@ -2079,3 +2080,25 @@ class TestCommandLine:
             clear_storage.main()
 
         assert excinfo.value.code == 1
+
+    def test_reports_on_stdout_that_cannot_encode_status_marks(self, monkeypatch):
+        # A cp936 (GBK) stdout, which is what redirected output uses on a
+        # zh-CN Windows, cannot encode the status marks. The header's first one
+        # used to raise, so the run stopped with a traceback and status 1
+        # before the warning to stop the server reached the file.
+        monkeypatch.setattr(sys, "argv", ["lightrag-clear-storage"])
+        monkeypatch.setattr(clear_storage, "load_dotenv", lambda **kw: None)
+        monkeypatch.setattr(clear_storage, "setup_logger", lambda *a, **kw: None)
+        stub_share_data(monkeypatch)
+        answer_prompts(monkeypatch, "no")
+        stdout = io.TextIOWrapper(io.BytesIO(), encoding="cp936", write_through=True)
+        monkeypatch.setattr(sys, "stdout", stdout)
+
+        # A deliberate cancellation: the tool returns, no SystemExit.
+        clear_storage.main()
+
+        output = stdout.buffer.getvalue().decode("cp936")
+        # Escaped, not raised: the header was shown, and the answer took the
+        # cancellation branch.
+        assert "\\u26a0\\ufe0f  IMPORTANT" in output
+        assert "\\u2713 Operation cancelled" in output
