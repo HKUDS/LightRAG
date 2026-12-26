@@ -148,8 +148,9 @@ async def test_excel_export_leaves_missing_source_ids_empty(tmp_path: Path) -> N
 
 
 @pytest.mark.asyncio
-async def test_excel_export_preserves_workbook_when_relation_exceeds_utf16_limit(
+async def test_excel_export_preserves_workbook_when_limits_are_exceeded(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     edge = {"description": ""}
     # Include the serialized dict in the limit. The emoji takes two UTF-16 units.
@@ -164,6 +165,18 @@ async def test_excel_export_preserves_workbook_when_relation_exceeds_utf16_limit
 
     edge["description"] += "x"
     with pytest.raises(ValueError, match=r"Relations.*row 2.*graph_data.*32768"):
+        await aexport_data(
+            graph, _FakeVdb(), _FakeVdb(), str(output), file_format="excel"
+        )
+    assert output.read_bytes() == original
+
+    # Scale the sheet down to a header and two data rows.
+    monkeypatch.setattr("lightrag.utils._EXCEL_MAX_ROWS", 3)
+    edge["description"] = "short"
+    await aexport_data(graph, _FakeVdb(), _FakeVdb(), str(output), file_format="excel")
+    original = output.read_bytes()
+    graph._nodes["C"] = {}
+    with pytest.raises(ValueError, match=r"Entities.*3 data rows.*header"):
         await aexport_data(
             graph, _FakeVdb(), _FakeVdb(), str(output), file_format="excel"
         )
