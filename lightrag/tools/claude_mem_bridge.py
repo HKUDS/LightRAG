@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from dataclasses import dataclass, field, replace
+import ipaddress
 import json
 import os
 import re
@@ -48,22 +49,10 @@ PINNED_MCP_PACKAGE = "claude-mem@17.18.1"
 HOSTED_MCP_URL = "https://cmem.ai/api/mcp"
 HOSTED_OAUTH_REGISTER_URL = "https://cmem.ai/oauth/register"
 
-_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _ALLOWED_SCHEMES = frozenset({"http", "https"})
-
-# Innermost-first <private>...</private> matcher so iterative fixed-point
-# stripping handles both nested tags and reconstructed tags without leaking.
-_INNERMOST_PRIVATE_RE = re.compile(
-    r"<private(?:\s[^>]*)?>(?:(?!<private(?:\s[^>]*)?>).)*?</private\s*>",
-    re.IGNORECASE | re.DOTALL,
-)
-
-# Fail closed on any dangling unclosed <private...> tag through end-of-string.
-_UNCLOSED_PRIVATE_RE = re.compile(
-    r"<private\b[^>]*>.*",
-    re.IGNORECASE | re.DOTALL,
-)
-
+_MAX_RESPONSE_BYTES = 1 * 1024 * 1024  # 1 MiB safety cap
+_MAX_PRIVATE_PASSES = 8
+_CONTROL_CHAR_RE = re.compile(r"[\r\n\x00]")
 _PRIVATE_KEY_BLOCK_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
     re.IGNORECASE,
@@ -75,49 +64,169 @@ _AUTH_BEARER_RE = re.compile(
 )
 
 _STANDALONE_BEARER_RE = re.compile(
-    r"\bBearer\s+(?=[A-Za-z0-9._~+/=-]*[0-9._~+/=-]|[A-Za-z0-9._~+/=-]{6,})"
+    r"(?<![A-Za-z0-9])Bearer\s+(?=[A-Za-z0-9._~+/=-]*[0-9._~+/=-]|[A-Za-z0-9._~+/=-]{6,})"
     r"[A-Za-z0-9._~+/=-]{3,}",
     re.IGNORECASE,
 )
 
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\bsk-[A-Za-z0-9_-]{8,}"),
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{8,}"),
-    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{10,}"),
-    re.compile(r"\bAIza[0-9A-Za-z_-]{12,}"),
-    re.compile(r"\bAKIA[0-9A-Z]{12,}"),
-    re.compile(r"\bxox[bpas]-[0-9A-Za-z-]{8,}"),
+    re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{8,}"),
+    re.compile(r"(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9_]{8,}"),
+    re.compile(r"(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{10,}"),
+    re.compile(r"(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{12,}"),
+    re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{12,}"),
+    re.compile(r"(?<![A-Za-z0-9])xox[bpas]-[0-9A-Za-z-]{8,}"),
 )
 
+_USER_PROMPT_HEADING_RE = re.compile(r"\bUser Prompt\s+#\d+\b", re.IGNORECASE)
 _OBS_ID_RE = re.compile(r"(?<![A-Za-z0-9_])#(\d+)\b")
+
+
+def _is_loopback_host(hostname: str | None) -> bool:
+    """Return True if ``hostname`` resolves syntactically to loopback."""
+    if not hostname:
+        return False
+    host = hostname.strip().lower().strip("[]")
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if ip.is_loopback:
+        return True
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped.is_loopback
+    return False
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block all HTTP 3xx redirects to prevent credential or host leakage."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        raise urllib.error.HTTPError(
+            newurl, code, f"Redirects disabled ({code})", headers, fp
+        )
 
 
 def validate_project(project: str | None) -> str:
     """Validate and normalize a non-empty project name (fail closed)."""
-    if not isinstance(project, str) or not project.strip():
+    if not isinstance(project, str) or _CONTROL_CHAR_RE.search(project):
+        raise ValueError("project must be a valid single-line non-empty string")
+    cleaned = project.strip()
+    if not cleaned:
         raise ValueError("project must be a non-empty string")
-    return project.strip()
-
-
-def validate_base_url(base_url: str) -> str:
-    """Validate that ``base_url`` uses http or https with a valid host."""
-    if not isinstance(base_url, str) or not base_url.strip():
-        raise ValueError("base_url must be a non-empty http(s) URL")
-    cleaned = base_url.strip().rstrip("/")
-    parsed = urllib.parse.urlsplit(cleaned)
-    if parsed.scheme.lower() not in _ALLOWED_SCHEMES or not parsed.netloc:
-        raise ValueError(f"Unsupported Claude-Mem base_url: {base_url!r}")
     return cleaned
 
 
+def validate_base_url(base_url: str, *, allow_remote: bool = False) -> str:
+    """Validate worker URL, defaulting to loopback-only unless remote HTTPS opted in."""
+    if not isinstance(base_url, str) or _CONTROL_CHAR_RE.search(base_url):
+        raise ValueError("base_url must be a clean single-line http(s) URL")
+    cleaned = base_url.strip().rstrip("/")
+    if not cleaned:
+        raise ValueError("base_url must be a non-empty http(s) URL")
+    parsed = urllib.parse.urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in _ALLOWED_SCHEMES or not parsed.netloc or not parsed.hostname:
+        raise ValueError(f"Unsupported Claude-Mem base_url: {base_url!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("base_url must not contain embedded user:pass credentials")
+    if parsed.query or parsed.fragment:
+        raise ValueError("base_url must not contain query parameters or fragments")
+    if not _is_loopback_host(parsed.hostname):
+        if not allow_remote:
+            raise ValueError(
+                "Remote Claude-Mem base_url requires allow_remote=True and https://"
+            )
+        if scheme != "https":
+            raise ValueError("Remote Claude-Mem base_url must use https://")
+    return cleaned
+
+
+def _find_tag_end_quote_aware(text: str, start: int) -> int | None:
+    """Scan from after tag name to closing ``>``, respecting single/double quotes."""
+    quote: str | None = None
+    idx = start
+    length = len(text)
+    while idx < length:
+        ch = text[idx]
+        if quote is not None:
+            if ch == quote:
+                quote = None
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch == ">":
+            return idx + 1
+        idx += 1
+    return None
+
+
+def _strip_private_single_pass(text: str) -> str:
+    """Linear-time single pass stripping nested/unclosed ``<private>`` blocks."""
+    out: list[str] = []
+    lower = text.lower()
+    n = len(text)
+    pos = 0
+    depth = 0
+    outer_start = -1
+
+    while pos < n:
+        lt = text.find("<", pos)
+        if lt == -1:
+            if depth == 0:
+                out.append(text[pos:])
+            return "".join(out)
+
+        if depth == 0:
+            out.append(text[pos:lt])
+
+        if lower.startswith("<private", lt):
+            after = lt + 8
+            if after == n or text[after] in (">", "/", " ", "\t", "\r", "\n", "\f"):
+                tag_end = _find_tag_end_quote_aware(text, after)
+                if tag_end is None:
+                    # Unclosed <private ... attribute or tag -> fail closed to EOF
+                    return "".join(out)
+                if depth == 0:
+                    outer_start = lt
+                depth += 1
+                pos = tag_end
+                continue
+
+        if lower.startswith("</private", lt):
+            after = lt + 9
+            if after == n or text[after] in (">", " ", "\t", "\r", "\n", "\f"):
+                tag_end = _find_tag_end_quote_aware(text, after)
+                if tag_end is None:
+                    return "".join(out)
+                if depth > 0:
+                    depth -= 1
+                    if depth == 0:
+                        outer_start = -1
+                pos = tag_end
+                continue
+
+        if depth == 0:
+            out.append("<")
+        pos = lt + 1
+
+    if depth > 0 and outer_start >= 0:
+        return "".join(out)
+    return "".join(out)
+
+
 def strip_private_tags(text: str) -> str:
-    """Strip nested, reconstructed, and unclosed ``<private>`` blocks."""
+    """Strip nested, reconstructed, and unclosed ``<private>`` blocks in linear time."""
     current = text
-    while True:
-        updated = _INNERMOST_PRIVATE_RE.sub("", current)
+    for _ in range(_MAX_PRIVATE_PASSES):
+        updated = _strip_private_single_pass(current)
         if updated == current:
-            return _UNCLOSED_PRIVATE_RE.sub("", updated)
+            return updated
         current = updated
+    # Fail closed if adversarial reconstruction exceeds bounded passes
+    idx = current.lower().find("<private")
+    return current[:idx] if idx >= 0 else ""
 
 
 def redact_secrets(text: str) -> str:
@@ -148,12 +257,13 @@ def redact_payload_value(value: Any) -> Any:
 
 
 def parse_observation_ids(text: str) -> list[int]:
-    """Extract unique positive ``#<id>`` observation IDs in order."""
+    """Extract unique positive ``#<id>`` observation IDs in order, ignoring User Prompt headers."""
     if not isinstance(text, str) or not text:
         return []
+    cleaned = _USER_PROMPT_HEADING_RE.sub(" ", text)
     seen: set[int] = set()
     ids: list[int] = []
-    for match in _OBS_ID_RE.finditer(text):
+    for match in _OBS_ID_RE.finditer(cleaned):
         obs_id = int(match.group(1))
         if obs_id > 0 and obs_id not in seen:
             seen.add(obs_id)
@@ -207,14 +317,15 @@ def format_observations_context(observations: Sequence[dict[str, Any]]) -> str:
 
 
 def _filter_by_project(items: Any, project: str) -> list[dict[str, Any]]:
-    """Keep dict entries whose ``project`` (when present) matches ``project``."""
+    """Fail-closed: keep only dict entries whose ``project`` is a string matching ``project``."""
     if not isinstance(items, list):
         return []
     filtered: list[dict[str, Any]] = []
     for item in items:
         if not isinstance(item, dict):
             continue
-        if "project" in item and item["project"] != project:
+        item_project = item.get("project")
+        if not isinstance(item_project, str) or item_project.strip() != project:
             continue
         filtered.append(item)
     return filtered
@@ -263,31 +374,33 @@ class ClaudeMemClient:
         token: str | None = None,
         timeout: float = DEFAULT_TIMEOUT_SECONDS,
         user_agent: str = DEFAULT_USER_AGENT,
+        allow_remote: bool = False,
+        allow_save: bool = False,
     ) -> None:
+        self._allow_remote = bool(allow_remote)
+        self._allow_save = bool(allow_save)
         raw_url = (
             base_url
             if base_url is not None
             else os.environ.get("CLAUDE_MEM_URL", DEFAULT_CLAUDE_MEM_URL)
         )
-        self.base_url = validate_base_url(raw_url)
+        self.base_url = validate_base_url(raw_url, allow_remote=self._allow_remote)
         raw_token = token if token is not None else os.environ.get("CLAUDE_MEM_TOKEN")
-        self._token = (
-            raw_token.strip()
-            if isinstance(raw_token, str) and raw_token.strip()
-            else None
-        )
+        if isinstance(raw_token, str):
+            if _CONTROL_CHAR_RE.search(raw_token):
+                raise ValueError("token must not contain control characters")
+            self._token: str | None = raw_token.strip() or None
+        else:
+            self._token = None
         if timeout <= 0:
             raise ValueError("timeout must be positive")
         self.timeout = float(timeout)
-        if not isinstance(user_agent, str) or not user_agent.strip():
-            raise ValueError("user_agent must be a non-empty string")
+        if not isinstance(user_agent, str) or _CONTROL_CHAR_RE.search(user_agent) or not user_agent.strip():
+            raise ValueError("user_agent must be a clean single-line non-empty string")
         self.user_agent = user_agent.strip()
-        parsed = urllib.parse.urlsplit(self.base_url)
-        host = (parsed.hostname or "").lower()
-        self._opener = (
-            urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            if host in _LOOPBACK_HOSTS
-            else urllib.request.build_opener()
+        self._opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _NoRedirectHandler(),
         )
 
     def _build_headers(
@@ -313,7 +426,8 @@ class ClaudeMemClient:
         body: dict[str, Any] | None = None,
         include_auth: bool = True,
     ) -> tuple[bool, Any, str | None]:
-        url = f"{self.base_url}{path}"
+        base_url = validate_base_url(self.base_url, allow_remote=self._allow_remote)
+        url = f"{base_url}{path}"
         if params:
             encoded = urllib.parse.urlencode(
                 [(k, v) for k, v in params.items() if v is not None]
@@ -335,7 +449,14 @@ class ClaudeMemClient:
         try:
             with self._opener.open(req, timeout=self.timeout) as resp:
                 status = getattr(resp, "status", 200)
-                raw = resp.read().decode("utf-8")
+                raw_cl = resp.headers.get("Content-Length") if getattr(resp, "headers", None) else None
+                expected_length: int | None = None
+                if isinstance(raw_cl, str) and raw_cl.strip().isdigit():
+                    expected_length = int(raw_cl.strip())
+                    if expected_length > _MAX_RESPONSE_BYTES:
+                        logger.warning(f"Claude-Mem response exceeds limit ({expected_length} bytes) on {method} {path}")
+                        return False, None, "response_too_large"
+                raw_bytes = resp.read(_MAX_RESPONSE_BYTES + 1)
         except urllib.error.HTTPError as exc:
             logger.warning(f"Claude-Mem HTTP {exc.code} on {method} {path}")
             return False, None, f"http_{exc.code}"
@@ -343,15 +464,28 @@ class ClaudeMemClient:
             logger.warning(f"Claude-Mem offline on {method} {path}: {exc}")
             return False, None, str(exc)
 
+        if len(raw_bytes) > _MAX_RESPONSE_BYTES:
+            logger.warning(f"Claude-Mem response exceeded {_MAX_RESPONSE_BYTES} bytes on {method} {path}")
+            return False, None, "response_too_large"
+        if expected_length is not None and len(raw_bytes) < expected_length:
+            logger.warning(f"Claude-Mem truncated response ({len(raw_bytes)}/{expected_length}) on {method} {path}")
+            return False, None, "truncated_response"
+
         if not (200 <= status < 300):
             logger.warning(f"Claude-Mem unexpected status {status} on {method} {path}")
             return False, None, f"http_{status}"
+
+        try:
+            raw = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            logger.warning(f"Claude-Mem invalid UTF-8 on {method} {path}: {exc}")
+            return False, None, "invalid_utf8"
 
         if not raw.strip():
             return True, {}, None
         try:
             return True, json.loads(raw), None
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, ValueError, RecursionError) as exc:
             logger.warning(f"Claude-Mem invalid JSON on {method} {path}: {exc}")
             return False, None, "invalid_json"
 
@@ -370,7 +504,9 @@ class ClaudeMemClient:
         *,
         project: str,
         obs_type: str | None = None,
+        result_type: str | None = None,
         limit: int = 10,
+        offset: int = 0,
     ) -> dict[str, Any]:
         """Step 1 index discovery via ``GET /api/search?format=json``."""
         proj = validate_project(project)
@@ -380,11 +516,15 @@ class ClaudeMemClient:
             "limit": max(1, int(limit)),
             "format": "json",
         }
+        if offset > 0:
+            params["offset"] = int(offset)
         if obs_type is not None and obs_type.strip():
-            params["type"] = obs_type.strip()
+            params["obs_type"] = obs_type.strip()
+        if result_type is not None and result_type.strip():
+            params["type"] = result_type.strip()
 
         ok, payload, err = self._request_json("GET", "/api/search", params=params)
-        if not ok or not isinstance(payload, dict):
+        if not ok or payload is None:
             return {
                 "available": False,
                 "error": err,
@@ -395,16 +535,25 @@ class ClaudeMemClient:
                 "query": query,
             }
 
-        observations = _filter_by_project(payload.get("observations"), proj)
-        sessions = _filter_by_project(payload.get("sessions"), proj)
-        prompts = _filter_by_project(payload.get("prompts"), proj)
+        if isinstance(payload, list):
+            observations = _filter_by_project(payload, proj)
+            sessions: list[dict[str, Any]] = []
+            prompts: list[dict[str, Any]] = []
+            resp_query = query
+        elif isinstance(payload, dict):
+            observations = _filter_by_project(payload.get("observations"), proj)
+            sessions = _filter_by_project(payload.get("sessions"), proj)
+            prompts = _filter_by_project(payload.get("prompts"), proj)
+            resp_query = payload.get("query", query)
+        else:
+            observations, sessions, prompts, resp_query = [], [], [], query
         return {
             "available": True,
             "observations": observations,
             "sessions": sessions,
             "prompts": prompts,
             "totalResults": len(observations) + len(sessions) + len(prompts),
-            "query": payload.get("query", query),
+            "query": resp_query,
         }
 
     def semantic_context(
@@ -489,10 +638,10 @@ class ClaudeMemClient:
             params["query"] = query.strip()  # type: ignore[union-attr]
 
         ok, payload, err = self._request_json("GET", "/api/timeline", params=params)
-        if not ok or not isinstance(payload, dict):
+        if not ok or not isinstance(payload, dict) or payload.get("isError") is True:
             return {
                 "available": False,
-                "error": err,
+                "error": "timeline_error" if (ok and isinstance(payload, dict) and payload.get("isError") is True) else err,
                 "text": "",
                 "ids": [],
                 "content": [],
@@ -582,7 +731,7 @@ class ClaudeMemClient:
         semantic_ids: list[int] = []
         if include_semantic and len(ordered_ids) < capped_limit:
             sem_res = self.semantic_context(query, project=proj, limit=capped_limit)
-            if sem_res.get("available"):
+            if sem_res.get("available") and not sem_res.get("skipped"):
                 available = True
             semantic_ids = list(sem_res.get("ids") or [])
             for obs_id in semantic_ids:
@@ -630,11 +779,20 @@ class ClaudeMemClient:
         title: str | None = None,
         metadata: dict[str, Any] | None = None,
         cwd: str | None = None,
+        allow_save: bool | None = None,
     ) -> dict[str, Any]:
         """Explicitly save a redacted note via ``POST /api/memory/save``."""
         proj = validate_project(project)
         if not isinstance(text, str):
             raise ValueError("text must be a string")
+
+        save_enabled = self._allow_save if allow_save is None else bool(allow_save)
+        if not save_enabled:
+            return {
+                "saved": False,
+                "skipped": True,
+                "reason": "save_disabled",
+            }
 
         redacted_text = redact_secrets(text).strip()
         if not redacted_text:
@@ -661,6 +819,12 @@ class ClaudeMemClient:
         if not ok:
             return {"saved": False, "available": False, "error": err}
         if isinstance(payload, dict):
+            if (
+                payload.get("success") is False
+                or payload.get("saved") is False
+                or payload.get("ok") is False
+            ):
+                return {"saved": False, "available": True, **payload}
             return {"saved": True, "available": True, **payload}
         return {"saved": True, "available": True, "payload": payload}
 
@@ -673,11 +837,13 @@ class ClaudeMemLightRAGBridge:
         *,
         project: str | None = None,
         client: ClaudeMemClient | None = None,
+        allow_save: bool = False,
     ) -> None:
         self._explicit_project = (
             validate_project(project) if project is not None else None
         )
-        self.client = client or ClaudeMemClient()
+        self.client = client or ClaudeMemClient(allow_save=allow_save)
+        self._allow_save = bool(allow_save) or bool(getattr(self.client, "_allow_save", False))
 
     def _resolve_project(self, rag: Any = None) -> str:
         if self._explicit_project is not None:
@@ -755,6 +921,7 @@ class ClaudeMemLightRAGBridge:
         title: str | None = None,
         metadata: dict[str, Any] | None = None,
         cwd: str | None = None,
+        allow_save: bool | None = None,
     ) -> dict[str, Any]:
         """Explicit opt-in async save to Claude-Mem with secret redaction."""
         proj = (
@@ -762,6 +929,7 @@ class ClaudeMemLightRAGBridge:
             if project is not None
             else self._resolve_project(rag)
         )
+        effective_allow = self._allow_save if allow_save is None else bool(allow_save)
         return await asyncio.to_thread(
             self.client.save_memory,
             text,
@@ -769,6 +937,7 @@ class ClaudeMemLightRAGBridge:
             title=title,
             metadata=metadata,
             cwd=cwd,
+            allow_save=effective_allow,
         )
 
     async def aingest_memory(
@@ -876,7 +1045,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             return 0
         if args.command == "save":
-            res = client.save_memory(args.text, project=args.project, title=args.title)
+            res = client.save_memory(
+                args.text, project=args.project, title=args.title, allow_save=True
+            )
             print_json(res, indent=2)
             return 0 if res.get("saved") or res.get("skipped") else 1
     except ValueError as exc:

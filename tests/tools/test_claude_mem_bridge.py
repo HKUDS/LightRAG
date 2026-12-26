@@ -21,6 +21,7 @@ from lightrag.tools.claude_mem_bridge import (
     ClaudeMemLightRAGBridge,
     claude_mem_mcp_config,
     main,
+    parse_observation_ids,
     redact_payload_value,
     redact_secrets,
 )
@@ -407,7 +408,13 @@ def test_pre_save_redaction_patterns(raw_text, expected_absent, expected_present
 
 
 def test_save_memory_redacts_text_title_and_metadata(loopback_server):
-    client = ClaudeMemClient(base_url=loopback_server.base_url)
+    # Disabled by default: zero network calls without explicit opt-in
+    default_client = ClaudeMemClient(base_url=loopback_server.base_url)
+    blocked = default_client.save_memory("regular note", project="alpha-ws")
+    assert blocked == {"saved": False, "skipped": True, "reason": "save_disabled"}
+    assert loopback_server.requests == []
+
+    client = ClaudeMemClient(base_url=loopback_server.base_url, allow_save=True)
 
     # Empty after <private> stripping (including unclosed dangling tags) must not hit network
     for all_private in (
@@ -477,7 +484,7 @@ def test_offline_graceful_degradation(loopback_server):
     assert rec.available is False
     assert rec.observations == []
     assert rec.context_text == ""
-    save_res = offline_client.save_memory("note", project="alpha-ws")
+    save_res = offline_client.save_memory("note", project="alpha-ws", allow_save=True)
     assert save_res["saved"] is False
 
     # HTTP 500 & malformed JSON degradation
@@ -492,9 +499,24 @@ def test_offline_graceful_degradation(loopback_server):
 def test_invalid_base_url_and_metadata_redaction_helper():
     with pytest.raises(ValueError):
         ClaudeMemClient(base_url="file:///etc/passwd")
+    with pytest.raises(ValueError):
+        ClaudeMemClient(base_url="https://user:pass@127.0.0.1:37777")
+    with pytest.raises(ValueError):
+        ClaudeMemClient(base_url="https://example.com")
+    with pytest.raises(ValueError):
+        ClaudeMemClient(base_url="http://example.com", allow_remote=True)
+    remote = ClaudeMemClient(base_url="https://cmem.example.com", allow_remote=True)
+    assert remote.base_url == "https://cmem.example.com"
+    with pytest.raises(ValueError):
+        ClaudeMemClient(base_url="http://127.0.0.1:37777", token="bad\ntoken")
     assert redact_payload_value({"Bearer secret123": ("sk-1234567890", 42)}) == {
         "Bearer [REDACTED]": ["[REDACTED_API_KEY]", 42]
     }
+    # Quote-aware linear <private> scanner + non-alphanumeric secret boundaries
+    assert redact_secrets('ok <private note="a>b">secret</private> end') == "ok  end"
+    assert redact_secrets("<private " * 4000) == ""
+    assert "sk-proj_12345678" not in redact_secrets("env_sk-proj_12345678")
+    assert parse_observation_ids("User Prompt #999\n- #101 fix\n- #102 test") == [101, 102]
 
 
 @dataclass
@@ -541,7 +563,9 @@ async def test_lightrag_bridge_aquery_ingest_and_offline_fallback(loopback_serve
     # Explicit opt-in save note (using rag.workspace fallback, and fail closed when omitted)
     with pytest.raises(ValueError, match="project"):
         await bridge.asave_note("Missing project fails closed")
-    saved = await bridge.asave_note("Finding with bearer secret_tok_999", rag=rag)
+    saved = await bridge.asave_note(
+        "Finding with bearer secret_tok_999", rag=rag, allow_save=True
+    )
     assert saved["saved"] is True
     assert "secret_tok_999" not in json.dumps(loopback_server.requests[-1]["body"])
 
@@ -610,3 +634,29 @@ def test_mcp_config_and_cli(loopback_server, capsys):
     )
     save_out = json.loads(capsys.readouterr().out)
     assert save_out["saved"] is True
+
+
+def test_security_edge_cases_timeline_error_and_2xx_save_refusal(loopback_server):
+    client = ClaudeMemClient(base_url=loopback_server.base_url, allow_save=True)
+    # Timeline isError: true must fail closed
+    loopback_server.raw_override["/api/timeline"] = json.dumps(
+        {"isError": True, "content": [{"type": "text", "text": "#101 leaked"}]}
+    ).encode("utf-8")
+    tl = client.timeline(project="alpha-ws", anchor=101)
+    assert tl["available"] is False
+    assert tl["ids"] == []
+    loopback_server.raw_override.pop("/api/timeline", None)
+
+    # 2xx save refusal must report saved=False
+    loopback_server.raw_override["/api/memory/save"] = json.dumps(
+        {"success": False, "reason": "policy"}
+    ).encode("utf-8")
+    denied = client.save_memory("note", project="alpha-ws")
+    assert denied["saved"] is False
+    loopback_server.raw_override.pop("/api/memory/save", None)
+
+    # obs_type vs result_type query params
+    client.search("test", project="alpha-ws", obs_type="bugfix", result_type="observations")
+    search_q = loopback_server.requests[-1]["query"]
+    assert search_q["obs_type"] == ["bugfix"]
+    assert search_q["type"] == ["observations"]
