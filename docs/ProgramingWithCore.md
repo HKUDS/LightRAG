@@ -409,6 +409,23 @@ return only rows whose `full_doc_id` is in the set, each row carrying
 the selection.
 
 
+### Combining graph results with an external retriever
+
+If your application already searches a vector or full-text index, use
+`await rag.aquery_data(question, QueryParam(mode="hybrid", enable_rerank=False))`
+to get graph evidence before reranking the combined set. This skips answer
+generation. Hybrid search still needs entity and relationship vectors and
+can call the keyword model unless you supply keywords.
+
+Run the [offline example](../examples/merge_retrieval_results.py) with
+`python -m examples.merge_retrieval_results` from the repository root after
+installing LightRAG. It supplies both keyword lists and uses a temporary graph.
+Replace `vector_hits` and `text_hits` with your own `content`, `file_path` and
+`chunk_id` rows. The same passage from two indexes becomes one reranking
+candidate with both sources. A nonempty LightRAG `reference_id` identifies a
+file in this query's `result["data"]["references"]`, so several chunks can
+share it. The original entities and relationships remain in `result["data"]`.
+
 ### Streaming queries
 
 Use `aquery(..., QueryParam(stream=True))` from async code and consume the
