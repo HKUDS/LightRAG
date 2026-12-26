@@ -936,14 +936,66 @@ Read this way, each of the three files above peaks at 625 MiB.
   a CJK character from two to six.
 - **Write with `ensure_ascii=True`.** It does nothing for a file already on
   disk until that file is next rewritten, it doubles CJK text on disk (three
-  bytes to six), and the vector snapshot is written by `nano_vectordb`, not by
-  this package.
+  bytes to six), and it would change the bytes of the vector snapshot.
 - **A parser that needs no `str`.** A streaming or bytes-native JSON library is
   a new dependency for storages kept for small-scale use.
 - **Subclass `NanoVectorDB` instead of replacing `dbs.load_storage`.** The
   library's `__post_init__` resolves `load_storage` from its module globals and
   offers no hook, so a subclass would re-implement the constructor and have to
   follow the library's changes to it.
+
+## Writing a vector snapshot
+
+`NanoVectorDBStorage` commits through `NanoVectorDB.save()`, which
+`_save_nano_storage` replaces on the class. The library's version turns the
+whole matrix into one base64 string and hands it to `json.dump`. During a save
+that holds several copies of the encoded matrix, about four times the matrix on
+top of the matrix itself, and the encode is a few single C calls that keep the
+GIL, so the event loop stops even though the save runs in the storage-IO pool.
+
+`_save_nano_storage` writes the same document with the matrix encoded in 3 MiB
+blocks. Everything else still goes through `json.dump`.
+
+For a 252 MiB snapshot (30000 rows of 1024 dimensions, CPython 3.12, Linux) the
+memory a save adds goes from 469 MiB to 9 MiB, and the longest time another
+thread waits for the GIL from 1.35 s to under 0.02 s.
+
+### Invariants
+
+- **Same bytes.** The file is byte-identical to the library's, so snapshots
+  written before and after are interchangeable.
+- **Same failures.** A record that cannot be encoded raises what `json.dump`
+  raises. `atomic_write` owns the tmp file, so a failed save leaves the previous
+  snapshot in place.
+- **The block size is a multiple of 3.** Otherwise every block ends in padding
+  and the concatenation is not the base64 of the matrix.
+
+### The write buffer
+
+Each write syscall releases the GIL. When another thread is running Python, as
+the event loop is during ingestion, taking it back can cost a whole switch
+interval (5 ms by default), and a text file with the default buffer makes a
+syscall every 8 KiB. Whether the save falls into that pattern varies from run to
+run: with one other thread busy, writing the same 151 MiB snapshot took between
+1.2 s and 18 s with the default buffer, and 0.9 s to 1.0 s with 1 MiB.
+
+### Accepted residues
+
+- The file is still rewritten whole on every commit. On a disk that is already
+  behind, the disk sets how long that takes, not this code.
+- The 3 MiB block and the 1 MiB buffer are judgment values. Neither was tuned.
+- Memory held between saves is unchanged. Only the transient shrinks.
+
+### Rejected alternatives
+
+- **Encode the rows one at a time with the C encoder.** It costs the same CPU
+  as `json.dump` over all of them, and a row of many megabytes is then held one
+  extra time and written slower.
+- **A binary or chunked file format.** It would also shrink the file, but it
+  needs a migration and breaks every reader of the current one.
+- **Subclass `NanoVectorDB`.** The client is built in one place, but the loader
+  is already replaced on the library, and one mechanism for both is easier to
+  follow.
 
 ## The file fingerprint channel
 

@@ -1,11 +1,9 @@
 """``NanoVectorDBStorage`` must not save on the event loop.
 
-Nano's commit is only a PARTIAL win from the offload, and these tests say so
-explicitly rather than overstating it. ``NanoVectorDB.save()`` base64-encodes
-the whole matrix through ``tobytes()`` + ``b64encode()`` — two single C calls
-that hold the GIL wherever they run — before a cooperative ``json.dump``. So the
-assertion here is "the loop advances during the write", never "the stall is
-gone".
+The offload alone was a partial win: ``NanoVectorDB.save()`` base64-encoded the
+whole matrix in single C calls that hold the GIL wherever they run.
+``_save_nano_storage`` replaces it and encodes in blocks; the last two tests pin
+that it writes the same bytes and never holds the encoded matrix whole.
 
 The second test is the sharper one: the save temporarily points
 ``client.storage_file`` at the tmp sibling, so a cancelled caller that returned
@@ -20,6 +18,7 @@ import json
 import logging
 import threading
 import time
+import tracemalloc
 
 import numpy as np
 import pytest
@@ -342,3 +341,58 @@ async def test_a_broken_sink_cannot_turn_a_landed_save_into_a_failure(
         persisted = json.load(f)
     assert persisted["data"], "the save did not land, so this proves nothing"
     assert set(storage._unsaved_upserts) == {"id1"}
+
+
+def _client_with(rows: int, dim: int, path) -> nano_vectordb.NanoVectorDB:
+    client = nano_vectordb.NanoVectorDB(dim, storage_file=str(path))
+    storage = getattr(client, "_NanoVectorDB__storage")
+    storage["data"] = [
+        {"__id__": f"r{i}", "content": 'á "q" \\ \n \u2028 漢 😀', "n": i, "z": None}
+        for i in range(rows)
+    ]
+    storage["matrix"] = np.random.default_rng(rows).random((rows, dim), np.float32)
+    return client
+
+
+@pytest.mark.parametrize("block_bytes", [3, 48, 3 << 20])
+@pytest.mark.parametrize(
+    ("rows", "dim"),
+    # Empty; then 4, 8 and 24 matrix bytes, for the three base64 padding cases;
+    # then a matrix of many blocks.
+    [(0, 8), (1, 1), (1, 2), (2, 3), (50, 64)],
+)
+def test_save_writes_the_bytes_the_library_writes(
+    tmp_path, rows, dim, block_bytes, monkeypatch
+):
+    """The oracle is the library's own definition: json.dump over its encoder."""
+    monkeypatch.setattr(nano_impl, "_MATRIX_BLOCK_BYTES", block_bytes)
+    path = tmp_path / "vdb.json"
+    client = _client_with(rows, dim, path)
+    client.store_additional_data(model="bge-m3", note="😀")
+    storage = getattr(client, "_NanoVectorDB__storage")
+    expected = json.dumps(
+        {
+            **storage,
+            "matrix": nano_vectordb.dbs.array_to_buffer_string(storage["matrix"]),
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+    client.save()
+
+    assert path.read_bytes() == expected
+
+
+def test_save_never_holds_the_encoded_matrix(tmp_path):
+    """Fix-proof: the library's save peaks above twice the matrix here."""
+    client = _client_with(8192, 1024, tmp_path / "vdb.json")
+    matrix_bytes = getattr(client, "_NanoVectorDB__storage")["matrix"].nbytes
+
+    tracemalloc.start()
+    try:
+        client.save()
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak < matrix_bytes / 2
