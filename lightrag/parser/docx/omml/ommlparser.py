@@ -542,7 +542,12 @@ class OMMLParser:
         # It can only stand for the whole group if it is the sole expression.
         elements = root.findall(qn("m:e"))
         if len(elements) == 1:
-            parts = [part for part in elements[0] if part.tag in self.parsers]
+            parts = [
+                part
+                for part in self._iter_content(elements[0])
+                if part.tag in self.parsers
+                or (part.tag == qn("w:r") and self._parse_word_run(part))
+            ]
             if len(parts) == 1 and parts[0].tag == qn("m:eqArr"):
                 # Only this array becomes cases. Nested arrays still need
                 # their own aligned environment for row breaks and tabs.

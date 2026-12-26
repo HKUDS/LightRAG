@@ -59,6 +59,28 @@ def _omath(body: str) -> ET.Element:
             r"\left\{ x+\begin{aligned}a=1 \\ b=2\end{aligned} \right.",
             id="array-beside-a-term",
         ),
+        pytest.param(
+            '<m:d><m:dPr><m:begChr m:val="{"/><m:endChr m:val=""/></m:dPr>'
+            f"<m:e><w:r {WORD_NS}><w:t>x+</w:t></w:r><m:eqArr>{ROWS}</m:eqArr></m:e></m:d>",
+            r"\left\{ x+\begin{aligned}a=1 \\ b=2\end{aligned} \right.",
+            id="array-beside-word-run",
+        ),
+        pytest.param(
+            '<m:d><m:dPr><m:begChr m:val="{"/><m:endChr m:val=""/></m:dPr>'
+            f'<m:e><w:ins {WORD_NS} w:id="1" w:author="a">'
+            f"<w:r><w:t>x+</w:t></w:r></w:ins><m:eqArr>{ROWS}</m:eqArr></m:e></m:d>",
+            r"\left\{ x+\begin{aligned}a=1 \\ b=2\end{aligned} \right.",
+            id="array-beside-inserted-term",
+        ),
+        pytest.param(
+            '<m:d><m:dPr><m:begChr m:val="{"/><m:endChr m:val=""/></m:dPr>'
+            f'<m:e><w:del {WORD_NS} w:id="2" w:author="a">'
+            "<m:r><m:t>x+</m:t></m:r></w:del>"
+            f'<w:moveFrom {WORD_NS} w:id="3" w:author="a">'
+            f"<w:r><w:t>y+</w:t></w:r></w:moveFrom><m:eqArr>{ROWS}</m:eqArr></m:e></m:d>",
+            r"\begin{cases} a=1 \\ b=2 \end{cases}",
+            id="array-beside-deleted-and-moved-from",
+        ),
         # Word stores an alignment point as a plain "&" in the row's runs: it
         # must reach the environment as LaTeX syntax, not as an escaped symbol.
         pytest.param(
