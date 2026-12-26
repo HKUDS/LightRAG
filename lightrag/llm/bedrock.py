@@ -179,6 +179,55 @@ def _content_policy_violation(
     return ContentPolicyViolationError(message)
 
 
+def _reasoning_content_stats(reasoning: Any) -> tuple[int, bool]:
+    """Return ``(text_len, has_reasoning)`` for a Bedrock ``reasoningContent`` block or delta."""
+    if not isinstance(reasoning, dict):
+        return 0, False
+    text = reasoning.get("text")
+    if not isinstance(text, str):
+        nested = reasoning.get("reasoningText")
+        text = nested.get("text") if isinstance(nested, dict) else None
+    if isinstance(text, str) and text:
+        return len(text), True
+    if reasoning.get("redactedContent"):
+        return 0, True
+    return 0, False
+
+
+def _empty_response_error(
+    stop_reason: str | None,
+    *,
+    output_tokens: Any,
+    reasoning_len: int,
+    has_reasoning: bool = False,
+) -> BedrockError:
+    """Build and log the diagnostic ``BedrockError`` for an empty completion."""
+    diagnostics = format_response_diagnostics(
+        stopReason=stop_reason,
+        outputTokens=output_tokens,
+        reasoning_content_len=reasoning_len,
+    )
+    reasoning_present = bool(reasoning_len) or has_reasoning
+    if stop_reason == "model_context_window_exceeded":
+        hint = "shorten the input or use a model with a larger context window"
+    elif stop_reason == "max_tokens":
+        hint = empty_length_truncated_hint(
+            "consider raising BEDROCK_LLM_MAX_TOKENS or disabling thinking mode",
+            reasoning_consumed_budget=reasoning_present,
+        )
+    elif reasoning_present:
+        hint = (
+            "model returned reasoning-only output (reasoning blocks "
+            "are discarded on this path); consider disabling "
+            "thinking mode for this role"
+        )
+    else:
+        hint = "model produced no output"
+    error_message = f"Received empty content from Bedrock API ({diagnostics}): {hint}"
+    logger.error(error_message)
+    return BedrockError(error_message)
+
+
 def _handle_bedrock_exception(e: Exception, operation: str = "Bedrock API") -> None:
     """Convert AWS Bedrock exceptions to appropriate custom exceptions.
 
@@ -421,6 +470,12 @@ async def bedrock_complete_if_cache(
       ``read_timeout``; ``None`` keeps botocore's defaults (60s each).
     - For streaming responses the read timeout bounds the wait for the next
       chunk of network data, not the total duration of the whole response.
+
+    Truncation note:
+    - A token-limit stop (``max_tokens`` or ``model_context_window_exceeded``)
+      after partial text emits a trailing empty ``TruncatedResponse`` marker.
+    - If a stream hits either limit before emitting any usable text, it raises
+      ``BedrockError`` after recording reported usage, matching non-streaming.
     """
     if enable_cot:
         logging.debug(
@@ -568,6 +623,10 @@ async def bedrock_complete_if_cache(
                 event_stream = None
                 stop_reason = None
                 guardrail_verified = False
+                has_usable_text = False
+                reasoning_len = 0
+                has_reasoning = False
+                output_tokens = None
                 try:
                     # Make the API call
                     response = await client.converse_stream(**args, **kwargs)
@@ -580,10 +639,19 @@ async def bedrock_complete_if_cache(
                             continue
 
                         if "contentBlockDelta" in event:
-                            delta = event["contentBlockDelta"].get("delta", {})
+                            delta = (event["contentBlockDelta"] or {}).get(
+                                "delta"
+                            ) or {}
                             text = delta.get("text")
                             if text:
+                                if text.strip():
+                                    has_usable_text = True
                                 yield text
+                            delta_reasoning_len, delta_has_reasoning = (
+                                _reasoning_content_stats(delta.get("reasoningContent"))
+                            )
+                            reasoning_len += delta_reasoning_len
+                            has_reasoning = has_reasoning or delta_has_reasoning
                         elif "messageStop" in event:
                             # Usage arrives on the metadata event AFTER
                             # messageStop, so a verdict is raised once the
@@ -592,6 +660,8 @@ async def bedrock_complete_if_cache(
                         elif "metadata" in event:
                             metadata = event["metadata"] or {}
                             usage = metadata.get("usage") or {}
+                            if usage.get("outputTokens") is not None:
+                                output_tokens = usage["outputTokens"]
                             if token_tracker is not None and usage:
                                 token_tracker.add_usage(_converse_usage_counts(usage))
                             if stop_reason == "guardrail_intervened":
@@ -609,6 +679,13 @@ async def bedrock_complete_if_cache(
                                 guardrail_verified = True
 
                     if stop_reason in _TRUNCATION_STOP_REASONS:
+                        if not has_usable_text:
+                            raise _empty_response_error(
+                                stop_reason,
+                                output_tokens=output_tokens,
+                                reasoning_len=reasoning_len,
+                                has_reasoning=has_reasoning,
+                            )
                         # messageStop follows the last text delta. Signal length
                         # to the Ollama-compatible routes without repeating text.
                         yield TruncatedResponse("")
@@ -719,7 +796,6 @@ async def bedrock_complete_if_cache(
             ]
             content = "".join(text_blocks) if text_blocks else None
 
-            hit_context_limit = stop_reason == "model_context_window_exceeded"
             truncated = stop_reason in _TRUNCATION_STOP_REASONS
 
             if not content or content.strip() == "":
@@ -727,45 +803,21 @@ async def bedrock_complete_if_cache(
                 # diagnosis. Name the token limit when that is the cause, so
                 # doc_status.error_msg tells the operator which knob to turn
                 # instead of just "empty content".
-                reasoning_len = sum(
-                    len(
-                        (block["reasoningContent"].get("reasoningText") or {}).get(
-                            "text"
+                reasoning_len = 0
+                has_reasoning = False
+                for block in response["output"]["message"]["content"]:
+                    if isinstance(block, dict):
+                        block_len, block_has_reasoning = _reasoning_content_stats(
+                            block.get("reasoningContent")
                         )
-                        or ""
-                    )
-                    for block in response["output"]["message"]["content"]
-                    if isinstance(block, dict)
-                    and isinstance(block.get("reasoningContent"), dict)
+                        reasoning_len += block_len
+                        has_reasoning = has_reasoning or block_has_reasoning
+                raise _empty_response_error(
+                    stop_reason,
+                    output_tokens=usage.get("outputTokens"),
+                    reasoning_len=reasoning_len,
+                    has_reasoning=has_reasoning,
                 )
-                diagnostics = format_response_diagnostics(
-                    stopReason=stop_reason,
-                    outputTokens=usage.get("outputTokens"),
-                    reasoning_content_len=reasoning_len,
-                )
-                if hit_context_limit:
-                    hint = (
-                        "shorten the input or use a model with a larger context window"
-                    )
-                elif stop_reason == "max_tokens":
-                    hint = empty_length_truncated_hint(
-                        "consider raising BEDROCK_LLM_MAX_TOKENS or disabling "
-                        "thinking mode",
-                        reasoning_consumed_budget=bool(reasoning_len),
-                    )
-                elif reasoning_len:
-                    hint = (
-                        "model returned reasoning-only output (reasoning blocks "
-                        "are discarded on this path); consider disabling "
-                        "thinking mode for this role"
-                    )
-                else:
-                    hint = "model produced no output"
-                error_message = (
-                    f"Received empty content from Bedrock API ({diagnostics}): {hint}"
-                )
-                logger.error(error_message)
-                raise BedrockError(error_message)
 
             # Flag token-limit truncation (Converse API stopReason ==
             # "max_tokens" or "model_context_window_exceeded") so the cache
