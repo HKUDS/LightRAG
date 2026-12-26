@@ -637,6 +637,8 @@ async def gemini_complete_if_cache(
         of text chunks if streaming. COT content is wrapped in <think>...</think> tags.
 
     Raises:
+        EmptyTruncatedResponseError: If MAX_TOKENS is reached without usable
+            output. A stream that already emitted text keeps its truncation marker.
         RuntimeError: If the response from Gemini is empty.
         ValueError: If API key is not provided or configured.
         ContentPolicyViolationError: If provider moderation rejected the prompt
@@ -723,6 +725,47 @@ async def gemini_complete_if_cache(
     if config_obj is not None:
         request_kwargs["config"] = config_obj
 
+    def _empty_response_error(
+        finish_reason: Any, usage_metadata: Any, thought_len: int
+    ) -> Exception:
+        """Diagnose an empty Gemini response the way the OpenAI binding does.
+
+        The exception TYPE selects the retry policy: token-limit exhaustion is
+        deterministic for a given prompt and output budget, so it returns
+        ``EmptyTruncatedResponseError`` — absent from the retry predicate —
+        and fails after ONE request instead of buying two more full-budget
+        generations plus backoff. Every other empty response keeps the
+        retryable ``InvalidResponseError``: those are sampling artifacts a
+        fresh attempt can genuinely fix.
+        """
+        length_limited = finish_reason == types.FinishReason.MAX_TOKENS
+        diagnostics = format_response_diagnostics(
+            finish_reason=getattr(finish_reason, "name", finish_reason),
+            candidates_token_count=getattr(
+                usage_metadata, "candidates_token_count", None
+            ),
+            thoughts_token_count=getattr(usage_metadata, "thoughts_token_count", None),
+            thought_len=thought_len,
+        )
+        if length_limited:
+            hint = empty_length_truncated_hint(
+                "consider raising GEMINI_LLM_MAX_OUTPUT_TOKENS or disabling "
+                "thinking mode",
+                reasoning_consumed_budget=bool(thought_len),
+            )
+        elif thought_len:
+            hint = (
+                "model returned reasoning-only output (thoughts are stripped "
+                "on this path); consider disabling thinking mode for this role"
+            )
+        else:
+            hint = "model produced no output"
+        message = f"Received empty content from Gemini API ({diagnostics}): {hint}"
+        logger.error(message)
+        if length_limited:
+            return EmptyTruncatedResponseError(message)
+        return InvalidResponseError(message)
+
     if stream:
         # The SDK request starts on first iteration, so fetch one chunk inside
         # this retry-decorated coroutine. Later failures stay with the consumer
@@ -744,6 +787,7 @@ async def gemini_complete_if_cache(
             cot_active = False
             cot_started = False
             initial_content_seen = False
+            hidden_thought_len = 0
             length_limited = False
             usage_metadata = None
             regular_decoder = StreamingUnicodeDecoder()
@@ -813,7 +857,9 @@ async def gemini_complete_if_cache(
                                 yield text
                     else:
                         # COT disabled - only yield regular content
+                        hidden_thought_len += len(thought_text.strip())
                         if regular_text:
+                            initial_content_seen = True
                             if text := regular_decoder.feed(regular_text):
                                 yield text
 
@@ -826,6 +872,13 @@ async def gemini_complete_if_cache(
                     yield "</think>"
                     cot_active = False
                 if length_limited:
+                    # The marker only makes sense after partial output reached the caller.
+                    if not initial_content_seen and not cot_started:
+                        raise _empty_response_error(
+                            types.FinishReason.MAX_TOKENS,
+                            usage_metadata,
+                            hidden_thought_len,
+                        )
                     logger.warning(
                         "Gemini stream truncated by token limit "
                         "(finish_reason=MAX_TOKENS), returning partial content"
@@ -913,47 +966,10 @@ async def gemini_complete_if_cache(
         logger.error(message)
         raise ContentPolicyViolationError(message)
 
-    def _empty_response_error(thought_len: int) -> Exception:
-        """Diagnose an empty Gemini response the way the OpenAI binding does.
-
-        The exception TYPE selects the retry policy: token-limit exhaustion is
-        deterministic for a given prompt and output budget, so it returns
-        ``EmptyTruncatedResponseError`` — absent from the retry predicate —
-        and fails after ONE request instead of buying two more full-budget
-        generations plus backoff. Every other empty response keeps the
-        retryable ``InvalidResponseError``: those are sampling artifacts a
-        fresh attempt can genuinely fix.
-        """
-        usage_metadata = getattr(response, "usage_metadata", None)
-        diagnostics = format_response_diagnostics(
-            finish_reason=getattr(finish_reason, "name", finish_reason),
-            candidates_token_count=getattr(
-                usage_metadata, "candidates_token_count", None
-            ),
-            thoughts_token_count=getattr(usage_metadata, "thoughts_token_count", None),
-            thought_len=thought_len,
-        )
-        if length_limited:
-            hint = empty_length_truncated_hint(
-                "consider raising GEMINI_LLM_MAX_OUTPUT_TOKENS or disabling "
-                "thinking mode",
-                reasoning_consumed_budget=bool(thought_len),
-            )
-        elif thought_len:
-            hint = (
-                "model returned reasoning-only output (thoughts are stripped "
-                "on this path); consider disabling thinking mode for this role"
-            )
-        else:
-            hint = "model produced no output"
-        message = f"Received empty content from Gemini API ({diagnostics}): {hint}"
-        logger.error(message)
-        if length_limited:
-            return EmptyTruncatedResponseError(message)
-        return InvalidResponseError(message)
-
     if not final_text:
-        raise _empty_response_error(len((thought_text or "").strip()))
+        raise _empty_response_error(
+            finish_reason, usage, len((thought_text or "").strip())
+        )
 
     if "\\u" in final_text:
         final_text = safe_unicode_decode(final_text.encode("utf-8"))
@@ -966,7 +982,9 @@ async def gemini_complete_if_cache(
     # empty before it, so it raises the same way the enable_cot=False path
     # does: fail fast on the token limit, retry otherwise.
     if not final_text.strip():
-        raise _empty_response_error(len((thought_text or "").strip()))
+        raise _empty_response_error(
+            finish_reason, usage, len((thought_text or "").strip())
+        )
 
     # Flag token-limit truncation so the cache layer skips persisting partial
     # output. Must stay the last transformation of final_text: any later
