@@ -535,6 +535,16 @@ async def test_cli_insert_text_stdin_and_multi_file_upload(
         await dispatch_command(fake, stdin_args, stdin=bad_stdin)  # type: ignore[arg-type]
     assert fake.calls == []
 
+    # A redirected descriptor can exist but be open only for writing.
+    with (tmp_path / "output.txt").open("w", encoding="utf-8") as write_only:
+        with pytest.raises(LightRAGValidationError, match="Cannot read stdin"):
+            await dispatch_command(fake, stdin_args, stdin=write_only)  # type: ignore[arg-type]
+    closed = io.StringIO()
+    closed.close()
+    with pytest.raises(LightRAGValidationError, match="Cannot read stdin"):
+        await dispatch_command(fake, stdin_args, stdin=closed)  # type: ignore[arg-type]
+    assert fake.calls == []
+
     # Python leaves sys.stdin unset when the invoking shell closes fd 0.
     with monkeypatch.context() as stdin_context:
         stdin_context.setattr("sys.stdin", None)
