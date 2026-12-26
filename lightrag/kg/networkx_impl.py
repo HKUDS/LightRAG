@@ -1441,17 +1441,19 @@ class NetworkXStorage(BaseGraphStorage):
         Same rule as :meth:`iter_labels`: do not mutate the graph while the
         generator is suspended between batches.
         """
+        async for batch in self.iter_edge_records(batch_size):
+            yield [dict(props, source=s, target=t) for s, t, props in batch]
+
+    async def iter_edge_records(self, batch_size: int):
+        """Keep endpoints separate from stored properties named source or target."""
         if batch_size <= 0:
             raise ValueError("batch_size must be positive")
         graph = await self._get_graph()
-        batch: list[dict] = []
+        batch: list[tuple[str, str, dict]] = []
         for source, target, edge_data in _walk_live_view(
             graph.edges(data=True), "iter_edges"
         ):
-            edge = edge_data.copy()
-            edge["source"] = source
-            edge["target"] = target
-            batch.append(edge)
+            batch.append((source, target, edge_data.copy()))
             if len(batch) == batch_size:
                 yield batch
                 batch = []
