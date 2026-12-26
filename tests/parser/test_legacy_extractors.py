@@ -584,7 +584,13 @@ def test_extract_text_pptx_reads_tables_and_chart_titles_in_shape_order():
         ).chart
 
     add_chart()  # A chart without a title contributes no line.
-    add_chart().chart_title.text_frame.text = "Units sold\vQuarterly"
+    chart = add_chart()
+    chart.chart_title.text_frame.text = "Units sold\vQuarterly"
+    chart.category_axis.axis_title.text_frame.text = "Period"
+    chart.value_axis.axis_title.text_frame.text = "Volume\v(thousands)"
+    hidden = add_chart().value_axis
+    hidden.axis_title.text_frame.text = "Hidden axis"
+    hidden.visible = False
     linked = add_chart().chart_title
     linked.element.insert(
         0,
@@ -622,7 +628,7 @@ def test_extract_text_pptx_reads_tables_and_chart_titles_in_shape_order():
         "Metric\t\tNotes\n"
         "Latency\t12&emsp;&emsp;ms\tp95<br>p99<br>tail\\\\ref\n"
         "Wrapped table\n"
-        "Units sold\nQuarterly\nProjected units\nFooter\n"
+        "Units sold\nQuarterly\nPeriod\nVolume\n(thousands)\nProjected units\nFooter\n"
     )
 
 

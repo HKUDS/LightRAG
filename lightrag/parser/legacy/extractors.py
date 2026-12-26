@@ -384,7 +384,8 @@ def _extract_pptx(file_bytes: bytes) -> str:
     is not repeated on the rows it spans: the output would then grow with the
     row count rather than with the XML, and no budget bounds it here.
 
-    Read a chart title from its rich text or cached cell value. Do not open
+    Read chart and visible axis titles from rich text or cached cell values.
+    Keep axis titles in plot order after the chart title. Do not open
     the source workbook or infer a title from the series data. Repeated
     references to one chart count toward a document-wide title expansion limit.
     A chart frame that does not resolve to a chart part (no relationship, an
@@ -400,6 +401,7 @@ def _extract_pptx(file_bytes: bytes) -> str:
     out. A slide without a notes page, or with empty notes, adds nothing.
     """
     from pptx import Presentation  # type: ignore
+    from pptx.chart.axis import AxisTitle
     from pptx.exc import InvalidXmlError
     from pptx.parts.chart import ChartPart
     from pptx.shapes.group import GroupShape
@@ -423,14 +425,25 @@ def _extract_pptx(file_bytes: bytes) -> str:
                 )
             return line
 
-        text = ""
-        if part.chart.has_title:
-            title = part.chart.chart_title
+        chart = part.chart
+        titles = [chart.chart_title] if chart.has_title else []
+        # Walk the actual axes so charts with secondary axes or no axes work too.
+        # An empty c:delete means true, just like an explicit val="1".
+        for element in chart.element.xpath(
+            "c:chart/c:plotArea/*[self::c:catAx or self::c:dateAx or "
+            "self::c:valAx or self::c:serAx]"
+            "[not(c:delete[not(@val='0' or @val='false')])]/c:title"
+        ):
+            titles.append(AxisTitle(element))
+        lines = []
+        for title in titles:
             if title.has_text_frame:
                 text = title.text_frame.text
             else:
                 text = title.element.xpath("string(c:tx/c:strRef/c:strCache/c:pt/c:v)")
-        line = text.replace("\v", "\n") + "\n" if text else ""
+            if text:
+                lines.append(text.replace("\v", "\n") + "\n")
+        line = "".join(lines)
         title_lines[part] = line
         return line
 
