@@ -1678,6 +1678,13 @@ _HTML_CASES = {
         "<p>\u3000\u3000\u6bb5\u3000\u843d</p>",
         "abc, link.\n1 < 2 3\n\u3000\u3000\u6bb5\u3000\u843d",
     ),
+    "image_only_cells_keep_their_text_alternatives": (
+        "html",
+        '<table><tr><td>Plan<td><img src="chart.png" alt="A &amp; B">'
+        '<td><img alt="" src="spacer.gif"><td><img src="dot.png">'
+        '<td>End</table><template><img alt="hidden"></template>',
+        "Plan\tA & B\t\t\tEnd",
+    ),
     "table_rows_keep_their_columns": (
         "html",
         "<table><tr><th>Name<th>Team<th>Note"

@@ -1272,7 +1272,12 @@ class _HtmlTextExtractor(HTMLParser):
         if self._skipped_depth:
             return
         self._in_rcdata = tag in _HTML_RCDATA_TAGS
-        if tag in ("td", "th"):
+        if tag == "img":
+            # HTMLParser already decoded character references in attributes.
+            alt = next((value for name, value in attrs if name == "alt"), None)
+            if alt:
+                self.handle_data(alt)
+        elif tag in ("td", "th"):
             self._start_cell(attrs)
         elif tag in _HTML_BLOCK_TAGS:
             if tag == "table":
@@ -1362,9 +1367,10 @@ class _HtmlTextExtractor(HTMLParser):
 def _extract_html(file_bytes: bytes) -> str:
     """Extract the text of an HTML page, without its markup, scripts and styles.
 
-    The page title comes first. Each block element and table row is on its own
-    line, and the cells of a row are joined by tabs; the columns and rows a merged
-    cell covers stay empty. Whitespace is collapsed as a browser does, except inside ``<pre>``.
+    The page title comes first. Images contribute their alt text, if present.
+    Each block element and table row is on its own line. Tabs separate cells,
+    and the columns and rows a merged cell covers stay empty. Whitespace is
+    collapsed as a browser does, except inside ``<pre>``.
 
     Blocks inside one table cell keep their line breaks instead of being
     escaped like a DOCX cell: pages laid out with tables hold whole documents
