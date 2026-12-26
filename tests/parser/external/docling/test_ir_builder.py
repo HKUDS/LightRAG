@@ -401,10 +401,13 @@ def test_docling_adapter_visits_text_children_for_modalities(
 
 def test_docling_adapter_inline_group_joins_children(tmp_path: Path) -> None:
     texts = [
-        _text_item(label="section_header", text="S", level=1, self_ref="#/texts/0"),
+        _text_item(label="title", text="", self_ref="#/texts/0"),
         _text_item(label="text", text="hello", self_ref="#/texts/1"),
         _text_item(label="text", text="world", self_ref="#/texts/2"),
+        _text_item(label="section_header", text="S", level=1, self_ref="#/texts/3"),
     ]
+    # An empty Word title can own a formatted paragraph and the next section.
+    texts[0]["children"] = [{"$ref": "#/groups/0"}, {"$ref": "#/texts/3"}]
     groups = [
         {
             "self_ref": "#/groups/0",
@@ -416,21 +419,33 @@ def test_docling_adapter_inline_group_joins_children(tmp_path: Path) -> None:
     raw_dir = _write_doc(
         tmp_path,
         _doc(
-            body_children=["#/texts/0", "#/groups/0"],
+            body_children=["#/texts/0"],
             texts=texts,
             groups=groups,
         ),
     )
-    ir = DoclingIRBuilder().normalize_from_workdir(raw_dir, document_name="demo.pdf")
-    assert "hello world" in ir.blocks[0].content_template
+    ir = DoclingIRBuilder().normalize_from_workdir(raw_dir, document_name="demo.docx")
+    paragraph, section = ir.blocks
+    assert ir.doc_title == "demo"
+    assert (paragraph.level, paragraph.content_template) == (0, "hello world")
+    assert (section.heading, section.parent_headings) == ("S", [])
 
 
+@pytest.mark.parametrize(
+    ("heading", "before", "after", "expected"),
+    [
+        ("S", "alpha", "omega", "## S\nalpha {{EQI:eq1}} omega"),
+        ("", "Area(", ")", "## Area({{EQI:eq1}})"),
+        ("", "Limit ", " volts", "## Limit {{EQI:eq1}} volts"),
+    ],
+    ids=["body", "heading-tight", "heading-spaced"],
+)
 def test_docling_adapter_inline_group_emits_inline_formula(
-    tmp_path: Path,
+    tmp_path: Path, heading: str, before: str, after: str, expected: str
 ) -> None:
     texts = [
-        _text_item(label="section_header", text="S", level=1, self_ref="#/texts/0"),
-        _text_item(label="text", text="alpha", self_ref="#/texts/1"),
+        _text_item(label="section_header", text=heading, level=1, self_ref="#/texts/0"),
+        _text_item(label="text", text=before, self_ref="#/texts/1"),
         _text_item(
             label="formula",
             text="x_i",
@@ -441,12 +456,18 @@ def test_docling_adapter_inline_group_emits_inline_formula(
         ),
         _text_item(
             label="text",
-            text="omega",
+            text=after,
             self_ref="#/texts/3",
             page_no=2,
             bbox=(45.0, 80.0, 90.0, 60.0),
         ),
+        _text_item(label="title", text="Guide", self_ref="#/texts/4"),
+        _text_item(label="text", text="Calibrate.", self_ref="#/texts/5"),
+        _text_item(label="section_header", text="Shipping", self_ref="#/texts/6"),
     ]
+    # Word puts the heading runs first, then the paragraphs of the section.
+    texts[0]["children"] = [{"$ref": "#/groups/0"}, {"$ref": "#/texts/5"}]
+    texts[5]["prov"] = []
     # The first word has no location. The formula and the last word do.
     texts[1]["prov"] = []
     groups = [
@@ -464,14 +485,18 @@ def test_docling_adapter_inline_group_emits_inline_formula(
     raw_dir = _write_doc(
         tmp_path,
         _doc(
-            body_children=["#/texts/0", "#/groups/0"],
+            body_children=["#/texts/4", "#/texts/0", "#/texts/6"],
             texts=texts,
             groups=groups,
         ),
     )
-    ir = DoclingIRBuilder().normalize_from_workdir(raw_dir, document_name="demo.pdf")
-    block = ir.blocks[0]
-    assert "alpha {{EQI:eq1}} omega" in block.content_template
+    ir = DoclingIRBuilder().normalize_from_workdir(raw_dir, document_name="demo.docx")
+    title, block, following = ir.blocks
+    assert not title.equations
+    assert block.heading == (heading or f"{before}x_i{after}")
+    assert (block.level, block.parent_headings) == (2, ["Guide"])
+    assert block.content_template == f"{expected}\nCalibrate."
+    assert following.content_template == "## Shipping"
     assert [eq.is_block for eq in block.equations] == [False]
     assert block.equations[0].latex == "x_i"
     assert [(p.anchor, p.range) for p in block.positions] == [

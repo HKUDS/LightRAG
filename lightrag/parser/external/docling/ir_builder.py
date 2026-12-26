@@ -325,7 +325,8 @@ class DoclingIRBuilder:
                     label,
                 )
             if label == "inline":
-                _handle_inline_group(group)
+                items = _inline_items(group)
+                _append_text(_render_inline(items))
                 return
             _visit_children(group)
 
@@ -334,13 +335,8 @@ class DoclingIRBuilder:
                 ref = _ref_str(child_ref)
                 _visit_ref(ref)
 
-        def _handle_inline_group(group: dict) -> None:
-            """``inline`` groups concatenate text and inline formulas on one line.
-
-            Every child that contributes a piece records its own positions: a
-            child without ``prov`` must not drop the boxes of the others.
-            """
-            buf: list[str] = []
+        def _inline_items(group: dict) -> list[dict]:
+            items = []
             for child_ref in group.get("children") or []:
                 ref = _ref_str(child_ref)
                 if ref in consumed_refs:
@@ -353,18 +349,40 @@ class DoclingIRBuilder:
                 if _ref_kind(ref) != "texts":
                     continue
                 visited.add(ref)
+                items.append(child)
+            return items
+
+        def _render_inline(items: list[dict], *, heading: bool = False) -> str:
+            """Register formulas and positions in the block that owns the line."""
+            buf: list[str] = []
+            for child in items:
                 label = str(child.get("label") or "").lower()
                 piece = (
                     _make_equation_placeholder(child, is_block=False)
                     if label == "formula"
-                    else _text_of(child)
+                    else _text_of(child, keep_whitespace=heading)
                 )
                 if piece:
                     buf.append(piece)
                     _record_positions(child)
-            line = " ".join(buf).strip()
-            if line:
-                _append_text(line)
+            separator = "" if heading else " "
+            return separator.join(buf).strip()
+
+        def _heading_inline_items(item: dict) -> list[dict]:
+            # Word stores a heading with equations in its first inline group.
+            # Later children are the section body, even if they too are inline.
+            ref = next(_iter_refs(item.get("children")), "")
+            if ref in visited or ref in consumed_refs or _ref_kind(ref) != "groups":
+                return []
+            group = ref_index.get(ref)
+            if (
+                group is None
+                or _content_layer(group) != "body"
+                or str(group.get("label") or "").lower() != "inline"
+            ):
+                return []
+            visited.add(ref)
+            return _inline_items(group)
 
         def _handle_text(item: dict) -> None:
             nonlocal doc_title
@@ -373,7 +391,17 @@ class DoclingIRBuilder:
 
             # Heading?
             heading_level = _docling_heading_level(label, item)
-            if heading_level > 0 and text:
+            if heading_level > 0:
+                inline = []
+                if not text and label == "section_header":
+                    inline = _heading_inline_items(item)
+                    # Word's heading runs carry their own boundary whitespace.
+                    text = "".join(
+                        _text_of(child, keep_whitespace=True) for child in inline
+                    ).strip()
+                if not text:
+                    _visit_children(item)
+                    return
                 clean_heading = strip_heading_markdown_prefix(text)
                 while heading_stack and heading_stack[-1][0] >= heading_level:
                     heading_stack.pop()
@@ -384,8 +412,9 @@ class DoclingIRBuilder:
                 # A heading with no following body becomes a standalone block
                 # whose content is just the heading line.
                 _flush_block()
-                _open_block(clean_heading, heading_level, parents, text)
                 _record_positions(item)
+                line = _render_inline(inline, heading=True) if inline else text
+                _open_block(clean_heading, heading_level, parents, line)
                 if not doc_title and heading_level == 1:
                     doc_title = clean_heading
                 _visit_children(item)
@@ -693,10 +722,10 @@ def _content_layer(item: dict) -> str:
     return str(item.get("content_layer") or "body").lower()
 
 
-def _text_of(item: dict) -> str:
+def _text_of(item: dict, *, keep_whitespace: bool = False) -> str:
     for key in ("text", "orig", "content"):
         v = item.get(key)
-        if isinstance(v, str) and v.strip():
+        if isinstance(v, str) and v and (keep_whitespace or v.strip()):
             return v
     return ""
 
