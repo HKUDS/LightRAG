@@ -457,11 +457,60 @@ def _attribute_losses(
     return evidence
 
 
+def _evidence_labels(key: str, case: dict) -> tuple[list[str], dict[str, list[str]]]:
+    """Use the union of a question's alternatives for ordinary chunk diagnostics."""
+    labels = case.get("expected_chunk_ids", [])
+    if not isinstance(labels, list) or not all(map(_valid_id, labels)):
+        raise ValueError(
+            f"{key}: expected_chunk_ids must be a list of non-blank strings"
+        )
+    groups = case.get("expected_evidence_groups", {})
+    if "expected_evidence_groups" in case:
+        if "expected_chunk_ids" in case:
+            raise ValueError(
+                f"{key}: use either expected_chunk_ids or expected_evidence_groups"
+            )
+        if (
+            not isinstance(groups, dict)
+            or not groups
+            or not all(
+                _valid_id(group)
+                and isinstance(ids, list)
+                and ids
+                and all(map(_valid_id, ids))
+                for group, ids in groups.items()
+            )
+        ):
+            raise ValueError(
+                f"{key}: expected_evidence_groups needs non-blank group IDs "
+                "and non-empty lists of chunk IDs"
+            )
+        labels = [cid for ids in groups.values() for cid in ids]
+    return labels, groups
+
+
+def _group_outcome(alternatives: list[str], evidence: dict[str, str]) -> str:
+    """A fact survives until its last supporting chunk drops out."""
+    outcomes = {evidence[cid] for cid in alternatives}
+    if "retained" in outcomes:
+        return "retained"
+    if "unknown" in outcomes:
+        return "unknown"
+    # A label absent from the initial candidates was lost before every
+    # later stage. Trace keys may arrive in any order.
+    for stage in reversed(_STAGES[1:]):
+        if stage in outcomes:
+            return stage
+    return "not_retrieved"
+
+
 def diagnose_evidence(dataset: dict, traces: dict) -> dict[str, Any]:
     """Match labeled chunks against a single saved run from the same index.
 
     Count each (question, chunk) once. Only final_context confirms retention.
     Coverage counts questions with a known outcome for every labeled chunk.
+    Optional evidence groups score each required fact once. A question needs
+    a known outcome for every group to enter the batch completion rate.
     """
     for batch in (dataset, traces):
         if not isinstance(batch, dict) or not _valid_id(batch.get("snapshot_id")):
@@ -479,13 +528,10 @@ def diagnose_evidence(dataset: dict, traces: dict) -> dict[str, Any]:
         name: dict(entered=0, lost=0, observed_questions=0, lost_question_ids=[])
         for name in _STAGES
     }
+    group_counts = Counter()
     labeled = covered = 0
     for key, case in cases.items():
-        labels = case.get("expected_chunk_ids", [])
-        if not isinstance(labels, list) or not all(map(_valid_id, labels)):
-            raise ValueError(
-                f"{key}: expected_chunk_ids must be a list of non-blank strings"
-            )
+        labels, groups = _evidence_labels(key, case)
         status, observed = _read_trace(responses.get(key, {}))
         if not labels:
             status = (
@@ -499,6 +545,19 @@ def diagnose_evidence(dataset: dict, traces: dict) -> dict[str, Any]:
             "observed_stages": list(observed),
             "evidence": evidence,
         }
+        if groups:
+            outcomes = {
+                group: _group_outcome(ids, evidence) for group, ids in groups.items()
+            }
+            results[key]["evidence_groups"] = outcomes
+            if "unknown" in outcomes.values():
+                results[key]["group_recall"] = None
+                group_counts["unknown"] += 1
+            else:
+                retained = sum(value == "retained" for value in outcomes.values())
+                results[key]["group_recall"] = retained / len(groups)
+                complete = retained == len(groups)
+                group_counts["complete" if complete else "incomplete"] += 1
         if evidence:
             labeled += 1
             totals.update(evidence.values())
@@ -509,7 +568,7 @@ def diagnose_evidence(dataset: dict, traces: dict) -> dict[str, Any]:
             stats["lost"] / stats["entered"] if stats["entered"] else None
         )
         stats["coverage"] = stats["observed_questions"] / labeled if labeled else None
-    return {
+    report = {
         "snapshot_id": dataset["snapshot_id"],
         "questions": len(cases),
         "labeled_questions": labeled,
@@ -523,6 +582,15 @@ def diagnose_evidence(dataset: dict, traces: dict) -> dict[str, Any]:
         "stages": stages,
         "results": results,
     }
+    if group_counts:
+        scored = group_counts["complete"] + group_counts["incomplete"]
+        report["evidence_groups"] = {
+            "complete": group_counts["complete"],
+            "incomplete": group_counts["incomplete"],
+            "unknown": group_counts["unknown"],
+            "complete_rate": group_counts["complete"] / scored if scored else None,
+        }
+    return report
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:

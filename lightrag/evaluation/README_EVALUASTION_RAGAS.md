@@ -186,6 +186,35 @@ Reading the report:
   question IDs and responses for unknown questions are rejected. IDs are
   compared as exact strings, so relabel after reindexing.
 
+**Did the final context cover every required fact?**
+
+For a multi-hop question, use `expected_evidence_groups` in place of
+`expected_chunk_ids` on that question. Give each required fact a short ID
+and list the reviewed chunks that can each establish it on their own.
+
+```json
+{"snapshot_id":"v1","test_cases":[
+  {"question_id":"q7","expected_evidence_groups":{"dependency":["a","b"],"supplier":["c"]}}
+]}
+```
+
+Suppose both `a` and `b` say Entity A depends on Entity B, and only `c` names
+Entity B's supplier. Keeping `a,b` gives `group_recall` of 0.5. Keeping either
+`a,c` or `b,c` gives 1. Run the same diagnostics command above.
+
+- Each question's `evidence_groups` reports `retained` if any alternative
+  survives, otherwise `unknown` if any outcome is uncertain, otherwise
+  the stage that lost the last alternative. Group IDs and chunk IDs must be
+  non-blank strings. The mapping and each list must be non-empty.
+- The ordinary chunk report counts each distinct labeled chunk once per
+  question, even when one passage supports multiple facts.
+- A question with any unknown group gets `group_recall: null`. The batch
+  `evidence_groups.complete_rate` divides complete questions by complete
+  plus incomplete questions (null if none). Unknown questions are counted
+  separately. Questions with flat labels alone stay out of these counts.
+- This measures support in the labeled passages. It cannot verify the
+  generated answer or discover alternative passages missing from the labels.
+
 **Basic usage (uses defaults):**
 ```bash
 cd /path/to/LightRAG
