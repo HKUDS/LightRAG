@@ -74,7 +74,15 @@ import tempfile
 import time
 from dataclasses import replace
 from uuid import uuid4
-from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List
+from typing import (
+    Any,
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Dict,
+    List,
+)
 
 from dotenv import load_dotenv
 
@@ -474,8 +482,14 @@ async def _drain_to_spool(source_batches: AsyncIterator[list[Any]], path: str) -
 
 
 async def _replay_spool(path: str) -> AsyncIterator[list[Any]]:
-    for batch in _read_spool(path):
-        yield batch
+    source = _read_spool(path)
+    try:
+        for batch in source:
+            yield batch
+    finally:
+        # Closing the reader is what closes the spool file; do not leave it
+        # to the garbage collector.
+        source.close()
 
 
 def _read_spool(spool_path: str):
@@ -522,12 +536,17 @@ async def _stream_upsert(
     and is private to this user and removed when the rebuild returns or fails.
     """
     spool_dir = tempfile.mkdtemp(prefix=f"lightrag-rebuild-{stats['label']}-")
+    # The replay generator keeps source.pickle open while it is suspended. A
+    # ``prepare_batch`` that raises leaves it that way, and Windows refuses to
+    # delete an open file, so it is closed before the directory is removed.
+    replay: AsyncGenerator[list[Any], None] | None = None
     try:
         spool_path = os.path.join(spool_dir, "payloads.pickle")
         if enumerate_first:
             source_path = os.path.join(spool_dir, "source.pickle")
             await _drain_to_spool(source_batches, source_path)
-            source_batches = _replay_spool(source_path)
+            replay = _replay_spool(source_path)
+            source_batches = replay
         total = await _spool_prepared(source_batches, stats, prepare_batch, spool_path)
         if before_drop is not None:
             await before_drop()
@@ -540,6 +559,8 @@ async def _stream_upsert(
             progress_callback(0, 0)
         await _flush(vdb, stats)
     finally:
+        if replay is not None:
+            await replay.aclose()
         try:
             shutil.rmtree(spool_dir)
         except OSError as e:
