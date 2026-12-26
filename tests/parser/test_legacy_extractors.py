@@ -1410,6 +1410,32 @@ _RTF_CASES = {
         "Body",
     ),
     "footnote_kept_apart": (rb"{\rtf1 a{\footnote {\i no}te}b}", "a note b"),
+    # LibreOffice writes footnotes and endnotes with "\\*".
+    "starred_footnote_kept_apart": (
+        rb"{\rtf1 a{\super \chftn{\*\footnote\ftnalt \chftn\pard {\i no}te{\*\foo x}}}b}",
+        "a note b",
+    ),
+    # LibreOffice puts a tab before the note's text. Cells are joined by tabs
+    # too, so a tab inside a note must not add a column to the row.
+    "footnote_tab_adds_no_column": (
+        rb"{\rtf1\trowd\intbl Nordic{\super \chftn{\*\footnote\chftn\pard\tab Until March.}}"
+        rb"\cell 40\cell\row}",
+        "Nordic Until March. \t40",
+    ),
+    "footnote_tab_after_own_mark": (
+        rb"{\rtf1\trowd\intbl Nordic{\super *{\*\footnote *\pard\tab Until{\i\tab March}.}}"
+        rb"\cell 40\cell\row}",
+        "Nordic* * Until March. \t40",
+    ),
+    "tab_after_footnote_kept": (
+        rb"{\rtf1 a{\footnote\tab note}\tab b}",
+        "a note \tb",
+    ),
+    # Older OpenOffice versions write "\\*" before a character style.
+    "starred_character_style_kept": (
+        rb"{\rtf1 a {\b0\*\cs7\cf0 b{\*\foo x}} c}",
+        "a b c",
+    ),
     # shptxt is read on lines of its own; shprslt (the same shape for other
     # readers) is not.
     "text_box_kept_once": (
@@ -1589,6 +1615,10 @@ def test_extract_text_rtf_decodes_text_instead_of_indexing_the_source(
         ),
         (
             rb"{\rtf1\v draft{\footnote\plain note}{\*\shpinst{\shptxt\plain box}}}",
+            "no content",
+        ),
+        (
+            rb"{\rtf1\v draft{\*\footnote\plain note}{\header{\*\footnote note}}}",
             "no content",
         ),
     ],

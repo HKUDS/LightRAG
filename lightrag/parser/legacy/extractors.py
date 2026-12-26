@@ -697,6 +697,10 @@ _RTF_SKIPPED_DESTINATIONS = frozenset(
     "generator fldinst upr header headerl headerr headerf footer footerl footerr "
     "footerf xe tc shprslt".split()
 )
+# Words this reader knows, so a ``\*`` before them marks nothing to skip.
+# LibreOffice writes every footnote and endnote as ``{\*\footnote``, and older
+# OpenOffice versions put ``\*\cs`` (a character style) before a run's text.
+_RTF_KNOWN_STARRED_WORDS = frozenset({"footnote", "cs"})
 _RTF_TEXT_CONTROLS = {
     "par": "\n", "line": "\n", "sect": "\n", "page": "\n", "row": "\n",
     "softline": "\n", "softpage": "\n", "column": "\n", "softcol": "\n",
@@ -764,6 +768,7 @@ class _RtfGroup:
     dbfont: int | None = None  # the \af font of that run
     deleted: bool = False  # \deleted marks a tracked deletion
     hidden: bool = False  # \v hides text independently of tracked deletions
+    note: bool = False  # inside a footnote or endnote
     closer: str = ""  # separator to emit when this group closes
 
     @property
@@ -860,6 +865,7 @@ class _RtfReader:
             group.dbfont,
             group.deleted,
             group.hidden,
+            group.note,
         )
         self.skip = 0
 
@@ -934,6 +940,8 @@ class _RtfReader:
         # negative count must not move the scan backwards (endless loop).
         if word == "bin":
             self.pos += max(n or 0, 0)
+        if naming and group.dest == "*" and word in _RTF_KNOWN_STARRED_WORDS:
+            group.dest = ""  # body text, handled below as without the "\\*"
         # A destination word counts wherever it stands in its group: writers
         # put spaces, line breaks and stray characters before it.
         if naming and group.dest == "*":
@@ -954,6 +962,7 @@ class _RtfReader:
             self._flush()
             self.out.append(" ")  # keep the note off the word it is anchored to
             group.closer = " "
+            group.note = True
             return
         if word in _RTF_FONT_CONTROLS and (group.dest or not self.skip):
             # Also inside a skipped group: its double-byte scan needs the font.
@@ -1004,6 +1013,12 @@ class _RtfReader:
             self._flush()
             self.out.append("\n")
             self.lbr_at = len(self.out)
+        elif word == "tab" and group.note:
+            # Cells are joined by tabs, so one inside a note would add a column
+            # to the row. LibreOffice starts every note's text with a tab.
+            self._flush()
+            if not self.out[-1].endswith((" ", "\n")):
+                self.out.append(" ")
         elif word in _RTF_TEXT_CONTROLS:
             self._flush()
             if not (word == "line" and self.lbr_at == len(self.out)):
@@ -1015,8 +1030,9 @@ def _extract_rtf(file_bytes: bytes) -> str:
 
     One pass over the tokens with an explicit group stack, so nesting depth costs
     memory, not Python recursion. Skips the destinations in
-    ``_RTF_SKIPPED_DESTINATIONS`` and every ``\\*`` group, maps paragraph, line,
-    tab and table controls to whitespace, and decodes ``\\'hh`` bytes (and raw
+    ``_RTF_SKIPPED_DESTINATIONS`` and every ``\\*`` group (except before a word of
+    ``_RTF_KNOWN_STARRED_WORDS``), maps paragraph, line, tab and table controls to
+    whitespace, and decodes ``\\'hh`` bytes (and raw
     high bytes) as runs with the code page of the current font (``\\cpg``, else
     ``\\fcharset``; in a ``\\dbch`` run its ``\\af`` font), else the document's
     (``\\ansicpg``, default 1252), so GBK pairs stay whole. A Cocoa document
