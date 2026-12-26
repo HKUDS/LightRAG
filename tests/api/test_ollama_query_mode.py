@@ -46,6 +46,21 @@ pytestmark = pytest.mark.offline
             "/nosuchmode[use mermaid] tell me about X",
             ("/nosuchmode tell me about X", SearchMode.mix, False, "use mermaid"),
         ),
+        # Brackets inside the prompt belong to it, not to the question.
+        (
+            "/mix[cite sources as [1], [2]] tell me about X",
+            ("tell me about X", SearchMode.mix, False, "cite sources as [1], [2]"),
+        ),
+        # A "]" in the question does not extend the prompt.
+        (
+            "/local[be brief] what is a[0]?",
+            ("what is a[0]?", SearchMode.local, False, "be brief"),
+        ),
+        # An unbalanced "[" still ends the prompt at the first "]".
+        (
+            "/[start items with [] tell me about X",
+            ("tell me about X", SearchMode.mix, False, "start items with ["),
+        ),
         # Non-bracket forms are untouched by the fix.
         ("/local  tell me about X", ("tell me about X", SearchMode.local, False, None)),
         ("/globalcontext X", ("X", SearchMode.global_, True, None)),
