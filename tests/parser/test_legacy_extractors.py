@@ -204,6 +204,38 @@ def test_extract_text_xlsx_keeps_formatting_when_a_sheet_has_content():
 
 
 @pytest.mark.offline
+@pytest.mark.parametrize(
+    ("number_format", "prefix"),
+    [
+        ('"USD "#,##0.00', "USD "),
+        ('"CNY "#,##0.00', "CNY "),
+        ("[$USD-409]#,##0.00", "USD "),
+        ('"$"#,##0.00_-', "$ "),
+        ("[$EUR ]#,##0.00_-", "EUR "),
+        ('"$"#,##0.00', "$ "),
+        ('"¥"#,##0.00', "¥ "),
+        ("#,##0.00", ""),
+        ("General", ""),
+        ('"USD "0;"CNY "0', ""),
+    ],
+)
+def test_extract_text_xlsx_preserves_currency_on_numeric_values(number_format, prefix):
+    wb = Workbook()
+    sheet = wb.active
+    sheet.append([1250, 0, "=A1/4", "1250", None, True])
+    sheet["A1"].number_format = number_format
+    # A1 has an explicit style. The other cells inherit the format from style 0.
+    wb._cell_styles[0] = sheet["A1"]._style
+    bio = BytesIO()
+    wb.save(bio)
+    data = _patch_xlsx(bio.getvalue(), {"xl/worksheets/sheet1.xml": ("C1", 312.5)})
+
+    row = extract_text(data, "xlsx").splitlines()[1]
+
+    assert row == f"{prefix}1250\t{prefix}0\t{prefix}312.5\t1250\t\tTrue"
+
+
+@pytest.mark.offline
 def test_extract_text_xlsx_handles_multiple_sheets_and_string_results():
     file_bytes = _make_multi_sheet_xlsx_bytes()
 
