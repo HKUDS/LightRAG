@@ -16,6 +16,7 @@ it acts only through the composed text, so a disabled request with a prefix
 configured must share an entry with a request that never had one.
 """
 
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -23,6 +24,7 @@ import pytest
 
 from lightrag.base import QueryContextResult, QueryParam
 from lightrag.operate import kg_query, naive_query
+from lightrag.prompt import PROMPTS
 from lightrag.utils import (
     Tokenizer,
     compute_args_hash,
@@ -112,6 +114,10 @@ def _preprefix_answer_cache_key(
     kg_total_budget: bool = True,
     cosine_threshold: bool = True,
     vector_evidence: bool = True,
+    naive_chunk: tuple[str, str] = (
+        "User prompt prefix cache partitioning test chunk.",
+        "test.md",
+    ),
 ) -> str:
     """Frozen snapshot of the answer-cache key as composed BEFORE this feature.
 
@@ -155,6 +161,10 @@ def _preprefix_answer_cache_key(
 
     KG vector selection now includes the rendered context from stub_query_context.
     Older entries may cite chunks selected during a vector read failure.
+
+    Naive answers without reranking now carry the rendered vector evidence
+    too. Older entries cannot identify the chunks their citations referred
+    to. Pass vector_evidence=False to reconstruct such a key.
     """
     args = [
         "query-answer-cache-v2",
@@ -190,8 +200,16 @@ def _preprefix_answer_cache_key(
             args.extend(["\n<cosine_threshold>\n", 0.3, 0.4, 0.2])
         if vector_evidence:
             args.extend(["\n<vector_evidence>\n", "KG CONTEXT"])
-    elif cosine_threshold:
-        args.extend(["\n<cosine_threshold>\n", 0.2])
+    else:
+        if cosine_threshold:
+            args.extend(["\n<cosine_threshold>\n", 0.2])
+        if vector_evidence:
+            content, path = naive_chunk
+            context = PROMPTS["naive_query_context"].format(
+                text_chunks_str=json.dumps({"reference_id": "1", "content": content}),
+                reference_list_str=f"[1] {path}",
+            )
+            args.extend(["\n<vector_evidence>\n", context])
     args.extend(
         [
             "\n<corpus_version>\n",
@@ -479,20 +497,28 @@ async def test_unprefixed_answer_cache_compatibility(
 
 @pytest.mark.offline
 @pytest.mark.asyncio
-@pytest.mark.parametrize("missing", ["kg_total_budget", "vector_evidence"])
-async def test_kg_entry_missing_context_component_misses(stub_query_context, missing):
+@pytest.mark.parametrize(
+    "runner,param,keywords,missing",
+    [
+        (_run_kg, _kg_param, ("", "Tesla"), "kg_total_budget"),
+        (_run_kg, _kg_param, ("", "Tesla"), "vector_evidence"),
+        (_run_naive, _naive_param, None, "vector_evidence"),
+    ],
+    ids=["kg-budget", "kg-vector-evidence", "naive-vector-evidence"],
+)
+async def test_entry_missing_context_component_misses(
+    stub_query_context, runner, param, keywords, missing
+):
     """Either omission can pair an old answer with different references."""
     cache = _FakeKVStorage()
     model = _RecordingModel()
     cfg = _query_global_config(model)
-    param = _kg_param(user_prompt=USER_PROMPT)
+    p = param(user_prompt=USER_PROMPT)
 
-    old_key = _preprefix_answer_cache_key(
-        param, cfg, keywords=("", "Tesla"), **{missing: False}
-    )
+    old_key = _preprefix_answer_cache_key(p, cfg, keywords=keywords, **{missing: False})
     cache._store[old_key] = {"return": "STALE-ANSWER", "create_time": 1}
 
-    result = await _run_kg(param, cfg, cache)
+    result = await runner(p, cfg, cache)
     assert result.content == "answer-1"
     assert model.calls == 1
 
@@ -504,7 +530,8 @@ async def test_naive_entry_written_before_the_rendered_budget_check_misses():
     rendered prompt was written from every chunk the chunk limit admitted. When
     that check now drops a chunk, the reference list is rebuilt, so the old
     entry's citations no longer match it and it must not be served. Include
-    the current threshold in the seeded key to isolate the budget check.
+    the current threshold and retained evidence in the seeded key to isolate
+    the budget check.
     """
     cache = _FakeKVStorage()
     model = _RecordingModel()
@@ -519,7 +546,8 @@ async def test_naive_entry_written_before_the_rendered_budget_check_misses():
             for name in ("a", "b")
         ]
     )
-    cache._store[_preprefix_answer_cache_key(param, cfg)] = {
+    key = _preprefix_answer_cache_key(param, cfg, naive_chunk=("a" * 1000, "a" * 1000))
+    cache._store[key] = {
         "return": "PRE-BUDGET-ANSWER",
         "create_time": 1,
     }

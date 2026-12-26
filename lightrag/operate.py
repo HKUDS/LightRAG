@@ -5458,8 +5458,8 @@ def _rerank_cache_key(
       context as no reranker, so that answer goes to the no-reranker key: it is
       never stored under, nor served from, the reranked key.
     - ``config`` must be the dict ``process_chunks_unified`` read.
-    - Without a reranker this adds nothing. KG vector selection keys on its
-      own evidence in ``kg_query``.
+    - Without a reranker this adds nothing. The callers key vector retrieval
+      on its rendered evidence separately.
 
     The same threshold can yield a different ranking, even from the same
     provider. Include the final rendered evidence so a cached citation refers
@@ -5750,13 +5750,13 @@ async def kg_query(
         retrieval_config,
         context_result.context,
     )
-    # VECTOR selection falls back to candidate order when a chunk-vector read
-    # fails, so the same request can render different evidence once reads
-    # recover; key on what was rendered so a cached citation always matches the
-    # returned reference list. WEIGHT has no such fallback and keeps its key.
-    # A KG answer cached under VECTOR before this component existed misses
-    # once, which is why _ANSWER_CACHE_POLICY_VERSION does not need a bump.
-    if not evidence_key and kg_chunk_pick_method == "VECTOR":
+    # VECTOR selection can fall back to candidate order on a read failure.
+    # mix also searches the chunk store directly, even under WEIGHT. Near
+    # ties can change which source a citation refers to on the next query.
+    # Keep the existing key for graph-only WEIGHT and successful reranking.
+    if not evidence_key and (
+        kg_chunk_pick_method == "VECTOR" or (query_param.mode == "mix" and chunks_vdb)
+    ):
         evidence_key = ("\n<vector_evidence>\n", context_result.context)
 
     args_hash = compute_args_hash(
@@ -8762,7 +8762,14 @@ async def naive_query(
         # not need a bump.
         *(("\n<naive_total_budget>\n",) if budget_dropped_chunks else ()),
         *(("\n<system_prompt>\n", system_prompt) if system_prompt else ()),
-        *_rerank_cache_key(rerank_applied, global_config, context_content),
+        # A fixed threshold and corpus do not guarantee the same vector
+        # ranking. A successful rerank already includes the rendered chunks
+        # and numbered references. Older entries without evidence miss once
+        # without invalidating other modes.
+        *(
+            _rerank_cache_key(rerank_applied, global_config, context_content)
+            or ("\n<vector_evidence>\n", context_content)
+        ),
         # Present only with doc_ids, so every other key is unchanged.
         *(("\n<doc_ids>\n", *doc_ids) if doc_ids else ()),
         # The corpus version -- see kg_query. Only the answer cache carries it.

@@ -204,7 +204,8 @@ async def test_retained_chunks_still_generate_answers(query_setup, mode):
 
 
 @pytest.mark.parametrize("mode", ["naive", "mix"])
-async def test_cached_answer_matches_reranked_evidence(query_setup, mode):
+@pytest.mark.parametrize("rerank", [True, False], ids=["reranked", "vector-order"])
+async def test_cached_answer_matches_ranked_evidence(query_setup, mode, rerank):
     # test_retained_chunks_still_generate_answers covers a fresh answer.
     # Repeated queries here exercise cache hits against the current references.
     rag, search, model, _, reranker = query_setup
@@ -217,6 +218,11 @@ async def test_cached_answer_matches_reranked_evidence(query_setup, mode):
     search["vector_chunks"].append(second)
     search["chunk_tracking"]["chunk-2"] = {"source": "C", "frequency": 1, "order": 2}
     rag.chunks_vdb.query.return_value = search["vector_chunks"]
+    candidates = search["vector_chunks"].copy()
+    if not rerank:
+        # mix still retrieves chunks directly from the vector store when
+        # graph-derived chunks are picked by weight.
+        rag.text_chunks.global_config["kg_chunk_pick_method"] = "WEIGHT"
     model.side_effect = ["Original finding [1].", "Different finding [1]."]
 
     for order, first_source, answer in [
@@ -224,11 +230,14 @@ async def test_cached_answer_matches_reranked_evidence(query_setup, mode):
         ((1, 0), "second.md", "Different finding [1]."),
         ((1, 0), "second.md", "Different finding [1]."),
     ]:
-        reranker.return_value = [
-            {"index": index, "relevance_score": score}
-            for index, score in zip(order, (0.9, 0.8))
-        ]
-        result = await _query(rag, mode, enable_rerank=True, max_total_tokens=4096)
+        if rerank:
+            reranker.return_value = [
+                {"index": index, "relevance_score": score}
+                for index, score in zip(order, (0.9, 0.8))
+            ]
+        else:
+            search["vector_chunks"][:] = [candidates[i] for i in order]
+        result = await _query(rag, mode, enable_rerank=rerank, max_total_tokens=4096)
         assert result["data"]["references"][0] == {
             "reference_id": "1",
             "file_path": first_source,
@@ -236,6 +245,7 @@ async def test_cached_answer_matches_reranked_evidence(query_setup, mode):
         assert result["llm_response"]["content"] == answer
 
     assert model.await_count == 2
+    assert reranker.await_count == (3 if rerank else 0)
 
 
 async def test_cached_answer_after_vector_read_timeout(query_setup):
