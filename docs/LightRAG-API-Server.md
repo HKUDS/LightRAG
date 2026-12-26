@@ -485,6 +485,28 @@ This routing uses the built-in `native` parser for supported DOCX, Markdown, and
 
 For official mode, Docker does not need a host-loopback MinerU endpoint. The container only needs outbound network access to `MINERU_OFFICIAL_ENDPOINT`.
 
+To use a self-hosted MinerU 4.0.x service instead, select the V1 protocol. It reuses `MINERU_LOCAL_ENDPOINT` (base URL without a `/v1` suffix). `MINERU_API_TOKEN` is optional: it is needed only when the server was started with `--api-key`. MinerU 4.1+ removed the V1 upload and parse-job routes, so this mode targets 4.0.0 through 4.0.12 only.
+
+```bash
+MINERU_API_MODE=local_v1
+MINERU_LOCAL_ENDPOINT=http://your-mineru-host:8000
+# MINERU_V1_TIER=              # empty = server default; flash/basic/standard/advanced
+MINERU_V1_OCR_MODE=auto        # auto/txt/ocr
+# MINERU_API_TOKEN=optional-key # only for a --api-key server
+```
+
+To use a self-hosted MinerU 4.1+ service, select the tasks protocol. It reuses `MINERU_LOCAL_ENDPOINT` (base URL without a `/v1` suffix) and the optional `MINERU_API_TOKEN`, shares `MINERU_V1_TIER` / `MINERU_V1_OCR_MODE` with `local_v1`, and always requests the fixed `default` output bundle. MinerU 4.0.x has no `/v1/tasks` JSON manifest, so keep those servers on `local_v1`.
+
+```bash
+MINERU_API_MODE=local_tasks
+MINERU_LOCAL_ENDPOINT=http://your-mineru-host:8000
+# MINERU_V1_TIER=              # empty = server default; flash/basic/standard/advanced
+MINERU_V1_OCR_MODE=auto        # auto/txt/ocr
+# MINERU_API_TOKEN=optional-key # only for a --api-key server
+```
+
+The older `local` mode still speaks the legacy `mineru-api` `/tasks` protocol; keep it only for that service.
+
 #### 4. GPU All-In-One Style Deployment
 
 For a local GPU-backed deployment, let the wizard generate `.env` and `docker-compose.final.yml` instead of hand-writing every service block:
@@ -1554,6 +1576,22 @@ MINERU_IS_OCR=false
 
 Use `DOCLING_ENDPOINT=http://localhost:5001` when routing files to `docling`.
 
+For a self-hosted MinerU 4.0.x service, replace the official block with the V1 mode (same endpoint variable, optional token; MinerU 4.1+ is not supported because it removed the V1 routes):
+
+```bash
+MINERU_API_MODE=local_v1
+MINERU_LOCAL_ENDPOINT=http://localhost:8000
+MINERU_V1_OCR_MODE=auto
+```
+
+For a self-hosted MinerU 4.1+ service, select the tasks mode instead (same endpoint variable and optional token; 4.0.x has no `/v1/tasks` manifest):
+
+```bash
+MINERU_API_MODE=local_tasks
+MINERU_LOCAL_ENDPOINT=http://localhost:8000
+MINERU_V1_OCR_MODE=auto
+```
+
 ### Parser Engines and Routing
 
 `LIGHTRAG_PARSER` defines default extraction rules by file extension. Rules are matched left to right and can be separated by commas or semicolons:
@@ -1568,7 +1606,7 @@ Supported engines:
 | --- | --- |
 | `legacy` | Original extraction behavior. Good for compatibility and simple text-like files. |
 | `native` | Built-in structured parser for `.docx`, `.md`, and `.textpack`; emits LightRAG Document sidecars. |
-| `mineru` | External MinerU parser for PDFs, Office files, and images. Requires `MINERU_API_MODE` plus `MINERU_LOCAL_ENDPOINT` or `MINERU_API_TOKEN`. |
+| `mineru` | External MinerU parser for PDFs, Office files, and images. Requires `MINERU_API_MODE` plus `MINERU_LOCAL_ENDPOINT` or `MINERU_API_TOKEN`; `local_v1` / `local_tasks` need only `MINERU_LOCAL_ENDPOINT` (their token is optional). |
 | `docling` | External docling-serve parser for PDFs, Office files, Markdown/HTML, and images. Requires `DOCLING_ENDPOINT`. |
 
 Filename hints override the default rule for one uploaded file:
@@ -1630,7 +1668,7 @@ You can test the API endpoints using the provided curl commands or through the S
 4. Query the system using the query endpoints
 5. Trigger document scan if new files are put into the inputs directory
 
-The `/health` endpoint reports operational state and selected configuration, including role LLM configuration, LLM/embedding/rerank queue status, workspace/storage workspace mapping, VLM enablement, rerank enablement, and pipeline busy/scanning/destructive status. It always returns HTTP 200 so it stays usable as a liveness probe, but the configuration and operational diagnostics are returned **only to authenticated callers** (valid JWT or `X-API-Key`). Unauthenticated callers receive only liveness signals (`status`, `auth_mode`, `core_version`, `api_version`, `pipeline_busy`/`pipeline_active`, and the WebUI title/availability fields — all of which are also exposed by the unauthenticated `/auth-status` endpoint or are plain booleans). Provide credentials to retrieve the full payload, e.g. `curl -H "X-API-Key: <key>" http://localhost:9621/health`.
+The `/health` endpoint reports operational state and selected configuration, including role LLM configuration, LLM/embedding/rerank queue status, workspace/storage workspace mapping, VLM enablement, rerank enablement, and pipeline busy/scanning/destructive status. It also reports a `mineru` block projected from the active `MINERU_API_MODE`: the endpoint (`official` or `local`/`local_v1`/`local_tasks`), the mode, and the options that mode actually sends (for `local_v1` and `local_tasks` that is `v1_tier`, `v1_ocr_mode` and `page_ranges`). It always returns HTTP 200 so it stays usable as a liveness probe, but the configuration and operational diagnostics are returned **only to authenticated callers** (valid JWT or `X-API-Key`). Unauthenticated callers receive only liveness signals (`status`, `auth_mode`, `core_version`, `api_version`, `pipeline_busy`/`pipeline_active`, and the WebUI title/availability fields — all of which are also exposed by the unauthenticated `/auth-status` endpoint or are plain booleans). Provide credentials to retrieve the full payload, e.g. `curl -H "X-API-Key: <key>" http://localhost:9621/health`.
 
 ## Asynchronous Document Indexing with Progress Tracking
 

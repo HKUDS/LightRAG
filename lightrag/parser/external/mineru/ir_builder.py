@@ -348,7 +348,11 @@ class MinerUIRBuilder:
                     _record_position(item)
                 continue
 
-            if item_type == "list":
+            if item_type in ("list", "index"):
+                # ``index`` (TOC) items carry ``list_items`` in the content_list
+                # V1 vocabulary; consume them like ``list`` so the labels and
+                # page positions survive instead of reaching the text fallback
+                # (which finds no text key on them) and being dropped.
                 items = item.get("list_items")
                 if isinstance(items, list):
                     text = "\n".join(str(x) for x in items if str(x).strip())

@@ -153,6 +153,8 @@ def _hermetic_mineru_env(monkeypatch):
     monkeypatch.delenv("MINERU_LOCAL_PARSE_METHOD", raising=False)
     monkeypatch.delenv("MINERU_LOCAL_IMAGE_ANALYSIS", raising=False)
     monkeypatch.delenv("MINERU_LOCAL_START_PAGE_ID", raising=False)
+    monkeypatch.delenv("MINERU_V1_TIER", raising=False)
+    monkeypatch.delenv("MINERU_V1_OCR_MODE", raising=False)
     monkeypatch.delenv("MINERU_ADDITIONAL_SUFFIXES", raising=False)
     monkeypatch.delenv("LIGHTRAG_PARSER", raising=False)
     monkeypatch.delenv("DOCLING_ENDPOINT", raising=False)

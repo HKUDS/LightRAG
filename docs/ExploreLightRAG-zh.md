@@ -273,10 +273,12 @@ DOCX_SMART_HEADING=true
 
 `native` 解析器支持 Markdown、`.textpack` 和 Word。其他格式（PDF、PPTX、XLSX、图片）都会落到 `legacy`，它只提取纯文本，没有表格、图片和版面信息。[MinerU](https://github.com/opendatalab/MinerU) 能做版面分析、OCR、表格和公式识别，输出和 native 解析器相同的结构化结果，所以 `i` / `t` / `e` 分析和 `P` 分块对它的输出同样有效。
 
-MinerU 有两种用法：
+MinerU 有四种用法：
 
 - **`official`**：mineru.net 提供的精准解析云 API。在网站的 API 管理页面创建 API token 即可。文件会上传到 MinerU 的云端，服务对单个文件有页数和大小限制（撰写本文时为 200 MB、200 页），并有每日额度。
 - **`local`**：自己部署 `mineru-api`，需要 GPU，参见 [ParserServiceDeployment-zh.md](./ParserServiceDeployment-zh.md)。测试机没有 GPU，所以本指南用 `official`。
+- **`local_v1`**：自托管的 MinerU 4.0.x 服务，讲 V1 的上传 / 解析任务 / 文件 HTTP API。它复用 `local` 的同一个端点变量，API key 可选。MinerU 4.1+ 删除了这些路由，因此该模式仅覆盖 4.0.0 到 4.0.12。
+- **`local_tasks`**：自托管的 MinerU 4.1 到 4.4.6 服务，讲 `/v1/tasks` JSON manifest API。它复用 `local` 的同一个端点变量，API key 可选，并与 `local_v1` 共享 `MINERU_V1_TIER` / `MINERU_V1_OCR_MODE` 两个旋钮。输出格式固定为 `default` 产物包。MinerU 4.0.x 没有 `/v1/tasks` manifest，请继续使用 `local_v1`。
 
 ```bash
 MINERU_API_MODE=official

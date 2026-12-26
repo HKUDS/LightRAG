@@ -1115,6 +1115,81 @@ def test_adapter_list_items_joined_with_newline(tmp_path: Path) -> None:
 
 
 @pytest.mark.offline
+def test_adapter_index_items_joined_and_positioned(tmp_path: Path) -> None:
+    """``index`` (table of contents) items carry ``list_items`` in the
+    content_list V1 vocabulary. They must be consumed like ``list``: labels
+    survive into the block body in order and the item's page/bbox position is
+    recorded. The generic text fallback finds no text key on an index item,
+    so before the dispatch fix both the TOC labels and the page position were
+    dropped from the sidecar.
+    """
+    raw = _write_bundle(
+        tmp_path,
+        [
+            {"type": "text", "text": "Contents", "text_level": 1, "page_idx": 0},
+            {
+                "type": "index",
+                "list_items": ["- [Intro](#intro)", "    - Sub A", "- Appendix"],
+                "page_idx": 2,
+                "bbox": [100, 200, 900, 700],
+            },
+        ],
+    )
+    ir = MinerUIRBuilder().normalize_from_workdir(raw, document_name="toc.pdf")
+
+    assert len(ir.blocks) == 1
+    block = ir.blocks[0]
+    assert block.content_template == (
+        "# Contents\n- [Intro](#intro)\n    - Sub A\n- Appendix"
+    )
+    # The heading contributes the page-only anchor "1"; the index item's bbox
+    # yields one fine-grained position with anchor page_idx+1 = "3".
+    assert [(p.anchor, p.range) for p in block.positions] == [
+        ("1", None),
+        ("3", [100.0, 200.0, 900.0, 700.0]),
+    ]
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize("item_type", ["list", "index"])
+@pytest.mark.parametrize(
+    ("payload", "kept_text"),
+    [
+        ({"list_items": []}, None),
+        ({}, None),
+        ({"text": "fallback line"}, "fallback line"),
+    ],
+    ids=["empty-list-items", "missing-list-items", "text-fallback"],
+)
+def test_adapter_list_and_index_empty_or_missing_list_items(
+    tmp_path: Path, item_type: str, payload: dict, kept_text: str | None
+) -> None:
+    """Empty or missing ``list_items`` behaves identically for ``list`` and
+    ``index``: an empty join drops the item without leaking its ``page_idx``
+    into the block, while missing ``list_items`` falls back to ``_coerce_text``
+    exactly like the list branch does."""
+    raw = _write_bundle(
+        tmp_path,
+        [
+            {"type": "text", "text": "Sec", "text_level": 1, "page_idx": 0},
+            {"type": "text", "text": "body", "page_idx": 0},
+            {"type": item_type, "page_idx": 5, **payload},
+        ],
+    )
+    ir = MinerUIRBuilder().normalize_from_workdir(raw, document_name="e.pdf")
+
+    assert len(ir.blocks) == 1
+    block = ir.blocks[0]
+    if kept_text is None:
+        assert block.content_template == "# Sec\nbody"
+        # The dropped item's page (5+1=6) must not leak into positions.
+        assert [p.anchor for p in block.positions] == ["1"]
+    else:
+        assert block.content_template == f"# Sec\nbody\n{kept_text}"
+        assert [p.anchor for p in block.positions] == ["1", "6"]
+
+
+@pytest.mark.offline
 def test_adapter_drawing_asset_source_only_when_file_exists(
     tmp_path: Path,
 ) -> None:

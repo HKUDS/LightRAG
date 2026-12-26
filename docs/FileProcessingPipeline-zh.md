@@ -258,7 +258,7 @@ Server 部署可以通过 `CUSTOM_CHUNKER=<注册名>`（或 `--custom-chunker`�
 ### 2.7 校验、优先级与回退
 
 - 启动时会严格校验 `LIGHTRAG_PARSER`：未知内容提取引擎、错误后缀写法、显式使用不支持的后缀、外部引擎缺少 endpoint、处理选项中的非法字符都会导致启动失败。
-- **通配符规则匹配某后缀时**，引擎需通过两道可用性检查（见 `parser_routing._engine_is_usable`）：(a) 该引擎能力表支持此后缀；(b) 若是外部引擎（`mineru` / `docling`），对应 endpoint/token 环境变量已配置。任一检查不过，本规则跳过，继续匹配下一条规则。例如 `*:mineru;html:docling` 中：MinerU 不支持 `html` 后缀（条件 a 不过），`html` 继续命中 `docling`；如果 `MINERU_API_MODE=local` 但未设置 `MINERU_LOCAL_ENDPOINT`，所有 PDF 也会跳过 `*:mineru` 落到下一条规则（条件 b 不过）。这一行为对 `LIGHTRAG_PARSER` 规则匹配和文件名 hint 引擎选择都生效。
+- **通配符规则匹配某后缀时**，引擎需通过两道可用性检查（见 `parser_routing._engine_is_usable`）：(a) 该引擎能力表支持此后缀；(b) 若是外部引擎（`mineru` / `docling`），对应 endpoint/token 环境变量已配置。任一检查不过，本规则跳过，继续匹配下一条规则。例如 `*:mineru;html:docling` 中：MinerU 不支持 `html` 后缀（条件 a 不过），`html` 继续命中 `docling`；如果 `MINERU_API_MODE=local` 但未设置 `MINERU_LOCAL_ENDPOINT`，所有 PDF 也会跳过 `*:mineru` 落到下一条规则（条件 b 不过）。`local_v1` 与 `local_tasks` 使用同一道门槛：只要设置了 `MINERU_LOCAL_ENDPOINT` 就算已配置，两者的 token 均保持可选。这一行为对 `LIGHTRAG_PARSER` 规则匹配和文件名 hint 引擎选择都生效。
 - 文件名 hint 的优先级高于 `LIGHTRAG_PARSER`。如果 hint 指定的引擎不支持该后缀，系统会回退到默认规则继续选择可用引擎。
 - 如果文件名 hint 提供了非空选项串，则以 hint 为准；否则使用 `LIGHTRAG_PARSER` 规则中匹配项的默认选项；都没有则使用全部默认。
 - 如果所有规则都不可用，文件内容提取方式会回退到 `legacy`；如果 `legacy` 也不支持对应的文件后缀，会向系统添加一个错误条目，上传文件保留在 `INPUT` 目录。
@@ -363,7 +363,7 @@ native 的所有 `NATIVE_*` 环境变量与 `.native_raw/` 缓存目录**仅作�
 
 ### 3.4 使用 MinerU 文件解析引擎
 
-LightRAG文档处理管线支持使用MinerU作为文件解析器。支持使用两种MinerU访问模式：
+LightRAG文档处理管线支持使用MinerU作为文件解析器。支持使用四种MinerU访问模式：
 
 - `official`模式：使用MinerU云端的 API v4 服务。需要先到 [MinerU官网](https://mineru.net/) 注册账号并创建API-KEY。然后在LightRAG的 `.env` 文件中添加以下配置：
 
@@ -380,14 +380,36 @@ MINERU_API_MODE=local
 MINERU_LOCAL_ENDPOINT=http://<your_mineru_local_server_ip>:8000
 ```
 
-两种模式都生效的共享参数：
+* `local_v1`模式：使用自托管的 MinerU 4.0.x V1 HTTP API（`mineru-kit api-server`），部署方式见 [ParserServiceDeployment-zh.md §1](./ParserServiceDeployment-zh.md#1-本地部署-mineru-服务)。它复用 `MINERU_LOCAL_ENDPOINT`（基础 URL，不带 `/v1` 后缀），走完整的 V1 上传 → 解析任务 → 文件下载流程。`MINERU_API_TOKEN` 在此模式下是可选的：匿名服务会忽略它，带密钥的服务（以 `--api-key` 启动）则需要它。添加：
+
+```bash
+MINERU_API_MODE=local_v1
+MINERU_LOCAL_ENDPOINT=http://<your_mineru_local_server_ip>:8000
+# MINERU_V1_TIER=
+MINERU_V1_OCR_MODE=auto
+```
+
+> **版本范围：** `local_v1` 仅面向 MinerU **4.0.0 到 4.0.12**。MinerU 4.1+ 删除了 `/v1/uploads` 与 `/v1/parse/jobs`（4.1 服务对该流程返回 404），因此 4.1 部署无法通过此模式接入。
+
+* `local_tasks`模式：使用自托管的 MinerU 4.1+ `/v1/tasks` JSON manifest 协议（`mineru-kit api-server`），部署方式见 [ParserServiceDeployment-zh.md §1](./ParserServiceDeployment-zh.md#1-本地部署-mineru-服务)。LightRAG 先以一个 JSON manifest 创建任务，把文件字节上传到服务返回的单文件 URL，轮询任务，然后下载绝对的 `result_url`。它复用 `MINERU_LOCAL_ENDPOINT`（基础 URL，不带 `/v1` 后缀；以 `/v1` 或 `/v1/...` 路径，或以 `/tasks`、`/file_parse`、`/health` 结尾的 URL 会在启动期被拒绝）以及可选的 `MINERU_API_TOKEN`。添加：
+
+```bash
+MINERU_API_MODE=local_tasks
+MINERU_LOCAL_ENDPOINT=http://<your_mineru_local_server_ip>:8000
+# MINERU_V1_TIER=
+MINERU_V1_OCR_MODE=auto
+```
+
+> **版本范围：** `local_tasks` 面向 MinerU **4.1 到 4.4.6**；该区间内协议保持稳定（4.2 只是收紧了校验，4.4 增加了可选的分页产物）。MinerU 4.0.x 没有 `/v1/tasks` JSON manifest，请继续对这些服务使用 `local_v1`。
+
+`official` 与 `local` 都生效的共享参数（`local_v1` 与 `local_tasks` 仅复用本表中的 `MINERU_PAGE_RANGES` 与 `MINERU_ADDITIONAL_SUFFIXES`）：
 
 | 环境变量 | 缺省 | 含义 |
 | --- | --- | --- |
 | `MINERU_LANGUAGE` | `ch` | OCR / 解析语言 |
 | `MINERU_ENABLE_TABLE` | `true` | 表格识别。**它决定 `tables.json` 是否会被写出**——比 §2.1 的 `t` 选项早一个阶段，后者只决定已存在的 sidecar 是否被分析 |
 | `MINERU_ENABLE_FORMULA` | `true` | 公式识别；与 `e` 选项是同样的关系 |
-| `MINERU_PAGE_RANGES` | （空） | 页码范围。`official` 原样透传，支持 `1-3,5,7-9`；`local` 只接受单页或一个简单区间，逗号列表在启动期就会被拒绝 |
+| `MINERU_PAGE_RANGES` | （空） | 页码范围。`official` 原样透传，支持 `1-3,5,7-9`；`local` 只接受单页或一个简单区间，逗号列表在启动期就会被拒绝；`local_v1` 与 `local_tasks` 接受下方 V1 语法 |
 | `MINERU_ADDITIONAL_SUFFIXES` | （空） | 本部署在 §3.1 基线之外还能处理的后缀——为什么只声明它还不够，见该节说明 |
 
 仅 `local` 模式：
@@ -400,6 +422,40 @@ MINERU_LOCAL_ENDPOINT=http://<your_mineru_local_server_ip>:8000
 | `MINERU_LOCAL_IMAGE_ANALYSIS` | `false` | MinerU **自己的** VLM 轮次，用于 caption 与脚注——见 §4.7，它与 `i` 选项无关。`pipeline` 后端会静默丢弃该标志 |
 | `MINERU_LOCAL_START_PAGE_ID` | `0` | 起始页 |
 | `MINERU_LOCAL_END_PAGE_ID` | `99999` | 结束页 |
+
+仅 `local_v1` 模式：
+
+| 环境变量 | 缺省 | 含义 |
+| --- | --- | --- |
+| `MINERU_LOCAL_ENDPOINT` | `http://127.0.0.1:8000` | MinerU 4.0.x V1 API 基础 URL，**不带** `/v1` 路径后缀（客户端自行追加 `/v1/uploads`、`/v1/parse/jobs` 与 `/v1/files`） |
+| `MINERU_API_TOKEN` | （空） | `--api-key` 服务的可选共享密钥。匿名服务会忽略它；带密钥的服务在缺失或错误时返回 HTTP 401 |
+| `MINERU_V1_TIER` | （空） | 作为 `tier` 发送的解析档位：`flash` / `basic` / `standard` / `advanced`。留空则不发送该字段，由服务选择缺省档位（可用时为 standard，否则 basic） |
+| `MINERU_V1_OCR_MODE` | `auto` | `auto` / `txt` / `ocr`，作为 `ocr_mode` 发送 |
+| `MINERU_PAGE_RANGES` | （空） | 作为 `files[].page_range` 发送的页码范围；接受 `1-5,8` 这类多段列表 |
+
+在仅提供 flash 档位的 MinerU 4.0.x 服务上，请显式设置 `MINERU_V1_TIER=flash`：4.0.x 在字段留空时不会回退到 flash，而是返回 `503 quality_tier_unavailable`。MinerU 4.1+（`local_tasks`）会自动选择唯一可用的档位，因此在那里留空仍然可用。
+
+仅 `local_tasks` 模式：
+
+| 环境变量 | 缺省 | 含义 |
+| --- | --- | --- |
+| `MINERU_LOCAL_ENDPOINT` | `http://127.0.0.1:8000` | MinerU 4.1+ API 基础 URL，**不带** `/v1` 路径后缀（客户端自行追加 `/v1/tasks`；以 `/v1` 或 `/v1/...` 路径，或以 `/tasks`、`/file_parse`、`/health` 结尾的 URL 会在启动期被拒绝） |
+| `MINERU_API_TOKEN` | （空） | `--api-key` 服务的可选共享密钥。匿名服务会忽略它；带密钥的服务在缺失或错误时返回 HTTP 401 |
+| `MINERU_V1_TIER` | （空） | 与 `local_v1` 共享：作为 `tier` 发送（`flash` / `basic` / `standard` / `advanced`）。留空则不发送该字段，由服务选择缺省档位（可用时为 standard，否则 basic） |
+| `MINERU_V1_OCR_MODE` | `auto` | 与 `local_v1` 共享：`auto` / `txt` / `ocr`，作为 `ocr_mode` 发送 |
+| `MINERU_PAGE_RANGES` | （空） | 作为 `files[0].page_range` 发送，语法与 `local_v1` 相同；留空则不发送 |
+
+`local_tasks` 不提供输出格式选择：`output_formats` 恒为 `["default"]` 且不可配置，因为这是唯一携带 `middle_json.json` 的格式。服务返回的 ZIP（`markdown.md`、`middle_json.json`、`structured_content.json`、`images/`）会解压进产物包，并在本地渲染为 `content_list.json`，与 `local_v1` 完全一致。MinerU 4.4.x 的自适应分页在拆分超长页面时可能附加 `pagination/source.pdf` 与 `pagination/plan.json`；它们会被登记进 manifest 并被 IR builder 忽略，此时 `page_idx` 指的是输出页而非源页（§6.3）。
+
+上传链接有效期为 3600 秒，轮询不会续期，因此超过有效期仍未完成的上传会以 `410 upload_expired` 失败。任务记录保存在服务内存中，服务重启后对进行中的任务返回 `404`。这两项残留都不会自动重试：文档的重试路径会从头重跑整个流程。
+
+在 `local_v1` 与 `local_tasks` 中无意义（两者都不发送这些字段，也不把它们计入缓存签名）：`MINERU_LANGUAGE` / `MINERU_ENABLE_TABLE` / `MINERU_ENABLE_FORMULA` / `MINERU_MODEL_VERSION` / `MINERU_IS_OCR` / `MINERU_LOCAL_BACKEND` / `MINERU_LOCAL_PARSE_METHOD` / `MINERU_LOCAL_IMAGE_ANALYSIS` / `MINERU_LOCAL_START_PAGE_ID` / `MINERU_LOCAL_END_PAGE_ID`。两个请求都没有这些字段；`tier` 取代后端与模型版本选择，`ocr_mode` 取代解析方式。
+
+`local_v1` 与 `local_tasks` 共用的 V1 `page_range` 语法以 1 为起始页：单页（`8`）、简单区间（`1-5`）、多段列表（`1-5,8`）、`all`、`r1`（最后一页）、`r3-r1`（最后三页）、`1-r1`（第一页到最后一页）。开放式（`1-`、`-5`）、前导零（`01`）与数值倒序（`5-1`）在启动期即被拒绝；多段列表由服务端排序、合并并去重。`r` 顺序类的写法由服务端校验，因此 `r1-r3` 这类写法会在服务端得到明确报错，而不是在启动期失败。
+
+凭据转发：Bearer token 只发送到 LightRAG 针对所配置端点构造的 API 请求（上传创建/完成、任务创建/轮询、文件下载）。服务端返回的 `upload_url` 按服务返回的头调用；只有当该上传 URL 的 origin（scheme、host 与 port）与端点一致时，才附加 Authorization 头。对 `local_tasks`，同一条规则覆盖单文件上传 URL 与任务完成后返回的绝对 `result_url`。跨域 URL 永远不会收到 token，token 也不会被记录到日志或写入产物包 manifest。
+
+`local_v1` 与 `local_tasks` 仅用于自托管服务：文件下载若被服务端以 302 重定向响应（云端的 CDN 路径），客户端不会跟随，而是返回明确错误。面向云端服务请使用 `official` 模式。
 
 仅 `official` 模式：
 
@@ -491,12 +547,12 @@ LIGHTRAG_PARSER=pdf:mineru(language=en);*:legacy-R                       # 规�
 | --- | --- | --- | --- | --- |
 | `mineru` | `page_range` | `pr` | 列表 | 一个或多个页码范围；**见下方列表说明** |
 | `mineru` | `language` | — | str | OCR / 模型语言（如 `en`、`ch`） |
-| `mineru` | `local_parse_method` | `local_pm` | 枚举 | `auto` / `txt` / `ocr`（local 模式） |
+| `mineru` | `local_parse_method` | `local_pm` | 枚举 | `auto` / `txt` / `ocr`（仅限旧版 `local` 模式） |
 | `docling` | `force_ocr` | `ocr` | bool | `true` / `false`；可省值裸写，`docling(ocr)` 等价于 `docling(force_ocr=true)` |
 | `native` | `smart_heading` | — | bool | 可选开启的 docx 智能标题识别（见 [§3.3](#33-使用-native-文件解析引擎)）；可省值裸写，`native(smart_heading)` 等价于 `=true`；markdown 路径会告警并忽略 |
 
-- **`page_range` 可写多个页码段——每段都单独写一个 `page_range=...`。** 括号 `(...)` 内逗号只分隔参数，因此多段页码要写成 `page_range=1-3,page_range=5,page_range=7-9`，不要写成环境变量里的单串形式 `MINERU_PAGE_RANGES="1-3,5,7-9"`。**多段** `page_range` 需要 `MINERU_API_MODE=official`；`local` 模式只接受单页/单段（如 `page_range=1-3`）。
-- **`local_parse_method` 仅限 local 模式。** 它只影响本地 MinerU 请求，因此在 `MINERU_API_MODE=official` 下会被**拒绝**（official API 既不发送它、也不计入缓存键——接受它将静默无效）。
+- **`page_range` 可写多个页码段，每段都单独写一个 `page_range=...`。** 括号 `(...)` 内逗号只分隔参数，因此多段页码要写成 `page_range=1-3,page_range=5,page_range=7-9`，不要写成环境变量里的单串形式 `MINERU_PAGE_RANGES="1-3,5,7-9"`。**多段** `page_range` 被 `MINERU_API_MODE=official`、`local_v1` 与 `local_tasks` 接受；旧版 `local` 模式只接受单页/单段（如 `page_range=1-3`）。`local_v1` 与 `local_tasks` 的每一段遵循 V1 语法：`N`、`N-M`、`rN`、`rN-rM`、`N-rM`，或整值 `all`；开放式写法、前导零与数值倒序会被拒绝，`r` 顺序语义由服务端校验。
+- **`local_parse_method` 仅限旧版 local 模式。** 它只影响旧版 `mineru-api` 请求（`local` 模式），因此在 `MINERU_API_MODE=official`、`local_v1` 与 `local_tasks` 下都会被**拒绝**（这些 API 既不发送它、也不计入缓存键，接受它将静默无效）。
 - **布尔型引擎参数可以省略取值、写成裸开关**，用于缩短规则与文件名：`native(smart_heading)` 等价于 `native(smart_heading=true)`，`docling(ocr)` 等价于 `docling(force_ocr=true)`。只有布尔参数可以这样写（`mineru(language)` 会友好报错）；持久化的 `parse_engine` 始终按全称 `key=value` 重新编码（`native(smart_heading=true)`），因此省值写法不会改变缓存签名。关闭布尔参数仍需显式写出（`native(smart_heading=false)`）。
 - 引擎参数只被声明了参数的引擎接受（`mineru` / `docling` / `native`）；给 `legacy` 附加参数、或给任一引擎附加未知参数，都会友好报错。校验在启动期（`LIGHTRAG_PARSER`）与上传期均执行。
 - 合并优先级：引擎参数按**最终引擎**解析——当文件名 hint 选中了另一个可用引擎时，规则的引擎参数会被丢弃。
@@ -514,6 +570,8 @@ LIGHTRAG_PARSER=pdf:mineru(language=en);*:legacy-R                       # 规�
 | `legacy` | — | 无缓存 | 不适用 |
 
 每个产物包都在 manifest 里记录引擎版本与生效参数签名，所以改服务端点、改抽取参数、或改 `MINERU_ENGINE_VERSION` / `DOCLING_ENGINE_VERSION` 本身就会让缓存失效。强制标志是为 manifest 察觉不到的那种情况准备的：**服务**变了而它的版本串没变。删除文档时勾选"同时删除文件"会把缓存目录连同 `.parsed/` 一并移除。
+
+`local_v1` 的签名分区覆盖档位、OCR 模式与页码范围，而 `MINERU_LANGUAGE` / `MINERU_ENABLE_TABLE` / `MINERU_ENABLE_FORMULA` 被排除在外（V1 请求无法携带它们，改动它们不应使产物包失效）。`local_tasks` 对同样这三个字段有独立的分区。在 `local`、`local_v1` 与 `local_tasks` 之间切换 `MINERU_API_MODE` 会因记录的 `api_mode` 不同而使产物包失效。
 
 ## 4. 多模态分析（VLM）
 
@@ -816,6 +874,10 @@ selector → 子字典映射：F → `fixed_token`，R → `recursive_character`
 | `<base>.mineru_raw/` | `mineru` | 与 MinerU 服务的上传 / 轮询 / 下载往返 | `content_list.json`，以及可选的 `full.md` / `middle.json` / `layout.pdf` / `images/` |
 | `<base>.docling_raw/` | `docling` | 与 docling-serve 的上传 / 轮询 / 下载往返 | `<base>.json`（DoclingDocument，含 `pages[].image` base64）、供人工查看的 `<base>.md`、以及被 `pictures[*].image.uri` 引用的 `artifacts/image_*.png` |
 
+`local_v1` 的产物包布局不同：V1 任务返回一个自包含 ZIP，内含 `markdown.md`、`middle_json.json`、`structured_content.json` 与 `images/`（MinerU 4.0 不输出 `content_list.json`），该 ZIP 原样解压进产物包。随后 LightRAG 把 `middle_json.json`（`docvortex.middle` schema 2.0）渲染为根目录的 `content_list.json`，即未改动的 IR builder 所消费的词汇表。`markdown.md` / `structured_content.json`（以及存在时的 `model_output.json`）会被保留并登记大小，但不会被读取。仅有远端地址的图片保留 URL 而没有本地字节；IR builder 随后把它映射为 `images/<basename>`，不会下载图片。
+
+`local_tasks` 的产物包以同样方式填充：任务的固定 `default` ZIP（`markdown.md`、`middle_json.json`、`structured_content.json`、`images/`）原样解压，`middle_json.json` 被渲染为根目录的 `content_list.json`。MinerU 4.4.x 的自适应分页可能在这些文件旁附加 `pagination/source.pdf` 与 `pagination/plan.json`。两者会被登记进 manifest 并被 IR builder 忽略；`plan.json` 把源页映射到输出页，因此当它存在时，`content_list.json` 中的 `page_idx` 指的是输出页而非源页。这是已接受的残留：原始源页仍可从产物包中保留的这一对文件恢复，而未触发分页的文档不受影响。
+
 产物包是 `.parsed/` 的**兄弟目录**而非子目录，因此能在每次重新抽取前的目录清空中存活下来。
 
 设计目标：
@@ -865,7 +927,7 @@ __parsed__/<base>.docling_raw/
 | 引擎 | 额外的失效条件 |
 | --- | --- |
 | `native` | 下载参数签名变化——即 §3.3 的大小 / SVG 像素 / CIDR 相关选项 |
-| `mineru` | `MINERU_ENGINE_VERSION` 与记录的 `engine_version` 不一致；`MINERU_API_MODE` 与记录的 `api_mode` 不一致；当前模式对应的端点（`MINERU_OFFICIAL_ENDPOINT` / `MINERU_LOCAL_ENDPOINT`）与记录的 `endpoint_signature` 不一致；`content_list.json` 大小或 sha256 不符；任一记录在案的非关键文件（图片、`middle.json` 等）大小不符 |
+| `mineru` | `MINERU_ENGINE_VERSION` 与记录的 `engine_version` 不一致；`MINERU_API_MODE` 与记录的 `api_mode` 不一致；当前模式对应的端点（`MINERU_OFFICIAL_ENDPOINT` / `MINERU_LOCAL_ENDPOINT`）与记录的 `endpoint_signature` 不一致；`content_list.json` 大小或 sha256 不符；任一记录在案的非关键文件（图片、`middle.json` 等）大小不符。`local_v1` 与 `local_tasks` 的参数签名覆盖 `v1_tier` / `v1_ocr_mode` / `page_ranges`，排除语言 / 表格 / 公式，因此 `local`、`local_v1` 与 `local_tasks` 之间的任何模式切换都会未命中 |
 | `docling` | `DOCLING_ENDPOINT` 与记录的 `endpoint_signature` 不一致；已设置 `DOCLING_ENGINE_VERSION` 且与记录的 `engine_version` 不一致；`options_signature` 不一致——它既覆盖可调环境变量（`DOCLING_DO_OCR` / `DOCLING_FORCE_OCR` / `DOCLING_OCR_ENGINE` / `DOCLING_OCR_PRESET` / `DOCLING_OCR_LANG` / `DOCLING_DO_FORMULA_ENRICHMENT`），**也**覆盖硬编码常量 `pipeline` / `target_type` / `to_formats` / `image_export_mode`，把它们写进签名是为了将来改动这些值时不会悄悄复用旧产物包；主 JSON 缺失或大小 / sha256 不符；`artifacts/` 中任一图片缺失或大小不符 |
 
 > **"任一侧为空即跳过"** 适用于两个外部引擎的 `engine_version` 与 `endpoint_signature`。若写 manifest 时该字段为空（例如首次解析时未配置 `MINERU_ENGINE_VERSION`），或当前环境变量未设置，则跳过该项检查。因此，在产物包已经存在**之后**才设置版本号变量，并不会追溯性地让它失效——这种情况需要用对应的 `LIGHTRAG_FORCE_REPARSE_*` 标志。
@@ -1230,7 +1292,7 @@ PENDING ─►├─ parse_queues["mineru"]  ─► [mineru 池  × N2] ─┼�
 | 改了引擎或选项，输出却没变 | 引擎与 `process_options` 在入队时就冻结进 doc_status 记录。自动续跑与 `/documents/reprocess_failed` 都沿用存量值；改 `LIGHTRAG_PARSER` 或 hint 只对新上传生效（§8.3、§9.3） | 删除该文档（勾选"同时删除文件"）后重新上传 |
 | 修好了外部引擎的服务配置，它却一直返回旧结果 | 命中了原始产物包缓存（§6.3） | 打开对应的 `LIGHTRAG_FORCE_REPARSE_*`（§3.7），或删除文档时勾选"同时删除文件" |
 | 扫描版 PDF 报 "extracted no usable text" | `legacy` 读不了没有文本层的 PDF（§3.2） | 改路由到开启 OCR 的 `mineru` 或 `docling` |
-| MinerU 拒绝多段页码范围 | 多段范围只有 `official` 模式支持，`local` 只接受单页或一个简单区间（§3.6） | `local` 下改用单个区间，或切换模式 |
+| MinerU 拒绝多段页码范围 | 多段范围需要 `official`、`local_v1` 或 `local_tasks`；`local` 只接受单页或一个简单区间（§3.6） | `local` 下改用单个区间，或切换模式 |
 | 启动时报缺少 spaCy 模型 | `DOCX_SMART_HEADING=true` 或规则里带 `native(smart_heading=true)` 触发了启动期快速失败检查（§3.3） | 执行 `lightrag-download-cache --spacy-install`，或改用已内置模型的主 Docker 镜像 |
 
 ## 11. Python SDK 调用
