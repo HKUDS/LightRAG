@@ -249,16 +249,19 @@ async def test_new_objects_get_tracking_rows(rag):
 
 @pytest.mark.asyncio
 async def test_unmapped_source_writes_no_tracking_row(rag):
+    # UNKNOWN is a valid chunk alias only when explicitly referenced.
     await rag.ainsert_custom_kg(
         {
-            "chunks": [],
+            "chunks": [{"content": CURATED_TEXT, "source_id": "UNKNOWN"}],
             "entities": [
                 {
                     "entity_name": "Foo",
                     "entity_type": "concept",
                     "description": "Curated Foo",
                     "source_id": "no-such-alias",
-                }
+                },
+                {"entity_name": "Entity A"},
+                {"entity_name": "Entity B", "source_id": "UNKNOWN"},
             ],
             "relationships": [],
         }
@@ -267,6 +270,12 @@ async def test_unmapped_source_writes_no_tracking_row(rag):
     foo = await rag.chunk_entity_relation_graph.get_node("Foo")
     assert foo["source_id"] == "UNKNOWN"
     assert await rag.entity_chunks.get_by_ids(["Foo"]) == [None]
+    graph = rag.chunk_entity_relation_graph
+    assert (await graph.get_node("Entity A"))["source_id"] == "UNKNOWN"
+    assert (await graph.get_node("Entity B"))["source_id"] == CURATED_CHUNK
+    missing, explicit = await rag.entity_chunks.get_by_ids(["Entity A", "Entity B"])
+    assert missing is None
+    assert explicit["chunk_ids"] == [CURATED_CHUNK]
 
 
 @pytest.mark.asyncio
