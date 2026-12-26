@@ -364,22 +364,27 @@ def test_gemini_vertexai_env_off_uses_api_key(monkeypatch, request, value):
 @pytest.mark.offline
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("finish_reason", "trailing_usage_only", "truncated"),
+    ("finish_reason", "trailing_usage_only", "truncated", "answer"),
     [
-        pytest.param("STOP", False, False, id="stop"),
+        pytest.param("STOP", False, False, '{"answer":"ok"}', id="stop"),
         # Real Gemini streams often emit finish_reason=MAX_TOKENS on the final
         # content chunk followed by a usage-only chunk with candidates=None;
         # the trailing chunk must update usage without clearing the marker.
-        pytest.param("MAX_TOKENS", True, True, id="max-tokens-trailing-usage"),
+        pytest.param(
+            "MAX_TOKENS", True, True, '{"answer":"ok"}', id="max-tokens-trailing-usage"
+        ),
+        pytest.param("MAX_TOKENS", True, True, "", id="max-tokens-hidden-thought-only"),
     ],
 )
 async def test_gemini_streaming_structured_output_disables_cot(
-    monkeypatch, request, finish_reason, trailing_usage_only, truncated
+    monkeypatch, request, finish_reason, trailing_usage_only, truncated, answer
 ):
+    from lightrag.exceptions import EmptyTruncatedResponseError
+
     gemini_module = _load_gemini_module(monkeypatch, request)
 
     content_chunk = _make_fake_gemini_response(
-        regular_text='{"answer":"ok"}',
+        regular_text=answer,
         thought_text="this should not be included",
         finish_reason=finish_reason,
     )
@@ -428,11 +433,18 @@ async def test_gemini_streaming_structured_output_disables_cot(
         api_key="test-key",
         token_tracker=tracker,
     )
-    chunks = [chunk async for chunk in stream]
-
-    assert chunks == (['{"answer":"ok"}', ""] if truncated else ['{"answer":"ok"}'])
-    assert is_truncated_response(chunks[-1]) is truncated
-    assert not any(is_truncated_response(chunk) for chunk in chunks[:-1])
+    if not answer:
+        # With thoughts hidden there is no partial output to mark as truncated.
+        with pytest.raises(EmptyTruncatedResponseError, match="MAX_TOKENS") as excinfo:
+            await anext(stream)
+        assert "budget consumed by reasoning" in str(excinfo.value)
+        assert "candidates_token_count=6" in str(excinfo.value)
+        assert "this should not be included" not in str(excinfo.value)
+    else:
+        chunks = [chunk async for chunk in stream]
+        assert chunks == ([answer, ""] if truncated else [answer])
+        assert is_truncated_response(chunks[-1]) is truncated
+        assert not any(is_truncated_response(chunk) for chunk in chunks[:-1])
     # The streamed usage reaches the tracker, cached prompt tokens included.
     assert recorded == [
         {
