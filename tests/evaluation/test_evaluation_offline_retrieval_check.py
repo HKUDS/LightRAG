@@ -128,6 +128,7 @@ class OfflineRetrievalCheckTests(unittest.TestCase):
         self.assertEqual(tokenize("हिन्दी العَرَبِيَّة"), ["हिन्दी", "العَرَبِيَّة"])
 
     def test_cjk_runs_become_overlapping_bigrams(self):
+        self.assertEqual(tokenize("二〇二〇"), ["二〇", "〇二", "二〇"])
         self.assertEqual(tokenize("图检索"), ["图检", "检索"])
         self.assertEqual(
             tokenize("LightRAG支持图检索"),
