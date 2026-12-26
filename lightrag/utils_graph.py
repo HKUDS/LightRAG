@@ -3240,7 +3240,7 @@ async def _merge_entities_impl(
 
         # Normalize entity order for consistent duplicate detection (undirected relationships)
         normalized_src, normalized_tgt = sorted([new_src, new_tgt])
-        relation_key = f"{normalized_src}|{normalized_tgt}"
+        relation_key = (normalized_src, normalized_tgt)
 
         # Process chunk tracking for this relation
         if relation_chunks_storage is not None:
