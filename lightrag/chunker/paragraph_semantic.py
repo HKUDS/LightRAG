@@ -61,6 +61,7 @@ from typing import Any, Callable
 from lightrag.constants import (
     DEFAULT_P_REFERENCES_HEADINGS,
     DEFAULT_P_REFERENCES_TAIL_N,
+    DEFAULT_P_TABLE_HEADER_MAX_RATIO,
 )
 from lightrag.chunker._html_rowspan import build_rowspan_slicer
 from lightrag.exceptions import BlocksSidecarCorruptError
@@ -331,6 +332,33 @@ def _references_tail_n() -> int:
     if raw is None:
         return DEFAULT_P_REFERENCES_TAIL_N
     return _normalize_references_tail_n(raw, setting="CHUNK_P_REFERENCES_TAIL_N")
+
+
+def _table_header_max_ratio() -> float:
+    """Largest share of a table slice a repeated header may take (live from env).
+
+    Read at chunk time (NOT snapshotted), mirroring :func:`_references_tail_n`.
+    ``CHUNK_P_TABLE_HEADER_MAX_RATIO`` must be a number in ``(0, 1]``; anything
+    else logs a warning and falls back to
+    :data:`DEFAULT_P_TABLE_HEADER_MAX_RATIO`.
+    """
+    raw = os.getenv("CHUNK_P_TABLE_HEADER_MAX_RATIO")
+    if raw is None or not raw.strip():
+        return DEFAULT_P_TABLE_HEADER_MAX_RATIO
+    try:
+        value = float(raw)
+    except ValueError:
+        value = None
+    # ``not 0 < value <= 1`` is also true for NaN.
+    if value is None or not 0 < value <= 1:
+        logger.warning(
+            "[paragraph_semantic] invalid CHUNK_P_TABLE_HEADER_MAX_RATIO=%r "
+            "(expected a number in (0, 1]); using default %s",
+            raw,
+            DEFAULT_P_TABLE_HEADER_MAX_RATIO,
+        )
+        return DEFAULT_P_TABLE_HEADER_MAX_RATIO
+    return value
 
 
 def _references_headings() -> list[str]:
@@ -793,6 +821,8 @@ def _split_table_text(
     target_ideal: int,
     last_min: int,
     header_body: str | None = None,
+    header_max_ratio: float = DEFAULT_P_TABLE_HEADER_MAX_RATIO,
+    header_skipped: list[str] | None = None,
 ) -> list[str]:
     """Split a single oversized ``<table>...</table>`` text into ≤ target_max pieces.
 
@@ -808,14 +838,15 @@ def _split_table_text(
          HTML via :func:`_split_html_rows_by_tokens`. Re-wrap every
          row-chunk as ``<table {attrs}>{rows}</table>``.
       4. A multi-row chunk over the cap is recursively re-split at row
-         boundaries. When that collapses to a single row that still
-         can't be kept both ``≤ target_max`` and header-complete (the
-         row alone exceeds the cap, or it fits but leaves no room for
-         the header it would need), the WHOLE table degrades to a
-         recursive character split of the original text — its body
-         still carries the header, so the header survives as text —
-         and a warning is logged. A lone row that needs no header and
-         fits the cap is kept whole as legal markup.
+         boundaries. When that collapses to a single row that fits the
+         cap but leaves no room for the header it would need, the table
+         is row-split again without repeating the header (see the
+         header fallback below). Only a row that alone exceeds the cap
+         degrades the WHOLE table to a recursive character split of the
+         original text — its body still carries the header, so the
+         header survives as text — and a warning is logged. A lone row
+         that needs no header and fits the cap is kept whole as legal
+         markup.
       5. Unknown / unparseable format → character-fallback the entire
          original text.
 
@@ -831,6 +862,15 @@ def _split_table_text(
         *every* slice (the first included).
       * HTML → the first slice keeps its own in-body ``<thead>``; the raw
         ``<thead>`` is spliced verbatim only into the *non-first* slices.
+
+    Header fallback: the header is not repeated when its token cost is more
+    than ``header_max_ratio`` of a slice's body budget
+    (``target_max`` minus the ``<table>`` wrapper), or when a row fits the cap
+    but not alongside the header. The table is then row-split as if it had no
+    stored header: rows use the full budget, the first slice keeps the table's
+    own header rows and later slices carry none. One warning is logged per
+    table, and its id is appended to ``header_skipped`` when that list is
+    given, so the caller can count such tables.
 
     A header whose format clearly disagrees with the table's own format means a
     corrupted / foreign sidecar — :func:`_classify_header_format` flags it and
@@ -884,6 +924,35 @@ def _split_table_text(
         header_overhead = _count_tokens(tokenizer, header_body)
     else:
         header_overhead = 0
+    table_label = _extract_table_id(attrs) or "<no-id>"
+
+    def _split_without_header(reason: str) -> list[str]:
+        # Header fallback: split as if the table had no stored header. The
+        # first slice keeps the table's own header rows (they are still in the
+        # body) and later slices carry none.
+        logger.warning(
+            "Table %s: %s; splitting it without repeating the %d-token header",
+            table_label,
+            reason,
+            header_overhead,
+        )
+        if header_skipped is not None:
+            header_skipped.append(table_label)
+        return _split_table_text(
+            table_text,
+            tokenizer=tokenizer,
+            target_max=target_max,
+            target_ideal=target_ideal,
+            last_min=last_min,
+        )
+
+    if header_fmt is not None:
+        header_share = header_overhead / max(target_max - wrapper_overhead, 1)
+        if header_share > header_max_ratio:
+            return _split_without_header(
+                f"the header takes {header_share:.0%} of each slice "
+                f"(cap {header_max_ratio:.0%})"
+            )
     body_budget = max(target_max - wrapper_overhead - header_overhead, 1)
     body_max = body_budget
     body_ideal = max(
@@ -989,15 +1058,23 @@ def _split_table_text(
     effective_max = max(target_max - header_overhead, 1)
     inject_html_nonfirst = fmt == "html" and header_fmt == "html"
 
-    def _degrade_to_recursive() -> list[str]:
-        # A single row can no longer be kept both ≤ cap and header-complete via
-        # row boundaries → degrade the whole table to a recursive character
-        # split of the original text (header included in its body).
+    def _degrade_to_recursive(header_target: bool, wrapped_tokens: int) -> list[str]:
+        # A slice that fits target_max on its own but not with the header it
+        # needs takes the header fallback: the table is row-split again
+        # without repeating the header.
+        if header_target and wrapped_tokens <= target_max:
+            return _split_without_header(
+                f"a {wrapped_tokens}-token slice fits the {target_max}-token "
+                "cap but not alongside its header"
+            )
+        # A row too big for the cap on its own → degrade the whole table to a
+        # recursive character split of the original text (header included in
+        # its body).
         logger.warning(
             "Table %s has a single row that cannot stay within the %d-token cap "
             "alongside its header; degrading the whole table to a recursive "
             "character split (header content preserved as text)",
-            _extract_table_id(attrs) or "<no-id>",
+            table_label,
             target_max,
         )
         return _character_split_text(table_text, tokenizer, target_max=target_max)
@@ -1026,7 +1103,7 @@ def _split_table_text(
             if not header_target and wrapped_tokens <= target_max:
                 pieces.append(wrapped)
                 continue
-            return _degrade_to_recursive()
+            return _degrade_to_recursive(header_target, wrapped_tokens)
         # Multi-row slice over the (header-inclusive) cap: force a finer cut so
         # each sub-slice stays within budget. Cap the next-pass body budget at
         # half the current wrapped size so target_chunks >= 2 inside the
@@ -1068,7 +1145,7 @@ def _split_table_text(
             if not header_target and wrapped_tokens <= target_max:
                 pieces.append(wrapped)
                 continue
-            return _degrade_to_recursive()
+            return _degrade_to_recursive(header_target, wrapped_tokens)
         # Process the finer cuts before any remaining peer chunks so the
         # output keeps source order.
         pending.extendleft(reversed(sub_chunks))
@@ -1120,6 +1197,8 @@ def _expand_block_with_table_splits(
     target_max: int | None = None,
     chunk_overlap_token_size: int = 0,
     table_headers: dict[str, str] | None = None,
+    header_max_ratio: float = DEFAULT_P_TABLE_HEADER_MAX_RATIO,
+    header_skipped: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Apply TableRowSplit to one heading-driven block.
 
@@ -1351,6 +1430,8 @@ def _expand_block_with_table_splits(
             target_ideal=table_ideal,
             last_min=table_min_last,
             header_body=header_body,
+            header_max_ratio=header_max_ratio,
+            header_skipped=header_skipped,
         )
         if len(pieces) <= 1:
             # No reduction was possible (e.g. very small unparseable table
@@ -2292,6 +2373,7 @@ def chunking_by_paragraph_semantic(
     references_tail_n: int | None = None,
     references_headings: Sequence[str] | None = None,
     doc_id: str | None = None,
+    _table_header_skipped: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Paragraph Semantic Chunking — the ``chunking="P"`` strategy.
 
@@ -2372,6 +2454,10 @@ def chunking_by_paragraph_semantic(
             behaviour of re-runs without re-enqueueing.
         doc_id: Document id, used only to attribute the drop_references log
             line to a document; ``None`` renders as ``"unknown"``.
+        _table_header_skipped: Private pipeline hook. When a list is given,
+            the id of every table whose header was not repeated (header
+            fallback, see :func:`_split_table_text`) is appended to it, so the
+            pipeline can record the count in ``doc_status`` metadata.
 
     Returns:
         Ordered list of chunk dicts, each shaped::
@@ -2551,6 +2637,7 @@ def chunking_by_paragraph_semantic(
     # so the header's tokens are budgeted *before* splitting (the slice + header
     # never exceeds target_max), rather than backfilled after the cap is set.
     table_headers = _load_table_headers(blocks_path) if blocks_path else {}
+    header_max_ratio = _table_header_max_ratio()
 
     # TableRowSplit/AnchorSplit are run per original blocks.jsonl content row so split
     # fragments can be labelled with [part n] using a row-local counter
@@ -2566,6 +2653,8 @@ def chunking_by_paragraph_semantic(
             target_max=target_max,
             chunk_overlap_token_size=overlap,
             table_headers=table_headers,
+            header_max_ratio=header_max_ratio,
+            header_skipped=_table_header_skipped,
         )
 
         block_after_c: list[dict[str, Any]] = []

@@ -571,6 +571,40 @@ _CHUNK_LOG_KEY_ALIASES: dict[str, str] = {
 }
 
 
+def _warn_p_size_over_embedding_limit(
+    p_chunk_size: int, embedding_token_limit: int | None
+) -> None:
+    """Warn when P chunks are larger than the embedding limit.
+
+    Such chunks are re-cut by the hard split before embedding, which keeps
+    the repeated table header in the first piece only and can cut a
+    ``<table>`` in two. Only an oversized configuration reaches the cached
+    helper, so a deployment sees the warning once per process.
+    """
+    if (
+        embedding_token_limit is not None
+        and embedding_token_limit > 0
+        and p_chunk_size > embedding_token_limit
+    ):
+        _log_p_size_over_embedding_limit(p_chunk_size, embedding_token_limit)
+
+
+@lru_cache(maxsize=64)
+def _log_p_size_over_embedding_limit(
+    p_chunk_size: int, embedding_token_limit: int
+) -> None:
+    logger.warning(
+        "P chunk size %d is larger than the embedding token limit %d: chunks "
+        "over the limit are re-cut before embedding, which keeps a table's "
+        "repeated header in the first piece only and can cut a <table> in two. "
+        "Set CHUNK_P_SIZE to at most %d, or raise EMBEDDING_TOKEN_LIMIT if the "
+        "embedding model accepts more.",
+        p_chunk_size,
+        embedding_token_limit,
+        embedding_token_limit,
+    )
+
+
 def _format_chunking_params(
     chunk_size: int,
     params: dict[str, Any],
@@ -5440,6 +5474,10 @@ class _PipelineMixin:
                         )
                         chunk_opts_str = _format_chunking_params(p_chunk_size, p_opts)
                         logger.info(f"Chunking P: {chunk_opts_str}, doc_id: {doc_id}")
+                        _warn_p_size_over_embedding_limit(
+                            p_chunk_size, self.embedding_token_limit
+                        )
+                        table_header_skipped: list[str] = []
                         chunking_result = await run_in_chunking_executor(
                             chunking_by_paragraph_semantic,
                             self.tokenizer,
@@ -5447,9 +5485,16 @@ class _PipelineMixin:
                             p_chunk_size,
                             blocks_path=p_blocks_path,
                             doc_id=doc_id,
+                            _table_header_skipped=table_header_skipped,
                             **p_opts,
                         )
                         chunk_method = _CHUNKING_METHOD_LABELS["P"]
+                        if table_header_skipped:
+                            # Tables whose header P could not repeat in every
+                            # slice; visible in doc_status without the logs.
+                            extraction_meta["table_header_skipped"] = len(
+                                table_header_skipped
+                            )
                     elif strategy == "R":
                         # R carries its own optional ``chunk_token_size``
                         # override (CHUNK_R_SIZE env or

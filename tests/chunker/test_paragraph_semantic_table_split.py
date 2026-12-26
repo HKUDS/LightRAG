@@ -12,8 +12,10 @@ from lightrag.chunker.paragraph_semantic import (
     _split_long_block,
     _split_rows_by_tokens,
     _split_table_text,
+    _table_header_max_ratio,
     chunking_by_paragraph_semantic,
 )
+from lightrag.table_markup import dumps_json_table_body as _dumps_json_table_body
 from lightrag.utils import Tokenizer, TokenizerInterface
 
 from .test_fixed_token_char_windows import _ByteTokenizer
@@ -572,6 +574,9 @@ def test_split_table_text_html_resplits_slice_that_cannot_host_its_header():
         target_ideal=160,
         last_min=10,
         header_body=header,
+        # The header takes ~30% of each slice here; lift the share cap so this
+        # test exercises the re-split, not the header fallback.
+        header_max_ratio=1.0,
     )
 
     assert len(pieces) == 4
@@ -735,6 +740,7 @@ def _chunk_with_oversized_table(
     payload_size: int = 200,
     trailing: str = "trailing paragraph",
     chunk_token_size: int = 800,
+    table_header_skipped: list[str] | None = None,
 ):
     tokenizer = _make_tokenizer()
     body = "\n".join(
@@ -769,6 +775,7 @@ def _chunk_with_oversized_table(
         chunk_token_size=chunk_token_size,
         blocks_path=str(path),
         chunk_overlap_token_size=0,
+        _table_header_skipped=table_header_skipped,
     )
     return chunks
 
@@ -1031,14 +1038,14 @@ def test_split_table_text_resplits_reducible_slice_to_keep_header():
 
 
 @pytest.mark.offline
-def test_split_table_text_degrades_when_header_would_exceed_cap(
+def test_split_table_text_row_that_cannot_host_header_is_split_without_it(
     caplog, lightrag_caplog
 ):
     # Cap edge: a single-row slice whose wrapped <table> sits just under
-    # target_max yet leaves no room for the header it would need. Rather than
-    # silently keeping it header-less (the old size-guard behaviour), the whole
-    # table degrades to a recursive split so the header is preserved as text,
-    # the hard cap still holds, and a warning is logged.
+    # target_max yet leaves no room for the header it would need. The table is
+    # row-split again without repeating the header (RFC #5534): every piece
+    # stays a <table> within the cap, the first keeps the table's own header
+    # row, and one warning names the table.
     tokenizer = _make_tokenizer()
     target_max = 200
     header_body = '[["HHHHHHHHHH", "KKKKKKKKKK"]]'  # ~30 tokens of header
@@ -1048,6 +1055,7 @@ def test_split_table_text_degrades_when_header_would_exceed_cap(
     rows = [["HHHHHHHHHH", "KKKKKKKKKK"], ["s", "y"], ["x" * 140, "y"]]
     table_text = f'<table id="tb-1" format="json">{json.dumps(rows)}</table>'
 
+    skipped: list[str] = []
     with caplog.at_level(logging.WARNING, logger="lightrag"):
         pieces = _split_table_text(
             table_text,
@@ -1056,20 +1064,114 @@ def test_split_table_text_degrades_when_header_would_exceed_cap(
             target_ideal=150,
             last_min=64,
             header_body=header_body,
+            header_skipped=skipped,
         )
 
     assert len(pieces) >= 2
-    # The cap holds for every piece, and the whole table degraded: no piece
-    # survives as a complete re-wrapped <table>...</table> slice.
     assert all(_count_tokens(tokenizer, p) <= target_max for p in pieces), [
         _count_tokens(tokenizer, p) for p in pieces
     ]
-    assert not any(p.startswith("<table ") and p.endswith("</table>") for p in pieces)
-    # The header content survives in the recursive fallback (not dropped).
-    assert "HHHHHHHHHH" in "".join(pieces)
-    assert any("degrading the whole table" in rec.message for rec in caplog.records), [
-        rec.message for rec in caplog.records
-    ]
+    # Row-split, not shredded: every piece is a complete <table> slice.
+    assert all(p.startswith("<table ") and p.endswith("</table>") for p in pieces)
+    # Only the first slice carries the header row, and no row is lost.
+    assert "HHHHHHHHHH" in pieces[0]
+    assert not any("HHHHHHHHHH" in p for p in pieces[1:])
+    assert [row for p in pieces for row in _json_slice_rows(p)] == rows
+    assert skipped == ["tb-1"]
+    messages = [rec.message for rec in caplog.records]
+    assert sum("without repeating" in m for m in messages) == 1, messages
+    assert not any("degrading the whole table" in m for m in messages), messages
+
+
+def _json_slice_rows(piece: str) -> list:
+    return json.loads(piece[piece.index(">") + 1 : -len("</table>")])
+
+
+def _header_share_table():
+    # A JSON table whose first row is the stored header, plus the share of the
+    # slice body budget that header takes under the 1:1 char tokenizer.
+    tokenizer = _make_tokenizer()
+    header_rows = [["HEAD_A" * 3, "HEAD_B" * 3]]
+    rows = header_rows + [[f"r{i}-" + "x" * 40, "y"] for i in range(8)]
+    attrs = 'id="tb-c" format="json"'
+    table_text = f"<table {attrs}>{json.dumps(rows)}</table>"
+    target_max = 200
+    wrapper = _count_tokens(tokenizer, f"<table {attrs}></table>")
+    header_tokens = _count_tokens(tokenizer, _dumps_json_table_body(header_rows))
+    share = header_tokens / (target_max - wrapper)
+    return tokenizer, rows, table_text, json.dumps(header_rows), target_max, share
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize("over_cap", [False, True], ids=["under-cap", "over-cap"])
+def test_split_table_text_header_share_cap(over_cap, caplog, lightrag_caplog):
+    tokenizer, rows, table_text, header_body, target_max, share = _header_share_table()
+    # Put the cap just above or just below the header's real share.
+    ratio = share - 0.01 if over_cap else share + 0.01
+    skipped: list[str] = []
+    with caplog.at_level(logging.WARNING, logger="lightrag"):
+        pieces = _split_table_text(
+            table_text,
+            tokenizer=tokenizer,
+            target_max=target_max,
+            target_ideal=150,
+            last_min=40,
+            header_body=header_body,
+            header_max_ratio=ratio,
+            header_skipped=skipped,
+        )
+
+    assert len(pieces) >= 3
+    assert all(_count_tokens(tokenizer, p) <= target_max for p in pieces)
+    has_header = [_json_slice_rows(p)[0] == rows[0] for p in pieces]
+    warnings = [r.message for r in caplog.records if "without repeating" in r.message]
+    if over_cap:
+        # Split as if header-less: the first slice keeps the table's own
+        # header row, later slices carry none, and no data row is lost.
+        assert has_header == [True] + [False] * (len(pieces) - 1)
+        assert [row for p in pieces for row in _json_slice_rows(p)] == rows
+        assert skipped == ["tb-c"]
+        assert len(warnings) == 1 and "tb-c" in warnings[0], warnings
+    else:
+        assert all(has_header), has_header
+        assert skipped == []
+        assert warnings == []
+
+
+@pytest.mark.offline
+def test_header_skipped_tables_are_reported_by_the_chunker(tmp_path, monkeypatch):
+    # The env cap is read live; a tiny cap makes the stored header too big to
+    # repeat, so P reports the table through its private counter hook.
+    monkeypatch.setenv("CHUNK_P_TABLE_HEADER_MAX_RATIO", "0.001")
+    skipped: list[str] = []
+    chunks = _chunk_with_oversized_table(tmp_path, table_header_skipped=skipped)
+
+    starts = [_slice_starts_with_header(c) for c in _table_chunks(chunks)]
+    assert len(starts) >= 2
+    assert starts[0] is True and not any(starts[1:]), starts
+    assert skipped == ["tb-1"]
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, 0.3),
+        ("0.5", 0.5),
+        ("1", 1.0),
+        ("0", 0.3),
+        ("1.5", 0.3),
+        ("-0.2", 0.3),
+        ("nan", 0.3),
+        ("abc", 0.3),
+    ],
+)
+def test_table_header_max_ratio_env(raw, expected, monkeypatch):
+    if raw is None:
+        monkeypatch.delenv("CHUNK_P_TABLE_HEADER_MAX_RATIO", raising=False)
+    else:
+        monkeypatch.setenv("CHUNK_P_TABLE_HEADER_MAX_RATIO", raw)
+    assert _table_header_max_ratio() == expected
 
 
 @pytest.mark.offline

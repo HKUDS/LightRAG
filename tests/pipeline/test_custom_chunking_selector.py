@@ -1007,6 +1007,56 @@ def test_explicit_builtin_selectors_build_no_context(tmp_path, monkeypatch, sele
 
 
 @pytest.mark.offline
+@pytest.mark.parametrize("skipped", [[], ["tb-1", "tb-2"]], ids=["none", "two"])
+def test_p_records_tables_whose_header_was_not_repeated(tmp_path, monkeypatch, skipped):
+    """P's header-skip count lands in doc_status metadata, only when non-zero."""
+    import lightrag.chunker as chunker_pkg
+
+    def paragraph_semantic(tokenizer, content, *args, _table_header_skipped, **kw):
+        _table_header_skipped.extend(skipped)
+        return [{"tokens": len(content), "content": content, "chunk_order_index": 0}]
+
+    monkeypatch.setattr(
+        chunker_pkg, "chunking_by_paragraph_semantic", paragraph_semantic
+    )
+
+    async def run():
+        rag = _new_rag(tmp_path)
+        await rag.initialize_storages()
+        try:
+            row = await _ingest(rag, doc_id="p-header-skip", process_options="P!")
+        finally:
+            await rag.finalize_storages()
+        assert DocStatus(row["status"]) is DocStatus.PROCESSED
+        metadata = _metadata(row)
+        if skipped:
+            assert metadata["table_header_skipped"] == len(skipped)
+        else:
+            assert "table_header_skipped" not in metadata
+
+    asyncio.run(run())
+
+
+@pytest.mark.offline
+def test_p_size_over_embedding_limit_warns_once(caplog, lightrag_caplog):
+    import lightrag.pipeline as pipeline_mod
+
+    pipeline_mod._log_p_size_over_embedding_limit.cache_clear()
+    with caplog.at_level(logging.WARNING, logger="lightrag"):
+        # At or under the limit, or with no limit: nothing to say.
+        pipeline_mod._warn_p_size_over_embedding_limit(2000, 2000)
+        pipeline_mod._warn_p_size_over_embedding_limit(2000, None)
+        pipeline_mod._warn_p_size_over_embedding_limit(2000, 0)
+        for _ in range(3):
+            pipeline_mod._warn_p_size_over_embedding_limit(2000, 512)
+    pipeline_mod._log_p_size_over_embedding_limit.cache_clear()
+
+    messages = [r.getMessage() for r in caplog.records]
+    assert len(messages) == 1, messages
+    assert "2000" in messages[0] and "512" in messages[0]
+
+
+@pytest.mark.offline
 @pytest.mark.parametrize(
     "options,method",
     [
