@@ -1345,14 +1345,15 @@ class _HtmlTextExtractor(HTMLParser):
         # HTMLParser also sends an end tag for <br hidden/> and <hr hidden/>.
         if tag in _HTML_VOID_TAGS:
             return
-        while self._skipped_tags:
-            current = self._skipped_tags[-1]
+        # Close the nearest matching element along with its unclosed children.
+        for depth, current in enumerate(reversed(self._skipped_tags), 1):
             if current == tag:
-                self._skipped_tags.pop()
+                del self._skipped_tags[-depth:]
                 return
-            if current not in _HTML_IMPLIED_END:
+        # Without a match, only elements with optional end tags can close.
+        while self._skipped_tags:
+            if self._skipped_tags[-1] not in _HTML_IMPLIED_END:
                 return
-            # A parent's end tag also ends its last child with an optional end.
             self._skipped_tags.pop()
         if tag in _HTML_RCDATA_TAGS:
             self._in_rcdata = False

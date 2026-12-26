@@ -1680,6 +1680,16 @@ _HTML_CASES = {
         "A<div hidden='hidden'><div>old</div>draft</div>B",
         "AB",
     ),
+    "hidden_block_ends_despite_an_unclosed_child": (
+        "html",
+        "<div hidden><span>old</div>Visible",
+        "Visible",
+    ),
+    "stray_end_tag_keeps_the_block_hidden": (
+        "html",
+        "<div hidden>old</em>draft</div>Visible",
+        "Visible",
+    ),
     "hidden_void_elements_leave_no_break": (
         "html",
         "A<input hidden><br hidden/>B",
