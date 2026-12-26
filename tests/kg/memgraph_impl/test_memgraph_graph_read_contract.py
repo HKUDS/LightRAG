@@ -5,7 +5,8 @@ Three invariants:
 1. ``get_node_edges`` returns None for a node that does not exist and ``[]``
    for one that exists with no relations. Answering ``[]`` for both makes a
    deleted entity indistinguishable from an isolated one.
-2. A query failure in the label helpers propagates. Returning ``[]`` there
+2. A query failure in the label helpers and in ``get_knowledge_graph``
+   propagates. Returning an empty result there
    reports a dead database as "this graph has no entities" -- and
    ``/graph/label/popular`` already turns an exception into a 500, so the
    swallow was the only thing standing between the user and an accurate error.
@@ -170,6 +171,16 @@ async def test_search_labels_raises_on_query_error():
 
     with pytest.raises(RuntimeError, match="memgraph is down"):
         await storage.search_labels("alpha")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("node_label", ["*", "Alpha"])
+async def test_get_knowledge_graph_raises_on_query_error(node_label):
+    """A failed graph view is not an empty graph."""
+    storage = _make_storage(run_error=RuntimeError("memory limit exceeded"))
+
+    with pytest.raises(RuntimeError, match="memory limit exceeded"):
+        await storage.get_knowledge_graph(node_label)
 
 
 @pytest.mark.asyncio

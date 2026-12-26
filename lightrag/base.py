@@ -1684,7 +1684,8 @@ class BaseGraphStorage(StorageNameSpace, ABC):
 
         Returns:
             KnowledgeGraph object containing nodes and edges, with an is_truncated flag
-            indicating whether the graph was truncated due to max_nodes limit
+            indicating whether the graph was truncated due to max_nodes limit.
+            A backend error MUST raise: an empty graph means nothing matched.
 
         Ranks by node degree, descending, and **ties break on the label,
         ascending** — the same tie-break :meth:`get_popular_labels` documents,
