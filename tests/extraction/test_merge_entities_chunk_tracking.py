@@ -270,6 +270,30 @@ async def test_merge_redirects_relations_stored_towards_the_source():
     }
 
 
+async def test_merge_keeps_distinct_relations_with_pipes_in_entity_names():
+    """Both sorted endpoint pairs would join to East|Sales|East|Sales|East."""
+    graph = _MergeGraphStorage()
+    target = "East|Sales|East"
+    for name in ("East|Sales", "Sales|East"):
+        graph.nodes[name] = {"entity_id": name}
+    graph.edges = {
+        ("A", "East|Sales"): {"description": "Delivery", "source_id": "c-a"},
+        ("B", "Sales|East"): {"description": "Settlement", "source_id": "c-b"},
+    }
+
+    await _run_merge(
+        _KV(), source_entities=["A", "B"], target_entity=target, graph=graph
+    )
+
+    assert {
+        pair: (data["description"], data["source_id"])
+        for pair, data in graph.edges.items()
+    } == {
+        (target, "East|Sales"): ("Delivery", "c-a"),
+        (target, "Sales|East"): ("Settlement", "c-b"),
+    }
+
+
 async def test_merge_skips_an_edge_removed_after_it_was_listed():
     """(A,C) is listed but reads back as absent, as after a document deletion
     removed it in between. The merge completes, redirects nothing for it and
