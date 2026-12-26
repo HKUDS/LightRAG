@@ -158,6 +158,17 @@ def _body_grid(piece: str) -> list[list[str]]:
         ),
         # One-row slices inside every span: repeated cells keep colspan and column.
         pytest.param(_colspan_table, None, 200, ["L0", "B0", "B0"], id="colspan"),
+        pytest.param(
+            lambda: (
+                _colspan_table()
+                .replace('rowspan="4"', 'rowspan="000004"')
+                .replace('colspan="2"', 'colspan="00002"')
+            ),
+            None,
+            220,
+            ["L0", "B0", "B0"],
+            id="zero-padded-spans",
+        ),
         # Only the repeated label overflows: re-splitting must still cut rows
         # instead of degrading the table to a character split.
         pytest.param(_tall_label_table, None, 200, ["L" * 100, "v6"], id="tall-label"),
