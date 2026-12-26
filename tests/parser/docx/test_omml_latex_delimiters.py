@@ -21,6 +21,7 @@ from lightrag.parser.docx.omml.ommlparser import (
 )
 
 MATH_NS = 'xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"'
+WORD_NS = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
 
 
 def _chr(tag: str, val: str | None) -> str:
@@ -257,6 +258,43 @@ def test_double_angle_brackets_are_fixed_size(beg, end, expected):
             _matrix("(", ")", f"<m:e>{_MATRIX}<m:ctrlPr/></m:e>"),
             r"\begin{pmatrix} a \end{pmatrix}",
         ),
+        (
+            _matrix(
+                "(",
+                ")",
+                f"<m:e><w:r {WORD_NS}><w:t>I+</w:t></w:r>{_MATRIX}</m:e>",
+            ),
+            r"\left( I+\begin{matrix} a \end{matrix} \right)",
+        ),
+        (
+            _matrix(
+                "(",
+                ")",
+                f'<m:e><w:ins {WORD_NS} w:id="1" w:author="a">'
+                f"<m:r><m:t>I+</m:t></m:r></w:ins>{_MATRIX}</m:e>",
+            ),
+            r"\left( I+\begin{matrix} a \end{matrix} \right)",
+        ),
+        (
+            _matrix(
+                "(",
+                ")",
+                f'<m:e><w:del {WORD_NS} w:id="2" w:author="a">'
+                "<w:r><w:t>I+</w:t></w:r></w:del>"
+                f'<w:moveFrom {WORD_NS} w:id="3" w:author="a">'
+                f"<m:r><m:t>J+</m:t></m:r></w:moveFrom>{_MATRIX}</m:e>",
+            ),
+            r"\begin{pmatrix} a \end{pmatrix}",
+        ),
+        (
+            _matrix(
+                "(",
+                ")",
+                f'<m:e><w:r {WORD_NS}><w:fldChar w:fldCharType="begin"/></w:r>'
+                f"{_MATRIX}</m:e>",
+            ),
+            r"\begin{pmatrix} a \end{pmatrix}",
+        ),
     ],
     ids=[
         "fullwidth-parentheses",
@@ -269,6 +307,10 @@ def test_double_angle_brackets_are_fixed_size(beg, end, expected):
         "only-outer-matrix-gets-parentheses",
         "term-after-matrix",
         "control-properties-are-ignored",
+        "word-run-beside-matrix",
+        "inserted-term-beside-matrix",
+        "deleted-and-moved-from-beside-matrix",
+        "non-text-word-run-beside-matrix",
     ],
 )
 @pytest.mark.offline
