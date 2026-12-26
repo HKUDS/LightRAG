@@ -768,6 +768,7 @@ class _RtfGroup:
     dbfont: int | None = None  # the \af font of that run
     deleted: bool = False  # \deleted marks a tracked deletion
     hidden: bool = False  # \v hides text independently of tracked deletions
+    note: bool = False  # inside a footnote or endnote
     closer: str = ""  # separator to emit when this group closes
 
     @property
@@ -864,6 +865,7 @@ class _RtfReader:
             group.dbfont,
             group.deleted,
             group.hidden,
+            group.note,
         )
         self.skip = 0
 
@@ -960,6 +962,7 @@ class _RtfReader:
             self._flush()
             self.out.append(" ")  # keep the note off the word it is anchored to
             group.closer = " "
+            group.note = True
             return
         if word in _RTF_FONT_CONTROLS and (group.dest or not self.skip):
             # Also inside a skipped group: its double-byte scan needs the font.
@@ -1010,6 +1013,12 @@ class _RtfReader:
             self._flush()
             self.out.append("\n")
             self.lbr_at = len(self.out)
+        elif word == "tab" and group.note:
+            # Cells are joined by tabs, so one inside a note would add a column
+            # to the row. LibreOffice starts every note's text with a tab.
+            self._flush()
+            if not self.out[-1].endswith((" ", "\n")):
+                self.out.append(" ")
         elif word in _RTF_TEXT_CONTROLS:
             self._flush()
             if not (word == "line" and self.lbr_at == len(self.out)):
