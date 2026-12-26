@@ -126,6 +126,8 @@ Optional override: `validate_ir` (post-build validation, for example failing on 
 ## 3. Declaring `ParserSpec` (Capability Metadata)
 
 ```python
+import os
+
 from lightrag.parser.registry import ParserSpec, register_parser
 
 register_parser(ParserSpec(
