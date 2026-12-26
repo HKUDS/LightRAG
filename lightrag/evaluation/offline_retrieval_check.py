@@ -89,6 +89,7 @@ class QueryResult:
 # Planes 2 and 3 hold only CJK ideographs (Extension B onwards).
 _CJK_CHARS = (
     "\u3005"
+    "\u3007"  # Ideographic zero in dates such as 二〇二〇.
     "\u3041-\u309f"
     "\u30a1-\u30fa\u30fc-\u30ff"
     "\u3400-\u4dbf\u4e00-\u9fff"
