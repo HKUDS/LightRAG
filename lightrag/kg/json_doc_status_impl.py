@@ -231,8 +231,22 @@ class JsonDocStatusStorage(DocStatusStorage):
         if self._storage_lock is None:
             raise StorageNotInitializedError("JsonDocStatusStorage")
         async with self._storage_lock:
-            for doc in self._data.values():
-                counts[doc["status"]] += 1
+            for doc_id, doc in self._data.items():
+                if not isinstance(doc, dict):
+                    logger.error(
+                        f"[{self.workspace}] doc_status record {doc_id} is not a mapping"
+                    )
+                    continue
+                status = doc.get("status")
+                if isinstance(status, DocStatus):
+                    status = status.value
+                if status not in counts:
+                    logger.error(
+                        f"[{self.workspace}] doc_status record {doc_id} has an "
+                        f"unusable status {status!r}"
+                    )
+                    continue
+                counts[status] += 1
         return counts
 
     async def get_docs_by_statuses(
@@ -545,6 +559,11 @@ class JsonDocStatusStorage(DocStatusStorage):
         async with self._storage_lock:
             projections: list[tuple[Any, str]] = []
             for doc_id, doc_data in self._data.items():
+                if not isinstance(doc_data, dict):
+                    logger.error(
+                        f"[{self.workspace}] doc_status record {doc_id} is not a mapping"
+                    )
+                    continue
                 if (
                     status_filter_values is not None
                     and doc_data.get("status") not in status_filter_values
@@ -657,13 +676,14 @@ class JsonDocStatusStorage(DocStatusStorage):
 
         async with self._storage_lock:
             for doc_id, doc_data in self._data.items():
+                if not isinstance(doc_data, dict):
+                    logger.error(
+                        f"[{self.workspace}] doc_status record {doc_id} is not a mapping"
+                    )
+                    continue
                 if doc_data.get("file_path") == file_path:
                     # Return complete document data, consistent with get_by_ids method
-                    return (
-                        copy.deepcopy(doc_data)
-                        if isinstance(doc_data, dict)
-                        else doc_data
-                    )
+                    return copy.deepcopy(doc_data)
 
         return None
 
@@ -701,6 +721,11 @@ class JsonDocStatusStorage(DocStatusStorage):
             return None
         async with self._storage_lock:
             for doc_id, doc_data in self._data.items():
+                if not isinstance(doc_data, dict):
+                    logger.error(
+                        f"[{self.workspace}] doc_status record {doc_id} is not a mapping"
+                    )
+                    continue
                 if doc_data.get("file_path") == basename and not self._is_duplicate_row(
                     doc_data
                 ):
@@ -801,6 +826,11 @@ class JsonDocStatusStorage(DocStatusStorage):
         async with self._storage_lock:
             for doc_id, doc_data in self._data.items():
                 if doc_id == exclude_doc_id:
+                    continue
+                if not isinstance(doc_data, dict):
+                    logger.error(
+                        f"[{self.workspace}] doc_status record {doc_id} is not a mapping"
+                    )
                     continue
                 if self._skip_hash_marker(doc_data, exclude_doc_id):
                     continue
@@ -1132,6 +1162,13 @@ class JsonDocStatusStorage(DocStatusStorage):
                 row = self._data.get(doc_id)
                 if row is None:
                     continue  # confirmed absent
+                if not isinstance(row, dict):
+                    logger.error(
+                        f"[{self.workspace}] doc_status record {doc_id} is not a mapping"
+                    )
+                    if strict:
+                        raise TypeError(f"doc_status record {doc_id} is not a mapping")
+                    continue
                 try:
                     result[doc_id] = self._doc_processing_status_from_row(row)
                 except (KeyError, TypeError) as e:
