@@ -1,8 +1,9 @@
 import re
 import json
 import argparse
-import jsonlines
+from pathlib import Path
 
+import jsonlines
 from openai import OpenAI
 
 
@@ -66,6 +67,12 @@ def batch_eval(query_file, result1_file, result2_file, output_file_path):
     with open(result2_file, "r") as f:
         answers2 = json.load(f)
     answers2 = _align_answers(queries, answers2, result2_file)
+
+    output = Path(output_file_path)
+    if output.exists() and any(
+        output.samefile(source) for source in (query_file, result1_file, result2_file)
+    ):
+        raise ValueError(f"Batch output path points to an input file: {output}")
 
     # Created only after validation, so a bad input never reaches the API.
     client = OpenAI()
@@ -190,7 +197,7 @@ if __name__ == "__main__":
         "--output_file",
         type=str,
         default="batch_eval_requests.jsonl",
-        help="Where to write the Batch API request file.",
+        help="Write Batch API requests to a file separate from all three inputs.",
     )
 
     args = parser.parse_args()

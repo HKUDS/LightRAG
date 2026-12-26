@@ -45,7 +45,7 @@ def row(query, answer):
     return {"query": query, "result": answer}
 
 
-def run_batch(tmp_path, script, first, second, questions=("First?", "Second?")):
+def write_inputs(tmp_path, first, second, questions):
     question_file = tmp_path / "questions.txt"
     question_file.write_text(
         "\n".join(f"- Question {i}: {q}" for i, q in enumerate(questions, 1))
@@ -55,7 +55,12 @@ def run_batch(tmp_path, script, first, second, questions=("First?", "Second?")):
         path = tmp_path / f"{name}.json"
         path.write_text(json.dumps(rows))
         paths.append(path)
-    script.batch_eval(question_file, *paths, tmp_path / "requests.jsonl")
+    return question_file, *paths
+
+
+def run_batch(tmp_path, script, first, second, questions=("First?", "Second?")):
+    inputs = write_inputs(tmp_path, first, second, questions)
+    script.batch_eval(*inputs, tmp_path / "requests.jsonl")
 
 
 def prompts(tmp_path):
@@ -69,6 +74,7 @@ def assert_nothing_submitted(script):
 
 
 def test_reordered_results_are_matched_by_query(tmp_path, script):
+    (tmp_path / "requests.jsonl").write_text("previous batch\n")
     run_batch(
         tmp_path,
         script,
@@ -84,6 +90,29 @@ def test_reordered_results_are_matched_by_query(tmp_path, script):
         True,
     )
     script.OpenAI.return_value.batches.create.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("index", "link"), [(0, None), (1, None), (2, None), (1, "hard"), (2, "symbolic")]
+)
+def test_output_cannot_overwrite_inputs(tmp_path, script, index, link):
+    inputs = write_inputs(tmp_path, [row("Q?", "A")], [row("Q?", "B")], ("Q?",))
+    before = [path.read_bytes() for path in inputs]
+    output = inputs[index]
+    if link:
+        output = tmp_path / "requests.jsonl"
+        try:
+            if link == "hard":
+                output.hardlink_to(inputs[index])
+            else:
+                output.symlink_to(inputs[index])
+        except (NotImplementedError, OSError) as exc:
+            pytest.skip(f"Cannot create {link} link here: {exc}")
+
+    with pytest.raises(ValueError, match="output path points to an input file"):
+        script.batch_eval(*inputs, output)
+    assert [path.read_bytes() for path in inputs] == before
+    assert_nothing_submitted(script)
 
 
 @pytest.mark.parametrize(
