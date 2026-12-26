@@ -35,6 +35,7 @@ from lightrag.utils import (
     EmbeddingFunc,
     Tokenizer,
     compute_mdhash_id,
+    merge_source_ids,
     safe_vdb_operation_with_exception,
 )
 from tests._log_capture import capture_lightrag_logs
@@ -3752,6 +3753,26 @@ def test_parse_mineru_empty_service_result_raises_without_fallback(
         await rag.finalize_storages()
 
     asyncio.run(_run())
+
+
+@pytest.mark.parametrize(
+    "doc_id, chunk_id",
+    [("east<SEP>freight", None), (" east", None), ("east", "rate<SEP>cold")],
+)
+def test_chunk_keys_survive_source_id_merge(doc_id, chunk_id):
+    from lightrag.utils_pipeline import build_chunks_dict_from_chunking_result
+
+    data = [{"content": "Cold freight", "chunk_order_index": 0, "chunk_id": chunk_id}]
+    chunks = build_chunks_dict_from_chunking_result(
+        data, doc_id=doc_id, file_path="rates.txt"
+    )
+    (key,) = chunks
+    assert chunks[key]["full_doc_id"] == doc_id
+    assert merge_source_ids(["east-chunk-000"], [key]) == ["east-chunk-000", key]
+    replay = build_chunks_dict_from_chunking_result(
+        data, doc_id=doc_id, file_path="rates.txt"
+    )
+    assert replay == chunks
 
 
 @pytest.mark.offline
