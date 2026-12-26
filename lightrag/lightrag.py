@@ -6181,8 +6181,13 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     description = entity_data.get(
                         "description", "No description provided"
                     )
-                    source_chunk_id = entity_data.get("source_id", "UNKNOWN")
-                    source_id = chunk_to_source_map.get(source_chunk_id, "UNKNOWN")
+                    # UNKNOWN can itself be a chunk alias. Only resolve an
+                    # alias when the caller supplied one.
+                    source_id = (
+                        chunk_to_source_map.get(entity_data["source_id"], "UNKNOWN")
+                        if "source_id" in entity_data
+                        else "UNKNOWN"
+                    )
                     file_path = normalize_document_file_path(
                         entity_data.get("file_path", "custom_kg")
                     )
