@@ -2056,6 +2056,12 @@ def main(argv: list[str] | None = None):
     interruption, or a rebuild that finished with errors) so automation and
     operators do not mistake a partial/failed recovery for a clean one.
     """
+    # A cp1252 or GBK stdout (Windows output redirected to a file or pipe)
+    # cannot encode the status marks. Escape what it cannot encode, so printing
+    # the header never turns the run into a traceback with status 1.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
+
     parser = argparse.ArgumentParser(
         description="Check or rebuild workspace vector storages."
     )
