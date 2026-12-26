@@ -4,7 +4,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from lightrag.llm.bedrock import bedrock_complete_if_cache
+from lightrag.llm.bedrock import BedrockError, bedrock_complete_if_cache
 from lightrag.utils import TokenTracker, is_truncated_response
 
 pytestmark = [pytest.mark.offline, pytest.mark.asyncio]
@@ -177,18 +177,32 @@ async def test_non_streaming_usage_is_tracked_without_reaching_sdk(
 
 
 @pytest.mark.parametrize(
-    ("stop_reason", "truncated"),
+    ("deltas", "stop_reason", "expected_chunks", "truncated"),
     [
-        ("end_turn", False),
-        ("max_tokens", True),
-        ("model_context_window_exceeded", True),
+        pytest.param(
+            [{"text": "answer"}], "end_turn", ["answer"], False, id="end-turn"
+        ),
+        pytest.param(
+            [{"text": "answer"}], "max_tokens", ["answer", ""], True, id="max-tokens"
+        ),
+        pytest.param(
+            [{"text": "answer"}],
+            "model_context_window_exceeded",
+            ["answer", ""],
+            True,
+            id="context-window",
+        ),
+        # A stream without a token-limit stop stays unaffected even with no text.
+        pytest.param([], "end_turn", [], False, id="end-turn-empty"),
     ],
 )
-async def test_streaming_usage_is_tracked_after_message_stop(stop_reason, truncated):
+async def test_streaming_usage_is_tracked_after_message_stop(
+    deltas, stop_reason, expected_chunks, truncated
+):
     tracker = TokenTracker()
     event_stream = _EventStream(
         [
-            {"contentBlockDelta": {"delta": {"text": "answer"}}},
+            *({"contentBlockDelta": {"delta": delta}} for delta in deltas),
             {"messageStop": {"stopReason": stop_reason}},
             {
                 "metadata": {
@@ -216,8 +230,9 @@ async def test_streaming_usage_is_tracked_after_message_stop(stop_reason, trunca
         )
         chunks = [chunk async for chunk in result]
 
-    assert is_truncated_response(chunks[-1]) is truncated
-    assert chunks == (["answer", ""] if truncated else ["answer"])
+    assert chunks == expected_chunks
+    if chunks:
+        assert is_truncated_response(chunks[-1]) is truncated
     assert tracker.get_usage() == {
         "prompt_tokens": 28,
         "completion_tokens": 3,
@@ -226,4 +241,101 @@ async def test_streaming_usage_is_tracked_after_message_stop(stop_reason, trunca
         "call_count": 1,
     }
     assert "token_tracker" not in client.request
+    assert event_stream.closed is True
+
+
+@pytest.mark.parametrize(
+    ("deltas", "stop_reason", "present", "absent"),
+    [
+        pytest.param(
+            [{"reasoningContent": {"text": "secret thought"}}],
+            "max_tokens",
+            (
+                "stopReason=max_tokens",
+                "outputTokens=64",
+                f"reasoning_content_len={len('secret thought')}",
+                "budget consumed by reasoning",
+                "BEDROCK_LLM_MAX_TOKENS",
+            ),
+            ("secret thought", "larger context window", "model produced no output"),
+            id="max-tokens-reasoning-text",
+        ),
+        pytest.param(
+            [{"reasoningContent": {"redactedContent": b"opaque"}}],
+            "max_tokens",
+            (
+                "stopReason=max_tokens",
+                "outputTokens=64",
+                "reasoning_content_len=0",
+                "budget consumed by reasoning",
+                "BEDROCK_LLM_MAX_TOKENS",
+            ),
+            ("opaque", "larger context window", "model produced no output"),
+            id="max-tokens-redacted-reasoning",
+        ),
+        pytest.param(
+            [],
+            "model_context_window_exceeded",
+            (
+                "stopReason=model_context_window_exceeded",
+                "outputTokens=64",
+                "larger context window",
+            ),
+            ("BEDROCK_LLM_MAX_TOKENS", "reasoning-only", "model produced no output"),
+            id="context-window-empty",
+        ),
+    ],
+)
+async def test_streaming_empty_truncated_response_raises(
+    deltas, stop_reason, present, absent
+):
+    """A token-limit stop with no usable text raises instead of yielding an empty marker."""
+    tracker = TokenTracker()
+    event_stream = _EventStream(
+        [
+            *({"contentBlockDelta": {"delta": delta}} for delta in deltas),
+            {"messageStop": {"stopReason": stop_reason}},
+            {
+                "metadata": {
+                    "usage": {
+                        "inputTokens": 8,
+                        "outputTokens": 64,
+                        "totalTokens": 72,
+                        "cacheReadInputTokens": 20,
+                    }
+                }
+            },
+        ]
+    )
+    client = _Client({"stream": event_stream})
+
+    with patch(
+        "lightrag.llm.bedrock.aioboto3.Session",
+        return_value=_Session(client),
+    ):
+        result = await bedrock_complete_if_cache.__wrapped__(
+            model="bedrock-model",
+            prompt="hello",
+            stream=True,
+            token_tracker=tracker,
+        )
+        chunks = []
+        with pytest.raises(BedrockError) as excinfo:
+            async for chunk in result:
+                chunks.append(chunk)
+
+    message = str(excinfo.value)
+    assert chunks == []
+    assert "Received empty content from Bedrock API" in message
+    for fragment in present:
+        assert fragment in message
+    for fragment in absent:
+        assert fragment not in message
+    assert tracker.get_usage() == {
+        "prompt_tokens": 28,
+        "completion_tokens": 64,
+        "total_tokens": 92,
+        "cached_prompt_tokens": 20,
+        "call_count": 1,
+    }
     assert event_stream.closed is True

@@ -1035,12 +1035,14 @@ class _FakeEmptyResponseClient(_FakeBedrockClient):
     """
 
     stop_reason = "max_tokens"
-    reasoning = True
+    reasoning: bool | str = True
 
     async def converse(self, **kwargs):
         self._captured_calls.append(kwargs)
         content = []
-        if self.reasoning:
+        if self.reasoning == "redacted":
+            content.append({"reasoningContent": {"redactedContent": b"opaque"}})
+        elif self.reasoning:
             content.append(
                 {"reasoningContent": {"reasoningText": {"text": "internal thought"}}}
             )
@@ -1076,6 +1078,18 @@ def _empty_response_session(captured_calls, *, stop_reason, reasoning):
             ),
             ("larger context window", "model produced no output"),
             id="max-tokens",
+        ),
+        pytest.param(
+            "max_tokens",
+            "redacted",
+            (
+                "outputTokens=64",
+                "reasoning_content_len=0",
+                "budget consumed by reasoning",
+                "BEDROCK_LLM_MAX_TOKENS",
+            ),
+            ("larger context window", "model produced no output"),
+            id="max-tokens-redacted-reasoning",
         ),
         # Reasoning present too: the context-window cause outranks both the
         # token-budget and the reasoning-only diagnosis.
