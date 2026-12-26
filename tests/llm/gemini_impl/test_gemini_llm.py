@@ -258,6 +258,33 @@ def test_gemini_safety_settings_list_shape_passes_through_unchanged(
 
 
 @pytest.mark.offline
+@pytest.mark.asyncio
+async def test_gemini_counts_tool_use_prompts_as_input(monkeypatch, request):
+    """Unlike test_gemini_returns_text_with_partial_token_counts, exercise a
+    tool-enabled request with both candidate and tool input counts present.
+    """
+    gemini = _load_gemini_module(monkeypatch, request)
+    response = _make_fake_gemini_response(regular_text="answer", finish_reason="STOP")
+    response.usage_metadata.tool_use_prompt_token_count = 8
+    response.usage_metadata.total_token_count = None
+    client = _make_nonstreaming_client(response)
+    monkeypatch.setattr(gemini, "_get_gemini_client", lambda *args: client)
+    recorded = []
+
+    await gemini.gemini_complete_if_cache(
+        model="gemini-model",
+        prompt="Question",
+        api_key="test-key",
+        generation_config={"tools": [{"google_search": {}}]},
+        token_tracker=SimpleNamespace(add_usage=recorded.append),
+    )
+
+    assert recorded == [
+        {"prompt_tokens": 9, "completion_tokens": 2, "total_tokens": 11}
+    ]
+
+
+@pytest.mark.offline
 def test_gemini_safety_settings_single_sdk_entry_is_wrapped_not_unpacked(
     monkeypatch, request
 ):

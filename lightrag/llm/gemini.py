@@ -389,6 +389,8 @@ def _usage_counts(usage: Any) -> dict[str, int]:
         getattr(usage, "thoughts_token_count", None) or 0
     )
     total_tokens = getattr(usage, "total_token_count", None)
+    # Tool results fed back to Gemini are input outside prompt_token_count.
+    prompt_tokens += getattr(usage, "tool_use_prompt_token_count", None) or 0
     if total_tokens is None:
         total_tokens = prompt_tokens + completion_tokens
     counts = {
