@@ -937,8 +937,8 @@ class JsonDocStatusStorage(DocStatusStorage):
         construction — counting it as present without confirming that
         would let ``total_count`` overstate what pages can actually
         deliver. (Fields the dataclass does not declare are tolerated,
-        not treated as malformed.) A row whose ``created_at`` or
-        ``updated_at`` is not a string is rejected too: it would break the
+        not treated as malformed.) A row whose ``created_at``, ``updated_at``
+        or normalized ``file_path`` is not a string is rejected too: it would break the
         sort below and cannot be serialized by the paginated REST response.
 
         Attempts the SAME normalisation + construction as
@@ -954,6 +954,8 @@ class JsonDocStatusStorage(DocStatusStorage):
                 doc.updated_at, str
             ):
                 raise TypeError("created_at/updated_at must be strings")
+            if not isinstance(doc.file_path, str):
+                raise TypeError("file_path must be a string")
             return True
         except (KeyError, TypeError) as e:
             logger.error(f"[{self.workspace}] Error processing document {doc_id}: {e}")

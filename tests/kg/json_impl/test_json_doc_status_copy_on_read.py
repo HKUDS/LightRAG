@@ -256,12 +256,14 @@ async def test_get_docs_paginated_excludes_rows_with_invalid_required_fields(tmp
             },
             "doc9": {**good, "updated_at": None},
             "doc10": {**good, "created_at": 123},
+            "doc11": {**good, "file_path": 123},
         }
     )
 
-    docs, total = await storage.get_docs_paginated()
-    assert total == 1
-    assert [doc_id for doc_id, _ in docs] == ["doc7"]
+    for sort_field in ("file_path", "updated_at"):
+        docs, total = await storage.get_docs_paginated(sort_field=sort_field)
+        assert total == 1
+        assert [doc_id for doc_id, _ in docs] == ["doc7"]
 
 
 @pytest.mark.asyncio
