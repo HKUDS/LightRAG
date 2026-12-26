@@ -1160,6 +1160,9 @@ def _extract_ipynb(file_bytes: bytes) -> str:
 _HTML_SKIPPED_TAGS = frozenset(
     "iframe noembed noframes noscript script style template".split()
 )
+_HTML_VOID_TAGS = frozenset(
+    "area base br col embed hr img input link meta param source track wbr".split()
+)
 # Elements that start and end on a line of their own. Table cells are handled
 # separately: they are joined by tabs.
 _HTML_BLOCK_TAGS = frozenset(
@@ -1170,6 +1173,30 @@ _HTML_BLOCK_TAGS = frozenset(
 )
 _HTML_ROW_BOUNDARIES = frozenset({"table", "tr"})
 _HTML_ROW_GROUPS = frozenset({"thead", "tbody", "tfoot"})
+_HTML_HEAD_TAGS = frozenset(
+    "base link meta noscript script style template title".split()
+)
+# Start tags that implicitly end an open element. A new row can close both
+# the previous cell and its row, even when neither end tag was written.
+_HTML_IMPLIED_END = {
+    "li": {"li"},
+    "dt": {"dt", "dd"},
+    "dd": {"dt", "dd"},
+    "p": (_HTML_BLOCK_TAGS - {"br", "option", "title"})
+    | {"td", "th", "colgroup", "col"},
+    "rt": {"rt", "rp"},
+    "rp": {"rt", "rp"},
+    "option": {"option", "optgroup", "hr"},
+    "optgroup": {"optgroup", "hr"},
+    "caption": _HTML_ROW_GROUPS | {"col", "colgroup", "tr"},
+    "colgroup": _HTML_ROW_GROUPS | {"colgroup", "tr"},
+    "thead": {"tbody", "tfoot"},
+    "tbody": {"tbody", "tfoot"},
+    "tfoot": set(),
+    "tr": _HTML_ROW_GROUPS | {"tr"},
+    "td": _HTML_ROW_GROUPS | {"td", "th", "tr"},
+    "th": _HTML_ROW_GROUPS | {"td", "th", "tr"},
+}
 # Merged cells are followed up to this column. A few bytes of markup can claim
 # any number of columns, so the tabs written for them need a bound.
 _HTML_MAX_SPANNED_COLUMNS = 100
@@ -1217,7 +1244,7 @@ class _HtmlTextExtractor(HTMLParser):
         # cells costs one increment per cell.
         self._separator = ""
         self._tabs = 0
-        self._skipped_depth = 0
+        self._skipped_tags: list[str] = []
         self._pre_depth = 0
         self._pre_opened = False
         self._in_rcdata = False
@@ -1266,10 +1293,23 @@ class _HtmlTextExtractor(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         self._pre_opened = False
-        if tag in _HTML_SKIPPED_TAGS:
-            self._skipped_depth += 1
-            return
-        if self._skipped_depth:
+        # Only close siblings in the current container: a nested <ul> shields
+        # its hidden parent <li> from the inner list's <li> tags.
+        while self._skipped_tags:
+            current = self._skipped_tags[-1]
+            if current == "head":
+                if tag in _HTML_HEAD_TAGS:
+                    break
+            elif tag not in _HTML_IMPLIED_END.get(current, ()):
+                break
+            self._skipped_tags.pop()
+        if (
+            self._skipped_tags
+            or tag in _HTML_SKIPPED_TAGS
+            or any(name == "hidden" for name, _ in attrs)
+        ):
+            if tag not in _HTML_VOID_TAGS:
+                self._skipped_tags.append(tag)
             return
         self._in_rcdata = tag in _HTML_RCDATA_TAGS
         if tag in ("td", "th"):
@@ -1302,11 +1342,18 @@ class _HtmlTextExtractor(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         self._pre_opened = False
-        if tag in _HTML_SKIPPED_TAGS:
-            self._skipped_depth = max(self._skipped_depth - 1, 0)
+        # HTMLParser also sends an end tag for <br hidden/> and <hr hidden/>.
+        if tag in _HTML_VOID_TAGS:
             return
-        if self._skipped_depth:
-            return
+        while self._skipped_tags:
+            current = self._skipped_tags[-1]
+            if current == tag:
+                self._skipped_tags.pop()
+                return
+            if current not in _HTML_IMPLIED_END:
+                return
+            # A parent's end tag also ends its last child with an optional end.
+            self._skipped_tags.pop()
         if tag in _HTML_RCDATA_TAGS:
             self._in_rcdata = False
         if tag in _HTML_BLOCK_TAGS:
@@ -1334,8 +1381,11 @@ class _HtmlTextExtractor(HTMLParser):
                 self._pre_depth = max(self._pre_depth - 1, 0)
 
     def handle_data(self, data: str) -> None:
-        if self._skipped_depth:
-            return
+        if self._skipped_tags:
+            # Both </head> and <body> can be omitted before plain body text.
+            if self._skipped_tags != ["head"] or not data.strip(" \t\n\r\f"):
+                return
+            self._skipped_tags.pop()
         if self._in_rcdata:
             data = unescape(data)
         if not data:  # also when unescape() dropped an invalid reference
@@ -1360,7 +1410,7 @@ class _HtmlTextExtractor(HTMLParser):
 
 
 def _extract_html(file_bytes: bytes) -> str:
-    """Extract the text of an HTML page, without its markup, scripts and styles.
+    """Extract page text, omitting markup, scripts, styles and hidden elements.
 
     The page title comes first. Each block element and table row is on its own
     line, and the cells of a row are joined by tabs; the columns and rows a merged

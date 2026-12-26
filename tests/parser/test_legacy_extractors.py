@@ -1670,6 +1670,53 @@ _HTML_CASES = {
         "<template><p>row</p></template></body></html>",
         "Leave policy\nStaff get 24 days & 2 floating holidays.",
     ),
+    "hidden_text_does_not_change_the_quantity": (
+        "html",
+        "<p>Stock: <span hidden>120</span>35 units</p>",
+        "Stock: 35 units",
+    ),
+    "hidden_block_ends_at_its_own_closing_tag": (
+        "html",
+        "A<div hidden='hidden'><div>old</div>draft</div>B",
+        "AB",
+    ),
+    "hidden_void_elements_leave_no_break": (
+        "html",
+        "A<input hidden><br hidden/>B",
+        "AB",
+    ),
+    "hidden_item_ends_at_its_sibling_not_a_nested_item": (
+        "html",
+        "<ul><li hidden>old<ul><li>nested</ul>draft<li>Visible</ul><p>End</p>",
+        "Visible\nEnd",
+    ),
+    "hidden_paragraph_ends_at_a_block_or_its_parent": (
+        "html",
+        "<p>Start<p hidden>old<br>draft<div>Visible<p hidden>old</div>End",
+        "Start\nVisible\nEnd",
+    ),
+    "hidden_cells_and_rows_with_omitted_ends": (
+        "html",
+        "<table><tr hidden><td>old<tr><th>Item<td hidden>old<td>35"
+        "<tr><td hidden>draft</table>End",
+        "Item\t35\nEnd",
+    ),
+    "hidden_options_with_omitted_ends": (
+        "html",
+        "<select><option hidden>old<option>Visible<option hidden>draft</select>"
+        "<p>End</p>",
+        "Visible\nEnd",
+    ),
+    "hidden_head_ends_at_body_markup": (
+        "html",
+        "<head hidden><title>Draft</title><p>Visible",
+        "Visible",
+    ),
+    "hidden_head_ends_at_body_text": (
+        "html",
+        "<head hidden>\n<title>Draft</title>Visible",
+        "Visible",
+    ),
     # A no-break space renders as a space; the ideographic space that indents
     # a CJK paragraph is text, not collapsible whitespace.
     "inline_tags_do_not_split_words": (
