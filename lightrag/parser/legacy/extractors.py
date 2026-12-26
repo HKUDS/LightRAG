@@ -697,6 +697,10 @@ _RTF_SKIPPED_DESTINATIONS = frozenset(
     "generator fldinst upr header headerl headerr headerf footer footerl footerr "
     "footerf xe tc shprslt".split()
 )
+# Words this reader knows, so a ``\*`` before them marks nothing to skip.
+# LibreOffice writes every footnote and endnote as ``{\*\footnote``, and older
+# OpenOffice versions put ``\*\cs`` (a character style) before a run's text.
+_RTF_KNOWN_STARRED_WORDS = frozenset({"footnote", "cs"})
 _RTF_TEXT_CONTROLS = {
     "par": "\n", "line": "\n", "sect": "\n", "page": "\n", "row": "\n",
     "softline": "\n", "softpage": "\n", "column": "\n", "softcol": "\n",
@@ -934,6 +938,8 @@ class _RtfReader:
         # negative count must not move the scan backwards (endless loop).
         if word == "bin":
             self.pos += max(n or 0, 0)
+        if naming and group.dest == "*" and word in _RTF_KNOWN_STARRED_WORDS:
+            group.dest = ""  # body text, handled below as without the "\\*"
         # A destination word counts wherever it stands in its group: writers
         # put spaces, line breaks and stray characters before it.
         if naming and group.dest == "*":
@@ -1015,8 +1021,9 @@ def _extract_rtf(file_bytes: bytes) -> str:
 
     One pass over the tokens with an explicit group stack, so nesting depth costs
     memory, not Python recursion. Skips the destinations in
-    ``_RTF_SKIPPED_DESTINATIONS`` and every ``\\*`` group, maps paragraph, line,
-    tab and table controls to whitespace, and decodes ``\\'hh`` bytes (and raw
+    ``_RTF_SKIPPED_DESTINATIONS`` and every ``\\*`` group (except before a word of
+    ``_RTF_KNOWN_STARRED_WORDS``), maps paragraph, line, tab and table controls to
+    whitespace, and decodes ``\\'hh`` bytes (and raw
     high bytes) as runs with the code page of the current font (``\\cpg``, else
     ``\\fcharset``; in a ``\\dbch`` run its ``\\af`` font), else the document's
     (``\\ansicpg``, default 1252), so GBK pairs stay whole. A Cocoa document
