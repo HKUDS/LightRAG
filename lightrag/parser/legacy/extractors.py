@@ -532,6 +532,10 @@ def _xlsx_empty_cached_formula_cells(sheet) -> set[tuple[int, int]]:
 def _extract_xlsx(file_bytes: bytes) -> str:
     """Extract XLSX content in tab-delimited format with sheet separators.
 
+    Preserve explicit currency prefixes in simple numeric formats so equal
+    amounts in different currencies do not deduplicate as identical text.
+    Keep the raw number regardless of display precision or grouping.
+
     Formula cells are indexed by their cached calculated value when the workbook
     carries one, falling back to the formula text when it does not. A formula
     whose cached result is empty text is an empty cell, not an uncalculated one
@@ -563,6 +567,18 @@ def _extract_xlsx(file_bytes: bytes) -> str:
     sheet loses trailing tabs or trailing blank lines, never content.
     """
     from openpyxl import load_workbook  # type: ignore
+
+    currency = r"[A-Z]{3}|[$¥€£]"
+    currency_format = re.compile(
+        rf'(?:"({currency}) *"|\[\$({currency}) *(?:-[0-9a-fA-F]+)?\])'
+        r" *[#,0]+(?:\.[#0]+)?(?:_[^;])?"
+    )
+
+    def format_amount(value: int | float, number_format: str) -> str:
+        # A multi-section format can label positive, negative and zero values
+        # differently. Only accept a single, unambiguous numeric section.
+        match = currency_format.fullmatch(number_format)
+        return f"{match[1] or match[2]} {value}" if match else str(value)
 
     def escape_cell(cell_value: str | int | float | None) -> str:
         if cell_value is None:
@@ -631,7 +647,7 @@ def _extract_xlsx(file_bytes: bytes) -> str:
             empty_cached: set[tuple[int, int]] | None = None
             for row_number, (value_row, formula_row) in enumerate(
                 zip_longest(
-                    sheet.iter_rows(values_only=True),
+                    sheet.iter_rows(),
                     formula_sheet.iter_rows(values_only=True),
                     fillvalue=(),
                 ),
@@ -647,9 +663,10 @@ def _extract_xlsx(file_bytes: bytes) -> str:
                 sheet_width = max(sheet_width, width)
                 row_parts = []
                 row_has_content = False
-                for column, (cell_value, formula_value) in enumerate(
+                for column, (cell, formula_value) in enumerate(
                     zip_longest(value_row, formula_row), start=1
                 ):
+                    cell_value = cell.value if cell is not None else None
                     if cell_value is None:
                         fallback = formula_fallback(formula_value)
                         if fallback is not None:
@@ -657,6 +674,8 @@ def _extract_xlsx(file_bytes: bytes) -> str:
                                 empty_cached = _xlsx_empty_cached_formula_cells(sheet)
                             if (row_number, column) not in empty_cached:
                                 cell_value = fallback
+                    elif cell.data_type == "n":
+                        cell_value = format_amount(cell_value, cell.number_format)
                     # Judge usefulness before escaping: escaping turns a tab
                     # or newline into a visible backslash sequence, and a
                     # whitespace-only value is not body text either.
