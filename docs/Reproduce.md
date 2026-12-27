@@ -85,6 +85,30 @@ Output your evaluation in the following JSON format:
 }}
 ```
 
+### When a different retrieval mode wins
+
+Start with one question where the result surprised you. Check the two saved
+answers and the corresponding request in the batch JSONL file before running
+another evaluation.
+
+1. **Check the retrieval input.** Pass the same plain question to `aquery` in
+   both modes. Appending "Return only JSON" to the question also changes the
+   text used for retrieval. With the default prompt, put formatting instructions
+   in `QueryParam(mode=mode, user_prompt="Return only JSON.")`. Vary `mode`
+   while keeping the response format consistent.
+2. **Check what the judge sees.** The script labels the candidates `Answer 1`
+   and `Answer 2`. If you adapt it, keep mode names and flags such as
+   `no_context` out of the judge's prompt. Save them alongside the results for
+   analysis. Record the judge model and sampling settings for each run.
+3. **Check for an order effect.** The script always puts `-r1` first. To test
+   sensitivity to position, score the same saved answers with `-r1` and `-r2`
+   swapped and a different `-o` path. If the judge picks `Answer 1` both times,
+   it picked a different system on the second pass. Map each winner back to
+   its system and report disagreements separately.
+
+Inspect the existing JSONL locally first. Running `batch_eval.py` submits a new
+OpenAI batch each time, so a second pass can incur additional charges.
+
 ## Overall Performance Table
 
 ||**Agriculture**||**CS**||**Legal**||**Mix**||
