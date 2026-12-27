@@ -2433,6 +2433,23 @@ When merging entities:
    await rag.initialize_storages()
    ```
 
+### Diagnosing embedding failures
+
+Start with the first error and confirm which workspace is in use. A failed embedding
+request and a refusal to open an existing index need different checks.
+
+| First error | What to check before rebuilding |
+| --- | --- |
+| `Embedding dimension mismatch: expected dimension 1024 but got 768` | The endpoint returned 768 values per vector. Check which model it serves, whether it honors the requested dimensions, and the declared `EMBEDDING_DIM` or SDK `embedding_dim`. Correct the mismatch and retry one input. An empty workspace has no vectors to rebuild. |
+| `EmbeddingBaselineMismatchError` or `VectorSpaceMismatchError` | Compare the recorded and configured **model names** as well as dimensions for the target in the error. Two models can both produce 768 values and still use different vector spaces. If the change was accidental, restore the previous configuration. For an intentional switch, follow [Switching embedding models](#switching-embedding-models). |
+| `VectorStorageEmptyError` | LightRAG found source data but no vectors in the selected target. Check the mounted volume, backend and workspace overrides (for example, `QDRANT_WORKSPACE`). Restore a missing mount or correct a wrong target first. If the vectors are lost, verify that the source graph or text chunks are intact before rebuilding. |
+
+Stop all writers before running the [rebuild tool](../lightrag/tools/README_REBUILD_VDB.md).
+Check the workspace name carefully. For example,
+`WORKSPACE=team-a` selects `team_a` on the server, while
+`lightrag-rebuild-vdb --workspace team-a` selects the exact SDK name `team-a`.
+Even the tool's consistency check initializes storage and can run migrations.
+
 ### Switching embedding models
 
 Changing `EMBEDDING_MODEL` or `EMBEDDING_DIM` leaves every stored vector in the
