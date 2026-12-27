@@ -213,7 +213,7 @@ def _extract(md: str):
 )
 def test_headings_split_blocks_and_track_parents(indent):
     md = (
-        f"{indent}# A\nintro\n{indent}## B\nbody\n"
+        f"{indent}# A\nintro\n{indent}## # of participants\nbody\n"
         # Four spaces make an indented code line, never a heading.
         "    # not a heading\n"
         f"{indent}### C\ndeep\n{indent}# D\nlast"
@@ -222,12 +222,13 @@ def test_headings_split_blocks_and_track_parents(indent):
     summary = [(b["heading"], b["level"], b["parent_headings"]) for b in ex.blocks]
     assert summary == [
         ("A", 1, []),
-        ("B", 2, ["A"]),
-        ("C", 3, ["A", "B"]),
+        ("# of participants", 2, ["A"]),
+        ("C", 3, ["A", "# of participants"]),
         ("D", 1, []),
     ]
     # Heading line is rendered into the block body (markdown-style).
     assert ex.blocks[0]["content"].startswith("# A")
+    assert ex.blocks[1]["content"].startswith("## # of participants\n")
     assert "    # not a heading" in ex.blocks[1]["content"]
 
 
