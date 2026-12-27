@@ -344,3 +344,59 @@ def test_finalize_skips_close_when_driver_loop_is_closed(monkeypatch):
     asyncio.run(storage.finalize())
     assert len(created) == 1
     assert old_driver.close_calls == 0
+
+
+def test_abandoned_closed_loop_driver_warns_and_runs_defensive_cleanup(
+    monkeypatch, lightrag_log_records: list[logging.LogRecord]
+):
+    """When replacing or dropping a driver bound to a closed loop, emit a
+    warning (so repeated asyncio.run() churn is visible) and close any exposed
+    synchronous pool/transport sockets defensively without crashing.
+    """
+    created = _install_loop_bound_driver_factory(monkeypatch)
+    storage = Neo4JStorage(
+        namespace="test", global_config={}, embedding_func=None, workspace="test"
+    )
+
+    asyncio.run(storage.initialize())
+    first_driver = created[0]
+
+    closed_sockets = []
+
+    class _FakeSock:
+        def __init__(self, name):
+            self.name = name
+
+        def close(self):
+            closed_sockets.append(self.name)
+
+    class _FakeConn:
+        def __init__(self, name):
+            self._socket = _FakeSock(name)
+
+    class _FakePool:
+        connections = {"addr": [_FakeConn("conn-1")]}
+
+    first_driver._pool = _FakePool()
+
+    asyncio.run(storage.get_node("RAG"))
+    assert len(created) == 2
+    assert first_driver.close_calls == 0
+    assert closed_sockets == ["conn-1"]
+    assert any(
+        record.levelno >= logging.WARNING
+        and "closed" in record.getMessage().lower()
+        and "driver" in record.getMessage().lower()
+        for record in lightrag_log_records
+    )
+
+    # Dropping the second driver in finalize() after its loop closes also warns
+    # and tolerates a driver without any internal _pool attribute.
+    lightrag_log_records.clear()
+    asyncio.run(storage.finalize())
+    assert any(
+        record.levelno >= logging.WARNING
+        and "closed" in record.getMessage().lower()
+        and "driver" in record.getMessage().lower()
+        for record in lightrag_log_records
+    )

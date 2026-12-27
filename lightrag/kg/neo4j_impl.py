@@ -153,10 +153,8 @@ class Neo4JStorage(BaseGraphStorage):
             if self._driver_loop.is_closed():
                 if self._driver_kwargs is None:
                     return self._raw_driver
-                logger.debug(
-                    f"[{self.workspace}] Previous event loop closed; "
-                    "recreating Neo4j driver on current event loop"
-                )
+                old_driver = self._raw_driver
+                self._cleanup_closed_loop_driver(old_driver, context="recreation")
                 self._raw_driver = AsyncGraphDatabase.driver(
                     self._driver_uri, **self._driver_kwargs
                 )
@@ -171,6 +169,28 @@ class Neo4JStorage(BaseGraphStorage):
                     "on a new loop."
                 )
         return self._raw_driver
+
+    def _cleanup_closed_loop_driver(self, driver: AsyncDriver, context: str) -> None:
+        """Best-effort synchronous cleanup and warning for a driver bound to a closed loop."""
+        logger.warning(
+            f"[{self.workspace}] Previous Neo4j event loop closed before {context}; "
+            "cannot await driver.close() on the new loop. Attempting best-effort "
+            "socket cleanup; repeated asyncio.run() cycles may leak connections — "
+            "prefer keeping all LightRAG operations on a single event loop."
+        )
+        pool = getattr(driver, "_pool", None)
+        connections = getattr(pool, "connections", None)
+        if not isinstance(connections, dict):
+            return
+        for conns in list(connections.values()):
+            for conn in list(conns or ()):
+                sock = getattr(conn, "_socket", None)
+                close = getattr(sock, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        pass
 
     @_driver.setter
     def _driver(self, value: AsyncDriver | None) -> None:
@@ -694,7 +714,8 @@ class Neo4JStorage(BaseGraphStorage):
             if driver_loop.is_closed():
                 # The loop owning the driver's connection pool is already
                 # closed; awaiting driver.close() on another loop would fail
-                # with cross-loop Future errors. Drop references only.
+                # with cross-loop Future errors. Warn and do best-effort cleanup.
+                self._cleanup_closed_loop_driver(driver, context="finalize")
                 self._raw_driver = None
                 self._driver_loop = None
                 self._driver_uri = None
