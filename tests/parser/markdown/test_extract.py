@@ -278,6 +278,7 @@ def test_indented_heading_inside_a_list_stays_text(body, expected):
 
 
 _FRONT_MATTER = "---\ntitle: Guide\n# draft: true\ntags:\n  # tag list\n\n  - a\n"
+_SEQUENCE_FRONT_MATTER = "---\ntags:\n# topic list\n- search\n- graphs\n---"
 
 
 @pytest.mark.parametrize(
@@ -296,6 +297,18 @@ _FRONT_MATTER = "---\ntitle: Guide\n# draft: true\ntags:\n  # tag list\n\n  - a\
             ["Intro"],
             _FRONT_MATTER + "...",
             id="dots-closer",
+        ),
+        pytest.param(
+            _SEQUENCE_FRONT_MATTER + "\n# Intro\ntext\n",
+            ["Intro"],
+            _SEQUENCE_FRONT_MATTER,
+            id="indentless-sequence-value",
+        ),
+        pytest.param(
+            "---\ntitle: Guide\n# Intro\n- Phase: production\n---\n## Details\nBody\n",
+            ["Intro", "Details"],
+            "---\ntitle: Guide",
+            id="list-after-scalar",
         ),
         # A document may open with a thematic break: a line that is no
         # ``key:`` line, such as a quote or a list item holding a colon, means

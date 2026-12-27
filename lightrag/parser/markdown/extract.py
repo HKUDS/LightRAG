@@ -134,24 +134,29 @@ def _front_matter_length(lines: list[str]) -> int:
 
     The block opens with ``---`` on the first line and closes at the next
     ``---`` or ``...`` line. A document may also open with a thematic break,
-    so the block counts only when it reads as a top-level YAML mapping: every
-    column-0 line that is not blank or a ``#`` comment is a ``key:`` line, and
-    there is at least one. A thematic-break-led document whose lines between
-    two breaks all look like ``Word: text`` is taken for front matter; that
-    only stops heading detection there, the text is kept.
+    so the block must look like a top-level YAML mapping with at least one
+    key. Besides keys and comments, column 0 may contain sequence items
+    under a key with no inline value. Markdown between thematic breaks that
+    looks like such a mapping stays text, with heading detection suppressed.
     """
     if not lines or lines[0].rstrip() != "---":
         return 0
     has_key = False
+    allow_sequence = False
     for j in range(1, len(lines)):
         line = lines[j]
         if line.rstrip() in ("---", "..."):
             return j + 1 if has_key else 0
         if not line[:1].strip() or line[:1] == "#":
             continue
+        # YAML permits a sequence value at the same indentation as its key.
+        if allow_sequence and (line == "-" or line.startswith(("- ", "-\t"))):
+            continue
         if not _FRONT_MATTER_KEY_RE.match(line) or _LIST_ITEM_RE.match(line):
             return 0
         has_key = True
+        value = line.partition(":")[2].lstrip()
+        allow_sequence = not value or value.startswith("#")
     return 0
 
 
