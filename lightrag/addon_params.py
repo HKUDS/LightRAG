@@ -14,6 +14,7 @@ module exposes:
 
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Any, Callable, Iterable, Mapping
 
 from lightrag.constants import DEFAULT_SUMMARY_LANGUAGE
@@ -95,15 +96,18 @@ def normalize_addon_params(addon_params: Mapping[str, Any] | None) -> dict[str, 
 
         # Copy semantics on purpose: this runs on a caller-supplied mapping
         # (``LightRAG(addon_params=...)``), which must not be mutated. Detach
-        # both the chunker mapping and its strategy mappings because the runtime
-        # overlay fills defaults into both levels.
+        # the chunker mapping, its strategy mappings and their nested values
+        # (e.g. the separators list): the runtime overlay fills defaults into
+        # both levels and in-place normalization can rewrite those values.
         normalized_chunker, _ = normalize_chunker_r_separators(
             normalized["chunker"], context="addon_params['chunker']"
         )
-        normalized["chunker"] = {
-            key: dict(value) if isinstance(value, Mapping) else value
-            for key, value in normalized_chunker.items()
-        }
+        normalized["chunker"] = deepcopy(
+            {
+                key: dict(value) if isinstance(value, Mapping) else value
+                for key, value in normalized_chunker.items()
+            }
+        )
     return normalized
 
 
