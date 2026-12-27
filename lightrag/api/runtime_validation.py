@@ -44,7 +44,8 @@ def detect_runtime_environment(
 ) -> RuntimeEnvironment:
     """Detect whether the current process is running on host, Docker, or Kubernetes."""
 
-    environ = environ or os.environ
+    if environ is None:
+        environ = os.environ
     cgroup_content = _read_cgroup_content().lower()
 
     in_kubernetes = bool(
