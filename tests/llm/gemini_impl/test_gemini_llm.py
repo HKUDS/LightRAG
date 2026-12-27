@@ -178,36 +178,64 @@ _ANSWER_SCHEMA = {
     "properties": {"answer": {"type": "string"}},
     "required": ["answer"],
 }
+_OPENAI_ANSWER_FORMAT = {
+    "type": "json_schema",
+    "json_schema": {"name": "answer_payload", "schema": _ANSWER_SCHEMA},
+}
+_NATIVE_SCHEMA = {"type": "OBJECT", "properties": {"native": {"type": "STRING"}}}
 
 
 @pytest.mark.offline
 @pytest.mark.parametrize(
-    "response_format",
+    ("response_format", "base_config", "expected_schema_fields"),
     [
-        pytest.param(_ANSWER_SCHEMA, id="bare-schema"),
         pytest.param(
-            {
-                "type": "json_schema",
-                "json_schema": {"name": "answer_payload", "schema": _ANSWER_SCHEMA},
-            },
+            _ANSWER_SCHEMA,
+            None,
+            {"response_json_schema": _ANSWER_SCHEMA},
+            id="bare-schema",
+        ),
+        pytest.param(
+            _OPENAI_ANSWER_FORMAT,
+            None,
+            {"response_json_schema": _ANSWER_SCHEMA},
             id="openai-json-schema-wrapper",
+        ),
+        pytest.param(
+            _OPENAI_ANSWER_FORMAT,
+            {"response_mime_type": None},
+            {"response_json_schema": _ANSWER_SCHEMA},
+            id="unset-native-mime",
+        ),
+        pytest.param(
+            _OPENAI_ANSWER_FORMAT,
+            {"response_json_schema": None},
+            {"response_json_schema": _ANSWER_SCHEMA},
+            id="unset-native-schema",
+        ),
+        pytest.param(
+            _OPENAI_ANSWER_FORMAT,
+            {"response_schema": _NATIVE_SCHEMA},
+            {"response_schema": _NATIVE_SCHEMA},
+            id="configured-response-schema",
         ),
     ],
 )
 def test_gemini_maps_schema_response_format_to_response_json_schema(
-    monkeypatch, request, response_format
+    monkeypatch, request, response_format, base_config, expected_schema_fields
 ):
     gemini_module = _load_gemini_module(monkeypatch, request)
 
     config = gemini_module._build_generation_config(
-        base_config=None,
+        base_config=base_config,
         system_prompt=None,
         response_format=response_format,
     )
 
-    assert config.kwargs["response_mime_type"] == "application/json"
-    assert config.kwargs["response_json_schema"] == _ANSWER_SCHEMA
-    assert "response_schema" not in config.kwargs
+    assert config.kwargs == {
+        "response_mime_type": "application/json",
+        **expected_schema_fields,
+    }
 
 
 @pytest.mark.offline
