@@ -581,7 +581,8 @@ class TestUvicornRootPathSemantics:
         assert status == 200
 
     @pytest.mark.asyncio
-    async def test_mount_strip_mode_matches(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("prefix", ["/site01", "/café"])
+    async def test_mount_strip_mode_matches(self, tmp_path, monkeypatch, prefix):
         """WebUI Mount, proxy-strip mode: backend receives /webui/.
 
         This is the bug the middleware fixes. Without normalization,
@@ -589,9 +590,10 @@ class TestUvicornRootPathSemantics:
         (mutated by Mount.matches) and serves the literal "webui" filename
         lookup → 404. With normalization, scope.path becomes
         /site01/webui/ before routing and the lookup resolves to
-        index.html.
+        index.html. A non-ASCII prefix must work too: the middleware
+        rebuilds raw_path by encoding the prefix.
         """
-        app = self._build_app_with_staged_webui("/site01", tmp_path, monkeypatch)
+        app = self._build_app_with_staged_webui(prefix, tmp_path, monkeypatch)
         status = await self._call_with_scope(app, "/webui/")
         assert status == 200
 
