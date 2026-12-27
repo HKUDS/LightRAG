@@ -1675,6 +1675,18 @@ _HTML_CASES = {
         "<p>Stock: <span hidden>120</span>35 units</p>",
         "Stock: 35 units",
     ),
+    "inactive_tabs_keep_their_instructions": (
+        "html",
+        "<div role='tabpanel'>npm install</div>"
+        "<div role='tabpanel' hidden>pnpm install<span hidden>old</span></div>"
+        "<div hidden='true' role='tabpanel'>yarn install</div>",
+        "npm install\npnpm install\nyarn install",
+    ),
+    "hidden_until_found_keeps_searchable_text": (
+        "html",
+        "<p>Setup</p><section hidden='Until-Found'>Troubleshooting</section>",
+        "Setup\nTroubleshooting",
+    ),
     "hidden_block_ends_at_its_own_closing_tag": (
         "html",
         "A<div hidden='hidden'><div>old</div>draft</div>B",

@@ -1209,6 +1209,17 @@ _HTML_SPACES = " \t\n\r\f\u00a0"
 _HTML_SPACE_RE = re.compile(f"[{_HTML_SPACES}]+")
 
 
+def _is_hidden_html_element(attrs: list[tuple[str, str | None]]) -> bool:
+    """Keep text readers can reveal by switching tabs or searching the page."""
+    hidden = False
+    for name, value in attrs:
+        if name == "hidden":
+            hidden = (value or "").lower() != "until-found"
+        elif name == "role" and (value or "").strip() == "tabpanel":
+            return False
+    return hidden
+
+
 class _HtmlTextExtractor(HTMLParser):
     """Collect the text of a page, holding back the separator before each run.
 
@@ -1306,7 +1317,7 @@ class _HtmlTextExtractor(HTMLParser):
         if (
             self._skipped_tags
             or tag in _HTML_SKIPPED_TAGS
-            or any(name == "hidden" for name, _ in attrs)
+            or _is_hidden_html_element(attrs)
         ):
             if tag not in _HTML_VOID_TAGS:
                 self._skipped_tags.append(tag)
@@ -1411,7 +1422,10 @@ class _HtmlTextExtractor(HTMLParser):
 
 
 def _extract_html(file_bytes: bytes) -> str:
-    """Extract page text, omitting markup, scripts, styles and hidden elements.
+    """Extract page text, omitting markup, scripts and styles.
+
+    Hidden elements are skipped except for tab panels and content marked
+    ``hidden="until-found"``, which readers can reveal.
 
     The page title comes first. Each block element and table row is on its own
     line, and the cells of a row are joined by tabs; the columns and rows a merged
