@@ -50,12 +50,12 @@ def whitelist_exposes_api_routes(monkeypatch):
     [
         "/health,/api/*",  # default whitelist
         "/api/*",
+        "/api/v1/*",  # prefix under /api/
         "/api",
         "/api/chat",  # exact Ollama route
         "/*",  # catch-all: empty prefix matches every path
         " /* ",  # catch-all with surrounding whitespace
         "/health,/*",
-        "/a/*",  # prefix that /api also starts with
     ],
 )
 def test_exposes_api_routes(whitelist_exposes_api_routes, whitelist: str) -> None:
@@ -69,6 +69,8 @@ def test_exposes_api_routes(whitelist_exposes_api_routes, whitelist: str) -> Non
         "/health,/docs",
         "/health/*",  # unrelated prefix
         "/apiary/*",  # prefix under /api... but not /api/ — exempts only /apiary
+        "/ap/*",  # /api starts with these characters but not on a segment
+        "/a/*",  # shorter character prefix of /api
         "/apidocs",  # exact path that merely shares the /api substring
         "",
         "   ",
