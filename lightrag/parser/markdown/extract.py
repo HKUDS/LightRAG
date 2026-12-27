@@ -56,7 +56,6 @@ from markdown_it.common.utils import unescapeAll
 from markdown_it.token import Token
 
 from lightrag.parser._html_table import starts_with_html_tag
-from lightrag.parser._markdown import render_heading_line
 
 PREFACE_HEADING = "Preface/Uncategorized"
 
@@ -791,7 +790,9 @@ def extract_markdown(
         cur_heading = clean
         cur_level = level
         cur_parents = parents
-        cur_lines.append(render_heading_line(level, raw))
+        # The ATX match already separated the opening hashes. Any further
+        # hashes belong to the title, as in "## # of participants".
+        cur_lines.append("#" * level + " " + raw)
 
     def _next_ref(kind: str) -> str:
         while True:
