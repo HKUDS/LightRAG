@@ -102,13 +102,15 @@ def test_missing_and_empty_file_path_get_blank_reference_id():
     chunks = [
         {"content": "no key"},
         {"content": "empty", "file_path": ""},
+        {"content": "legacy", "file_path": "no-file-path"},
+        {"content": "blank", "file_path": "   "},
         {"content": "real", "file_path": "a.txt"},
     ]
 
     reference_list, updated = generate_reference_list_from_chunks(chunks)
 
     assert reference_list == [{"reference_id": "1", "file_path": "a.txt"}]
-    assert [c["reference_id"] for c in updated] == ["", "", "1"]
+    assert [c["reference_id"] for c in updated] == ["", "", "", "", "1"]
 
 
 def test_does_not_mutate_the_input_chunks():
