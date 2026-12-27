@@ -207,14 +207,16 @@ def _tail_tags(body: str, start: int):
     Linear: a search that finds no closer is never repeated.
     """
     pos = start
-    comments_end = True
     while (match := _HTML_TAIL_TAG_OPEN_RE.search(body, pos)) is not None:
         if match.group("comment") is not None:
-            end = body.find("-->", match.end()) if comments_end else -1
+            # ``<!-->`` and ``<!--->`` are complete, empty comments: their
+            # closer overlaps the opener, so search from ``start + 2`` as
+            # ``_comment_holds_row_markup`` does.
+            end = body.find("-->", match.start() + 2)
             if end < 0:
-                comments_end = False
-                pos = match.end()
-                continue
+                # The comment runs to the end of the body, so everything
+                # after it is comment text; no tag may be read inside it.
+                return
             yield "comment", match.start(), end + 3
             pos = end + 3
             continue
