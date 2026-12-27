@@ -270,6 +270,24 @@ the threshold; a decline equal to the threshold passes. `--max-new-failures`
 limits the net increase in failures among paired cases, so a recovered case
 offsets a newly failed case.
 
+To require scores for at least three of four previously scored questions,
+add `--min-paired-coverage context_recall=0.75`. Repeat the option for other
+metrics. In Python, pass `min_paired_coverage={"context_recall": 0.75}` to
+`compare_eval_runs`. The minimum must be greater than 0 and at most 1. Equality passes.
+
+Coverage divides the metric's `paired_cases` by its `baseline_scored_cases`.
+A finite score of zero counts. A failed case, missing score, `null` or
+non-finite value contributes no score. With `--allow-case-mismatch`, dropping
+a previously paired case lowers coverage. Candidate-only cases cannot raise it.
+The paired means still use only cases scored in both runs.
+
+Only metrics with a coverage minimum gain `baseline_scored_cases`,
+`unpaired_baseline_cases` and `paired_coverage` in the report. Falling below
+the minimum fails the check even if the paired mean improves. Zero pairs
+fail with `insufficient_paired_data`.
+Coverage is `null` when the baseline has no scores and 0 when it has scores
+but none are paired.
+
 If the dataset uses `case_id`, every test case must have a unique, non-blank
 string ID. A missing or `null` ID counts as absent. The evaluator validates IDs
 when loading the dataset and includes them in successful and failed JSON

@@ -215,11 +215,37 @@ def _normalize_max_decline(
     return normalized
 
 
+def _normalize_min_paired_coverage(
+    limits: Mapping[str, float] | None,
+) -> Dict[str, float]:
+    if limits is None:
+        return {}
+    if not isinstance(limits, Mapping):
+        raise EvaluationComparisonError("min_paired_coverage must be a mapping")
+    normalized = {}
+    for metric, minimum in limits.items():
+        if not isinstance(metric, str) or not metric.strip():
+            raise EvaluationComparisonError(
+                "min_paired_coverage metric names must be non-empty strings"
+            )
+        if (
+            isinstance(minimum, bool)
+            or not isinstance(minimum, (int, float))
+            or not 0 < minimum <= 1
+        ):
+            raise EvaluationComparisonError(
+                f"min_paired_coverage for {metric!r} must be in (0, 1]"
+            )
+        normalized[metric] = float(minimum)
+    return normalized
+
+
 def compare_eval_runs(
     baseline_path: Any,
     candidate_path: Any,
     *,
     max_decline: Mapping[str, float] | None = None,
+    min_paired_coverage: Mapping[str, float] | None = None,
     max_new_failures: int | None = None,
     allow_case_mismatch: bool = False,
 ) -> Dict[str, Any]:
@@ -235,6 +261,10 @@ def compare_eval_runs(
     paired mean, measured to six decimal places. ``max_new_failures`` limits
     the net increase in paired failures. ``allow_case_mismatch`` reports baseline-only
     and candidate-only cases as excluded instead of rejecting the files.
+
+    ``min_paired_coverage`` maps metrics to the minimum fraction (0, 1] of
+    scored baseline cases that must have a paired score. A baseline-only
+    case still counts toward this denominator. The check fails if no scores pair.
     """
     baseline = _load_comparison_run(baseline_path)
     candidate = _load_comparison_run(candidate_path)
@@ -317,6 +347,16 @@ def compare_eval_runs(
         )
         metric_names.update(_metric_names(baseline_record))
         metric_names.update(_metric_names(candidate_record))
+
+    coverage_limits = _normalize_min_paired_coverage(min_paired_coverage)
+    if coverage_limits:
+        # Dropping a question must not improve coverage. Paired means and
+        # failure transitions still use only the common cases.
+        for key in baseline_only:
+            baseline_values[key] = _metric_values(
+                baseline_records[key], baseline_source, baseline_index[key] + 1
+            )
+        metric_names.update(coverage_limits)
 
     metric_stats: Dict[str, Dict[str, Any]] = {}
     for name in sorted(metric_names):
@@ -428,6 +468,30 @@ def compare_eval_runs(
                 }
             )
 
+    for metric, minimum in coverage_limits.items():
+        stats = metric_stats[metric]
+        paired = stats["paired_cases"]
+        eligible = sum(metric in values for values in baseline_values.values())
+        coverage = paired / eligible if eligible else None
+        stats.update(
+            baseline_scored_cases=eligible,
+            unpaired_baseline_cases=eligible - paired,
+            paired_coverage=coverage,
+        )
+        if not paired and metric in normalized_decline:
+            continue  # The decline check already reported insufficient data.
+        if coverage is None or coverage < minimum:
+            violations.append(
+                {
+                    "kind": "insufficient_paired_coverage"
+                    if paired
+                    else "insufficient_paired_data",
+                    "metric": metric,
+                    "paired_coverage": coverage,
+                    "min_paired_coverage": minimum,
+                }
+            )
+
     if max_new_failures is not None:
         if (
             isinstance(max_new_failures, bool)
@@ -458,6 +522,13 @@ def compare_eval_runs(
         stats["candidate_mean"] = _rounded_metric(stats["candidate_mean"])
         stats["delta"] = _rounded_metric(stats["delta"])
 
+    thresholds: Dict[str, Any] = {
+        "max_decline": normalized_decline,
+        "max_new_failures": max_new_failures,
+    }
+    if coverage_limits:
+        thresholds["min_paired_coverage"] = coverage_limits
+
     return {
         "baseline": file_summary(baseline, baseline_source),
         "candidate": file_summary(candidate, candidate_source),
@@ -472,10 +543,7 @@ def compare_eval_runs(
         "metrics": metric_stats,
         "cases": case_summaries,
         "transitions": transitions,
-        "thresholds": {
-            "max_decline": normalized_decline,
-            "max_new_failures": max_new_failures,
-        },
+        "thresholds": thresholds,
         "violations": violations,
         "passed": not violations,
     }
@@ -503,6 +571,16 @@ def compare_eval_runs_cli(argv: Sequence[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--min-paired-coverage",
+        action="append",
+        default=[],
+        metavar="METRIC=VALUE",
+        help=(
+            "Require a paired score for at least this fraction of scored baseline "
+            "cases (0 < VALUE <= 1). Repeatable, e.g. context_recall=0.75"
+        ),
+    )
+    parser.add_argument(
         "--max-new-failures",
         type=int,
         default=None,
@@ -521,20 +599,30 @@ def compare_eval_runs_cli(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    max_decline: Dict[str, float] = {}
-    for item in args.max_decline:
-        if "=" not in item:
-            parser.error(f"--max-decline expects METRIC=VALUE, got {item!r}")
-        metric, value = item.split("=", 1)
-        if not metric:
-            parser.error("--max-decline metric name must not be empty")
-        try:
-            tolerance = float(value)
-        except ValueError:
-            parser.error(f"--max-decline value must be a number, got {value!r}")
-        if not math.isfinite(tolerance) or tolerance < 0:
-            parser.error("--max-decline value must be finite and non-negative")
-        max_decline[metric] = tolerance
+    def metric_limits(items: Sequence[str], option: str) -> Dict[str, float]:
+        limits = {}
+        for item in items:
+            metric, separator, value = item.partition("=")
+            if not separator:
+                parser.error(f"{option} expects METRIC=VALUE, got {item!r}")
+            if not metric:
+                parser.error(f"{option} metric name must not be empty")
+            try:
+                limit = float(value)
+            except ValueError:
+                parser.error(f"{option} value must be a number, got {value!r}")
+            if option == "--max-decline":
+                if not math.isfinite(limit) or limit < 0:
+                    parser.error("--max-decline value must be finite and non-negative")
+            elif not 0 < limit <= 1:
+                parser.error("--min-paired-coverage value must be in (0, 1]")
+            limits[metric] = limit
+        return limits
+
+    max_decline = metric_limits(args.max_decline, "--max-decline")
+    min_paired_coverage = metric_limits(
+        args.min_paired_coverage, "--min-paired-coverage"
+    )
 
     if args.max_new_failures is not None and args.max_new_failures < 0:
         parser.error("--max-new-failures must be non-negative")
@@ -544,6 +632,7 @@ def compare_eval_runs_cli(argv: Sequence[str] | None = None) -> int:
             args.baseline,
             args.candidate,
             max_decline=max_decline,
+            min_paired_coverage=min_paired_coverage,
             max_new_failures=args.max_new_failures,
             allow_case_mismatch=args.allow_case_mismatch,
         )

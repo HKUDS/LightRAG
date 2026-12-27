@@ -89,6 +89,8 @@ def test_reordered_cases_are_paired_by_question(tmp_path, candidate_has_ids):
     assert summary["identity"] == "question"
     assert summary["paired_cases"] == 2
     recall = summary["metrics"]["context_recall"]
+    assert "min_paired_coverage" not in summary["thresholds"]
+    assert "paired_coverage" not in recall
     assert recall["paired_cases"] == 2
     assert recall["baseline_mean"] == pytest.approx(0.75)
     assert recall["candidate_mean"] == pytest.approx(0.65)
@@ -125,9 +127,17 @@ def test_stable_case_ids_disambiguate_duplicate_questions(tmp_path):
 @pytest.mark.parametrize("unscored", [None, math.nan], ids=["null", "nan"])
 def test_unscored_metric_stays_out_of_the_paired_mean(tmp_path, unscored):
     baseline = [record("q", faithfulness=unscored, context_recall=0.9)]
-    candidate = [record("q", faithfulness=0.7, context_recall=0.8)]
+    candidate = [
+        record("q", faithfulness=0.7, context_recall=0.8, ragas_score=unscored)
+    ]
 
-    summary = compare(tmp_path, baseline, candidate, max_decline={"faithfulness": 0.1})
+    summary = compare(
+        tmp_path,
+        baseline,
+        candidate,
+        max_decline={"faithfulness": 0.1},
+        min_paired_coverage={"faithfulness": 0.75, "ragas_score": 0.5},
+    )
 
     faithfulness = summary["metrics"]["faithfulness"]
     assert faithfulness["paired_cases"] == 0
@@ -144,20 +154,82 @@ def test_unscored_metric_stays_out_of_the_paired_mean(tmp_path, unscored):
     }
     # A configured metric with nothing paired cannot be judged, so it fails.
     assert summary["passed"] is False
-    assert [v["kind"] for v in summary["violations"]] == ["insufficient_paired_data"]
+    assert faithfulness["paired_coverage"] is None
+    assert summary["metrics"]["ragas_score"]["paired_coverage"] == 0.0
+    assert [(v["metric"], v["kind"]) for v in summary["violations"]] == [
+        ("faithfulness", "insufficient_paired_data"),
+        ("ragas_score", "insufficient_paired_data"),
+    ]
+
+
+@pytest.mark.parametrize(("minimum", "passed"), [(0.25, True), (0.75, False)])
+def test_partial_scores_can_improve_while_coverage_falls(tmp_path, minimum, passed):
+    baseline = [record(q, context_recall=0.0) for q in "ABCD"]
+    candidate = [record("A", context_recall=0.6)] + [
+        record(q, context_recall=None) for q in "BCD"
+    ]
+    limits = {"context_recall": minimum, "faithfulness": 1.0}
+    summary = compare(
+        tmp_path,
+        baseline,
+        candidate,
+        max_decline={"context_recall": 0.0},
+        max_new_failures=0,
+        min_paired_coverage=limits,
+    )
+
+    assert summary["thresholds"]["min_paired_coverage"] == limits
+    assert summary["metrics"]["faithfulness"]["paired_coverage"] == 1.0
+    recall = summary["metrics"]["context_recall"]
+    assert recall["delta"] == 0.6
+    assert recall["paired_cases"] == 1
+    assert recall["baseline_scored_cases"] == 4
+    assert recall["unpaired_baseline_cases"] == 3
+    assert recall["paired_coverage"] == 0.25
+    assert summary["passed"] is passed
+    assert [v["kind"] for v in summary["violations"]] == (
+        [] if passed else ["insufficient_paired_coverage"]
+    )
+
+
+@pytest.mark.parametrize(
+    "limits",
+    [
+        pytest.param(False, id="not-a-mapping"),
+        pytest.param({" ": 0.5}, id="blank-metric"),
+        pytest.param({"context_recall": True}, id="boolean"),
+        pytest.param({"context_recall": 0}, id="zero"),
+        pytest.param({"context_recall": 1.01}, id="above-one"),
+    ],
+)
+def test_invalid_paired_coverage_is_rejected(tmp_path, limits):
+    with pytest.raises(module.EvaluationComparisonError, match="min_paired_coverage"):
+        compare(tmp_path, [record("A")], [record("A")], min_paired_coverage=limits)
 
 
 def test_mismatched_case_sets_are_rejected_by_default_and_reportable(tmp_path):
-    baseline = [record("Kept?"), record("Lost?")]
+    baseline = [
+        record("Kept?"),
+        record("Lost?"),
+        record("Unscored?", context_recall=None),
+    ]
     candidate = [record("Kept?"), record("New?")]
 
     with pytest.raises(module.EvaluationComparisonError, match="case sets differ"):
         compare(tmp_path, baseline, candidate)
 
-    summary = compare(tmp_path, baseline, candidate, allow_case_mismatch=True)
+    summary = compare(
+        tmp_path,
+        baseline,
+        candidate,
+        allow_case_mismatch=True,
+        min_paired_coverage={"context_recall": 0.75},
+    )
     assert summary["paired_cases"] == 1
-    assert summary["excluded"]["baseline_only"] == ["Lost?"]
+    assert summary["excluded"]["baseline_only"] == ["Lost?", "Unscored?"]
     assert summary["excluded"]["candidate_only"] == ["New?"]
+    assert summary["metrics"]["context_recall"]["paired_coverage"] == 0.5
+    assert summary["passed"] is False
 
 
 def test_success_failure_transitions_are_reported(tmp_path):
@@ -173,7 +245,13 @@ def test_success_failure_transitions_are_reported(tmp_path):
     ]
 
     # The recovered case offsets the newly failed one: no net increase.
-    summary = compare(tmp_path, baseline, candidate, max_new_failures=0)
+    summary = compare(
+        tmp_path,
+        baseline,
+        candidate,
+        max_new_failures=0,
+        min_paired_coverage={"ragas_score": 0.5},
+    )
 
     assert summary["passed"] is True
     transitions = summary["transitions"]
@@ -190,6 +268,7 @@ def test_success_failure_transitions_are_reported(tmp_path):
     # A failed case has no scored metrics, so it is not paired into the
     # metric averages as a synthetic 0.
     assert summary["metrics"]["ragas_score"]["paired_cases"] == 1
+    assert summary["metrics"]["ragas_score"]["paired_coverage"] == 0.5
 
     # The summary names cases but copies no answer, ground truth, retrieved
     # content or error text, from either a successful or a failed result.
@@ -324,6 +403,10 @@ def test_cli_exit_code_and_summary(
             str(candidate),
             "--max-decline",
             "context_recall=0.1",
+            "--min-paired-coverage",
+            "context_recall=1",
+            "--min-paired-coverage",
+            "faithfulness=0.5",
             "--output",
             str(output),
         ]
@@ -342,5 +425,9 @@ def test_cli_exit_code_and_summary(
         assert captured.out == ""
     else:
         written = json.loads(output.read_text(encoding="utf-8"))
+        assert written["thresholds"]["min_paired_coverage"] == {
+            "context_recall": 1.0,
+            "faithfulness": 0.5,
+        }
         assert written["passed"] is False
         assert json.loads(captured.out) == written
