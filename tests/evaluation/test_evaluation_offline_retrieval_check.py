@@ -1,5 +1,6 @@
 import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -380,6 +381,12 @@ def test_main_rejects_invalid_inputs(
     assert exit_code == 2
     assert captured.err == f"Sample retrieval check failed: {expected}\n"
     assert captured.out == ""
+
+
+def test_main_with_explicit_empty_argv_uses_defaults(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["pytest", "--definitely-not-a-valid-check-flag"])
+
+    assert main([]) == 0
 
 
 def _response(question_id, hits, **stages):
