@@ -30,6 +30,7 @@ from lightrag.kg.shared_storage import initialize_share_data
 from lightrag.operate import (
     _merge_edges_then_upsert,
     _merge_nodes_then_upsert,
+    _rebuild_single_entity,
     merge_nodes_and_edges,
 )
 from lightrag.utils import make_relation_chunk_key
@@ -66,6 +67,9 @@ class _MemGraph:
 
     async def upsert_edge(self, s, t, edge_data):
         self.edges[(s, t)] = dict(edge_data)
+
+    async def get_node_edges(self, name):
+        return [pair for pair in self.edges if name in pair]
 
     async def get_nodes_batch(self, names):
         return {n: self.nodes.get(n) for n in names}
@@ -418,3 +422,53 @@ async def test_relation_only_entity_is_described_by_all_its_relations(
     (row,) = [row for row in vdb.rows.values() if row["entity_name"] == "A"]
     assert row["content"] == f"A\n{node['description']}"
     assert row["source_id"] == node["source_id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("config", "hide_edge_chunks", "expected"),
+    [
+        ({}, False, ["A-B", "A-C", "A-D"]),
+        # A-D comes only from a chunk past the entity's KEEP cap.
+        ({"max_source_ids_per_entity": 1}, False, ["A-B", "A-C"]),
+        (
+            {"max_source_ids_per_entity": 1, "source_ids_limit_method": "FIFO"},
+            False,
+            ["A-B", "A-C", "A-D"],
+        ),
+        # No edge names a kept chunk: use every edge rather than none.
+        ({"max_source_ids_per_entity": 1}, True, ["A-B", "A-C", "A-D"]),
+    ],
+    ids=["no_cap", "keep_cap", "fifo_cap", "no_edge_in_cap"],
+)
+async def test_rebuild_describes_relation_only_entity_like_the_merge(
+    config, hide_edge_chunks, expected
+):
+    """An unrelated deletion rebuilds the entity from its edges under the same
+    source limit as the merge, so its description does not change."""
+    graph, vdb, entity_chunks = _MemGraph(), _MemVdb(), _MemKV()
+    for chunk, edges in (
+        ("c1", {"B": "A-B", "C": "A-C"}),
+        ("c2", {"B": "A-B", "D": "A-D"}),
+    ):
+        await _merge_document(graph, vdb, entity_chunks, chunk, edges, **config)
+    merged = sorted(graph.nodes["A"]["description"].split(GRAPH_FIELD_SEP))
+
+    if hide_edge_chunks:
+        for edge in graph.edges.values():
+            edge["source_id"] = "c-other"
+    else:
+        assert merged == expected
+
+    await _rebuild_single_entity(
+        graph,
+        vdb,
+        "A",
+        entity_chunks.data["A"]["chunk_ids"],
+        {},
+        None,
+        _cfg() | config,
+    )
+
+    node = graph.nodes["A"]
+    assert sorted(node["description"].split(GRAPH_FIELD_SEP)) == expected

@@ -2543,11 +2543,22 @@ async def _rebuild_single_entity(
         # surviving chunks like source_id does: an edge's file_path may name
         # files outside this entity's chunks and carries its own truncation
         # marker, which must not be counted or kept as a path.
+        #
+        # Same rule as _merge_relation_only_description: under KEEP an edge
+        # whose chunks are all past the entity's cap adds no text. If that
+        # leaves none (the edge's own cap can hide the shared chunk), use all.
+        kept_chunks = set(limited_chunk_ids)
         relationship_descriptions = []
+        kept_descriptions = []
         for src_id, tgt_id in edges:
             edge_data = await knowledge_graph_inst.get_edge(src_id, tgt_id)
             if edge_data and edge_data.get("description"):
                 relationship_descriptions.append(edge_data["description"])
+                edge_chunks = (edge_data.get("source_id") or "").split(GRAPH_FIELD_SEP)
+                if not kept_chunks.isdisjoint(edge_chunks):
+                    kept_descriptions.append(edge_data["description"])
+        if limit_method == SOURCE_IDS_LIMIT_METHOD_KEEP and kept_descriptions:
+            relationship_descriptions = kept_descriptions
         file_paths = _surviving_chunk_file_paths(
             limited_chunk_ids, chunk_data_by_id or {}, global_config
         )
