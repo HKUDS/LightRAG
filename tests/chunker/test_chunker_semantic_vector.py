@@ -675,6 +675,19 @@ def test_v_truncates_oversized_sentence_windows_and_warns_once(budget, prefix):
 
 
 @pytest.mark.offline
+async def test_v_skipped_windows_have_independent_embedding_rows():
+    from lightrag.chunker.semantic_vector import _AsyncEmbeddingFuncAdapter
+
+    rec = _RecordingEmbedding(dim=2)
+    adapter = _AsyncEmbeddingFuncAdapter(rec.as_func(), asyncio.get_running_loop())
+    rows = await asyncio.to_thread(adapter.embed_documents, ["A", "", "B", " "])
+
+    assert rec.all_texts == ["A", "B"]
+    rows[1][0] = 1.0
+    assert rows[3] == [0.0, 0.0]
+
+
+@pytest.mark.offline
 def test_v_blank_after_truncation_keeps_both_sentence_boundaries():
     # The second window truncates to a space. Its boundaries both have
     # distance one, while the two copies of C have distance zero.

@@ -325,13 +325,15 @@ class _AsyncEmbeddingFuncAdapter:
         # rule gives distance 1 beside a skipped window. With fewer than
         # two usable windows every pair already has that distance.
         positions = [i for i, text in enumerate(texts) if text and not text.isspace()]
-        zero = [0.0] * self._embedding_func.embedding_dim
-        aligned = [zero] * len(texts)
+        aligned: list[list[float] | None] = [None] * len(texts)
         if len(positions) >= 2:
             rows = self._run_batches([texts[i] for i in positions], context)
             for i, row in zip(positions, rows, strict=True):
                 aligned[i] = row
-        return aligned
+        return [
+            row if row is not None else [0.0] * self._embedding_func.embedding_dim
+            for row in aligned
+        ]
 
     def _run_batches(self, texts: list[str], context: str) -> list[list[float]]:
         """Embed prepared inputs in batches and collect vectors in input order."""
@@ -375,6 +377,7 @@ class _AsyncEmbeddingFuncAdapter:
         return rows
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        """Return one independently mutable row per window, including skipped ones."""
         return self._run(list(texts), context="document")
 
     def embed_query(self, text: str) -> list[float]:
