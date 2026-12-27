@@ -1,4 +1,4 @@
-"""Exercise the demos' ``main`` cleanup without calling their providers.
+"""Exercise demo initialization and cleanup without calling providers.
 
 The SDK quickstart in ``docs/ProgramingWithCore.md`` is covered too: it is the
 sample users copy first, and it has the same cleanup shape.
@@ -6,6 +6,7 @@ sample users copy first, and it has the same cleanup shape.
 
 import inspect
 import os
+import runpy
 from unittest.mock import AsyncMock, Mock
 
 import numpy as np
@@ -25,6 +26,25 @@ DEMOS = [
     "lightrag_ollama_demo.py",
     "unofficial-sample/lightrag_cloudflare_demo.py",
 ]
+
+
+@pytest.mark.parametrize("model", [None, "custom-model"])
+async def test_openai_demo_forwards_selected_model(model, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    if model is None:
+        monkeypatch.delenv("LLM_MODEL", raising=False)
+    else:
+        monkeypatch.setenv("LLM_MODEL", model)
+    constructor = Mock(return_value=AsyncMock())
+    complete = AsyncMock()
+    monkeypatch.setattr("lightrag.LightRAG", constructor)
+    monkeypatch.setattr("lightrag.llm.openai.openai_complete_if_cache", complete)
+    demo = runpy.run_path(str(EXAMPLES_DIR / "lightrag_openai_demo.py"))
+
+    await demo["initialize_rag"]()
+    config = constructor.call_args.kwargs
+    await config["llm_model_func"]("test", hashing_kv=Mock(global_config=config))
+    assert complete.await_args.args[0] == (model or "gpt-6-luna")
 
 
 def _load_main(demo, working_dir, initialize_rag):
