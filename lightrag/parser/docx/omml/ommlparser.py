@@ -31,6 +31,8 @@ DELIMITER_MAP = {
     "⌉": "\\rceil",
     "|": "|",
     "‖": "\\|",
+    # U+2225 PARALLEL TO, which pandoc writes for a norm; NFKC leaves it as is.
+    "∥": "\\|",
     # CJK brackets with no \left-compatible command of their own, mapped to the
     # nearest scalable delimiter. U+3010/U+3011 and U+3014/U+3015 both land on
     # [ ]: the glyph is approximate, which beats the parenthesis they used to
@@ -554,7 +556,10 @@ class OMMLParser:
                     return self.parse_m(matrix, "pmatrix")
                 if start_bracket == "|" and end_bracket == "|":
                     return self.parse_m(matrix, "vmatrix")
-                if start_bracket == "‖" and end_bracket == "‖":
+                if (
+                    DELIMITER_MAP.get(start_bracket) == "\\|"
+                    and DELIMITER_MAP.get(end_bracket) == "\\|"
+                ):
                     return self.parse_m(matrix, "Vmatrix")
                 # CJK brackets such as 【 】 also map to square brackets.
                 if (
