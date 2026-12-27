@@ -633,6 +633,10 @@ def test_textpack_oversized_image_is_skipped(tmp_path: Path, monkeypatch):
         # A bare-source fallback that ends in ``>`` is no angle destination:
         # it must not be stripped and decoded into assets/a>b>c.png.
         pytest.param(r"<assets/a\>b>c.png>", id="malformed-angle-fallback"),
+        # Percent-decoding injects an embedded NUL, which Path.resolve()
+        # rejects with ValueError instead of a path.
+        pytest.param("%00", id="nul-only"),
+        pytest.param("assets%2F%00.png", id="nul-in-path"),
     ],
 )
 def test_textpack_unsafe_reference_is_skipped(tmp_path: Path, reference: str):

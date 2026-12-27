@@ -1409,7 +1409,15 @@ class _MarkdownImageResolver:
             # Standalone .md: file references are unresolved by design.
             return self._skip("file reference outside .textpack", src)
         rel = unquote(src.split("#", 1)[0].split("?", 1)[0])
-        if not rel or "\\" in rel or rel.startswith("/") or os.path.isabs(rel):
+        # Percent-decoding can inject an embedded NUL, which Path.resolve()
+        # rejects with ValueError rather than returning a path.
+        if (
+            not rel
+            or "\x00" in rel
+            or "\\" in rel
+            or rel.startswith("/")
+            or os.path.isabs(rel)
+        ):
             return self._skip("unsafe image path", src)
         if any(part == ".." for part in Path(rel).parts):
             return self._skip("unsafe image path", src)
