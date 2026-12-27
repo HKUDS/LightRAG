@@ -27,6 +27,7 @@ from lightrag.sidecar import writer as _writer
 from lightrag.sidecar.writer import (
     _allocate_unique_name,
     _materialize_assets,
+    _strip_latex_dollar_wrappers,
     safe_asset_filename,
 )
 
@@ -342,6 +343,52 @@ def test_writer_equation_strips_dollar_wrappers_for_equations_json(
     # equations.json: dollar wrappers removed.
     equations = json.loads((parsed / "d.equations.json").read_text())["equations"]
     assert equations["eq-deadbeef-0001"]["content"] == "E = mc^2"
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    "latex",
+    ["$a$ + $b$", "$a+b$ = $c+d$", "$$x$$ and $$y$$"],
+)
+def test_strip_latex_dollar_wrappers_leaves_multiple_math_spans(latex: str) -> None:
+    """A string with more than one math span is not a single wrapper pair
+    and must be left untouched (only the outer ``$``/``$$`` of a single
+    equation are stripped)."""
+    assert _strip_latex_dollar_wrappers(latex) == latex
+
+
+@pytest.mark.offline
+def test_writer_equation_preserves_latex_with_multiple_math_spans(
+    tmp_path: Path,
+) -> None:
+    """blocks.jsonl keeps the parser's raw form; equations.json must not
+    corrupt latex that contains two inline-math spans into a partial strip."""
+    parsed = tmp_path / "d.parsed"
+    ir = IRDoc(
+        document_name="d.pdf",
+        document_format="pdf",
+        doc_title="d",
+        split_option={},
+        blocks=[
+            IRBlock(
+                content_template="{{EQ:e}}",
+                equations=[
+                    IREquation(
+                        placeholder_key="e",
+                        latex="$a$ + $b$",
+                        is_block=True,
+                    ),
+                ],
+            )
+        ],
+    )
+    write_sidecar(ir, parsed_dir=parsed, doc_id="doc-deadbeef", engine="mineru")
+
+    body = _load_jsonl(parsed / "d.blocks.jsonl")[1][0]["content"]
+    assert '<equation id="eq-deadbeef-0001" format="latex">$a$ + $b$</equation>' in body
+
+    equations = json.loads((parsed / "d.equations.json").read_text())["equations"]
+    assert equations["eq-deadbeef-0001"]["content"] == "$a$ + $b$"
 
 
 @pytest.mark.offline

@@ -691,7 +691,7 @@ def _drawing_item_dict(
     return item
 
 
-_LATEX_DOLLAR_RE = re.compile(r"^\s*\$\$?(.+?)\$\$?\s*$", re.DOTALL)
+_LATEX_DOLLAR_RE = re.compile(r"^\s*(\$\$?)(.+?)\1\s*$", re.DOTALL)
 
 
 def _strip_latex_dollar_wrappers(latex: str) -> str:
@@ -706,7 +706,11 @@ def _strip_latex_dollar_wrappers(latex: str) -> str:
     if not latex:
         return latex
     m = _LATEX_DOLLAR_RE.match(latex)
-    return m.group(1).strip() if m else latex.strip()
+    if m is None or re.search(r"(?<!\\)\$", m.group(2)):
+        # No single wrapper pair: mismatched widths, or several math spans
+        # (``$a$ + $b$``), which are not one equation and must stay verbatim.
+        return latex.strip()
+    return m.group(2).strip()
 
 
 def _equation_item_dict(
