@@ -426,6 +426,29 @@ def test_benchmark_stats_all_failed_still_has_the_success_path_keys():
             },
             id="partially_nan",
         ),
+        pytest.param({"user_input": "q"}, 0, 0.0, {}, None, id="no_metric_columns"),
+        pytest.param(
+            {
+                "faithfulness": float("inf"),
+                "answer_relevancy": 0.0,
+                "context_recall": 0.8,
+            },
+            1,
+            0.4,
+            {
+                "faithfulness": None,
+                "answer_relevance": 0.0,
+                "context_recall": 0.8,
+                "context_precision": None,
+            },
+            {
+                "judged_tests": 1,
+                "average_document_recall": 0.5,
+                "all_required_documents_hit_rate": 0.0,
+                "average_document_precision": 0.3333,
+            },
+            id="missing_and_nonfinite",
+        ),
     ],
 )
 async def test_run_completes_and_writes_valid_json_when_metrics_are_nan(
@@ -450,7 +473,7 @@ async def test_run_completes_and_writes_valid_json_when_metrics_are_nan(
     and other strict parsers reject a file holding it, so the file carries
     null instead.
 
-    Both cases: the JSON and CSV exports share one run id, unique per run.
+    In each case the JSON and CSV exports share one run id, unique per run.
     The case carries source judgments, so run() also walks the coverage
     table and summary lines; only the scored case reports coverage.
     """

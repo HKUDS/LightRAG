@@ -773,7 +773,13 @@ class RAGEvaluator:
                     # Extract scores from first row
                     scores_row = df.iloc[0]
 
-                    # Extract scores (RAGAS v0.3+ uses .to_pandas())
+                    def score(column: str) -> float:
+                        # Keep a real zero in the mean. Missing columns and
+                        # non-finite scores follow the unscored (NaN) path.
+                        raw = scores_row.get(column)
+                        value = float(raw) if raw is not None else math.nan
+                        return value if math.isfinite(value) else math.nan
+
                     result = {
                         "test_number": idx,
                         "question": question,
@@ -785,16 +791,10 @@ class RAGEvaluator:
                         else ground_truth,
                         "project": test_case.get("project", "unknown"),
                         "metrics": {
-                            "faithfulness": float(scores_row.get("faithfulness", 0)),
-                            "answer_relevance": float(
-                                scores_row.get("answer_relevancy", 0)
-                            ),
-                            "context_recall": float(
-                                scores_row.get("context_recall", 0)
-                            ),
-                            "context_precision": float(
-                                scores_row.get("context_precision", 0)
-                            ),
+                            "faithfulness": score("faithfulness"),
+                            "answer_relevance": score("answer_relevancy"),
+                            "context_recall": score("context_recall"),
+                            "context_precision": score("context_precision"),
                         },
                         "timestamp": datetime.now().isoformat(),
                     }
