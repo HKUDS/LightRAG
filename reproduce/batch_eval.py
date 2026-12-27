@@ -59,11 +59,11 @@ def batch_eval(query_file, result1_file, result2_file, output_file_path):
             f"repeated: {_preview(duplicates)}"
         )
 
-    with open(result1_file, "r") as f:
+    with open(result1_file, "r", encoding="utf-8") as f:
         answers1 = json.load(f)
     answers1 = _align_answers(queries, answers1, result1_file)
 
-    with open(result2_file, "r") as f:
+    with open(result2_file, "r", encoding="utf-8") as f:
         answers2 = json.load(f)
     answers2 = _align_answers(queries, answers2, result2_file)
 
