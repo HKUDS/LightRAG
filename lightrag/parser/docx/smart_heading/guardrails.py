@@ -940,7 +940,9 @@ def detect_toc_records(records: Sequence[Any]) -> tuple[set[int], list[dict]]:
     content claim, so the caller records it once the smart output (which
     actually drops these records) is accepted, not here.
     """
-    min_lines = _env_int("DOCX_SMART_TOC_MIN_LINES", DEFAULT_DOCX_SMART_TOC_MIN_LINES)
+    min_lines = max(
+        1, _env_int("DOCX_SMART_TOC_MIN_LINES", DEFAULT_DOCX_SMART_TOC_MIN_LINES)
+    )
     toc: set[int] = set()
     for i, rec in enumerate(records):
         if rec.kind == "para" and (rec.is_toc_field or rec.is_toc_link):
