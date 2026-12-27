@@ -37,6 +37,7 @@ sys.argv = _original_argv
 
 TextChunkingConfig = _dr.TextChunkingConfig
 InsertTextRequest = _dr.InsertTextRequest
+InsertTextsRequest = _dr.InsertTextsRequest
 _resolve_text_chunking = _dr._resolve_text_chunking
 create_document_routes = _dr.create_document_routes
 
@@ -671,20 +672,32 @@ def test_insert_text_forwards_chunking(monkeypatch):
     }
 
 
-def test_insert_texts_forwards_chunking(monkeypatch):
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(
+            {
+                "texts": ["one", "two"],
+                "file_sources": ["a.md", "b.md"],
+                "chunking": {
+                    "strategy": "semantic_vector",
+                    "params": {"buffer_size": 2},
+                },
+            },
+            id="semantic-vector",
+        ),
+        # What Swagger UI sends when the documented body is not edited.
+        pytest.param(
+            InsertTextsRequest.model_json_schema()["example"], id="documented-example"
+        ),
+    ],
+)
+def test_insert_texts_forwards_chunking(monkeypatch, body):
     client, captured = _make_client(monkeypatch)
-    resp = client.post(
-        "/documents/texts",
-        headers=_HEADERS,
-        json={
-            "texts": ["one", "two"],
-            "file_sources": ["a.md", "b.md"],
-            "chunking": {"strategy": "semantic_vector", "params": {"buffer_size": 2}},
-        },
-    )
-    assert resp.status_code == 200
-    assert captured["chunking"].strategy == "semantic_vector"
-    assert captured["chunking"].params == {"buffer_size": 2}
+    resp = client.post("/documents/texts", headers=_HEADERS, json=body)
+    assert resp.status_code == 200, resp.text
+    assert captured["chunking"].strategy == body["chunking"]["strategy"]
+    assert captured["chunking"].params == body["chunking"]["params"]
 
 
 def test_insert_text_without_chunking_forwards_none(monkeypatch):
