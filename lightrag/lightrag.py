@@ -234,6 +234,7 @@ from lightrag.exceptions import (
 )
 from lightrag.utils import (
     Tokenizer,
+    _consume_future_exception,
     cancellation_was_deferred,
     mark_cancellation_deferred,
     TiktokenTokenizer,
@@ -640,6 +641,38 @@ class _PurgeRecoveryProof:
         return _KG_PURGE_PHASE_ORDER.index(
             self.journal_phase
         ) >= _KG_PURGE_PHASE_ORDER.index(phase)
+
+
+# Match the grace period for provider cleanup in priority_limit_async_func_call.
+_STREAM_CLOSE_TIMEOUT = 2.0
+
+
+async def _close_unreturned_stream(stream: AsyncIterator[str] | None) -> None:
+    """Give the provider time to close without losing or blocking the query failure."""
+    try:
+        close = getattr(stream, "aclose", None)
+        if not callable(close):
+            return
+        closing = asyncio.ensure_future(close())
+        # wait() leaves the close alone on caller cancellation. A further
+        # cancellation must neither cut cleanup short nor restart its budget.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _STREAM_CLOSE_TIMEOUT
+        while not closing.done():
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                # A stuck transport may also block while handling cancellation.
+                closing.add_done_callback(_consume_future_exception)
+                closing.cancel()
+                logger.warning("Timed out closing unreturned query stream")
+                return
+            try:
+                await asyncio.wait({closing}, timeout=remaining)
+            except asyncio.CancelledError:
+                continue
+        closing.result()
+    except (Exception, asyncio.CancelledError) as exc:
+        logger.warning(f"Failed to close unreturned query stream: {exc}")
 
 
 async def _drain_detached_releases(
@@ -7122,7 +7155,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             timeout, a connection or provider error). A failed query is never
             returned as a result, so it cannot be mistaken for an empty answer.
             A streamed answer can still fail while it is being iterated; that
-            error is raised by the iterator.
+            error is raised by the iterator. If the final cache flush raises
+            or is cancelled before handoff, we allow up to two seconds for
+            the stream's ``aclose`` before requesting cancellation.
         """
         # `bypass` skips retrieval, so the RAG minimum does not apply to it —
         # but no mode may forward an empty prompt to the LLM.
@@ -7222,7 +7257,13 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         else:
             raise ValueError(f"Unknown mode {param.mode}")
 
-        await self._query_done()
+        try:
+            await self._query_done()
+        except BaseException:
+            # The caller cannot close a stream it never received.
+            if query_result is not None and query_result.is_streaming:
+                await _close_unreturned_stream(query_result.response_iterator)
+            raise
 
         # A result without raw_data is the canned fail_response that
         # kg_query and naive_query return before any retrieval runs (e.g.
