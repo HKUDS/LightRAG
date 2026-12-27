@@ -414,10 +414,36 @@ _CLOSED = "<tr><td>A</td></tr>"
             id="unterminated-comment-falls-back",
         ),
         pytest.param(
+            # A tail comment with no ``-->`` is text, not a live row start:
+            # the ``<tr>`` inside it must not be read as a new row.
+            f"{_CLOSED}<!-- <tr><td>B</td>",
+            [("", _CLOSED)],
+            id="unterminated-tail-comment-adds-no-row",
+        ),
+        pytest.param(
+            # The same comment stays inside the row that was already open,
+            # so its text is kept rather than cut into another row.
+            f"{_CLOSED}<tr><td>B</td><!-- <tr><td>old",
+            [("", _CLOSED), ("", "<tr><td>B</td><!-- <tr><td>old")],
+            id="unterminated-tail-comment-stays-in-the-open-row",
+        ),
+        pytest.param(
             # ``<!-->`` is a whole, empty comment, so row B is not inside one.
             f"<tbody>{_CLOSED}<!--><tr><td>B</td></tr><!-- c --></tbody>",
             [("tbody", _CLOSED), ("tbody", "<tr><td>B</td></tr>")],
             id="empty-comment-holds-no-rows",
+        ),
+        pytest.param(
+            # An abrupt empty comment in the tail must not swallow the live
+            # row after it: its ``-->`` overlaps the ``<!--`` opener.
+            f"{_CLOSED}<!--><tr><td>B</td>",
+            [("", _CLOSED), ("", "<tr><td>B</td>")],
+            id="abrupt-empty-comment-in-tail",
+        ),
+        pytest.param(
+            f"{_CLOSED}<!---><tr><td>B</td>",
+            [("", _CLOSED), ("", "<tr><td>B</td>")],
+            id="abrupt-empty-comment-with-extra-dash-in-tail",
         ),
         pytest.param(
             # Not recovered: an end tag omitted before a later ``</tr>``.
