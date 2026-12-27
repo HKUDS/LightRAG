@@ -143,6 +143,7 @@ async def test_spellings_cut_to_one_key_still_share_it(parse):
         (["مكتبة الكتـاب", "مكتبة الكتاب", '"مكتبة الكتـاب"'], "مكتبة الكتاب"),
         (["Sa\u0303o Paulo", "São Paulo", '"Sa\u0303o Paulo"'], "São Paulo"),
         (["Open\u200bAI", "OpenAI", '"Open\u200bAI"', "\ufeffOpenAI\u200e"], "OpenAI"),
+        (["COVID\u201119", "COVID-19", '"COVID\u201019"'], "COVID-19"),
     ],
     ids=[
         "quotes",
@@ -156,13 +157,14 @@ async def test_spellings_cut_to_one_key_still_share_it(parse):
         "arabic_tatweel",
         "nfc",
         "invisible_characters",
+        "hyphens",
     ],
 )
 async def test_a_name_within_the_cap_still_gets_the_final_passes(
     parse, spellings, name
 ):
-    # A description is not an identifier: it keeps the letter.
-    description = "일ㆍ가정 양립을 지원한다."
+    # A description is not an identifier: it keeps the letter and the hyphen.
+    description = "일ㆍ가정 양립을 지원한다 (COVID\u201119)."
 
     nodes, _edges = await parse(entities=spellings, description=description)
 
@@ -202,12 +204,15 @@ _NFC_TAIL_PIECES = ["e", "é", "\u0301", "\u0958"]
 # character next to a space (collapsed, stripped), a quote and a digit (the
 # numeric filters). One is enough: the rule removes them all alike.
 _INVISIBLE_TAIL_PIECES = ["A", "苹", " ", '"', "1", "\u200b"]
+# The hyphen rule runs last on the cut key and shortens it in bytes (3 to 1):
+# a hyphen it rewrites next to the one it gives, a space and text.
+_HYPHEN_TAIL_PIECES = ["A", "苹", " ", "-", "\u2011"]
 
 
 @pytest.mark.parametrize(
     "tail_pieces",
-    [_TAIL_PIECES, _NFC_TAIL_PIECES, _INVISIBLE_TAIL_PIECES],
-    ids=["rules", "nfc", "invisible"],
+    [_TAIL_PIECES, _NFC_TAIL_PIECES, _INVISIBLE_TAIL_PIECES, _HYPHEN_TAIL_PIECES],
+    ids=["rules", "nfc", "invisible", "hyphens"],
 )
 def test_the_capped_key_only_merges_names(tail_pieces):
     new_key_by_old_key: dict[str, str] = {}
