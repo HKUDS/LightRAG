@@ -872,13 +872,14 @@ def whitelist_exposes_api_routes(whitelist_paths: str) -> bool:
         if not entry:
             continue
         if entry.endswith("/*"):
-            # Prefix match: this entry exempts an /api route when some /api path
-            # starts with the prefix ("/api".startswith(prefix) also covers the
-            # empty catch-all prefix from "/*") or the prefix is itself under
-            # /api/. The "/api/" boundary matters: "/apiary/*" only exempts
-            # /apiary..., not /api/chat, so it must NOT be flagged.
+            # Prefix match: path_is_whitelisted matches on path-segment
+            # boundaries (route == prefix or route.startswith(prefix + "/")),
+            # so an /api route is exempted when "/api/" starts with prefix + "/"
+            # (this also covers the empty catch-all prefix from "/*") or the
+            # prefix is itself under /api/. "/apiary/*" and "/ap/*" are only
+            # character prefixes of /api and must NOT be flagged.
             prefix = entry[:-2]
-            if "/api".startswith(prefix) or prefix.startswith("/api/"):
+            if "/api/".startswith(prefix + "/") or prefix.startswith("/api/"):
                 return True
         else:
             # Exact match: only the literal path is exempted.
