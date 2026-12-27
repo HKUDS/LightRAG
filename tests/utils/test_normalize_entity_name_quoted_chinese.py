@@ -123,6 +123,13 @@ pytestmark = pytest.mark.offline
         # Nothing, or a number the filters reject, would be left: it stays.
         ("\u200e", "\u200e"),
         ("12\u200b", "12\u200b"),
+        # The hyphens U+2010 and U+2011 become "-", every one; the en dash
+        # (U+2013) stays.
+        ("COVID\u201019", "COVID-19"),
+        ("COVID\u201119", "COVID-19"),
+        ("sous\u2011lieutenant", "sous-lieutenant"),
+        ("Jean\u2010Paul Dupont\u2011Martin", "Jean-Paul Dupont-Martin"),
+        ("1914\u20131918", "1914\u20131918"),
         # One standing alone, or between spaces, stays: nothing joins it.
         ("ـ", "ـ"),
         ("ابن ـ سينا", "ابن ـ سينا"),
@@ -244,6 +251,10 @@ _GUILLEMET_PIECES = ["A", "1", ".", " ", '"', "“", "《", "«", "»"]
 # filters), a space, a quote and a Chinese character.
 _INVISIBLE_PIECES = ["A", "1", ".", " ", '"', "苹", "\u200b", "\u200f", "\u00ad"]
 
+# The hyphens next to the one they become, the en dash, which stays, text, a
+# digit, a space, a quote and a Chinese character.
+_HYPHEN_PIECES = ["A", "1", " ", '"', "苹", "-", "\u2010", "\u2011", "\u2013"]
+
 
 def _generated_names(pieces):
     for length in range(1, 5):
@@ -261,6 +272,7 @@ def _generated_names(pieces):
         _GUILLEMET_PIECES,
         _COMBINING_PIECES,
         _INVISIBLE_PIECES,
+        _HYPHEN_PIECES,
     ],
     ids=[
         "quotes",
@@ -270,6 +282,7 @@ def _generated_names(pieces):
         "guillemets",
         "combining",
         "invisible",
+        "hyphens",
     ],
 )
 def test_the_second_pass_only_merges_names(pieces):
