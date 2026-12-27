@@ -12,6 +12,7 @@ Leaf module with no parser-layer imports — safe for any engine to import.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from html import unescape
 from html.parser import HTMLParser
@@ -402,6 +403,14 @@ def looks_like_html_table_payload(body: str) -> bool:
     )
 
 
+def _last_table_end(lower: str) -> tuple[int, int]:
+    """Keep the outer end tag even when only an inner table ends in </table>."""
+    bounds = (-1, -1)
+    for match in re.finditer(r"</table[ \t\r\n\f]*>", lower):
+        bounds = match.span()
+    return bounds
+
+
 def unwrap_html_table(payload: str) -> str:
     """Strip a ``<html>/<body>`` document wrapper that a table model
     sometimes emits, returning the outermost ``<table…>…</table>`` span. Keeps
@@ -413,10 +422,10 @@ def unwrap_html_table(payload: str) -> str:
     start = _find_table_open(lower)
     if start < 0:
         return stripped
-    close = lower.rfind("</table>")
+    close, end = _last_table_end(lower)
     if close < start:
         return stripped
-    return stripped[start : close + len("</table>")]
+    return stripped[start:end]
 
 
 def _find_table_open(lower: str) -> int:
@@ -457,7 +466,7 @@ def html_table_inner_body(html: str) -> str:
     if not starts_with_html_tag(lower, "table"):
         return stripped
     open_end = _open_tag_end(stripped)
-    close_start = lower.rfind("</table>")
+    close_start, _ = _last_table_end(lower)
     if open_end < 0 or close_start <= open_end:
         return stripped
     return stripped[open_end + 1 : close_start].strip()

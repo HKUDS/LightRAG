@@ -102,6 +102,11 @@ def test_pipe_table_becomes_json_irtable_with_header_grid(body, rows, header):
 
 _HTML_TABLES = [
     pytest.param(
+        "<table><thead><tr><th>K<th>V</thead><tbody><tr><td>a<td>1</tbody></TABLE \n>",
+        "<thead><tr><th>K<th>V</thead>",
+        id="whitespace-before-closing-angle",
+    ),
+    pytest.param(
         "<table><thead><tr><th>K</th><th>V</th></tr></thead>"
         "<tbody><tr><td>a</td><td>1</td></tr></tbody></table>",
         "<thead><tr><th>K</th><th>V</th></tr></thead>",
@@ -134,6 +139,7 @@ def test_html_table_becomes_html_irtable_with_thead_and_dims(html, thead):
     assert table.html == html.replace("\n", " ")
     assert table.table_header == thead
     assert table.body_override and thead in table.body_override
+    assert table.body_override.startswith("<thead>")
     assert "\n" not in table.body_override
     assert (table.num_rows, table.num_cols) == (2, 2)
 

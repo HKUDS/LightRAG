@@ -16,6 +16,8 @@ pytestmark = pytest.mark.offline
 def test_unwrap_preserves_unicode_and_complete_closing_tag(prefix, tag):
     table = f'<{tag} data-city="İstanbul"><tr><td>İzmir</td></tr></{tag}>'
     assert unwrap_html_table(f"<html><body>{prefix}{table}</body></html>") == table
+    outer = f"<{tag}><tr><td>{table}İzmir</td></tr></{tag} \n>"
+    assert unwrap_html_table(f"<html><body>{prefix}{outer}</body></html>") == outer
 
 
 @pytest.mark.parametrize("tag", ["thead", "THEAD"])
