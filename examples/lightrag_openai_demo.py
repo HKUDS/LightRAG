@@ -3,7 +3,7 @@ import asyncio
 import logging
 import logging.config
 from lightrag import LightRAG, QueryParam
-from lightrag.llm.openai import gpt_4o_mini_complete, openai_embed
+from lightrag.llm.openai import openai_complete, openai_embed
 from lightrag.utils import logger, set_verbose_debug
 
 WORKING_DIR = "./dickens"
@@ -80,7 +80,8 @@ async def initialize_rag():
     rag = LightRAG(
         working_dir=WORKING_DIR,
         embedding_func=openai_embed,
-        llm_model_func=gpt_4o_mini_complete,
+        llm_model_func=openai_complete,
+        llm_model_name=os.getenv("LLM_MODEL", "gpt-6-luna"),
     )
 
     await rag.initialize_storages()  # Auto-initializes pipeline_status
