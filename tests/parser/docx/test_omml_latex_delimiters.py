@@ -53,6 +53,10 @@ def test_curly_brace_delimiters_are_escaped():
         ("(", ")", r"\left( x \right)"),
         ("[", "]", r"\left[ x \right]"),
         ("⌊", "⌋", r"\left\lfloor x \right\rfloor"),
+        ("‖", "‖", r"\left\| x \right\|"),
+        # U+2225, the spelling pandoc writes for \|: a norm must not become
+        # a plain parenthesis.
+        ("∥", "∥", r"\left\| x \right\|"),
     ],
 )
 @pytest.mark.offline
@@ -225,6 +229,7 @@ def test_double_angle_brackets_are_fixed_size(beg, end, expected):
         (_matrix("（", "）"), r"\begin{pmatrix} a \end{pmatrix}"),
         (_matrix("｜", "｜"), r"\begin{vmatrix} a \end{vmatrix}"),
         (_matrix("‖", "‖"), r"\begin{Vmatrix} a \end{Vmatrix}"),
+        (_matrix("∥", "∥"), r"\begin{Vmatrix} a \end{Vmatrix}"),
         # bmatrix is reached through the square bracket these map to.
         (_matrix("[", "]"), r"\begin{bmatrix} a \end{bmatrix}"),
         (_matrix("【", "】"), r"\begin{bmatrix} a \end{bmatrix}"),
@@ -262,6 +267,7 @@ def test_double_angle_brackets_are_fixed_size(beg, end, expected):
         "fullwidth-parentheses",
         "fullwidth-bars",
         "double-bars",
+        "parallel-bars",
         "square-brackets",
         "cjk-brackets",
         "terms-on-both-sides",
