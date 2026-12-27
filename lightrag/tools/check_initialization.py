@@ -138,7 +138,7 @@ async def check_lightrag_setup(rag_instance: LightRAG, verbose: bool = False) ->
         return True
 
 
-async def demo():
+async def demo(verbose: bool = False):
     """Demonstrate the diagnostic tool with a test instance."""
     from lightrag.llm.openai import openai_embed, gpt_4o_mini_complete
 
@@ -157,7 +157,7 @@ async def demo():
     await rag.initialize_storages()  # Auto-initializes pipeline_status
 
     print("\n🔍 Checking initialization status:\n")
-    await check_lightrag_setup(rag, verbose=True)
+    await check_lightrag_setup(rag, verbose=verbose)
 
     # Cleanup
     import shutil
@@ -182,7 +182,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     if args.demo:
-        asyncio.run(demo())
+        asyncio.run(demo(verbose=args.verbose))
     else:
         print("Run with --demo to see the diagnostic tool in action")
         print("Or import this module and use check_lightrag_setup() with your instance")

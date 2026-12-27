@@ -103,3 +103,55 @@ async def test_an_initialized_instance_is_reported_ready(tmp_path):
         assert await check_lightrag_setup(rag) is True
     finally:
         await rag.finalize_storages()
+
+
+def _run_check_initialization_cli(monkeypatch, capsys, argv):
+    """Run the tool's ``__main__`` block with the demo's dependencies stubbed out.
+
+    ``runpy`` re-executes the module in a fresh namespace, so the stubs have to
+    be installed on the modules the executed code resolves them from.
+    """
+    import runpy
+    import shutil
+    import sys
+
+    import lightrag
+    from lightrag.kg import shared_storage
+
+    async def _noop(*args, **kwargs):
+        return None
+
+    fake_rag = SimpleNamespace(
+        _storages_status=StoragesStatus.INITIALIZED,
+        _startup_refusal=None,
+        workspace="cli-verbose-check",
+        initialize_storages=_noop,
+        **{component: object() for component in _STORAGE_COMPONENTS},
+    )
+    monkeypatch.setattr(lightrag, "LightRAG", lambda **kwargs: fake_rag)
+    monkeypatch.setattr(shared_storage, "get_namespace_data", _noop)
+    monkeypatch.setattr(shutil, "rmtree", lambda *args, **kwargs: None)
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.delitem(
+        sys.modules, "lightrag.tools.check_initialization", raising=False
+    )
+
+    runpy.run_module("lightrag.tools.check_initialization", run_name="__main__")
+    return capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("argv", "expects_verbose"),
+    [
+        (["check_initialization", "--demo"], False),
+        (["check_initialization", "--demo", "--verbose"], True),
+        (["check_initialization", "--demo", "-v"], True),
+    ],
+)
+def test_cli_verbose_flag_controls_detailed_output(
+    monkeypatch, capsys, argv, expects_verbose
+):
+    """``--verbose``/``-v`` should be the only thing enabling detailed output."""
+    out = _run_check_initialization_cli(monkeypatch, capsys, argv)
+
+    assert ("📦 Storage Components:" in out) is expects_verbose
