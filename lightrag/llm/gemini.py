@@ -287,13 +287,6 @@ def _build_generation_config(
         else:
             config_data["system_instruction"] = system_prompt
 
-    # Translate response_format to Gemini's native generation config fields.
-    if response_format is not None:
-        config_data.setdefault("response_mime_type", "application/json")
-        schema = _normalize_gemini_response_schema(response_format)
-        if schema is not None and "response_json_schema" not in config_data:
-            config_data["response_json_schema"] = schema
-
     if "safety_settings" in config_data:
         config_data["safety_settings"] = _normalize_gemini_safety_settings(
             config_data["safety_settings"]
@@ -305,6 +298,14 @@ def _build_generation_config(
         for key, value in config_data.items()
         if value is not None and value != ""
     }
+
+    # Only configured native values take precedence over response_format.
+    if response_format is not None:
+        sanitized.setdefault("response_mime_type", "application/json")
+        schema = _normalize_gemini_response_schema(response_format)
+        # The SDK accepts only one of response_schema and response_json_schema.
+        if schema is not None and "response_schema" not in sanitized:
+            sanitized.setdefault("response_json_schema", schema)
 
     if not sanitized:
         return None
