@@ -53,7 +53,7 @@ def run_batch(tmp_path, script, first, second, questions=("First?", "Second?")):
     paths = []
     for name, rows in (("first", first), ("second", second)):
         path = tmp_path / f"{name}.json"
-        path.write_text(json.dumps(rows))
+        path.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
         paths.append(path)
     script.batch_eval(question_file, *paths, tmp_path / "requests.jsonl")
 
@@ -68,15 +68,22 @@ def assert_nothing_submitted(script):
     script.jsonlines.open.assert_not_called()
 
 
-def test_reordered_results_are_matched_by_query(tmp_path, script):
+def test_reordered_results_are_matched_by_query(tmp_path, script, monkeypatch):
+    # A non-UTF-8 default can silently corrupt either Step_3 answer.
+    def locale_open(path, mode="r", **kwargs):
+        if "b" not in mode:
+            kwargs.setdefault("encoding", "latin-1")
+        return open(path, mode, **kwargs)
+
+    monkeypatch.setattr(script, "open", locale_open, raising=False)
     run_batch(
         tmp_path,
         script,
-        [row("Second?", "A2"), row("First?", "A1")],
-        [row("First?", "B1"), row("Second?", "B2")],
+        [row("Second?", "A2"), row("First?", "café")],
+        [row("First?", "茶"), row("Second?", "B2")],
     )
     first, second = prompts(tmp_path)
-    assert ("First?" in first, "A1" in first, "B1" in first) == (True, True, True)
+    assert ("First?" in first, "café" in first, "茶" in first) == (True, True, True)
     assert ("A2" in first, "B2" in first) == (False, False)
     assert ("Second?" in second, "A2" in second, "B2" in second) == (
         True,
