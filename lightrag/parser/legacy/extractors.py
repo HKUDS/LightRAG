@@ -571,7 +571,7 @@ def _extract_xlsx(file_bytes: bytes) -> str:
     currency = r"[A-Z]{3}|[$¥€£]"
     currency_format = re.compile(
         rf'(?:"({currency}) *"|\[\$({currency}) *(?:-[0-9a-fA-F]+)?\])'
-        r" *[#,0]+(?:\.[#0]+)?(?:_[^;])?"
+        r"(?:\\? )*[#,0]+(?:\.[#0]+)?(?:_[^;])?"
     )
 
     def format_amount(value: int | float, number_format: str) -> str:

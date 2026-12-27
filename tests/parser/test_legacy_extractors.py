@@ -210,6 +210,8 @@ def test_extract_text_xlsx_keeps_formatting_when_a_sheet_has_content():
         ('"USD "#,##0.00', "USD "),
         ('"CNY "#,##0.00', "CNY "),
         ("[$USD-409]#,##0.00", "USD "),
+        (r"[$USD]\ #,##0.00", "USD "),
+        (r"[$€-2]\ #,##0.00", "€ "),
         ('"$"#,##0.00_-', "$ "),
         ("[$EUR ]#,##0.00_-", "EUR "),
         ('"$"#,##0.00', "$ "),
