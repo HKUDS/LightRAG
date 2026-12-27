@@ -124,6 +124,42 @@ async def test_aquery_closes_an_answer_it_cannot_return(streaming_rag, mode, fai
     assert closed_before_return == [True]
 
 
+async def test_aquery_stalled_close_cannot_hold_the_flush_error(
+    streaming_rag, monkeypatch
+):
+    rag, stream, flush = streaming_rag
+    flush.side_effect = OSError("cache flush")
+    monkeypatch.setattr("lightrag.lightrag._STREAM_CLOSE_TIMEOUT", 0.02)
+    release = asyncio.Event()
+    unwinding = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def close():
+        query.cancel()
+        try:
+            await release.wait()
+        finally:
+            # Even cancelling a stalled close can lead to more async cleanup.
+            unwinding.set()
+            await release.wait()
+            finished.set()
+
+    stream.aclose.side_effect = close
+    query = asyncio.create_task(
+        LightRAG.aquery(rag, "Find evidence", param=_param("naive", True))
+    )
+    try:
+        done, _ = await asyncio.wait({query}, timeout=1)
+        assert query in done
+        await asyncio.wait_for(unwinding.wait(), timeout=1)
+    finally:
+        release.set()
+        with pytest.raises(OSError, match="cache flush"):
+            await query
+    await asyncio.wait_for(finished.wait(), timeout=1)
+    stream.aclose.assert_awaited_once()
+
+
 async def test_aquery_hands_off_the_open_stream_on_a_deferred_commit(streaming_rag):
     rag, stream, flush = streaming_rag
     flush.return_value = False

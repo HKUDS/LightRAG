@@ -234,6 +234,7 @@ from lightrag.exceptions import (
 )
 from lightrag.utils import (
     Tokenizer,
+    _consume_future_exception,
     cancellation_was_deferred,
     mark_cancellation_deferred,
     TiktokenTokenizer,
@@ -642,18 +643,31 @@ class _PurgeRecoveryProof:
         ) >= _KG_PURGE_PHASE_ORDER.index(phase)
 
 
+# Match the grace period for provider cleanup in priority_limit_async_func_call.
+_STREAM_CLOSE_TIMEOUT = 2.0
+
+
 async def _close_unreturned_stream(stream: AsyncIterator[str] | None) -> None:
-    """Finish closing a provider stream without replacing the query failure."""
+    """Give the provider time to close without losing or blocking the query failure."""
     try:
         close = getattr(stream, "aclose", None)
         if not callable(close):
             return
-        # A second cancellation can interrupt the wait even under shield.
-        # Join the same close until it finishes, including a raced exception.
         closing = asyncio.ensure_future(close())
+        # wait() leaves the close alone on caller cancellation. A further
+        # cancellation must neither cut cleanup short nor restart its budget.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _STREAM_CLOSE_TIMEOUT
         while not closing.done():
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                # A stuck transport may also block while handling cancellation.
+                closing.add_done_callback(_consume_future_exception)
+                closing.cancel()
+                logger.warning("Timed out closing unreturned query stream")
+                return
             try:
-                await asyncio.shield(closing)
+                await asyncio.wait({closing}, timeout=remaining)
             except asyncio.CancelledError:
                 continue
         closing.result()
@@ -7142,8 +7156,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             returned as a result, so it cannot be mistaken for an empty answer.
             A streamed answer can still fail while it is being iterated; that
             error is raised by the iterator. If the final cache flush raises
-            or is cancelled before handoff, we close the stream when it
-            supports ``aclose``.
+            or is cancelled before handoff, we allow up to two seconds for
+            the stream's ``aclose`` before requesting cancellation.
         """
         # `bypass` skips retrieval, so the RAG minimum does not apply to it —
         # but no mode may forward an empty prompt to the LLM.
