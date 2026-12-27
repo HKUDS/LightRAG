@@ -1,7 +1,8 @@
+import asyncio
 import os
 import re
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import Any, ClassVar
 
 # from typing import final
 import configparser
@@ -126,7 +127,58 @@ class Neo4JStorage(BaseGraphStorage):
                 f"Using NEO4J_WORKSPACE environment variable: '{neo4j_workspace}' (overriding '{original_workspace}/{namespace}')"
             )
 
-        self._driver = None
+        self._raw_driver: AsyncDriver | None = None
+        self._driver_loop: asyncio.AbstractEventLoop | None = None
+        self._driver_uri: str | None = None
+        self._driver_kwargs: dict[str, Any] | None = None
+
+    @property
+    def _driver(self) -> AsyncDriver | None:
+        """Return the Neo4j driver bound to the current running event loop.
+
+        Follows LightRAG's sync-wrapper convention: when the event loop that
+        initialized the driver has closed (for example after
+        ``asyncio.run(rag.initialize_storages())``), recreate the driver on the
+        current loop with the recorded configuration without closing the old
+        driver on the new loop. Sharing one driver across two still-open loops
+        raises ``RuntimeError``.
+        """
+        if self._raw_driver is None:
+            return None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return self._raw_driver
+        if self._driver_loop is not None and self._driver_loop is not loop:
+            if self._driver_loop.is_closed():
+                if self._driver_kwargs is None:
+                    return self._raw_driver
+                logger.debug(
+                    f"[{self.workspace}] Previous event loop closed; "
+                    "recreating Neo4j driver on current event loop"
+                )
+                self._raw_driver = AsyncGraphDatabase.driver(
+                    self._driver_uri, **self._driver_kwargs
+                )
+                self._driver_loop = loop
+            else:
+                raise RuntimeError(
+                    f"[{self.workspace}] Neo4JStorage driver belongs to "
+                    "another event loop that has not been closed; Neo4j "
+                    "AsyncDriver cannot be shared across live event loops. "
+                    "Run async operations on the initializing event loop, or "
+                    "close the initializing loop before reusing this instance "
+                    "on a new loop."
+                )
+        return self._raw_driver
+
+    @_driver.setter
+    def _driver(self, value: AsyncDriver | None) -> None:
+        self._raw_driver = value
+        self._driver_loop = None
+        if value is None:
+            self._driver_uri = None
+            self._driver_kwargs = None
 
     def _get_raw_workspace_label(self) -> str:
         """Return the actual Neo4j label name for this workspace (no escaping).
@@ -268,17 +320,20 @@ class Neo4JStorage(BaseGraphStorage):
             )
             """The default value approach for the DATABASE is only intended to maintain compatibility with legacy practices."""
 
-            self._driver: AsyncDriver = AsyncGraphDatabase.driver(
-                URI,
-                auth=(USERNAME, PASSWORD),
-                max_connection_pool_size=MAX_CONNECTION_POOL_SIZE,
-                connection_timeout=CONNECTION_TIMEOUT,
-                connection_acquisition_timeout=CONNECTION_ACQUISITION_TIMEOUT,
-                max_transaction_retry_time=MAX_TRANSACTION_RETRY_TIME,
-                max_connection_lifetime=MAX_CONNECTION_LIFETIME,
-                liveness_check_timeout=LIVENESS_CHECK_TIMEOUT,
-                keep_alive=KEEP_ALIVE,
-            )
+            driver_kwargs: dict[str, Any] = {
+                "auth": (USERNAME, PASSWORD),
+                "max_connection_pool_size": MAX_CONNECTION_POOL_SIZE,
+                "connection_timeout": CONNECTION_TIMEOUT,
+                "connection_acquisition_timeout": CONNECTION_ACQUISITION_TIMEOUT,
+                "max_transaction_retry_time": MAX_TRANSACTION_RETRY_TIME,
+                "max_connection_lifetime": MAX_CONNECTION_LIFETIME,
+                "liveness_check_timeout": LIVENESS_CHECK_TIMEOUT,
+                "keep_alive": KEEP_ALIVE,
+            }
+            self._raw_driver = AsyncGraphDatabase.driver(URI, **driver_kwargs)
+            self._driver_loop = asyncio.get_running_loop()
+            self._driver_uri = URI
+            self._driver_kwargs = driver_kwargs
 
             # Connect to the configured database, creating it when it does not
             # exist. The one fallback to the server's default database is a
@@ -628,9 +683,34 @@ class Neo4JStorage(BaseGraphStorage):
 
     async def finalize(self):
         """Close the Neo4j driver and release all resources"""
-        if self._driver:
-            await self._driver.close()
-            self._driver = None
+        driver = self._raw_driver
+        driver_loop = self._driver_loop
+        if driver is None:
+            self._driver_loop = None
+            self._driver_uri = None
+            self._driver_kwargs = None
+            return
+        if driver_loop is not None:
+            if driver_loop.is_closed():
+                # The loop owning the driver's connection pool is already
+                # closed; awaiting driver.close() on another loop would fail
+                # with cross-loop Future errors. Drop references only.
+                self._raw_driver = None
+                self._driver_loop = None
+                self._driver_uri = None
+                self._driver_kwargs = None
+                return
+            if driver_loop is not asyncio.get_running_loop():
+                raise RuntimeError(
+                    f"[{self.workspace}] Neo4JStorage driver belongs to "
+                    "another event loop that has not been closed; finalize() "
+                    "must run on the initializing event loop."
+                )
+        self._raw_driver = None
+        self._driver_loop = None
+        self._driver_uri = None
+        self._driver_kwargs = None
+        await driver.close()
 
     async def __aexit__(self, exc_type, exc, tb):
         """Ensure driver is closed when context manager exits"""
