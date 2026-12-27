@@ -248,19 +248,19 @@ def _inline_docx_notes(doc, budget) -> None:
     """
     from docx.opc.constants import RELATIONSHIP_TYPE  # type: ignore
     from docx.oxml import OxmlElement, parse_xml  # type: ignore
+    from lxml.etree import XMLSyntaxError  # type: ignore
 
     for kind, reltype in (
         ("footnote", RELATIONSHIP_TYPE.FOOTNOTES),
         ("endnote", RELATIONSHIP_TYPE.ENDNOTES),
     ):
         try:
-            part = doc.part.part_related_by(reltype)
+            root = parse_xml(doc.part.part_related_by(reltype).blob)
         except (KeyError, ValueError):  # no such part, or an external target
             continue
-        notes = {
-            note.get(_W + "id"): note
-            for note in parse_xml(part.blob).iterchildren(_W + kind)
-        }
+        except XMLSyntaxError:  # an unreadable part must not cost the body text
+            continue
+        notes = {note.get(_W + "id"): note for note in root.iterchildren(_W + kind)}
         for reference in list(doc.element.body.iter(f"{_W}{kind}Reference")):
             if any(
                 node.tag in _DOCX_SKIPPED_INLINE for node in reference.iterancestors()

@@ -1061,6 +1061,47 @@ def test_extract_text_docx_reads_notes_at_their_reference():
 
 
 @pytest.mark.offline
+@pytest.mark.parametrize("broken", [b"", b"<w:footnotes", b"<a><b></a>"])
+def test_extract_text_docx_keeps_the_body_when_a_notes_part_is_unreadable(broken):
+    from docx.opc.constants import CONTENT_TYPE, RELATIONSHIP_TYPE
+    from docx.opc.packuri import PackURI
+    from docx.opc.part import Part
+
+    endnotes = f'<w:endnotes {_W_DECL}><w:endnote w:id="1"><w:p>{_run("Audited.")}</w:p></w:endnote></w:endnotes>'
+
+    def build(document):
+        _append_xml(
+            document,
+            f'<w:p {_W_DECL}>{_run("Total")}<w:r><w:footnoteReference w:id="1"/></w:r>'
+            '<w:r><w:endnoteReference w:id="1"/></w:r></w:p>',
+        )
+        for name, blob, content_type, reltype in (
+            (
+                "footnotes",
+                broken,
+                CONTENT_TYPE.WML_FOOTNOTES,
+                RELATIONSHIP_TYPE.FOOTNOTES,
+            ),
+            (
+                "endnotes",
+                endnotes.encode(),
+                CONTENT_TYPE.WML_ENDNOTES,
+                RELATIONSHIP_TYPE.ENDNOTES,
+            ),
+        ):
+            part = Part(
+                PackURI(f"/word/{name}.xml"),
+                content_type,
+                blob,
+                document.part.package,
+            )
+            document.part.relate_to(part, reltype)
+
+    # The readable endnotes are still read.
+    assert extract_text(_built_docx_bytes(build), "docx") == "Total Audited. "
+
+
+@pytest.mark.offline
 def test_extract_text_docx_keeps_document_order_and_reads_one_alternate_branch():
     mc = 'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"'
 
