@@ -459,6 +459,15 @@ def test_toc_third_channel_below_min_lines_not_detected() -> None:
     assert toc == set()
 
 
+@pytest.mark.parametrize("min_lines", ["0", "-1", "1"])
+def test_toc_min_lines_no_members_no_crash(monkeypatch, min_lines: str) -> None:
+    """A standalone 目次/Contents title with no qualifying members leaves an
+    empty block; DOCX_SMART_TOC_MIN_LINES must not let the vacuous confirmation
+    reach block[0]."""
+    monkeypatch.setenv("DOCX_SMART_TOC_MIN_LINES", min_lines)
+    assert detect_toc_records([_p("目  次", 16.0)]) == (set(), [])
+
+
 def test_toc_third_channel_needs_title_anchor() -> None:
     """A numbered run with body duplicates but NO 目次/Contents title is not
     removed — the anchor is mandatory."""
