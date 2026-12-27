@@ -540,7 +540,9 @@ class FaissVectorDBStorage(BaseVectorStorage):
         (``get_by_id`` / ``get_by_ids`` / ``get_vectors_by_ids``) to observe
         pending data before a flush.
 
-        Returns top_k results with their metadata + similarity distance.
+        Return up to ``top_k`` results with their metadata and similarity.
+        Vectors missing metadata after an interrupted save do not count
+        toward ``top_k``.
         With ``doc_ids``, the exact search is restricted to the rows of those
         documents (found by scanning the metadata, as this storage is for
         small-scale use).
@@ -568,7 +570,10 @@ class FaissVectorDBStorage(BaseVectorStorage):
         # Perform the similarity search
         index = await self._get_index()
         if allowed is None:
-            distances, indices = index.search(embedding, top_k)
+            # Every orphan can displace one usable hit. The document filter
+            # below already searches only IDs that have metadata.
+            orphan_count = max(0, index.ntotal - len(self._id_to_meta))
+            distances, indices = index.search(embedding, top_k + orphan_count)
         else:
             wanted = set(allowed)
             fids = [
@@ -621,6 +626,8 @@ class FaissVectorDBStorage(BaseVectorStorage):
                     "created_at": meta.get("__created_at__"),
                 }
             )
+            if len(results) == top_k:
+                break
 
         return results
 

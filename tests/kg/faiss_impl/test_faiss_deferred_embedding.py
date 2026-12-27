@@ -558,22 +558,21 @@ async def test_query_skips_orphan_faiss_hits(tmp_path):
     await storage.index_done_callback()
     assert storage._index.ntotal == 2
 
-    # Synthesize the skew: drop one meta row in memory, keeping the faiss
-    # index untouched. This mirrors what _load_faiss_index would surface on
-    # reload after a crash between the two atomic_writes.
-    orphan_fid = next(iter(storage._id_to_meta))
-    del storage._id_to_meta[orphan_fid]
-    assert storage._index.ntotal == 2
-    assert len(storage._id_to_meta) == 1
+    # Simulate an interrupted append: the new vectors landed without metadata.
+    storage._index.add(np.eye(3, DIM, dtype=np.float32))
+    assert storage._index.ntotal == 5
+    assert len(storage._id_to_meta) == 2
 
-    # The orphan vector still scores high in similarity search; query must
-    # filter it out instead of returning {"id": None, ...}.
+    # Two orphans score above both valid rows, one below. Neither a short
+    # result nor an extra result should escape the top-k cut.
+    query = [1.0, 1.0] + [0.0] * (DIM - 2)
+    results = await storage.query("anything", top_k=1, query_embedding=query)
+    assert len(results) == 1
+    assert results[0]["id"] in {"id1", "id2"}
+
+    # A wider search still excludes every orphan.
     results = await storage.query("anything", top_k=5)
-    for row in results:
-        assert row["id"] is not None, f"orphan hit leaked: {row}"
-    # And the surviving row is still returned.
-    surviving_id = next(iter(storage._id_to_meta.values()))["__id__"]
-    assert any(r["id"] == surviving_id for r in results)
+    assert sorted(row["id"] for row in results) == ["id1", "id2"]
 
 
 @pytest.mark.offline
