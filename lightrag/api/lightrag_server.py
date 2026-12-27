@@ -459,7 +459,7 @@ class _RootPathNormalizationMiddleware:
                 scope = {**scope, "path": root_path + path}
                 raw_path = scope.get("raw_path")
                 if isinstance(raw_path, (bytes, bytearray)):
-                    scope["raw_path"] = root_path.encode("ascii") + bytes(raw_path)
+                    scope["raw_path"] = root_path.encode("utf-8") + bytes(raw_path)
         await self.app(scope, receive, send)
 
 
