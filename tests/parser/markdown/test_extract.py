@@ -261,6 +261,13 @@ def test_headings_split_blocks_and_track_parents(indent):
             [("Main", [])],
             id="list-nested-fence",
         ),
+        # A fence opened on the item's own line leaves the list open once it
+        # is closed; left unclosed, it ends with the item at column 0.
+        pytest.param(
+            "- ```py\n  # code\n  ```\n  ## Nested\n1. ```py\n   # code\n## Sub\n",
+            [("Main", []), ("Sub", ["Main"])],
+            id="fence-on-item-line",
+        ),
         # A column-0 heading closes the list without a blank line.
         pytest.param(
             "- item\n## Sub\n  ### Deep\nbody\n",
@@ -375,13 +382,16 @@ def test_content_before_first_heading_is_preface():
         # columns may have its body and closer at the list content column.
         pytest.param("- Example:\n\n", "   ", "  ", "     ", id="list-deep-closer"),
         pytest.param("- Example:\n\n", "    ", "  ", "  ", id="list-ragged"),
+        # The opener shares the line with its list item marker.
+        pytest.param("- ", "", "  ", "  ", id="bullet-item-line"),
+        pytest.param("1. ", "", "   ", "   ", id="ordered-item-line"),
     ],
 )
 def test_fenced_code_suppresses_all_detection(lead, opener, inner, closer):
     # Every marker that must not end the fence is followed by a line that
     # would become a payload if it did: the opener (by the table rows), a
-    # shorter run (by the equation), the other char (by the heading) and an
-    # info string (by the image).
+    # shorter run (by the equation), the other char (by the heading), an info
+    # string (by the image) and a list item marker (by the HTML table).
     body = [
         "| not | table |",
         "| --- | --- |",
@@ -391,6 +401,8 @@ def test_fenced_code_suppresses_all_detection(lead, opener, inner, closer):
         "# not a heading",
         "````text",
         "![x](no.png)",
+        "- ````",
+        "<table><tr><td>x</td></tr></table>",
     ]
     # The list item goes on after the fence: its image is a real payload.
     tail = "\n    ![after](after.png)\n" if lead else ""

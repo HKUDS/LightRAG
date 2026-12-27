@@ -90,12 +90,17 @@ _HEADING_RE = re.compile(r"^ {0,3}(#{1,6})(?:\s+|$)((?:.*\S)?)\s*$")
 # lookbehind starts a match only at the first space of a run, so a long run
 # that is not followed by ``#`` is scanned once rather than once per position.
 _HEADING_TRAILING_HASHES_RE = re.compile(r"(?:^|(?<!\s)\s++)#++\s*+$")
-# A fence opener or closer, with its leading whitespace in group 1. As in
-# CommonMark, the info string after a backtick run may not contain a backtick: a
-# line holding only an inline code span such as ```pip install x``` is text, not
-# a fence that swallows the rest of the file. Which indents open and close a
-# fence is decided in ``extract_markdown``: see ``_FENCE_MAX_INDENT``.
-_FENCE_RE = re.compile(r"^(\s*)(`{3,}(?=[^`]*$)|~{3,})(.*)$")
+# A fence opener or closer. Group 1 is its leading whitespace, plus the marker
+# of a list item that starts on an opener's line (``- ```bash``); five spaces
+# after the marker make indented code instead. As in CommonMark, the info string
+# after a backtick run may not contain a backtick: a line holding only an inline
+# code span such as ```pip install x``` is text, not a fence that swallows the
+# rest of the file. Which lines open and close a fence is decided in
+# ``extract_markdown``: see ``_FENCE_MAX_INDENT``.
+_FENCE_RE = re.compile(
+    r"^(\s*(?:(?:[-+*]|[0-9]{1,9}[.)])[ \t]{1,4}(?![ \t]))?)"
+    r"(`{3,}(?=[^`]*$)|~{3,})(.*)$"
+)
 # A GFM delimiter row: one or more ``---`` cells with optional ``:`` alignment.
 # Every quantifier is possessive: adjacent tokens never share a character, so
 # giving one back can never help, and a whitespace-only line fails at once.
@@ -871,7 +876,8 @@ def extract_markdown(
 
     n = len(lines)
     i = 0
-    fence: tuple[str, int, int] | None = None  # (char, length, indent columns)
+    # (char, length, indent columns, whether it ends at column 0)
+    fence: tuple[str, int, int, bool] | None = None
     # Whether a list may still be open. An indented ``#`` line inside a list
     # item is list-nested content, left as text; telling it from an indented
     # top-level heading would need list parsing, so while a list may be open
@@ -895,19 +901,20 @@ def extract_markdown(
         # --- fenced code blocks: verbatim, suppress all detection ----------
         fence_match = _FENCE_RE.match(line.rstrip())
         if fence is not None:
-            # A closing fence is the same char, length >= opener, no info, and
-            # at most three columns deeper than the opener.
+            # A closing fence is the same char, length >= opener, no info, no
+            # list marker, and at most three columns deeper than the opener.
             closes = (
                 fence_match is not None
+                and not fence_match.group(1).strip()
                 and fence_match.group(2)[0] == fence[0]
                 and len(fence_match.group(2)) >= fence[1]
                 and not fence_match.group(3)
                 and len(fence_match.group(1).expandtabs(4))
                 <= fence[2] + _FENCE_MAX_INDENT
             )
-            if fence[2] > _FENCE_MAX_INDENT and line[:1].strip():
-                # An over-indented fence ends at column 0, even on a fence
-                # marker: dispatch this line normally.
+            if fence[3] and line[:1].strip():
+                # An over-indented or list item fence ends at column 0, even
+                # on a fence marker: dispatch this line normally.
                 fence = None
             else:
                 cur_lines.append(line)
@@ -916,12 +923,17 @@ def extract_markdown(
                 i += 1
                 continue
         if fence_match:
-            if not fence_match.group(1):
+            prefix = fence_match.group(1)
+            if _LIST_ITEM_RE.match(line):
+                in_list = True
+            elif not prefix:
                 in_list = False
+            indent = len(prefix.expandtabs(4))
             fence = (
                 fence_match.group(2)[0],
                 len(fence_match.group(2)),
-                len(fence_match.group(1).expandtabs(4)),
+                indent,
+                indent > _FENCE_MAX_INDENT or bool(prefix.strip()),
             )
             cur_lines.append(line)
             i += 1
@@ -1268,9 +1280,10 @@ def _indented_code_lines(
 #   also ends at the first non-blank line in column 0, which ends a list item
 #   and an indented code block alike. An unclosed indented fence example thus
 #   cannot swallow the rest of the document, and a later column-0 fence opens
-#   a block of its own instead of closing it.
+#   a block of its own instead of closing it. An opener on a list item's own
+#   line is list-nested at any indent, so it ends at column 0 too.
 #
-# Accepted residues, both from the missing list model:
+# Accepted residues, all from the missing list model:
 # - After an unclosed indented example, lines indented one to three columns
 #   stay verbatim up to the next column-0 line (CommonMark would parse them).
 #   The direction is harmless: text is kept, only structure in them is missed.
@@ -1278,6 +1291,12 @@ def _indented_code_lines(
 #   marker up to three columns deeper still closes it, because it cannot be told
 #   apart from the valid closer of a list-nested fence. The real closer then
 #   opens a fence of its own, so text up to the next marker is misread.
+# - An unclosed fence on a list item's line also keeps the item's indented
+#   siblings verbatim, so an image or table in them is missed.
+# - A closer indented less than its list item still closes the fence, where
+#   CommonMark ends the item and opens a new fence.
+# - An opener after two list markers (``- - ```sh``) is read as text, so a table
+#   or image inside that code is still extracted.
 _FENCE_MAX_INDENT = 3
 
 
