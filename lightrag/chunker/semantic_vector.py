@@ -315,6 +315,28 @@ class _AsyncEmbeddingFuncAdapter:
             )
 
         texts = self._truncate(texts, context)
+        # A final CJK stop can leave an empty window with buffer_size=0.
+        # Truncation can also leave just the leading spaces of a sentence.
+        # Either can cause a provider to reject the entire batch.
+        if context != "document" or all(text and not text.isspace() for text in texts):
+            return self._run_batches(texts, context)
+
+        # Keep one row per window for sentence_distances. Its zero-norm
+        # rule gives distance 1 beside a skipped window. With fewer than
+        # two usable windows every pair already has that distance.
+        positions = [i for i, text in enumerate(texts) if text and not text.isspace()]
+        aligned: list[list[float] | None] = [None] * len(texts)
+        if len(positions) >= 2:
+            rows = self._run_batches([texts[i] for i in positions], context)
+            for i, row in zip(positions, rows, strict=True):
+                aligned[i] = row
+        return [
+            row if row is not None else [0.0] * self._embedding_func.embedding_dim
+            for row in aligned
+        ]
+
+    def _run_batches(self, texts: list[str], context: str) -> list[list[float]]:
+        """Embed prepared inputs in batches and collect vectors in input order."""
         batch_size = self._batch_size
         if batch_size and batch_size > 0:
             batches = [
@@ -355,6 +377,7 @@ class _AsyncEmbeddingFuncAdapter:
         return rows
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        """Return one independently mutable row per window, including skipped ones."""
         return self._run(list(texts), context="document")
 
     def embed_query(self, text: str) -> list[float]:

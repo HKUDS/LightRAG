@@ -192,19 +192,23 @@ def test_v_chunker_spans_repeated_sentences_and_number_of_chunks(count):
 
 @pytest.mark.offline
 def test_v_oversized_group_resplit_preserves_child_source_spans():
-    body = " ".join(f"word{i:02d}" for i in range(30)) + "."
+    body = " ".join(f"word{i:02d}" for i in range(30)) + "。"
+    rec = _RecordingEmbedding()
 
     async def _run():
         return await chunking_by_semantic_vector(
             _tok(),
             body,
             chunk_token_size=35,
-            embedding_func=_make_deterministic_embedding(),
+            embedding_func=rec.as_func(),
+            buffer_size=0,
         )
 
     chunks = asyncio.run(_run())
 
+    assert rec.calls == []  # Only one window has text to compare.
     assert len(chunks) > 1
+    assert chunks[-1]["_source_span"]["end"] == len(body)
     for chunk in chunks:
         span = chunk["_source_span"]
         assert body[span["start"] : span["end"]] == chunk["content"]
@@ -563,11 +567,18 @@ def test_v_batches_sentence_embedding_by_default():
 @pytest.mark.offline
 def test_v_honors_explicit_embedding_batch_num():
     rec = _RecordingEmbedding()
-    body = _multi_sentence_body(25)
+    # A final CJK stop leaves an empty split. With no neighbours it would
+    # be sent as an empty embedding input in the last batch.
+    body = _multi_sentence_body(24) + " 最后一句。"
 
     async def _run():
         return await chunking_by_semantic_vector(
-            _tok(), body, 4000, embedding_func=rec.as_func(), embedding_batch_num=4
+            _tok(),
+            body,
+            4000,
+            embedding_func=rec.as_func(),
+            embedding_batch_num=4,
+            buffer_size=0,
         )
 
     asyncio.run(_run())
@@ -575,6 +586,7 @@ def test_v_honors_explicit_embedding_batch_num():
     assert max(rec.sizes) <= 4
     assert len(rec.calls) == 7  # ceil(25 / 4)
     assert sum(rec.sizes) == 25
+    assert all(text.strip() for text in rec.all_texts)
 
 
 @pytest.mark.offline
@@ -660,6 +672,41 @@ def test_v_truncates_oversized_sentence_windows_and_warns_once(budget, prefix):
     for chunk in chunks:
         span = chunk["_source_span"]
         assert body[span["start"] : span["end"]] == chunk["content"]
+
+
+@pytest.mark.offline
+async def test_v_skipped_windows_have_independent_embedding_rows():
+    from lightrag.chunker.semantic_vector import _AsyncEmbeddingFuncAdapter
+
+    rec = _RecordingEmbedding(dim=2)
+    adapter = _AsyncEmbeddingFuncAdapter(rec.as_func(), asyncio.get_running_loop())
+    rows = await asyncio.to_thread(adapter.embed_documents, ["A", "", "B", " "])
+
+    assert rec.all_texts == ["A", "B"]
+    rows[1][0] = 1.0
+    assert rows[3] == [0.0, 0.0]
+
+
+@pytest.mark.offline
+def test_v_blank_after_truncation_keeps_both_sentence_boundaries():
+    # The second window truncates to a space. Its boundaries both have
+    # distance one, while the two copies of C have distance zero.
+    body = "A\n  B\nC\nC"
+    rec = _RecordingEmbedding(max_token_size=1)
+    chunks = asyncio.run(
+        chunking_by_semantic_vector(
+            _tok(),
+            body,
+            embedding_func=rec.as_func(),
+            sentence_split_regex=r"\n",
+            buffer_size=0,
+            breakpoint_threshold_amount=0,
+        )
+    )
+
+    assert rec.all_texts == ["A", "C", "C"]
+    assert [chunk["content"] for chunk in chunks] == ["A", "B", "C\nC"]
+    assert chunks[1]["_source_span"] == {"start": 4, "end": 5}
 
 
 @pytest.mark.offline

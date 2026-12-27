@@ -666,7 +666,7 @@ chunker(tokenizer, content, chunk_token_size, **strategy_kwargs)   (分块时按
 - **`CHUNK_V_BREAKPOINT_THRESHOLD_AMOUNT`** —— 未设（`null`），float。
   阈值大小。`null` 表示让 LangChain 按类型自选默认值（percentile 用 95）。
 - **`CHUNK_V_BUFFER_SIZE`** —— `1`，int。
-  计算距离时合并的相邻句数。
+  计算距离时向前、向后各合并的相邻句数。此环境变量设为 `0` 时，文末的 `。` 可能产生一个空窗口。截断后，V 跳过空窗口和纯空白窗口的向量计算，按零向量的规则将其与相邻窗口的距离设为 `1`。其余窗口保留原有位置。如果嵌入服务此前会为空白窗口返回非零向量，重新切分时分块边界可能变化。
 - **`CHUNK_V_SENTENCE_SPLIT_REGEX`** —— str。默认值：
 
   ```text

@@ -666,7 +666,7 @@ Windows are cut at character boundaries of the source (the same `Tokenizer.split
 - **`CHUNK_V_BREAKPOINT_THRESHOLD_AMOUNT`** — unset (`null`), float.
   Threshold magnitude. `null` lets LangChain pick the per-type default (percentile uses 95).
 - **`CHUNK_V_BUFFER_SIZE`** — `1`, int.
-  How many adjacent sentences are merged when computing distances.
+  How many adjacent sentences are merged on each side when computing distances. When this environment variable is `0`, a final `。` can leave an empty window. After truncation, V skips empty and whitespace-only windows when requesting embeddings. Each boundary next to a skipped window gets distance `1`, as for a zero vector. The other windows keep their original positions. If a provider previously returned nonzero vectors for blank windows, re-chunking can produce different boundaries.
 - **`CHUNK_V_SENTENCE_SPLIT_REGEX`** — str. Default:
 
   ```text
