@@ -9390,7 +9390,8 @@ def generate_reference_list_from_chunks(
 
     This function extracts file_paths from chunks, counts their occurrences,
     sorts by frequency and first appearance order, creates reference_id mappings,
-    and builds a reference_list structure.
+    and builds a reference_list structure. Chunks with placeholder sources
+    keep their content and receive a blank reference_id.
 
     Args:
         chunks: List of chunk dictionaries with file_path information
@@ -9403,11 +9404,21 @@ def generate_reference_list_from_chunks(
     if not chunks:
         return [], []
 
+    # utils_pipeline imports utils. Reuse its placeholder policy without
+    # canonicalizing real paths, which can include directories or URLs.
+    from lightrag.utils_pipeline import has_known_document_source
+
+    def reference_path(chunk: dict) -> str:
+        path = chunk.get("file_path")
+        if isinstance(path, str) and has_known_document_source(path.strip()):
+            return path
+        return ""
+
     # 1. Extract all valid file_paths and count their occurrences
     file_path_counts = {}
     for chunk in chunks:
-        file_path = chunk.get("file_path", "")
-        if file_path and file_path != "unknown_source":
+        file_path = reference_path(chunk)
+        if file_path:
             file_path_counts[file_path] = file_path_counts.get(file_path, 0) + 1
 
     # 2. Sort file paths by frequency (descending), then by first appearance order
@@ -9415,8 +9426,8 @@ def generate_reference_list_from_chunks(
     file_path_with_indices = []
     seen_paths = set()
     for i, chunk in enumerate(chunks):
-        file_path = chunk.get("file_path", "")
-        if file_path and file_path != "unknown_source" and file_path not in seen_paths:
+        file_path = reference_path(chunk)
+        if file_path and file_path not in seen_paths:
             file_path_with_indices.append((file_path, file_path_counts[file_path], i))
             seen_paths.add(file_path)
 
@@ -9433,8 +9444,8 @@ def generate_reference_list_from_chunks(
     updated_chunks = []
     for chunk in chunks:
         chunk_copy = chunk.copy()
-        file_path = chunk_copy.get("file_path", "")
-        if file_path and file_path != "unknown_source":
+        file_path = reference_path(chunk)
+        if file_path:
             chunk_copy["reference_id"] = file_path_to_ref_id[file_path]
         else:
             chunk_copy["reference_id"] = ""
