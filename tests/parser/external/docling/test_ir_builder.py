@@ -481,6 +481,60 @@ def test_docling_adapter_inline_group_emits_inline_formula(
     ]
 
 
+def test_docling_adapter_list_marker_stays_with_inline_text(tmp_path: Path) -> None:
+    """Docling stores a list item of several runs (bold text, a link) as an
+    empty item whose first child is an inline group. Its marker belongs on the
+    line of those runs, as for an item with text of its own."""
+
+    def _item(index: int, marker: str, text: str, children: list[str]) -> dict:
+        item = _text_item(
+            label="list_item", text=text, marker=marker, self_ref=f"#/texts/{index}"
+        )
+        item["children"] = [{"$ref": ref} for ref in children]
+        return item
+
+    def _group(index: int, label: str, children: list[str]) -> dict:
+        return {
+            "self_ref": f"#/groups/{index}",
+            "label": label,
+            "content_layer": "body",
+            "children": [{"$ref": ref} for ref in children],
+        }
+
+    texts = [
+        _item(0, "1.", "", ["#/groups/1", "#/groups/2"]),
+        _text_item(label="text", text="Open", self_ref="#/texts/1", page_no=2),
+        _text_item(label="text", text="Settings", self_ref="#/texts/2", page_no=3),
+        _item(3, "a)", "Nested step", []),
+        # No runs: a nested list is not the text of the item that holds it.
+        _item(4, "2.", "", ["#/groups/3"]),
+        _item(5, "b)", "Only child", []),
+        _item(6, "3.", "Wait", []),
+    ]
+    groups = [
+        _group(0, "list", ["#/texts/0", "#/texts/4", "#/texts/6"]),
+        _group(1, "inline", ["#/texts/1", "#/texts/2"]),
+        _group(2, "list", ["#/texts/3"]),
+        _group(3, "list", ["#/texts/5"]),
+    ]
+    raw_dir = _write_doc(
+        tmp_path, _doc(body_children=["#/groups/0"], texts=texts, groups=groups)
+    )
+
+    ir = DoclingIRBuilder().normalize_from_workdir(raw_dir, document_name="demo.docx")
+
+    [block] = ir.blocks
+    assert block.content_template.split("\n") == [
+        "1. Open Settings",
+        "a) Nested step",
+        "2.",
+        "b) Only child",
+        "3. Wait",
+    ]
+    # The item's own position, then those of its runs.
+    assert [p.anchor for p in block.positions][:3] == ["1", "2", "3"]
+
+
 # ---------------------------------------------------------------------------
 # 4. Tables — grid & header
 # ---------------------------------------------------------------------------
