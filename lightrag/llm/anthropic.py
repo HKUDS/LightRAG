@@ -218,23 +218,6 @@ async def anthropic_complete_if_cache(
     # default to False (non-streaming) for consistency with other providers
     stream = kwargs.pop("stream", False)
 
-    anthropic_async_client = (
-        AsyncAnthropic(
-            default_headers=default_headers,
-            api_key=api_key,
-            max_retries=max_retries,
-            **client_timeout,
-        )
-        if base_url is None
-        else AsyncAnthropic(
-            base_url=base_url,
-            default_headers=default_headers,
-            api_key=api_key,
-            max_retries=max_retries,
-            **client_timeout,
-        )
-    )
-
     # The Messages API accepts only user and assistant turns in ``messages``;
     # a system turn in the history (an OpenAI-style chat client sends its
     # system prompt that way) goes to the top-level ``system`` field instead.
@@ -274,6 +257,23 @@ async def anthropic_complete_if_cache(
     verbose_debug(f"Query: {prompt}")
     verbose_debug(f"System prompt: {system_prompt}")
 
+    # Finish local validation before acquiring a client that needs closing.
+    anthropic_async_client = (
+        AsyncAnthropic(
+            default_headers=default_headers,
+            api_key=api_key,
+            max_retries=max_retries,
+            **client_timeout,
+        )
+        if base_url is None
+        else AsyncAnthropic(
+            base_url=base_url,
+            default_headers=default_headers,
+            api_key=api_key,
+            max_retries=max_retries,
+            **client_timeout,
+        )
+    )
     try:
         create_params = {
             "model": model,

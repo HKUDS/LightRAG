@@ -124,7 +124,13 @@ async def test_ollama_binding_attaches_images_to_user_message():
 
 
 @pytest.mark.asyncio
-async def test_anthropic_binding_inserts_image_content_block():
+@pytest.mark.parametrize(
+    ("image_input", "valid"),
+    [pytest.param(PNG_B64, True, id="png"), pytest.param("!!!", False, id="invalid")],
+)
+async def test_anthropic_binding_validates_image_before_creating_client(
+    image_input, valid
+):
     from lightrag.llm import anthropic as anthropic_mod
 
     captured: dict[str, Any] = {}
@@ -137,14 +143,23 @@ async def test_anthropic_binding_inserts_image_content_block():
 
     fake_client = MagicMock()
     fake_client.messages = FakeMessages()
+    fake_client.close = AsyncMock()
 
-    with patch.object(anthropic_mod, "AsyncAnthropic", return_value=fake_client):
-        await anthropic_mod.anthropic_complete_if_cache(
+    with patch.object(
+        anthropic_mod, "AsyncAnthropic", return_value=fake_client
+    ) as client:
+        request = anthropic_mod.anthropic_complete_if_cache(
             model="claude-3-opus",
             prompt="describe",
             api_key="dummy",
-            image_inputs=[PNG_B64],
+            image_inputs=[image_input],
         )
+        if not valid:
+            with pytest.raises(ValueError, match="invalid base64 image data"):
+                await request
+            client.assert_not_called()
+            return
+        await request
 
     user_content = captured["messages"][-1]["content"]
     assert isinstance(user_content, list)
