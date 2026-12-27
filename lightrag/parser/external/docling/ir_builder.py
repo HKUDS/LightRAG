@@ -325,7 +325,7 @@ class DoclingIRBuilder:
                     label,
                 )
             if label == "inline":
-                _handle_inline_group(group)
+                _append_text(_inline_group_line(group))
                 return
             _visit_children(group)
 
@@ -334,7 +334,7 @@ class DoclingIRBuilder:
                 ref = _ref_str(child_ref)
                 _visit_ref(ref)
 
-        def _handle_inline_group(group: dict) -> None:
+        def _inline_group_line(group: dict) -> str:
             """``inline`` groups concatenate text and inline formulas on one line.
 
             Every child that contributes a piece records its own positions: a
@@ -362,9 +362,21 @@ class DoclingIRBuilder:
                 if piece:
                     buf.append(piece)
                     _record_positions(child)
-            line = " ".join(buf).strip()
-            if line:
-                _append_text(line)
+            return " ".join(buf).strip()
+
+        def _leading_inline_line(item: dict) -> str:
+            """The line of the inline group that is ``item``'s first child, or ""."""
+            ref = next(_iter_refs(item.get("children")), "")
+            group = ref_index.get(ref)
+            if (
+                group is None
+                or ref in visited
+                or _content_layer(group) != "body"
+                or str(group.get("label") or "").lower() != "inline"
+            ):
+                return ""
+            visited.add(ref)
+            return _inline_group_line(group)
 
         def _handle_text(item: dict) -> None:
             nonlocal doc_title
@@ -402,9 +414,13 @@ class DoclingIRBuilder:
             # list_item: keep the marker if Docling captured one
             if label == "list_item":
                 marker = str(item.get("marker") or "").strip()
-                line = f"{marker} {text}".strip() if marker else text
-                if line and _append_text(line):
+                if marker or text:
                     _record_positions(item)
+                if marker and not text:
+                    # An item of several runs (bold text, a link) has no text
+                    # of its own: the runs are in an inline group below it.
+                    text = _leading_inline_line(item)
+                _append_text(f"{marker} {text}".strip())
                 _visit_children(item)
                 return
 
