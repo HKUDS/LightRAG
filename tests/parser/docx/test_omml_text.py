@@ -42,6 +42,10 @@ def _fraction(num: str | tuple[str, ...], den: str) -> ET.Element:
         (r"50\%", "100", r"\frac{50\%}{100}"),
         # ... also when Word split the backslash and the character into two runs.
         (("50\\", "%"), "100", r"\frac{50\%}{100}"),
+        # ... and a space at the run edge does not come between them.
+        (("x\\ ", "_y"), "n", r"\frac{x\_y}{n}"),
+        # Between two words that space is kept, in any script.
+        (("만약 ", "참"), "当 真", r"\frac{만약 참}{当 真}"),
         # An even run of backslashes escapes itself, not the character.
         (r"a\\%", "100", r"\frac{a\\\%}{100}"),
         # A literal brace is LaTeX grouping: it disappears or leaves the group

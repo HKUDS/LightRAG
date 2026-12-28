@@ -36,6 +36,18 @@ def _omath(body: str) -> ET.Element:
             r"\begin{cases} a=1 \\ b=2 \end{cases}",
             id="brace-to-cases",
         ),
+        # Word splits a condition into upright and italic runs, and the space
+        # between two words sits at the edge of a run.
+        pytest.param(
+            '<m:d><m:dPr><m:begChr m:val="{"/><m:endChr m:val=""/></m:dPr><m:e><m:eqArr>'
+            "<m:e><m:r><m:t>1,&amp;</m:t></m:r>"
+            "<m:r><m:rPr><m:nor/></m:rPr><m:t>if </m:t></m:r><m:r><m:t>n </m:t></m:r>"
+            "<m:r><m:rPr><m:nor/></m:rPr><m:t> is even</m:t></m:r></m:e>"
+            "<m:e><m:r><m:t>0,&amp;</m:t></m:r><m:r><m:t>otherwise</m:t></m:r></m:e>"
+            "</m:eqArr></m:e></m:d>",
+            r"\begin{cases} 1,&if n is even \\ 0,&otherwise \end{cases}",
+            id="condition-words-split-across-runs",
+        ),
         # The numerator needs its own environment for its alignment points.
         pytest.param(
             '<m:d><m:dPr><m:begChr m:val="{"/><m:endChr m:val=""/></m:dPr>'
@@ -73,6 +85,13 @@ def _omath(body: str) -> ET.Element:
             "</m:e></m:eqArr>",
             r"\begin{aligned}x\\&=1\end{aligned}",
             id="alignment-point-after-split-backslashes",
+        ),
+        # A space at a run edge does not come between a backslash and the "&".
+        pytest.param(
+            "<m:eqArr><m:e><m:r><m:t>R\\ </m:t></m:r><m:r><m:t>&amp;D</m:t></m:r>"
+            "</m:e></m:eqArr>",
+            r"\begin{aligned}R\&D\end{aligned}",
+            id="escaped-ampersand-after-a-run-edge-space",
         ),
         # ... while an "&" nested inside a row's fraction is text.
         pytest.param(

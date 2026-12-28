@@ -137,6 +137,30 @@ def _gap(text: str, piece: str) -> str:
     return ""
 
 
+def _run_text(node: Element) -> str:
+    """The text of a run as Word stored it, or "" for any other element."""
+    if node.tag not in _RUN_TAGS:
+        return ""
+    return "".join(child.text or "" for child in node if child.tag in _TEXT_TAGS)
+
+
+def _word_gap(previous: Element | None, child: Element) -> str:
+    """Return the space ``parse_t`` dropped between the words of two runs.
+
+    Word stores "if n is even" as the runs "if ", "n" and " is even". Only a
+    space between two letters or digits is kept: elsewhere it can change the
+    LaTeX (a backslash before it would no longer escape the next character).
+    """
+    if previous is None:
+        return ""
+    left, right = _run_text(previous), _run_text(child)
+    if not (left[-1:].isspace() or right[:1].isspace()):
+        return ""
+    if left.rstrip()[-1:].isalnum() and right.lstrip()[:1].isalnum():
+        return _WORD_SPACE
+    return ""
+
+
 def _normalize_separator(char: str | None) -> str | None:
     """Fold a Word ``m:sepChr`` character only onto a plain printing mark.
 
@@ -184,6 +208,12 @@ _ALIGNMENT_TAB = "\x00"
 # characters, so they cannot collide with content.
 _TEXT_LBRACE = "\x01"
 _TEXT_RBRACE = "\x02"
+
+# The space between two words Word stored in sibling runs. A sentinel until the
+# string is finished, so that a function name can be looked up without it.
+_WORD_SPACE = "\x03"
+_RUN_TAGS = frozenset({qn("m:r"), qn("w:r")})
+_TEXT_TAGS = frozenset({qn("m:t"), qn("w:t")})
 
 # An "&" not escaped by a backslash: an even run of backslashes before it
 # escapes itself, the same rule ``escape_text_specials`` applies.
@@ -246,7 +276,7 @@ class OMMLParser:
             return content
         if content.startswith("\\"):
             return content
-        key = content.strip()
+        key = content.strip().replace(_WORD_SPACE, "")
         mapped = self.FUNCTION_MAP.get(key)
         return mapped if mapped else content
 
@@ -261,7 +291,7 @@ class OMMLParser:
         try:
             return restore_text_braces(
                 restore_alignment_tabs(escape_text_specials(self._parse_element(root)))
-            )
+            ).replace(_WORD_SPACE, " ")
         finally:
             self._hidden = frozenset()
 
@@ -314,9 +344,12 @@ class OMMLParser:
         try:
             if root.tag == qn("m:t"):
                 return self.parse_t(root)
+            previous = None
             for child in self._iter_content(root):
                 piece = self._parse_child(child)
-                text += _gap(text, piece) + piece
+                text += (_gap(text, piece) or _word_gap(previous, child)) + piece
+                if piece:
+                    previous = child
         except AttributeError:
             # In case of missing attributes on OMML tags,
             # we return an empty string (ref:issue_14)
@@ -613,9 +646,12 @@ class OMMLParser:
         # run's leading "&" is escaped, as escape_text_specials will count it.
         trailing = 0
         try:
+            previous = None
             for child in self._iter_content(row):
                 piece = self._parse_child(child)
-                gap = _gap(text, piece)
+                gap = _gap(text, piece) or _word_gap(previous, child)
+                if piece:
+                    previous = child
                 if gap:
                     trailing = 0
                 if child.tag == qn("m:r") and "&" in piece:
@@ -701,7 +737,7 @@ class OMMLParser:
         # keep an accumulated name such as "cos " out of FUNCTION_MAP. A name
         # that yields no text stays empty: substituting a default one (such as
         # "sin") silently changes the equation.
-        func_name = func_name.strip()
+        func_name = func_name.strip().replace(_WORD_SPACE, "")
         if func_name in ["lim", "max", "min"]:
             return f"\\{func_name}\\limits_{{{subscript}}}^{{{superscript}}}{{{text}}}"
         if func_name not in self.FUNCTION_MAP:
