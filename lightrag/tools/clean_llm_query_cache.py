@@ -940,6 +940,12 @@ async def async_main():
 
 def main():
     """Synchronous entry point for CLI command"""
+    # A cp1252 or GBK stdout (Windows output redirected to a file or pipe)
+    # cannot encode the status marks. Escape what it cannot encode, so printing
+    # one never aborts the run.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
+
     asyncio.run(async_main())
 
 

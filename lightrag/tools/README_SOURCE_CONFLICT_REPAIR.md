@@ -44,6 +44,8 @@ python -m lightrag.tools.source_conflict_repair repair \
 
 `--workspace` overrides the `WORKSPACE` env var. Exit code is `1` when a repair
 is refused (unknown primary, candidate set changed, backend cannot repair).
+On a stdout that is not UTF-8 (a Windows code-page pipe), a file name is written
+with `\uXXXX` escapes; pass the original name to `--source`.
 
 Library (for a deployment that builds its own `LightRAG`):
 

@@ -40,6 +40,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
+import sys
 from typing import Any
 
 from lightrag.base import DocStatus
@@ -481,6 +482,12 @@ async def _async_main(apply: bool, verbose: bool) -> bool:
 
 def main() -> None:
     from dotenv import load_dotenv
+
+    # A cp1252 or GBK stdout (Windows output redirected to a file or pipe) may
+    # not encode an entity name. Escape what it cannot encode, so printing never
+    # turns a finished repair into a failure.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
 
     load_dotenv(dotenv_path=".env", override=False)
     parser = argparse.ArgumentParser(

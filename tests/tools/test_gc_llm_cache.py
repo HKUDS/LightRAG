@@ -9,6 +9,8 @@ re-bill the next reprocess — and a deletion that reports success while the
 rows are still present must raise.
 """
 
+import io
+import sys
 import types
 
 import pytest
@@ -324,9 +326,8 @@ async def test_every_row_of_an_orphaned_chunk_is_deleted():
         ("team-a.prod", "team_a_prod", None, 1024),
     ],
 )
-async def test_the_cli_opens_the_backends_the_environment_names(
+def test_the_cli_opens_the_backends_the_environment_names(
     monkeypatch,
-    capsys,
     workspace,
     expected_workspace,
     embedding_dim,
@@ -347,7 +348,7 @@ async def test_the_cli_opens_the_backends_the_environment_names(
         def __init__(self, **kwargs):
             opened.update(kwargs)
             self.workspace = kwargs.get("workspace")
-            self.llm_response_cache = FakeCacheKV({})
+            self.llm_response_cache = FakeCacheKV({"row": _extract_row("gone")})
             self.text_chunks = FakeChunksKV(set())
 
         async def initialize_storages(self):
@@ -367,10 +368,13 @@ async def test_the_cli_opens_the_backends_the_environment_names(
     else:
         monkeypatch.setenv("EMBEDDING_DIM", embedding_dim)
 
-    assert (
-        await gc_llm_cache._async_main(apply=False, batch_size=10, verbose=False)
-        is None
-    )
+    monkeypatch.setattr(sys, "argv", ["gc_llm_cache"])
+    # A cp932 pipe (Windows) has no em dash. The hint that ends a dry run used to
+    # raise there, so the command exited with status 1.
+    stdout = io.TextIOWrapper(io.BytesIO(), encoding="cp932", write_through=True)
+    monkeypatch.setattr(sys, "stdout", stdout)
+
+    gc_llm_cache.main()
 
     assert opened["kv_storage"] == "PGKVStorage"
     assert opened["graph_storage"] == "Neo4JStorage"
@@ -381,15 +385,18 @@ async def test_the_cli_opens_the_backends_the_environment_names(
     # The sweep never reads vectors, so the CLI must not build a real store.
     assert opened["vector_storage"] == "NoopVectorDBStorage"
     assert storage_calls == ["initialize", "finalize"]
-    out = capsys.readouterr().out
+    out = stdout.buffer.getvalue().decode("cp932")
+    assert "Report only \\u2014 re-run with --apply" in out
     assert "Cache storage: FakeCacheKV" in out
     # Printed before the sweep, so an aborting run still names the target.
     assert out.index("Cache storage:") < out.index("Cache rows:")
 
+    monkeypatch.setattr(sys, "argv", ["gc_llm_cache", "--batch-size", "0"])
     with pytest.raises(ValueError, match="batch_size"):
-        await gc_llm_cache._async_main(apply=False, batch_size=0, verbose=False)
+        gc_llm_cache.main()
 
-    assert "Cache storage: FakeCacheKV" in capsys.readouterr().out
+    out = stdout.buffer.getvalue().decode("cp932")
+    assert out.count("Cache storage: FakeCacheKV") == 2
     # Storages are released on the way out, failure or not.
     assert storage_calls == ["initialize", "finalize", "initialize", "finalize"]
 
