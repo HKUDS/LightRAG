@@ -694,6 +694,55 @@ async def test_text_mode_gleaned_relation_replaces_shorter_initial_one(src, tgt)
 
 
 @pytest.mark.offline
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_json", [False, True], ids=["text", "json"])
+@pytest.mark.parametrize(
+    ("initial", "gleaned", "expected"),
+    [
+        (("", "Founded it."), ("founder", "Founded it."), ("founder", "Founded it.")),
+        (
+            ("founder", "Founded it."),
+            ("", "She founded it."),
+            ("founder", "She founded it."),
+        ),
+        (("founder", "Founded it."), ("owner", "Owns it."), ("founder", "Founded it.")),
+    ],
+    ids=["gleaning-adds-keywords", "longer-gleaned-has-none", "held-keywords-stay"],
+)
+async def test_gleaning_never_loses_the_only_relation_keywords(
+    initial, gleaned, expected, use_json
+):
+    from lightrag.operate import extract_entities
+
+    def _response(keywords: str, description: str) -> str:
+        if use_json:
+            relation = {
+                "source": "Alice",
+                "target": "Acme Corp",
+                "keywords": keywords,
+                "description": description,
+            }
+            return json.dumps({"entities": [], "relationships": [relation]})
+        fields = ("relation", "Alice", "Acme Corp", keywords, description)
+        return "<|#|>".join(fields) + "\n<|COMPLETE|>"
+
+    global_config = _make_global_config(use_json=use_json, max_gleaning=1)
+    llm_func = global_config["llm_model_func"]
+    llm_func.side_effect = [_response(*initial), _response(*gleaned)]
+
+    chunk_results = await extract_entities(
+        chunks=_make_chunks(), global_config=global_config
+    )
+
+    assert llm_func.await_count == 2
+    _, relationships = chunk_results[0]
+    assert {
+        key: [(record["keywords"], record["description"]) for record in records]
+        for key, records in relationships.items()
+    } == {("Alice", "Acme Corp"): [expected]}
+
+
+@pytest.mark.offline
 @pytest.mark.parametrize(
     "gleaned_key",
     [("Alice", "Acme Corp"), ("Acme Corp", "Alice")],
@@ -701,16 +750,28 @@ async def test_text_mode_gleaned_relation_replaces_shorter_initial_one(src, tgt)
 )
 def test_rebuild_merges_gleaning_row_relation_in_either_direction(gleaned_key):
     """The deletion rebuild folds a cached gleaning row by the same rule, and
-    keeps two directions that one row emits."""
+    keeps two directions that one row emits. Whichever version wins, it takes
+    the other's keywords when it has none, without changing the input records."""
     from lightrag.operate import _merge_chunk_records
 
-    initial = {"src_id": "Alice", "tgt_id": "Acme Corp", "description": "short"}
+    initial = {
+        "src_id": "Alice",
+        "tgt_id": "Acme Corp",
+        "description": "short",
+        "keywords": "founded",
+    }
     gleaned = {
         "src_id": gleaned_key[0],
         "tgt_id": gleaned_key[1],
         "description": "a longer, corrected description",
+        "keywords": "",
     }
-    mentored = {"src_id": "Alice", "tgt_id": "Bob", "description": "mentored"}
+    mentored = {
+        "src_id": "Alice",
+        "tgt_id": "Bob",
+        "description": "mentored",
+        "keywords": "",
+    }
     funded = {"src_id": "Bob", "tgt_id": "Alice", "description": "funded her company"}
     nodes: dict = {}
     edges: dict = {}
@@ -725,13 +786,29 @@ def test_rebuild_merges_gleaning_row_relation_in_either_direction(gleaned_key):
             ("Bob", "Alice"): [funded],
         },
     )
-    _merge_chunk_records(nodes, edges, {}, {gleaned_key: [gleaned]})
+    _merge_chunk_records(
+        nodes,
+        edges,
+        {},
+        {
+            gleaned_key: [gleaned],
+            ("Alice", "Bob"): [{**mentored, "keywords": "mentor"}],
+        },
+    )
 
     assert edges == {
-        ("Alice", "Acme Corp"): [{**gleaned, "src_id": "Alice", "tgt_id": "Acme Corp"}],
-        ("Alice", "Bob"): [mentored],
+        ("Alice", "Acme Corp"): [
+            {
+                **gleaned,
+                "src_id": "Alice",
+                "tgt_id": "Acme Corp",
+                "keywords": "founded",
+            }
+        ],
+        ("Alice", "Bob"): [{**mentored, "keywords": "mentor"}],
         ("Bob", "Alice"): [funded],
     }
+    assert gleaned["keywords"] == mentored["keywords"] == ""
 
 
 @pytest.mark.offline

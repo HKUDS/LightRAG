@@ -83,6 +83,44 @@ async def test_line_opening_with_the_delimiter_keeps_its_first_entity():
 @pytest.mark.offline
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("record", "expected_nodes", "expected_edges"),
+    [
+        (
+            f"relation{D}Alice{D}Bob{D}{D}Knows him.",
+            [],
+            [("Alice", "Bob", "", "Knows him.")],
+        ),
+        (
+            f"Relation{D}Alice{D}Bob{D} {D}Knows him.{D}",
+            [],
+            [("Alice", "Bob", "", "Knows him.")],
+        ),
+        # A blank field anywhere else is a doubled delimiter, as before.
+        (
+            f"relation{D}Alice{D}{D}Bob{D}friend{D}Knows him.",
+            [],
+            [("Alice", "Bob", "friend", "Knows him.")],
+        ),
+        (f"entity{D}Alice{D}person{D}{D}Knows Bob.", ["Alice"], []),
+    ],
+    ids=["blank", "blank-trailing", "doubled", "entity-doubled"],
+)
+async def test_only_blank_relation_keywords_count_as_a_field(
+    record, expected_nodes, expected_edges
+):
+    nodes, edges = await _parse(f"{record}\n<|COMPLETE|>")
+
+    assert list(nodes) == expected_nodes
+    assert [
+        (*pair, row["keywords"], row["description"])
+        for pair, rows in edges.items()
+        for row in rows
+    ] == expected_edges
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("entity_kw", "relation_kw"),
     [("Entity", "Relation"), ("ENTITY", "RELATION"), ("entity", "Relationship")],
 )

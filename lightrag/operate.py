@@ -1041,6 +1041,22 @@ def _normalize_text_extraction_record_attributes(
     return normalized
 
 
+def _split_text_extraction_record(record: str, tuple_delimiter: str) -> list[str]:
+    """Split one text-mode record into its fields, without the blank ones.
+
+    A blank field is normally a stray or doubled delimiter. The exception is
+    the keywords of a five-field relation row: without its place the row is one
+    field short and the relation is lost, while the JSON format keeps it. An
+    ``entity`` row of that shape stays an entity with a doubled delimiter.
+    """
+    fields = [field.strip() for field in record.split(tuple_delimiter)]
+    while fields and not fields[-1]:
+        fields.pop()
+    if len(fields) == 5 and not fields[3] and "relation" in fields[0].lower():
+        return fields
+    return [field for field in fields if field]
+
+
 def _truncation_cause_suffix(result: Any) -> str:
     """Name token-limit truncation as the cause of a failed extraction parse.
 
@@ -1831,6 +1847,26 @@ def _align_edge_to_held(
     return edge_key, records
 
 
+def _pick_edge_version(held: list[dict], incoming: list[dict]) -> list[dict]:
+    """Return the version of a relation with the longer description.
+
+    ``held`` wins a tie. A version without keywords takes those of the other
+    one, on a copy, so the result never loses the only keywords found.
+    """
+    kept, other = held, incoming
+    if len(incoming[0].get("description", "") or "") > len(
+        held[0].get("description", "") or ""
+    ):
+        kept, other = incoming, held
+    if not any(record.get("keywords") for record in kept):
+        keywords = ",".join(
+            record["keywords"] for record in other if record.get("keywords")
+        )
+        if keywords:
+            return [{**kept[0], "keywords": keywords}, *kept[1:]]
+    return list(kept)
+
+
 def _merge_chunk_records(
     nodes: dict[str, list[dict]],
     edges: dict[tuple[str, str], list[dict]],
@@ -1840,8 +1876,9 @@ def _merge_chunk_records(
     """Fold one row's records into a chunk's records.
 
     Same rule as ``extract_entities`` uses for gleaning: for a name already
-    present, the version with the longer description wins. A relation matches
-    in either direction, but only against the rows folded in before this one.
+    present, the version with the longer description wins (for a relation, see
+    :func:`_pick_edge_version`). A relation matches in either direction, but
+    only against the rows folded in before this one.
     """
     held_edge_keys = set(edges)
     for target, incoming in ((nodes, new_nodes), (edges, new_edges)):
@@ -1853,6 +1890,9 @@ def _merge_chunk_records(
             existing = target.get(key)
             if not existing:
                 target[key] = list(records)
+                continue
+            if target is edges:
+                target[key] = _pick_edge_version(existing, records)
                 continue
             existing_len = len(existing[0].get("description", "") or "")
             new_len = len(records[0].get("description", "") or "")
@@ -2131,7 +2171,7 @@ async def _process_extraction_result(
                 record, delimiter_core_lower, tuple_delimiter
             )
 
-        record_attributes = split_string_by_multi_markers(record, [tuple_delimiter])
+        record_attributes = _split_text_extraction_record(record, tuple_delimiter)
         record_attributes = _normalize_text_extraction_record_attributes(
             record_attributes, chunk_key
         )
@@ -5134,17 +5174,9 @@ async def extract_entities(
                     held_edge_keys, edge_key, glean_edge_list
                 )
                 if edge_key in maybe_edges:
-                    # Compare description lengths and keep the better one
-                    original_desc_len = len(
-                        maybe_edges[edge_key][0].get("description", "") or ""
+                    maybe_edges[edge_key] = _pick_edge_version(
+                        maybe_edges[edge_key], glean_edge_list
                     )
-                    glean_desc_len = len(
-                        glean_edge_list[0].get("description", "") or ""
-                    )
-
-                    if glean_desc_len > original_desc_len:
-                        maybe_edges[edge_key] = list(glean_edge_list)
-                    # Otherwise keep original version
                 else:
                     # New edge from gleaning stage
                     maybe_edges[edge_key] = list(glean_edge_list)
