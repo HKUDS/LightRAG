@@ -578,7 +578,9 @@ def _build_leading(
             # Even a partial fit was not possible; we stop here.
             break
         accumulated = addition + accumulated
-        if _count_tokens(tokenizer, accumulated) >= max_tokens:
+        # A cut text ends the walk: an atom from beyond the cut would be joined
+        # to text it does not stand next to.
+        if addition != atom_text or _count_tokens(tokenizer, accumulated) >= max_tokens:
             break
     return accumulated
 
@@ -690,7 +692,8 @@ def _build_trailing(
         if addition is None:
             break
         accumulated = accumulated + addition
-        if _count_tokens(tokenizer, accumulated) >= max_tokens:
+        # A cut text ends the walk here too, see ``_build_leading``.
+        if addition != atom_text or _count_tokens(tokenizer, accumulated) >= max_tokens:
             break
     return accumulated
 

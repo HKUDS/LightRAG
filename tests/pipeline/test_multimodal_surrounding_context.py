@@ -167,17 +167,44 @@ def test_chunk_r_separators_env_drives_segment_boundary(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("block", "side", "kept_char"),
+    ("block", "side", "expected"),
     [
-        pytest.param("X" * 5000 + '<drawing id="d" />', "leading", "X", id="leading"),
-        pytest.param('<drawing id="d" />' + "Y" * 5000, "trailing", "Y", id="trailing"),
+        pytest.param(
+            "X" * 5000 + '<drawing id="d" />', "leading", "X" * 200, id="leading-chars"
+        ),
+        pytest.param(
+            '<drawing id="d" />' + "Y" * 5000,
+            "trailing",
+            "Y" * 200,
+            id="trailing-chars",
+        ),
+        # The small equation beyond the cut would fit into the rest of the
+        # budget, but it does not stand next to the text that is kept.
+        pytest.param(
+            '<equation id="e" format="latex">x</equation>\n\n'
+            f"{'A' * 300}\n\n{'B' * 100}"
+            '<drawing id="d" />',
+            "leading",
+            "B" * 100,
+            id="leading-paragraphs",
+        ),
+        pytest.param(
+            '<drawing id="d" />'
+            f"{'B' * 100}\n\n{'A' * 300}\n\n"
+            '<equation id="e" format="latex">x</equation>',
+            "trailing",
+            "B" * 100 + "\n\n",
+            id="trailing-paragraphs",
+        ),
     ],
 )
-def test_oversized_closest_segment_char_truncated(block, side, kept_char):
-    """A single separator-less run larger than the budget is cut by
-    characters, keeping the part closest to the target."""
+def test_oversized_text_keeps_only_the_part_closest_to_the_target(
+    block, side, expected
+):
+    """Text over the budget is cut, by characters when it has no separator, and
+    nothing from beyond the cut is joined to the part that is kept."""
     surr = _surround("drawings", "d", block, leading=200, trailing=200)
-    assert surr[side] == kept_char * 200
+    assert surr[side] == expected
 
 
 # ---------------------------------------------------------------------------
