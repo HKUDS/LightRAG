@@ -8,6 +8,7 @@ offline environments where internet access is not available.
 
 import hashlib
 import os
+import shlex
 import sys
 from pathlib import Path
 
@@ -202,7 +203,7 @@ def download_spacy_models(spacy_dir: str = None, install: bool = False):
     if install:
         print(f"\nInstalling {len(SPACY_MODEL_WHEELS)} spaCy models...")
     else:
-        spacy_dir = os.path.abspath(spacy_dir or "./spacy_models")
+        spacy_dir = os.path.abspath(os.path.expanduser(spacy_dir or "./spacy_models"))
         Path(spacy_dir).mkdir(parents=True, exist_ok=True)
         print(f"\nDownloading {len(SPACY_MODEL_WHEELS)} spaCy model wheels...")
         print(f"Using spaCy model directory: {spacy_dir}")
@@ -245,7 +246,7 @@ def download_spacy_models(spacy_dir: str = None, install: bool = False):
         print("  1. Copy the wheels to the offline server together with")
         print("     requirements-offline-smart-heading.txt")
         print("  2. On the offline server install them with:")
-        print(f"     pip install --no-index --find-links={spacy_dir} \\")
+        print(f"     pip install --no-index --find-links={shlex.quote(spacy_dir)} \\")
         print("         zh_core_web_sm en_core_web_sm")
 
     return success_count, failed_models
@@ -349,11 +350,11 @@ def download_tiktoken_cache(cache_dir: str = None, models: list = None):
         print(
             "\nLightRAG reads this directory automatically while TIKTOKEN_CACHE_DIR"
             "\nis unset. Other tiktoken users need:"
-            f"\n  export TIKTOKEN_CACHE_DIR={cache_dir}"
+            f"\n  export TIKTOKEN_CACHE_DIR={shlex.quote(cache_dir)}"
         )
     print("\nFor offline deployment:")
     print("  1. Copy directory to offline server:")
-    print(f"     tar -czf tiktoken_cache.tar.gz -C {cache_dir} .")
+    print(f"     tar -czf tiktoken_cache.tar.gz -C {shlex.quote(cache_dir)} .")
     print("     scp tiktoken_cache.tar.gz user@offline-server:/path/to/")
     print("")
     print("  2. On offline server, extract into the default location")

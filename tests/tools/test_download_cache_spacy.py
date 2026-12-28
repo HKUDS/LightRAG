@@ -7,6 +7,7 @@ targeted at the running interpreter, and fails up front with an actionable
 message when no installer is usable.
 """
 
+import shlex
 import subprocess
 import sys
 
@@ -110,3 +111,26 @@ def test_download_uses_pip_download(monkeypatch, recorded_runs, tmp_path):
         and cmd[6] == str(tmp_path)
         for cmd in recorded_runs
     )
+
+
+def test_offline_install_command_quotes_directory_with_spaces(
+    monkeypatch, recorded_runs, tmp_path, capsys
+):
+    # test_download_uses_pip_download pins the argv list only; the printed
+    # guidance is a separate observable and needs a path containing a space.
+    _set_tools(monkeypatch, pip=True, uv=None)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    target = tmp_path / "Sam's offline wheels"
+
+    download_cache.download_spacy_models("~/Sam's offline wheels", install=False)
+    assert target.is_dir()
+    assert recorded_runs and all(cmd[6] == str(target) for cmd in recorded_runs)
+
+    command = next(
+        line
+        for line in capsys.readouterr().out.splitlines()
+        if "pip install --no-index --find-links=" in line
+    )
+    assert f"--find-links={target}" in shlex.split(command.rstrip()[:-1])
