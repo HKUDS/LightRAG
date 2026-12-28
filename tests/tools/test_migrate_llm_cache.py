@@ -1,6 +1,9 @@
 """Regression tests for the LLM cache migration tool."""
 
 import builtins
+import contextlib
+import io
+import sys
 
 import pytest
 
@@ -76,12 +79,15 @@ async def test_json_migration_includes_multimodal_analysis_caches():
         ("pg-space", "pg-space"),
     ],
 )
-@pytest.mark.asyncio
-async def test_setup_storage_opens_the_servers_workspace(
+def test_setup_storage_opens_the_servers_workspace(
     monkeypatch, tool_class, pg_workspace, expected_workspace
 ):
     """``CleanupTool`` (lightrag-clean-llmqc) keeps its own copy of the
-    migration tool's workspace selection, so both copies are driven here."""
+    migration tool's workspace selection, so both copies are driven here.
+
+    Both run through ``main`` on a cp1252 stdout, as when Windows pipes or
+    redirects the output. The first status mark used to raise there, before
+    either tool opened a storage."""
     opened = []
 
     async def _initialize_storage(_self, storage_name, workspace):
@@ -92,12 +98,15 @@ async def test_setup_storage_opens_the_servers_workspace(
     monkeypatch.setenv("POSTGRES_WORKSPACE", pg_workspace)
     monkeypatch.setattr(tool_class, "initialize_storage", _initialize_storage)
     monkeypatch.setattr(builtins, "input", lambda _prompt="": "3")  # PGKVStorage
+    stdout = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", write_through=True)
+    monkeypatch.setattr(sys, "stdout", stdout)
 
-    tool = tool_class()
-    setup = (
-        tool.setup_storage("Source")
-        if tool_class is MigrationTool
-        else tool.setup_storage()
-    )
-    assert (await setup)[0] is None
+    # Whether a failed setup ends in an exit status is not what this test is about.
+    with contextlib.suppress(SystemExit):
+        sys.modules[tool_class.__module__].main()
+
+    output = stdout.buffer.getvalue().decode("cp1252")
+    assert "\\u2717 Initialization failed: stop after the workspace" in output
+    # The tool got no storage back, so nothing after the failure ran.
+    assert output.count("\\u2717") == 1
     assert opened == [("PGKVStorage", expected_workspace)]

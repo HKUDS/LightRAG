@@ -1,5 +1,8 @@
 """Tests for the KG integrity repair command construction."""
 
+import io
+import sys
+
 import pytest
 
 pytestmark = pytest.mark.offline
@@ -8,8 +11,8 @@ pytestmark = pytest.mark.offline
 @pytest.mark.parametrize(
     ("embedding_dim", "expected_embedding_dim"), [("", 1024), ("1536", 1536)]
 )
-async def test_cli_opens_the_configured_backends(
-    monkeypatch, capsys, embedding_dim, expected_embedding_dim
+def test_cli_opens_the_configured_backends(
+    monkeypatch, embedding_dim, expected_embedding_dim
 ):
     """The constructor's defaults are file-backed: a CLI naming no backends
     audits an empty local directory against a server deployment and reports
@@ -43,7 +46,15 @@ async def test_cli_opens_the_configured_backends(
             return None
 
     async def _audit(_rag, *, apply):
-        return object()
+        return {
+            "entities_total": 1,
+            "relations_total": 0,
+            "missing_entity_anchors": {"doc-1": ["北京"]},
+            "missing_relation_anchors": {},
+            "orphan_entities": [],
+            "orphan_relations": [],
+            "repaired_docs": ["doc-1"],
+        }
 
     monkeypatch.setenv("EMBEDDING_DIM", embedding_dim)
     # The server sanitizes this name to "off_line"; the tool must open the same.
@@ -53,9 +64,13 @@ async def test_cli_opens_the_configured_backends(
     monkeypatch.setenv("LIGHTRAG_DOC_STATUS_STORAGE", "MongoDocStatusStorage")
     monkeypatch.setattr(lightrag, "LightRAG", _FakeRAG)
     monkeypatch.setattr(kg_integrity_repair, "audit_kg_integrity", _audit)
-    monkeypatch.setattr(kg_integrity_repair, "_print_report", lambda *_args: None)
+    monkeypatch.setattr(sys, "argv", ["kg_integrity_repair", "--apply", "--verbose"])
+    # A cp1252 pipe (Windows) cannot encode the entity name. Printing it used to
+    # raise after the repair, so the command exited with status 1.
+    stdout = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", write_through=True)
+    monkeypatch.setattr(sys, "stdout", stdout)
 
-    assert await kg_integrity_repair._async_main(apply=False, verbose=False) is True
+    kg_integrity_repair.main()
     assert opened["embedding_func"].embedding_dim == expected_embedding_dim
     assert opened["workspace"] == "off_line"
     assert opened["kv_storage"] == "PGKVStorage"
@@ -63,8 +78,9 @@ async def test_cli_opens_the_configured_backends(
     assert opened["doc_status_storage"] == "MongoDocStatusStorage"
     # The audit never touches vectors, so no real vector store is opened.
     assert opened["vector_storage"] == "NoopVectorDBStorage"
-    out = capsys.readouterr().out
+    out = stdout.buffer.getvalue().decode("cp1252")
     assert "'off_line': graph _Graph, KV _KV, doc status _DocStatus" in out
+    assert "doc-1: missing entity anchors: ['\\u5317\\u4eac']" in out
 
 
 class _FakeGraph:

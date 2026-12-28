@@ -8,12 +8,13 @@ than from a fabricated placeholder.
 
 from __future__ import annotations
 
+import io
 import sys
 from types import SimpleNamespace
 
 import pytest
 
-from lightrag.base import SourceConflict, SourceUnique
+from lightrag.base import SourceConflict, SourceConflictSummary, SourceUnique
 from lightrag.kg.json_doc_status_impl import JsonDocStatusStorage
 from lightrag.kg.shared_storage import finalize_share_data, initialize_share_data
 from lightrag.tools.source_conflict_repair import (
@@ -736,7 +737,7 @@ def test_cli_opens_the_servers_workspace_and_backends(monkeypatch):
             self.full_docs = _Store()
 
     async def _collect(_doc_status, *, limit, all_pages):
-        return []
+        return [SourceConflictSummary("报告.pdf", 2, ("doc-1", "doc-2"))]
 
     monkeypatch.setenv("WORKSPACE", "off-line")
     monkeypatch.setenv("LIGHTRAG_KV_STORAGE", "PGKVStorage")
@@ -744,10 +745,15 @@ def test_cli_opens_the_servers_workspace_and_backends(monkeypatch):
     monkeypatch.setenv("LIGHTRAG_VECTOR_STORAGE", "MilvusVectorDBStorage")
     monkeypatch.setattr(lightrag, "LightRAG", _FakeRAG)
     monkeypatch.setattr(source_conflict_repair, "collect_source_conflicts", _collect)
-    monkeypatch.setattr(source_conflict_repair, "_print_conflicts", lambda _c: None)
     monkeypatch.setattr(sys, "argv", ["source_conflict_repair", "list"])
+    # A cp1252 pipe (Windows) cannot encode the file name. UnicodeEncodeError is
+    # a ValueError, so the tool used to print "Refused" and exit with status 1,
+    # even for a repair it had committed.
+    stdout = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", write_through=True)
+    monkeypatch.setattr(sys, "stdout", stdout)
 
     source_conflict_repair.main()
+    assert b"\\u62a5\\u544a.pdf: 2 primary candidates" in stdout.buffer.getvalue()
     # The server sanitizes WORKSPACE to "off_line"; the tool must open the same.
     assert opened["workspace"] == "off_line"
     assert opened["kv_storage"] == "PGKVStorage"

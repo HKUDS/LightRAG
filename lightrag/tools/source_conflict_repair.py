@@ -94,6 +94,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
+import sys
 import uuid
 from contextlib import asynccontextmanager
 from typing import Any
@@ -858,6 +859,12 @@ async def _async_main(args: argparse.Namespace) -> bool:
 
 def main() -> None:
     from dotenv import load_dotenv
+
+    # A cp1252 or GBK stdout (Windows output redirected to a file or pipe) may
+    # not encode a file name. Escape what it cannot encode: UnicodeEncodeError is
+    # a ValueError, which would report a committed repair as refused.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
 
     load_dotenv(dotenv_path=".env", override=False)
     parser = argparse.ArgumentParser(
