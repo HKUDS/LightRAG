@@ -414,13 +414,15 @@ def test_build_guarded_opener_constructs_with_guarded_handlers():
     assert md_parser._GuardedHTTPHandler in handler_types
 
 
-def test_base64_image_decoded_to_asset():
+@pytest.mark.parametrize("flag", ["base64", "BaSe64"])
+def test_base64_image_decoded_to_asset(flag):
     p = _make_parser()
-    md = f"# H\n\n![x]({_PNG_B64})\n"
+    src = _PNG_B64.replace(";base64,", f";{flag},")
+    md = f"# H\n\n![x]({src})\n"
     blocks, warnings, meta = p._extract_text(md, bundle_root=None)
     assert len(meta["md_assets"]) == 1
     (asset,) = meta["md_assets"].values()
-    assert asset["data"].startswith(b"\x89PNG")
+    assert asset["data"] == _SECOND_PNG_BYTES
     assert asset["fmt"] == "png"
     (drawing,) = meta["md_drawings"].values()
     assert drawing["kind"] == "local"
