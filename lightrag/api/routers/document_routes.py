@@ -869,7 +869,7 @@ class InsertTextRequest(BaseModel):
 
     Attributes:
         text: The text content to be inserted into the RAG system
-        file_source: Source of the text (optional)
+        file_source: Source of the text
         chunking: Optional chunking strategy + params; omit to keep the
             default fixed-token behavior and addon_params defaults.
     """
@@ -909,7 +909,7 @@ class InsertTextRequest(BaseModel):
         json_schema_extra={
             "example": {
                 "text": "This is a sample text to be inserted into the RAG system.",
-                "file_source": "Source of the text (optional)",
+                "file_source": "Source of the text",
                 "chunking": {
                     "strategy": "fixed_token",
                     "params": {
@@ -929,7 +929,7 @@ class InsertTextsRequest(BaseModel):
 
     Attributes:
         texts: List of text contents to be inserted into the RAG system
-        file_sources: Sources of the texts (optional)
+        file_sources: Sources of the texts, one per text
     """
 
     texts: list[str] = Field(
@@ -974,7 +974,8 @@ class InsertTextsRequest(BaseModel):
                     "This is the second text to be inserted.",
                 ],
                 "file_sources": [
-                    "First file source (optional)",
+                    "First file source",
+                    "Second file source",
                 ],
                 "chunking": {
                     "strategy": "recursive_character",
@@ -1291,7 +1292,7 @@ class DocumentsRequest(BaseModel):
     model_config = ConfigDict(
         json_schema_extra={
             "example": {
-                "status_filters": ["PREPROCESSED", "PARSING", "ANALYZING"],
+                "status_filters": ["parsing", "analyzing", "processing"],
                 "page": 1,
                 "page_size": 50,
                 "sort_field": "updated_at",

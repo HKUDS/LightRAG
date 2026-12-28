@@ -14,6 +14,7 @@ sys.argv = _original_argv
 
 create_document_routes = _document_routes.create_document_routes
 DocStatusResponse = _document_routes.DocStatusResponse
+DocumentsRequest = _document_routes.DocumentsRequest
 DocProcessingStatus = _base.DocProcessingStatus
 DocStatus = _base.DocStatus
 DocStatusStorage = _base.DocStatusStorage
@@ -94,23 +95,35 @@ _client = TestClient(_app)
 _headers = {"X-API-Key": "test-key"}
 
 
-def test_documents_paginated_accepts_status_filter():
-    response = _client.post(
-        "/documents/paginated",
-        headers=_headers,
-        json={
-            "status_filter": "processed",
-            "page": 1,
-            "page_size": 10,
-            "sort_field": "updated_at",
-            "sort_direction": "desc",
-        },
-    )
+@pytest.mark.parametrize(
+    ("body", "expected_ids"),
+    [
+        pytest.param(
+            {
+                "status_filter": "processed",
+                "page": 1,
+                "page_size": 10,
+                "sort_field": "updated_at",
+                "sort_direction": "desc",
+            },
+            ["processed-doc"],
+            id="single",
+        ),
+        # What Swagger UI sends when the documented body is not edited.
+        pytest.param(
+            DocumentsRequest.model_json_schema()["example"],
+            ["parsing-doc", "analyzing-doc"],
+            id="documented-example",
+        ),
+    ],
+)
+def test_documents_paginated_accepts_status_filter(body, expected_ids):
+    response = _client.post("/documents/paginated", headers=_headers, json=body)
 
     assert response.status_code == 200
     payload = response.json()
-    assert payload["pagination"]["total_count"] == 1
-    assert [doc["id"] for doc in payload["documents"]] == ["processed-doc"]
+    assert payload["pagination"]["total_count"] == len(expected_ids)
+    assert [doc["id"] for doc in payload["documents"]] == expected_ids
 
 
 def test_documents_paginated_exposes_deleting_status_and_counts():
