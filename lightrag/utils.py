@@ -8451,7 +8451,8 @@ async def _rerank_documents(
     without a reranker, which is what the answer cache keys on.
 
     A reranker returns either indexed results (``{"index", "relevance_score"}``)
-    or legacy documents carrying ``content`` in rank order. A row holding both
+    or legacy documents carrying ``content`` in rank order. Indexed results
+    with equal scores keep their original retrieval order. A row holding both
     ``index`` and ``relevance_score`` is always read as an indexed result, never
     as a legacy document, wherever it appears: a legacy document whose own
     metadata uses both keys is therefore dropped, and when every row looks like
@@ -8561,13 +8562,13 @@ async def _rerank_documents(
                     reranked_docs.append(doc)
 
             if best_by_index:
-                reranked_docs = list(best_by_index.values())
-                # Sort by score instead of trusting the provider already
-                # returned results in relevance order: callers slice this
-                # list positionally (chunk_top_k truncation), so an
-                # unsorted response would silently keep the wrong chunks
-                # despite every chunk carrying a correct rerank_score.
-                reranked_docs.sort(key=lambda d: d["rerank_score"], reverse=True)
+                # Match aggregate_chunk_scores at the top_n cutoff even if
+                # the provider returns tied hits in a different order.
+                ranked_indices = sorted(
+                    best_by_index,
+                    key=lambda i: (-best_by_index[i]["rerank_score"], i),
+                )
+                reranked_docs = [best_by_index[i] for i in ranked_indices]
 
                 logger.info(
                     f"Successfully reranked: {len(reranked_docs)} chunks from {len(retrieved_docs)} original chunks"
