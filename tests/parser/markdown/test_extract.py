@@ -818,11 +818,12 @@ def test_html_table_preserves_same_line_trailing_text():
     # The pipe in the HTML cell must not turn this table into another body row.
     html = "<table><tr><td>sort | uniq</td></tr></table>"
     ex = _extract(
-        f"| Tool | Count |\n| --- | --- |\n| grep | 2 |\n{html} trailing prose"
+        "| Tool | Count |\n| --- | --- |\n| grep | 2 |\n"
+        f"<b>wc</b> | 3\n{html} trailing prose"
     )
 
     pipe, table = ex.tables.values()
-    assert pipe["rows"] == [["grep", "2"]]
+    assert pipe["rows"] == [["grep", "2"], ["<b>wc</b>", "3"]]
     assert table["html"] == html
     assert ex.blocks[0]["content"].endswith(" trailing prose")
 
