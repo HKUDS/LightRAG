@@ -208,12 +208,13 @@ def _translate_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
         translated["max_output_tokens"] = max_tokens_value
 
     # Reasoning: flat `reasoning_effort` becomes nested `reasoning.effort`.
-    # An explicit `reasoning` dict always wins; the flat alias only fills a gap.
+    # An explicit `reasoning` dict value always wins; the flat alias fills a gap.
     reasoning_effort = translated.pop("reasoning_effort", None)
     if reasoning_effort:
         reasoning = translated.get("reasoning")
         if isinstance(reasoning, dict):
-            reasoning.setdefault("effort", reasoning_effort)
+            if reasoning.get("effort") in (None, ""):
+                reasoning["effort"] = reasoning_effort
         elif reasoning is None:
             translated["reasoning"] = {"effort": reasoning_effort}
 
@@ -224,7 +225,8 @@ def _translate_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
         text_format = _normalize_text_format(response_format)
         text_param = translated.get("text")
         if isinstance(text_param, dict):
-            text_param.setdefault("format", text_format)
+            if text_param.get("format") is None:
+                text_param["format"] = text_format
         elif text_param is None:
             translated["text"] = {"format": text_format}
 
@@ -540,8 +542,8 @@ async def openai_responses_complete_if_cache(
         reasoning = api_kwargs.get("reasoning")
         if reasoning is None:
             api_kwargs["reasoning"] = {"summary": reasoning_summary}
-        elif isinstance(reasoning, dict):
-            reasoning.setdefault("summary", reasoning_summary)
+        elif isinstance(reasoning, dict) and reasoning.get("summary") in (None, ""):
+            reasoning["summary"] = reasoning_summary
 
     if api_kwargs.get("store") is None:
         # The Responses API retains every request server-side unless told

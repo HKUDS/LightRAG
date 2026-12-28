@@ -421,6 +421,99 @@ async def test_explicit_reasoning_summary_wins_over_the_option(monkeypatch):
     assert responses.calls[0]["reasoning"] == {"summary": "detailed"}
 
 
+@pytest.mark.parametrize(
+    ("unset_value",),
+    [
+        pytest.param(None, id="none"),
+        pytest.param("", id="empty"),
+    ],
+)
+async def test_unset_reasoning_fields_do_not_drop_flat_options(
+    monkeypatch, unset_value
+):
+    """An explicitly unset native field (None / '') must not mask
+    ``reasoning_effort`` or ``reasoning_summary``, and must not mutate the
+    caller's dict."""
+    responses, _ = _install(monkeypatch, [_ok()])
+    shared = {"reasoning": {"effort": unset_value, "summary": unset_value}}
+
+    await openai_responses_complete_if_cache(
+        "gpt-5.6",
+        "hi",
+        enable_cot=True,
+        reasoning_effort="low",
+        reasoning_summary="auto",
+        **shared,
+    )
+
+    assert responses.calls[0]["reasoning"] == {"effort": "low", "summary": "auto"}
+    assert shared == {"reasoning": {"effort": unset_value, "summary": unset_value}}
+
+
+@pytest.mark.parametrize(
+    ("call_kwargs", "expected_format"),
+    [
+        pytest.param(
+            {"response_format": {"type": "json_object"}},
+            {"type": "json_object"},
+            id="json-object",
+        ),
+        pytest.param(
+            {
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "answer",
+                        "schema": {"type": "object"},
+                        "strict": True,
+                    },
+                }
+            },
+            {
+                "type": "json_schema",
+                "name": "answer",
+                "schema": {"type": "object"},
+                "strict": True,
+            },
+            id="json-schema",
+        ),
+        pytest.param(
+            {"keyword_extraction": True},
+            {"type": "json_object"},
+            id="keyword-extraction",
+        ),
+    ],
+)
+async def test_unset_text_format_does_not_drop_response_format(
+    monkeypatch, call_kwargs, expected_format
+):
+    """``text={'format': None}`` must not swallow ``response_format`` (or
+    mutate the caller's dict), while sibling keys like ``verbosity`` stay."""
+    responses, _ = _install(monkeypatch, [_ok("{}")])
+    shared = {"text": {"format": None, "verbosity": "low"}}
+
+    await openai_responses_complete_if_cache("gpt-5.6", "hi", **call_kwargs, **shared)
+
+    assert responses.calls[0]["text"] == {
+        "format": expected_format,
+        "verbosity": "low",
+    }
+    assert shared == {"text": {"format": None, "verbosity": "low"}}
+
+
+async def test_explicit_text_format_wins_over_response_format(monkeypatch):
+    responses, _ = _install(monkeypatch, [_ok()])
+
+    await openai_responses_complete_if_cache(
+        "gpt-5.6",
+        "hi",
+        text={"format": {"type": "text"}},
+        response_format={"type": "json_object"},
+    )
+
+    assert responses.calls[0]["text"] == {"format": {"type": "text"}}
+
+
 async def test_reasoning_summary_is_skipped_for_structured_output(monkeypatch):
     """Structured output disables COT, so no summary is requested either."""
     responses, _ = _install(monkeypatch, [_ok("{}")])
