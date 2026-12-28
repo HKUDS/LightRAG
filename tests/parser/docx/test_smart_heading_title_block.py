@@ -897,6 +897,21 @@ def test_multi_window_stops_before_numbered_heading() -> None:
     assert len(cands) == 1 and (cands[0].start, cands[0].end) == (0, 2)
 
 
+def test_multi_window_stops_before_drawing_prefixed_numbered_heading() -> None:
+    """Twin of ``test_multi_window_stops_before_numbered_heading``: a
+    decorative <drawing/> before the numbering must not hide a genuine
+    section heading from the multi-window boundary check. That test's input
+    has no drawing tag, and adding one would drop its raw-numbering pin."""
+    records = [
+        _para("公司数字化转型白皮书", size=22.0),
+        _para("研发中心发布", size=12.0),
+        _para('<drawing id="1" name="装饰"/> 第二章 总体设计', size=14.0),
+        _para("这一段是以句号结尾的正文内容。", size=12.0),
+    ]
+    cands = _find(records)
+    assert len(cands) == 1 and (cands[0].start, cands[0].end) == (0, 2)
+
+
 def test_multi_window_boundary_uses_raw_outline_level() -> None:
     """Field-choice pin: a length-demoted heading (``outline_level`` None,
     ``outline_level_raw`` set) is still a boundary. Using the post-policy
