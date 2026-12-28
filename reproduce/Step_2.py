@@ -43,7 +43,11 @@ def get_summary(context, tot_tokens=2000):
 
 clses = ["agriculture"]
 for cls in clses:
-    with open(f"../datasets/unique_contexts/{cls}_unique_contexts.json", mode="r") as f:
+    with open(
+        f"../datasets/unique_contexts/{cls}_unique_contexts.json",
+        mode="r",
+        encoding="utf-8",
+    ) as f:
         unique_contexts = json.load(f)
 
     summaries = [get_summary(context) for context in unique_contexts]
