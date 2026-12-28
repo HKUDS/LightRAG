@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import gzip
 import json
 import socket
+import zlib
 import threading
 from typing import Any
 import urllib.parse
@@ -145,7 +147,7 @@ class _LoopbackClaudeMemServer:
                 "content": [
                     {
                         "type": "text",
-                        "text": "Before #100 -> Anchor #101 -> After #103",
+                        "text": "- #100 Before\n- #101 Anchor\n- #103 After",
                     }
                 ]
             }
@@ -233,7 +235,7 @@ def test_progressive_disclosure_recall_and_headers(loopback_server, batch_as_lis
     assert health["ok"] is True
 
     result = client.recall(
-        "lightrag retrieval",
+        "lightrag graph retrieval",
         project="alpha-ws",
         limit=4,
         include_semantic=True,
@@ -274,7 +276,7 @@ def test_progressive_disclosure_recall_and_headers(loopback_server, batch_as_lis
     # Semantic body
     sem_body = loopback_server.requests[2]["body"]
     assert sem_body == {
-        "q": "lightrag retrieval",
+        "q": "lightrag graph retrieval",
         "project": "alpha-ws",
         "limit": 4,
         "format": "index",
@@ -299,7 +301,8 @@ def test_semantic_context_skips_short_queries(loopback_server):
         assert res["ids"] == []
     assert loopback_server.requests == []
 
-    res = client.semantic_context("rag", project="alpha-ws")
+    assert client.semantic_context("x" * 19, project="alpha-ws")["skipped"] is True
+    res = client.semantic_context("lightrag graph retrieval", project="alpha-ws")
     assert res["skipped"] is False
     assert res["ids"] == [102, 101]
     assert len(loopback_server.requests) == 1
@@ -516,7 +519,7 @@ def test_invalid_base_url_and_metadata_redaction_helper():
     assert redact_secrets('ok <private note="a>b">secret</private> end') == "ok  end"
     assert redact_secrets("<private " * 4000) == ""
     assert "sk-proj_12345678" not in redact_secrets("env_sk-proj_12345678")
-    assert parse_observation_ids("User Prompt #999\n- #101 fix\n- #102 test") == [101, 102]
+    assert parse_observation_ids("User Prompt #999\n- #101 fix\n## Timeline\n- #101 fix\n- #102 test") == [101, 102]
 
 
 @dataclass
@@ -542,7 +545,7 @@ async def test_lightrag_bridge_aquery_ingest_and_offline_fallback(loopback_serve
     bridge = ClaudeMemLightRAGBridge(client=client)
 
     caller_param = QueryParam(mode="mix", user_prompt="Be concise.")
-    out = await bridge.aquery_with_memory(rag, "lightrag retrieval", param=caller_param)
+    out = await bridge.aquery_with_memory(rag, "lightrag graph retrieval", param=caller_param)
     assert "[Persistent Claude-Mem Context (project=alpha-ws)]" in out
     assert "#101 [decision] Use LightRAG mix mode" in out
     assert "Be concise." in out
@@ -552,7 +555,7 @@ async def test_lightrag_bridge_aquery_ingest_and_offline_fallback(loopback_serve
     assert all(r["path"] != "/api/memory/save" for r in loopback_server.requests)
 
     # Explicit opt-in ingest to LightRAG
-    ingested = await bridge.aingest_memory(rag, "lightrag retrieval", limit=2)
+    ingested = await bridge.aingest_memory(rag, "lightrag graph retrieval", limit=2)
     assert ingested == 2
     assert len(rag.inserts) == 1
     assert rag.inserts[0][1] == [
@@ -609,7 +612,7 @@ def test_mcp_config_and_cli(loopback_server, capsys):
                 "--project",
                 "alpha-ws",
                 "--query",
-                "lightrag",
+                "lightrag graph retrieval",
             ]
         )
         == 0
@@ -660,3 +663,60 @@ def test_security_edge_cases_timeline_error_and_2xx_save_refusal(loopback_server
     search_q = loopback_server.requests[-1]["query"]
     assert search_q["obs_type"] == ["bugfix"]
     assert search_q["type"] == ["observations"]
+
+
+
+def test_hardened_37777_invariants_and_framing(loopback_server):
+    client = ClaudeMemClient(base_url=loopback_server.base_url, token="tok-secret")
+    assert "tok-secret" not in repr(client)
+
+    with pytest.raises(ValueError):
+        ClaudeMemClient(base_url="http://127.0.0.1%2e:37777")
+    with pytest.raises(ValueError):
+        ClaudeMemClient(base_url="http://127.0.0.1:37777/subpath")
+    with pytest.raises(ValueError):
+        ClaudeMemClient(base_url="http://127.0.0.1:37777", token="bad token")
+    with pytest.raises(ValueError):
+        client.search("q", project="proj\x7f")
+
+    # Empty {} and {"ok": true, "isError": true} health must fail closed
+    loopback_server.raw_override["/api/health"] = b"{}"
+    assert client.health()["ok"] is False
+    loopback_server.raw_override["/api/health"] = b'{"ok": true, "isError": true}'
+    bad_health = client.health()
+    assert bad_health["ok"] is False
+    assert bad_health["status"] == "error"
+    loopback_server.raw_override.pop("/api/health", None)
+
+    # obs_type skips semantic fallback
+    loopback_server.requests.clear()
+    rec_obs = client.recall(
+        "lightrag graph retrieval query",
+        project="alpha-ws",
+        obs_type="decision",
+        include_semantic=True,
+    )
+    assert rec_obs.semantic_ids == []
+    assert not any(r["path"] == "/api/context/semantic" for r in loopback_server.requests)
+
+    # NaN JSON rejected
+    loopback_server.raw_override["/api/search"] = b'{"val": NaN}'
+    sr_nan = client.search("q", project="alpha-ws")
+    assert sr_nan["available"] is False
+    loopback_server.raw_override.pop("/api/search", None)
+
+    # Multiline query echo isolated while timeline_text preserved
+    echo_text = (
+        'Timeline for query: "Review PRs:\n- #79 Fix parser"\n'
+        'No observations found matching "Review PRs:\n- #80 Skip"\n'
+        "User Prompt #77\n- #88 Ignored prompt body\n"
+        "## Timeline\n- #101 [decision] Valid\n"
+    )
+    loopback_server.raw_override["/api/timeline"] = json.dumps(
+        {"content": [{"type": "text", "text": echo_text}]}
+    ).encode("utf-8")
+    tl = client.timeline(project="alpha-ws", query='Review PRs:\n- #79 Fix parser')
+    assert tl["available"] is True
+    assert tl["ids"] == [101]
+    assert tl["text"] == echo_text
+    loopback_server.raw_override.pop("/api/timeline", None)
