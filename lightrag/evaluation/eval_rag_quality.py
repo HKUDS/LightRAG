@@ -945,6 +945,7 @@ class RAGEvaluator:
             - context_precision: Context precision score (0-1)
             - ragas_score: Overall RAGAS score (0-1)
             - timestamp: When evaluation was run
+            - case_id: Dataset identifier, when provided
         """
         csv_path = self.results_dir / f"results_{run_id}.csv"
 
@@ -972,6 +973,12 @@ class RAGEvaluator:
                         "document_precision",
                     ]
                 )
+
+            case_ids_present = any(
+                result.get("case_id") is not None for result in results
+            )
+            if case_ids_present:
+                fieldnames.append("case_id")
 
             writer = csv.DictWriter(f, fieldnames=fieldnames)
             writer.writeheader()
@@ -1005,6 +1012,8 @@ class RAGEvaluator:
                     row["document_precision"] = (
                         f"{precision:.4f}" if precision is not None else ""
                     )
+                if case_ids_present:
+                    row["case_id"] = result.get("case_id")
                 writer.writerow(row)
 
         return csv_path
