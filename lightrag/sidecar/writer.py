@@ -422,7 +422,7 @@ def _materialize_assets(
 
     Collision policy: if two specs map to the same target name, the second
     gets a ``-2``, ``-3``, ... suffix on the stem. We never overwrite a file
-    we've already produced.
+    we've already produced or a file retained from a previous write.
     """
     if not assets:
         return {}
@@ -430,9 +430,13 @@ def _materialize_assets(
     assets_dir.mkdir(parents=True, exist_ok=True)
     out: dict[str, str] = {}
     used_names: set[str] = set()
+    # A producer can refer to an existing file in place, even after a new
+    # asset with the same suggested name. Only new writes need a free name.
+    occupied = {entry.name for entry in assets_dir.iterdir()}
 
     for spec in assets:
-        target_name = _allocate_unique_name(spec.suggested_name, used_names)
+        reserved = used_names if spec.source is None else occupied
+        target_name = _allocate_unique_name(spec.suggested_name, reserved)
         target_path = assets_dir / target_name
         try:
             target_path.resolve().relative_to(assets_dir.resolve())
@@ -487,6 +491,7 @@ def _materialize_assets(
                 type(spec.source).__name__,
             )
             continue
+        occupied.add(target_name)
         used_names.add(target_name)
         out[spec.ref] = target_name
 

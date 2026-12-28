@@ -783,6 +783,74 @@ def test_writer_asset_name_collision_suffixed(tmp_path: Path) -> None:
     assert 'path="c.blocks.assets/img-2.png"' in body
 
 
+@pytest.mark.offline
+def test_writer_keeps_pre_existing_assets_when_not_cleaning(tmp_path: Path) -> None:
+    # test_writer_asset_name_collision_suffixed only covers two new files.
+    """``clean_parsed_dir=False`` lets a caller pre-populate the assets dir with
+    artifacts that must survive. A spec whose suggested name collides with one
+    of those files must get a suffixed name rather than overwriting its bytes,
+    and the drawing path must point at the newly written file."""
+    parsed = tmp_path / "d.parsed"
+    assets_dir = parsed / "d.blocks.assets"
+    assets_dir.mkdir(parents=True)
+    (assets_dir / "x.png").write_bytes(b"original")
+
+    ir = IRDoc(
+        document_name="d.md",
+        document_format="md",
+        doc_title="d",
+        split_option={},
+        blocks=[
+            IRBlock(
+                content_template="see {{IMG:i1}}",
+                drawings=[IRDrawing(placeholder_key="i1", asset_ref="img1", fmt="png")],
+            )
+        ],
+        assets=[AssetSpec(ref="img1", suggested_name="x.png", source=b"replacement")],
+    )
+    write_sidecar(
+        ir,
+        parsed_dir=parsed,
+        doc_id="doc-1",
+        engine="native",
+        clean_parsed_dir=False,
+    )
+
+    assert (assets_dir / "x.png").read_bytes() == b"original"
+    assert (assets_dir / "x-2.png").read_bytes() == b"replacement"
+    drawings = json.loads((parsed / "d.drawings.json").read_text())["drawings"]
+    assert drawings["im-1-0001"]["path"] == "d.blocks.assets/x-2.png"
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize("source_kind", ["bytes", "path"])
+@pytest.mark.parametrize("in_place", [False, True])
+def test_materialize_assets_avoids_clobbering_existing_file(
+    tmp_path: Path, source_kind: str, in_place: bool
+) -> None:
+    # test_writer_asset_name_collision_suffixed does not exercise a later in-place ref.
+    """Existing files count as used names for both the bytes and copy branches."""
+    assets_dir = tmp_path / "doc.blocks.assets"
+    assets_dir.mkdir()
+    (assets_dir / "x.png").write_bytes(b"ORIGINAL")
+
+    if source_kind == "path":
+        src = tmp_path / "source.png"
+        src.write_bytes(b"NEW")
+        source = src
+    else:
+        source = b"NEW"
+
+    specs = [AssetSpec(ref="r1", suggested_name="x.png", source=source)]
+    expected = {"r1": "x-2.png"}
+    if in_place:
+        specs.append(AssetSpec(ref="original", suggested_name="x.png", source=None))
+        expected["original"] = "x.png"
+    assert _materialize_assets(specs, assets_dir) == expected
+    assert (assets_dir / "x.png").read_bytes() == b"ORIGINAL"
+    assert (assets_dir / "x-2.png").read_bytes() == b"NEW"
+
+
 # --- Path-traversal boundary for sidecar asset materialization (PR #3316) ---
 
 
