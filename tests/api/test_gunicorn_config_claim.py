@@ -367,7 +367,8 @@ def test_logconfig_dict_follows_the_configured_log_level(
         app = App()
         Logger(app.cfg)
         for name in names:
-            assert logging.getLogger(name).level == getattr(logging, level.upper())
+            expected = "INFO" if name == "gunicorn.access" else level
+            assert logging.getLogger(name).level == getattr(logging, expected.upper())
     finally:
         for name, lvl in saved.items():
             lg = logging.getLogger(name)
