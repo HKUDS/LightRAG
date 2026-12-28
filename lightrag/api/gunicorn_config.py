@@ -101,6 +101,27 @@ logconfig_dict = {
 }
 
 
+def apply_log_level(level: str | None) -> None:
+    """Set the application and Gunicorn error loggers to ``level`` (default INFO).
+
+    Gunicorn applies ``logconfig_dict`` after it sets its own loggers from
+    ``loglevel``, so the levels written here are the ones that stay. The dict
+    is built at import time, when ``loglevel`` is still ``None`` (it is set by
+    ``run_with_gunicorn`` afterwards), so the levels above are all INFO until
+    this is called with the configured one.
+
+    ``gunicorn.access`` is left alone: Gunicorn emits access records at INFO
+    and keeps that logger at INFO whatever ``loglevel`` is, so ``accesslog``
+    and ``path_filter`` alone decide whether requests are logged. Following
+    ``LOG_LEVEL=WARNING`` would silence every access record.
+    """
+    level_name = level.upper() if level else "INFO"
+    for name, logger_config in logconfig_dict["loggers"].items():
+        if name == "gunicorn.access":
+            continue
+        logger_config["level"] = level_name
+
+
 def resolved_working_dir() -> str:
     """The working directory the WORKERS will use.
 

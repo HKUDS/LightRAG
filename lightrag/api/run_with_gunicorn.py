@@ -239,6 +239,11 @@ def main():
                 else os.getenv("LOG_LEVEL", "info")
             )
 
+            # Gunicorn applies logconfig_dict over its own loglevel handling,
+            # so set its levels now that the level is known (the dict was
+            # built at import time with the INFO fallback).
+            gunicorn_config.apply_log_level(gunicorn_config.loglevel)
+
             # Timeout configuration prioritizes command line arguments
             gunicorn_config.timeout = (
                 global_args.timeout + 30
