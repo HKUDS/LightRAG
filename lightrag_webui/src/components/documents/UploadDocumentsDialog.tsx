@@ -20,7 +20,7 @@ import {
   type FileTypesState
 } from '@/lib/fileTypes'
 import { errorMessage } from '@/lib/utils'
-import { getSupportedFileTypes, uploadDocument } from '@/api/lightrag'
+import { getSupportedFileTypes, uploadDocument, type HttpRequestError } from '@/api/lightrag'
 
 import { UploadIcon } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
@@ -165,11 +165,10 @@ export default function UploadDocumentsDialog({
             let errorMsg = errorMessage(err)
             const duplicateFileMsg = t('documentPanel.uploadDocuments.fileUploader.duplicateFile')
 
-            // If it's an axios error with response data, try to extract more detailed error info
-            if (err && typeof err === 'object' && 'response' in err) {
-              const axiosError = err as { response?: { status: number, data?: { detail?: string } } }
-              const status = axiosError.response?.status
-              const detail = axiosError.response?.data?.detail
+            // The response interceptor carries the HTTP status and the server's
+            // detail on the error itself; use them to say why it was refused
+            if (err && typeof err === 'object' && 'status' in err) {
+              const { status, detail } = err as HttpRequestError
               if (status === 409) {
                 // Server now rejects same-name uploads with HTTP 409 instead of
                 // returning a 200 ``status="duplicated"`` payload.  Map the most

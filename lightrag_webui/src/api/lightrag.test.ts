@@ -301,6 +301,7 @@ describe('response interceptor', () => {
     const error = apiModule.toHttpRequestError(422, 'Unprocessable Entity', { detail: 'bad' }, '/documents/paginated')
 
     expect(error.status).toBe(422)
+    expect(error.detail).toBe('bad')
     expect(error.message).toContain('422 Unprocessable Entity')
     expect(error.message).toContain('/documents/paginated')
   })

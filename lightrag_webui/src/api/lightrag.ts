@@ -465,9 +465,10 @@ axiosInstance.interceptors.request.use((config) => {
  * The status is carried as a property, not only inside the message: callers
  * branch on it (e.g. the document list treats a 4xx as a permanent client
  * error that must not trip its circuit breaker), and a plain Error left them
- * unable to tell a 404 from a network failure.
+ * unable to tell a 404 from a network failure. A `detail` sentence from the
+ * server is carried the same way, for callers that show it to the user.
  */
-export type HttpRequestError = Error & { status?: number }
+export type HttpRequestError = Error & { status?: number; detail?: string }
 
 export const toHttpRequestError = (
   status: number,
@@ -479,6 +480,8 @@ export const toHttpRequestError = (
     `${status} ${statusText}\n${JSON.stringify(data)}\n${url}`
   ) as HttpRequestError
   error.status = status
+  const detail = (data as { detail?: unknown } | null | undefined)?.detail
+  if (typeof detail === 'string') error.detail = detail
   return error
 }
 
