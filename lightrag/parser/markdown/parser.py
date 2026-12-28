@@ -1370,9 +1370,9 @@ class _MarkdownImageResolver:
 
     def _resolve_data_url(self, src: str) -> ResolvedImage:
         # ``data:[<mime>][;base64],<payload>`` — only base64 image payloads.
-        if ";base64," not in src:
+        header, comma, payload = src.partition(",")
+        if not comma or not header.lower().endswith(";base64"):
             return self._skip("data url not base64", src)
-        _, _, payload = src.partition(";base64,")
         # Estimate the decoded size before decoding. The budget below bounds
         # what is RETAINED; this keeps the transient allocation bounded too,
         # which matters because the payload is attacker-supplied and would
