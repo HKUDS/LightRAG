@@ -12,6 +12,7 @@ mirrors `test_path_prefixes.py::TestRuntimeConfigInjection`.
 """
 
 import json
+import os
 import re
 import sys
 from unittest.mock import MagicMock, patch
@@ -159,3 +160,26 @@ class TestWebuiTitleInjection:
 
         payload = _config_payload(client.get("/webui/").text)
         assert payload["webuiTitle"] == 'My "Graph" KB'
+
+
+@pytest.mark.parametrize("config", ["tailwind.config.js", "vite.config.ts"])
+def test_frontend_build_freshness_tracks_config(tmp_path, monkeypatch, config):
+    # test_custom_title_is_published_and_applied stages only built HTML.
+    # Freshness also needs the sibling source tree from a development checkout.
+    monkeypatch.setattr(sys, "argv", ["lightrag-server"])
+    from lightrag.api import lightrag_server
+
+    api = tmp_path / "lightrag" / "api"
+    api.mkdir(parents=True)
+    _stage_build(api)
+    monkeypatch.setattr(lightrag_server, "__file__", str(api / "lightrag_server.py"))
+    source = tmp_path / "lightrag_webui"
+    (source / "src").mkdir(parents=True)
+    path = source / config
+    path.write_text("{}", encoding="utf-8")
+    built = (api / "webui" / "index.html").stat().st_mtime
+
+    os.utime(path, (built - 60, built - 60))
+    assert lightrag_server.check_frontend_build() == (True, False)
+    os.utime(path, (built + 60, built + 60))
+    assert lightrag_server.check_frontend_build() == (True, True)
