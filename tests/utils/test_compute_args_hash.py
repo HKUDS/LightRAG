@@ -144,7 +144,13 @@ def md5_refused_for_security(monkeypatch):
 
     monkeypatch.setattr(hashlib, "md5", strict_md5)
     monkeypatch.setattr("lightrag.utils.md5", strict_md5)
-    return real_md5
+
+    def expected_md5(data=b""):
+        # The test's own reference digest must not trip the emulated refusal
+        # either: on a real FIPS host a bare ``hashlib.md5(data)`` raises.
+        return real_md5(data, usedforsecurity=False)
+
+    return expected_md5
 
 
 def test_document_ids_are_computable_where_md5_is_refused(md5_refused_for_security):
