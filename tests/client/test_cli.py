@@ -671,6 +671,9 @@ def test_resolve_client_config_precedence_and_errors():
         # cp1252 can encode "é" but not the CJK: both are escaped, so the
         # bytes stay valid UTF-8 for a JSON consumer reading the pipe.
         ("cp1252", '{"labels":["caf\\u00e9 \\u62a5\\u544a"]}'),
+        # These encodings add a BOM; UTF-16 also encodes ASCII as wide bytes.
+        ("utf-8-sig", '{"labels":["caf\\u00e9 \\u62a5\\u544a"]}'),
+        ("utf-16", '{"labels":["caf\\u00e9 \\u62a5\\u544a"]}'),
     ],
 )
 def test_emit_json_survives_a_narrow_stdout_encoding(monkeypatch, encoding, expected):
