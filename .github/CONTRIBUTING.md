@@ -88,7 +88,7 @@ The same checks run automatically on every pull request. If the CI check fails, 
 
 - **Python code and comments**: English
 - **Frontend (WebUI)**: uses i18next for internationalization — add translation keys rather than hardcoding strings
-- **README**: `README.md` and its translations `README-zh.md`, `README-ja.md` and `README-id.md` stay line-for-line aligned. Make every README change in all four files in the same commit, with the same line count and the same line breaks. `tests/test_readme_translations.py` checks this in CI and names the first line that differs. If you cannot translate the change, put the English text at the same lines in the translations so it can be translated later. Do not leave those files unchanged.
+- **README**: `README.md` and its translations `README-zh.md`, `README-ja.md`, `README-id.md` and `README-ar.md` stay line-for-line aligned. Make every README change in all five files in the same commit, with the same line count and the same line breaks. `tests/test_readme_translations.py` checks this in CI and names the first line that differs. If you cannot translate the change, put the English text at the same lines in the translations so it can be translated later. Do not leave those files unchanged.
 
 ---
 
@@ -139,7 +139,7 @@ Set `LIGHTRAG_RUN_INTEGRATION=true` as an environment variable as an alternative
 - [ ] Pre-commit checks pass (`pre-commit run --all-files`)
 - [ ] Unit/integration tests extended or added where applicable (existing tests first; a new test function says in the PR which existing test it could not join)
 - [ ] Documentation updated if behavior changes
-- [ ] README changes applied to all four language versions (`README.md`, `-zh`, `-ja`, `-id`), line counts equal
+- [ ] README changes applied to all five language versions (`README.md`, `-zh`, `-ja`, `-id`, `-ar`), line counts equal
 - [ ] PR description explains the *why*, not just the *what*
 
 ---
