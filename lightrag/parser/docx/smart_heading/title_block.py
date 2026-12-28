@@ -734,7 +734,7 @@ def find_title_block_candidates(
             r = records[idx]
             real_heading_cache[idx] = (
                 r.outline_level_raw is not None
-                or _has_real_numbering(r.text, numbering_veto)
+                or _has_real_numbering(_cover_semantic_text(r), numbering_veto)
             )
         return real_heading_cache[idx]
 
