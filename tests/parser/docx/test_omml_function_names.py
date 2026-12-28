@@ -69,6 +69,12 @@ def _raw_function_xml(fname: str | None) -> str:
             "<m:limUpp><m:e><m:r><m:t>min</m:t></m:r></m:e></m:limUpp>",
             r"{\min\limits^{}}^{}_{}{x}",
         ),
+        # The space kept between the words of two runs stays out of a name.
+        (
+            "<m:limLow><m:e><m:r><m:t>li </m:t></m:r><m:r><m:t>m</m:t></m:r></m:e>"
+            "<m:lim><m:r><m:t>n</m:t></m:r></m:lim></m:limLow>",
+            r"\lim\limits_{n}^{}{x}",
+        ),
         # A name that yields no text is never replaced by an invented "sin".
         ("<m:r><m:t/></m:r>", r"{}^{}_{}{x}"),
         (None, r"{}^{}_{}{x}"),
@@ -132,6 +138,12 @@ def test_split_function_name_survives_docx_extraction(tmp_path, parts):
             "<m:limUpp><m:e><m:r><m:t>x</m:t></m:r></m:e>"
             "<m:lim><m:r><m:t>n</m:t></m:r></m:lim></m:limUpp>",
             r"\overset{n}{x}",
+        ),
+        # A script's base is looked up as a name the same way.
+        (
+            "<m:sSub><m:e><m:r><m:t>lo </m:t></m:r><m:r><m:t>g</m:t></m:r></m:e>"
+            "<m:sub><m:r><m:t>2</m:t></m:r></m:sub></m:sSub>",
+            r"{\log}_{2}",
         ),
     ],
 )
