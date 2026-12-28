@@ -117,11 +117,13 @@ async def test_results_are_sorted_by_score_not_provider_order(top_n):
     async def rerank_func(**_kwargs):
         return [
             {"index": 0, "relevance_score": 0.1},
+            # The provider returned the later of two tied hits first.
+            {"index": 3, "relevance_score": 0.5},
             {"index": 1, "relevance_score": 0.9},
             {"index": 2, "relevance_score": 0.5},
         ]
 
-    documents = [{"content": "low"}, {"content": "high"}, {"content": "mid"}]
+    documents = [{"content": text} for text in ("low", "high", "mid", "tied")]
 
     result = await apply_rerank_if_enabled(
         query="query",
@@ -130,8 +132,8 @@ async def test_results_are_sorted_by_score_not_provider_order(top_n):
         top_n=top_n,
     )
 
-    assert [d["content"] for d in result] == ["high", "mid", "low"][:top_n]
-    assert [d["rerank_score"] for d in result] == [0.9, 0.5, 0.1][:top_n]
+    assert [d["content"] for d in result] == ["high", "mid", "tied", "low"][:top_n]
+    assert [d["rerank_score"] for d in result] == [0.9, 0.5, 0.5, 0.1][:top_n]
 
 
 _MALFORMED_INDEXED_ROW = {
