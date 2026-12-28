@@ -7,7 +7,7 @@ from lightrag import LightRAG
 
 
 def insert_text(rag, file_path):
-    with open(file_path, mode="r") as f:
+    with open(file_path, mode="r", encoding="utf-8") as f:
         unique_contexts = json.load(f)
 
     retries = 0
