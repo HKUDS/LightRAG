@@ -33,7 +33,7 @@ from autogen import (
 )
 
 from lightrag import LightRAG, QueryParam
-from lightrag.llm.openai import gpt_4o_mini_complete, openai_embed
+from lightrag.llm.openai import openai_complete, openai_embed
 
 # --- Configuration ---
 
@@ -76,7 +76,9 @@ async def setup_lightrag() -> LightRAG:
     rag = LightRAG(
         working_dir=WORKING_DIR,
         embedding_func=openai_embed,
-        llm_model_func=gpt_4o_mini_complete,
+        llm_model_func=openai_complete,
+        llm_model_name="gpt-6-luna",
+        llm_model_kwargs={"reasoning_effort": "low"},
     )
     await rag.initialize_storages()
     await rag.ainsert(SAMPLE_TEXT)
@@ -108,15 +110,24 @@ def _run_async(coro):
 _rag_instance: LightRAG = None
 
 
+def create_llm_config() -> LLMConfig:
+    """Build the model configuration shared by the agents and the chat manager."""
+    model = os.environ.get("OPENAI_MODEL", "gpt-6-luna")
+    config = {
+        "model": model,
+        "api_key": os.environ["OPENAI_API_KEY"],
+        "api_type": "openai",
+    }
+    if model == "gpt-6-luna":
+        # AG2 uses Chat Completions here, where this model only accepts tools
+        # with reasoning turned off.
+        config["reasoning_effort"] = "none"
+    return LLMConfig(config)
+
+
 def create_agents():
     """Create AG2 agents with LightRAG tools."""
-    llm_config = LLMConfig(
-        {
-            "model": os.environ.get("OPENAI_MODEL", "gpt-4o-mini"),
-            "api_key": os.environ["OPENAI_API_KEY"],
-            "api_type": "openai",
-        }
-    )
+    llm_config = create_llm_config()
 
     researcher = AssistantAgent(
         name="Researcher",
@@ -226,13 +237,7 @@ def run_multiagent_query(user_proxy, researcher, analyst, writer, question: str)
 
     manager = GroupChatManager(
         groupchat=group_chat,
-        llm_config=LLMConfig(
-            {
-                "model": os.environ.get("OPENAI_MODEL", "gpt-4o-mini"),
-                "api_key": os.environ["OPENAI_API_KEY"],
-                "api_type": "openai",
-            }
-        ),
+        llm_config=create_llm_config(),
         is_termination_msg=lambda msg: "TERMINATE" in (msg.get("content") or ""),
     )
 

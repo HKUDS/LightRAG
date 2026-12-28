@@ -33,7 +33,7 @@ import asyncio
 import numpy as np
 
 from lightrag import LightRAG, QueryParam
-from lightrag.llm.openai import gpt_4o_mini_complete, openai_embed
+from lightrag.llm.openai import openai_complete, openai_embed
 from lightrag.utils import setup_logger, EmbeddingFunc
 
 
@@ -93,7 +93,9 @@ async def initialize_rag() -> LightRAG:
 
     rag = LightRAG(
         working_dir=WORKING_DIR,
-        llm_model_func=gpt_4o_mini_complete,
+        llm_model_func=openai_complete,
+        llm_model_name="gpt-6-luna",
+        llm_model_kwargs={"reasoning_effort": "low"},
         embedding_func=embedding_func_instance,
         # OpenSearch-backed storages
         kv_storage="OpenSearchKVStorage",
