@@ -184,10 +184,17 @@ def test_chunk_size_overlay_does_not_mutate_supplied_addon_params() -> None:
     A shared mapping reused for a second instance must not carry the first
     instance's resolved sizes, which would otherwise outrank the second
     instance's own ``chunk_token_size`` as an explicit addon_params value.
+    Nested values such as the R separator cascade must be detached too, so
+    runtime edits cannot reach back into the caller's config.
     """
     from lightrag.lightrag import LightRAG
 
-    supplied = {"chunker": {"fixed_token": {"split_by_character": "|"}}}
+    supplied = {
+        "chunker": {
+            "fixed_token": {"split_by_character": "|"},
+            "recursive_character": {"separators": ["\n\n", "\n"]},
+        }
+    }
 
     class _OverlayOwner:
         _apply_chunk_size_overlay = LightRAG._apply_chunk_size_overlay
@@ -202,10 +209,21 @@ def test_chunk_size_overlay_does_not_mutate_supplied_addon_params() -> None:
     second = _OverlayOwner(2000)
     second._apply_chunk_size_overlay()
 
-    assert supplied == {"chunker": {"fixed_token": {"split_by_character": "|"}}}
+    assert supplied == {
+        "chunker": {
+            "fixed_token": {"split_by_character": "|"},
+            "recursive_character": {"separators": ["\n\n", "\n"]},
+        }
+    }
     assert (first.chunk_token_size, second.chunk_token_size) == (500, 2000)
     first._addon_params["chunker"]["fixed_token"]["split_by_character"] = "#"
     assert second._addon_params["chunker"]["fixed_token"]["split_by_character"] == "|"
+    first._addon_params["chunker"]["recursive_character"]["separators"].append("x")
+    assert supplied["chunker"]["recursive_character"]["separators"] == ["\n\n", "\n"]
+    assert second._addon_params["chunker"]["recursive_character"]["separators"] == [
+        "\n\n",
+        "\n",
+    ]
 
 
 @pytest.mark.parametrize(
