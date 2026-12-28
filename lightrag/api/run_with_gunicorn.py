@@ -219,18 +219,10 @@ def main():
                 else get_env_value("WORKERS", DEFAULT_WOKERS, int)
             )
 
-            # Bind configuration prioritizes command line arguments
-            host = (
-                global_args.host
-                if global_args.host != "0.0.0.0"
-                else os.getenv("HOST", "0.0.0.0")
-            )
-            port = (
-                global_args.port
-                if global_args.port != 9621
-                else get_env_value("PORT", 9621, int)
-            )
-            gunicorn_config.bind = _gunicorn_bind(host, port)
+            # Bind configuration prioritizes command line arguments. global_args
+            # already falls back to HOST / PORT for a flag that was not given;
+            # reading them again would override "--host 0.0.0.0" / "--port 9621".
+            gunicorn_config.bind = _gunicorn_bind(global_args.host, global_args.port)
 
             # Log level configuration prioritizes command line arguments
             gunicorn_config.loglevel = (
