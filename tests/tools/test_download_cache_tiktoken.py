@@ -8,6 +8,7 @@ the offline guide said ``~/.tiktoken_cache`` — so the guide's
 
 import io
 import os
+import shlex
 import sys
 
 import pytest
@@ -128,3 +129,44 @@ def test_cli_reports_on_stdout_that_cannot_encode_status_marks(
     assert "Downloading cl100k_base... \\u2713 Done" in output
     assert "\\u2717 Failed: Unknown model or encoding 'no-such'" in output
     assert "Some downloads failed (1/2)" in output
+
+
+def test_offline_commands_quote_explicit_directory_with_spaces(
+    home, seen_cache_dirs, capsys
+):
+    # test_explicit_directory_is_expanded_and_used pins only where the files
+    # land, with a space-free path that cannot tell a quoted command apart.
+    download_cache.download_tiktoken_cache("~/offline cache", ["cl100k_base"])
+
+    expected = shlex.quote(str(home / "offline cache"))
+    tar_command = next(
+        line
+        for line in capsys.readouterr().out.splitlines()
+        if "tar -czf tiktoken_cache.tar.gz" in line
+    )
+    assert expected in tar_command
+
+
+def test_offline_commands_quote_default_directory_with_spaces(
+    home, monkeypatch, tmp_path, seen_cache_dirs, capsys
+):
+    # test_default_is_home_cache_not_temp_dir uses the space-free `home`
+    # fixture, so it cannot reach the `export TIKTOKEN_CACHE_DIR=` line with
+    # a path that needs quoting.
+    spaced_home = tmp_path / "home with spaces"
+    spaced_home.mkdir()
+    monkeypatch.setenv("HOME", str(spaced_home))
+    monkeypatch.setenv("USERPROFILE", str(spaced_home))
+
+    download_cache.download_tiktoken_cache(models=["cl100k_base"])
+
+    expected = shlex.quote(str(spaced_home / ".tiktoken_cache"))
+    output = capsys.readouterr().out.splitlines()
+    export_command = next(
+        line for line in output if "export TIKTOKEN_CACHE_DIR=" in line
+    )
+    tar_command = next(
+        line for line in output if "tar -czf tiktoken_cache.tar.gz" in line
+    )
+    assert expected in export_command
+    assert expected in tar_command
