@@ -733,7 +733,14 @@ def _emit_json(payload: Any, *, compact: bool) -> None:
         utf8 = codecs.lookup(encoding).name == "utf-8"
     except LookupError:
         utf8 = False
-    print(json.dumps(payload, ensure_ascii=not utf8, **dump_kwargs))
+    output = json.dumps(payload, ensure_ascii=not utf8, **dump_kwargs)
+    raw = getattr(sys.stdout, "buffer", None)
+    if not utf8 and raw is not None and not sys.stdout.isatty():
+        # A text encoder can add a BOM or wide bytes even for ASCII escapes.
+        sys.stdout.flush()
+        raw.write((output + "\n").encode("ascii"))
+    else:
+        print(output)
 
 
 async def _run(
