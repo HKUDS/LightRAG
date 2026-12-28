@@ -131,6 +131,31 @@ def test_expand_block_assigns_first_and_last_roles_to_glued_blocks():
         "TableRowSplit should not expose legacy table-fragment heading suffixes"
     )
 
+    # Re-splitting a glued block must protect the fragment containing
+    # the table slice. Exercise both a short anchor and greedy packing.
+    for bridge in ([], [{"text": "bridge", "is_table": False}]):
+        prose = {"text": "p" * 600, "is_table": False}
+        for edge, paragraphs, expected in (
+            (out[0], [prose, *bridge, out[0]["paragraphs"][-1]], ["none", "first"]),
+            (out[-1], [out[-1]["paragraphs"][0], *bridge, prose], ["last", "none"]),
+        ):
+            parts = _split_long_block(
+                paragraphs,
+                edge["heading"],
+                edge["parent_headings"],
+                edge["level"],
+                edge["table_chunk_role"],
+                tokenizer=tokenizer,
+                target_max=640,
+                target_ideal=512,
+                chunk_overlap_token_size=0,
+            )
+            assert [part["table_chunk_role"] for part in parts] == expected
+            for part, role in zip(parts, expected, strict=True):
+                text = "\n".join(p["text"] for p in part["paragraphs"])
+                assert ("<table " in text) == (role != "none")
+                assert part["tokens"] <= 640
+
 
 @pytest.mark.offline
 def test_expand_block_duplicates_short_text_between_oversized_tables():

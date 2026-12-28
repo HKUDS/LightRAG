@@ -1581,6 +1581,7 @@ def _split_long_block(
             ]
 
         sub_blocks: list[dict[str, Any]] = []
+        role_index = len(chunks_text) - 1 if table_chunk_role == "first" else 0
         for i, chunk_text in enumerate(chunks_text):
             stripped = chunk_text.strip()
             is_still_table = stripped.startswith("<table ") and stripped.endswith(
@@ -1592,10 +1593,9 @@ def _split_long_block(
                     parent_headings=parent_headings,
                     level=level,
                     paragraphs=[{"text": chunk_text, "is_table": is_still_table}],
-                    # Only the first sub-block keeps the inbound
-                    # table_chunk_role; the rest are text-only by
-                    # construction (mirrors the anchor-split path below).
-                    table_chunk_role=table_chunk_role if i == 0 else "none",
+                    # A first table slice follows its leading prose. A last
+                    # slice precedes its trailing prose. Protect the table end.
+                    table_chunk_role=(table_chunk_role if i == role_index else "none"),
                     tokenizer=tokenizer,
                     blockids=blockids,
                     # Keep the pin only on the first fragment (the cover); the
@@ -1660,9 +1660,9 @@ def _split_long_block(
     prev_idx = 0
     cur_heading = heading
     cur_parents = list(parent_headings)
-    # Only the first sub-block keeps the inbound table_chunk_role; the
-    # post-anchor sub-blocks are text-only by construction.
-    cur_role = table_chunk_role
+    # A first slice is the final paragraph and cannot itself be an
+    # anchor. Carry its role on the tail, including through recursion.
+    cur_role = "none" if table_chunk_role == "first" else table_chunk_role
     # Keep the pin only on the first emitted fragment (it carries the original
     # paragraphs[0] = the title cover); see the over-cap NOTE above.
     first_frag = True
@@ -1702,7 +1702,7 @@ def _split_long_block(
                 parent_headings=cur_parents,
                 level=level,
                 paragraphs=tail,
-                table_chunk_role=cur_role,
+                table_chunk_role="first" if table_chunk_role == "first" else cur_role,
                 tokenizer=tokenizer,
                 blockids=blockids,
                 is_title_block=is_title_block and first_frag,
