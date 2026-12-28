@@ -146,8 +146,10 @@ def extract_unique_contexts(input_directory, output_directory):
                         continue
                     try:
                         json_obj = json.loads(line)
-                        context = json_obj.get('context')
-                        if context and context not in unique_contexts_dict:
+                        if not isinstance(json_obj, dict):
+                            continue
+                        context = json_obj.get("context")
+                        if isinstance(context, str) and context:
                             unique_contexts_dict[context] = None
                     except json.JSONDecodeError as e:
                         print(f"JSON decoding error in file {filename} at line {line_number}: {e}")
