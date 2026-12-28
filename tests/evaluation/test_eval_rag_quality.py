@@ -520,6 +520,10 @@ async def test_run_completes_and_writes_valid_json_when_metrics_are_nan(
         name for name, value in returned_metrics.items() if module._is_nan(value)
     ] == [name for name, value in written_metrics.items() if value is None]
 
+    with json_path.with_suffix(".csv").open(newline="", encoding="utf-8") as file:
+        (row,) = csv.DictReader(file)
+    assert row["case_id"] == written["results"][0]["case_id"]
+
     # One run id names both artifacts of a run, and a second run finishing
     # in the same second gets its own pair instead of overwriting the first.
     await evaluator.run()

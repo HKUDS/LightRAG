@@ -272,9 +272,11 @@ offsets a newly failed case.
 
 If the dataset uses `case_id`, every test case must have a unique, non-blank
 string ID. A missing or `null` ID counts as absent. The evaluator validates IDs
-when loading the dataset and includes them in successful and failed JSON
-results. Keep the same ID for the same logical case across runs, since the
-comparator does not cross-check the question when matching by ID.
+when loading the dataset and includes them in both successful and failed
+results. CSV exports append a `case_id` column when the dataset provides IDs.
+Datasets without IDs keep their existing CSV columns. Keep the same ID for
+the same logical case across runs, since the comparator does not cross-check
+the question when matching by ID.
 
 
 
