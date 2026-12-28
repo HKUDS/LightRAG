@@ -134,6 +134,7 @@ _SCHEMA = {
             id="json-schema-without-schema-key",
         ),
         pytest.param({"response_format": _SCHEMA}, _SCHEMA, id="raw-schema"),
+        pytest.param({"response_format": {"type": "text"}}, None, id="plain-text"),
         pytest.param(
             {"format": "json", "response_format": {"type": "json_schema"}},
             "json",
@@ -144,4 +145,7 @@ _SCHEMA = {
 def test_response_format_maps_to_native_format(kwargs, expected_format):
     binding._normalize_ollama_response_format(kwargs)
 
-    assert kwargs == {"format": expected_format}
+    if expected_format is None:
+        assert kwargs == {}
+    else:
+        assert kwargs == {"format": expected_format}

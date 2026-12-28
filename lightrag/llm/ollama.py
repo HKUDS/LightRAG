@@ -155,9 +155,9 @@ def _normalize_ollama_response_format(kwargs: dict) -> None:
 
     Precedence: an explicit ``format`` value (Ollama's native field) wins over
     ``response_format`` — if ``format`` is already set, ``response_format`` is
-    dropped silently. Otherwise, ``{"type": "json_object"}`` maps to
-    ``format="json"`` and any other payload is passed through unchanged so
-    callers can supply JSON schemas directly.
+    dropped silently. Otherwise, ``{"type": "text"}`` leaves the native format
+    unset and ``{"type": "json_object"}`` maps to ``format="json"``. Callers
+    can also supply wrapped or raw JSON schemas.
     """
 
     response_format = kwargs.pop("response_format", None)
@@ -165,6 +165,8 @@ def _normalize_ollama_response_format(kwargs: dict) -> None:
         return
 
     if isinstance(response_format, dict):
+        if response_format.get("type") == "text":
+            return
         if response_format.get("type") == "json_object":
             kwargs["format"] = "json"
             return
