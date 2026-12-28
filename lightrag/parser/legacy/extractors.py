@@ -55,15 +55,27 @@ _DOCX_BLOCK_TAGS = frozenset({_W + "p", _W + "tbl"})
 _DOCX_BLOCK_WRAPPERS = frozenset({_W + "sdt", _W + "sdtContent", _W + "customXml"})
 _MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
 _M = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
+_A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 # Content below these is not text of its paragraph: deleted and moved-away
 # revisions, the pronunciation guide of ruby text, and text boxes.
 _DOCX_SKIPPED_INLINE = frozenset(
     {_W + "del", _W + "moveFrom", _W + "rt", _W + "txbxContent"}
 )
+_DOCX_SCRIPT_TAGS = {"superscript": "sup", "subscript": "sub"}
 # The children of a w:r that python-docx's run text is made of.
 _DOCX_RUN_TEXT_TAGS = frozenset(
     _W + tag for tag in ("t", "tab", "br", "cr", "noBreakHyphen", "ptab")
 )
+
+
+def _mark_script(text: str, tag: str | None) -> str:
+    """``text`` in ``<sup>`` / ``<sub>`` markup, as the native DOCX engine writes
+    it: without a mark, 10 to the power of 5 reads as the number 105.
+
+    ``tag`` is ``"sup"``, ``"sub"`` or None for text on the baseline. Blank text
+    is returned as is, so markup alone never counts as document text.
+    """
+    return f"<{tag}>{text}</{tag}>" if tag and text.strip() else text
 
 
 def _is_skipped_docx_control(sdt) -> bool:
@@ -137,7 +149,8 @@ def _docx_paragraph_text(paragraph) -> str:
     shows is read: the first ``mc:Choice``, or the ``mc:Fallback`` without one.
     A field nested inside another field's code has its cached result hidden:
     Word shows the outer result alone. An OMML equation is read as the LaTeX
-    the native walkers write, without their ``<equation>`` tag.
+    the native walkers write, without their ``<equation>`` tag. A superscript
+    or subscript run is marked like theirs (see :func:`_mark_script`).
     """
     from lightrag.parser.docx.fields import nested_field_results
 
@@ -197,6 +210,14 @@ def _collect_docx_inline_text(
             tag == _W + "sdt" and _is_skipped_docx_control(child)
         ):
             continue
+        elif tag == _W + "r":
+            run_parts: list[str] = []
+            _collect_docx_inline_text(child, run_parts, hidden)
+            align = child.find(f"{_W}rPr/{_W}vertAlign")
+            script = _DOCX_SCRIPT_TAGS.get(
+                align.get(_W + "val") if align is not None else None
+            )
+            parts.append(_mark_script("".join(run_parts), script))
         else:
             _collect_docx_inline_text(child, parts, hidden)
 
@@ -373,6 +394,23 @@ def _unwrap_pptx_alternate_content(shape_tree) -> None:
         shape_tree.remove(alternate)
 
 
+def _pptx_frame_text(frame) -> str:
+    """``TextFrame.text`` with superscript and subscript runs marked (see
+    :func:`_mark_script`): those whose ``baseline`` offset is above or below 0."""
+
+    def run_text(run) -> str:
+        properties = run.find(_A + "rPr")
+        baseline = "" if properties is None else properties.get("baseline", "")
+        if not baseline.strip("-0.%"):
+            return run.text
+        return _mark_script(run.text, "sub" if baseline.startswith("-") else "sup")
+
+    return "\n".join(
+        "".join(run_text(run) for run in paragraph._p.content_children)
+        for paragraph in frame.paragraphs
+    )
+
+
 def _extract_pptx(file_bytes: bytes) -> str:
     """Extract slide text and speaker notes, including tables and chart titles.
 
@@ -398,6 +436,8 @@ def _extract_pptx(file_bytes: bytes) -> str:
     A slide's speaker notes follow its own text: the notes page's body
     placeholder only, so its slide number, header, footer and date are left
     out. A slide without a notes page, or with empty notes, adds nothing.
+
+    Superscript and subscript text is marked (see :func:`_pptx_frame_text`).
     """
     from pptx import Presentation  # type: ignore
     from pptx.exc import InvalidXmlError
@@ -427,7 +467,7 @@ def _extract_pptx(file_bytes: bytes) -> str:
         if part.chart.has_title:
             title = part.chart.chart_title
             if title.has_text_frame:
-                text = title.text_frame.text
+                text = _pptx_frame_text(title.text_frame)
             else:
                 text = title.element.xpath("string(c:tx/c:strRef/c:strCache/c:pt/c:v)")
         line = text.replace("\v", "\n") + "\n" if text else ""
@@ -446,7 +486,9 @@ def _extract_pptx(file_bytes: bytes) -> str:
             elif getattr(shape, "has_table", False):
                 for row in shape.table.rows:
                     row_text = [
-                        "" if cell.is_spanned else _escape_table_cell(cell.text)
+                        ""
+                        if cell.is_spanned
+                        else _escape_table_cell(_pptx_frame_text(cell.text_frame))
                         for cell in row.cells
                     ]
                     if any(cell for cell in row_text):
@@ -458,10 +500,10 @@ def _extract_pptx(file_bytes: bytes) -> str:
                     continue
                 if isinstance(part, ChartPart):
                     yield chart_title_line(part)
-            elif hasattr(shape, "text"):
+            elif shape.has_text_frame:
                 # python-pptx reads a soft break (Shift+Enter) as "\v", which
                 # the pipeline's sanitizer deletes, gluing the words together.
-                yield shape.text.replace("\v", "\n") + "\n"
+                yield _pptx_frame_text(shape.text_frame).replace("\v", "\n") + "\n"
 
     def slide_text(slide) -> Iterator[str]:
         yield from iter_text(slide.shapes)
@@ -474,7 +516,7 @@ def _extract_pptx(file_bytes: bytes) -> str:
             notes_slide = slide.notes_slide
             _unwrap_pptx_alternate_content(notes_slide.shapes.element)
             frame = notes_slide.notes_text_frame
-            notes = frame.text if frame is not None else ""
+            notes = _pptx_frame_text(frame) if frame is not None else ""
             if notes:
                 yield notes.replace("\v", "\n") + "\n"
 
@@ -1175,6 +1217,7 @@ _HTML_ROW_GROUPS = frozenset({"thead", "tbody", "tfoot"})
 _HTML_MAX_SPANNED_COLUMNS = 100
 # RCDATA elements: their content is text, never markup.
 _HTML_RCDATA_TAGS = ("textarea", "title")
+_HTML_SCRIPT_TAGS = frozenset({"sup", "sub"})
 # The whitespace a browser collapses (ASCII whitespace), plus the no-break
 # space, which renders as one space. Other spaces, such as the ideographic
 # space U+3000 that indents CJK paragraphs, are text and are kept.
@@ -1221,6 +1264,10 @@ class _HtmlTextExtractor(HTMLParser):
         self._pre_depth = 0
         self._pre_opened = False
         self._in_rcdata = False
+        self._scripts: list[str] = []  # open <sup> / <sub> elements
+        # The one the last part closes, if any: text that continues it goes
+        # before that closing tag.
+        self._closed_script: str | None = None
         self._row_has_text = False
         self._column = 0  # column of the current cell
         self._next_column = 0
@@ -1272,6 +1319,11 @@ class _HtmlTextExtractor(HTMLParser):
         if self._skipped_depth:
             return
         self._in_rcdata = tag in _HTML_RCDATA_TAGS
+        if tag in _HTML_SCRIPT_TAGS:
+            self._scripts.append(tag)
+        elif tag != "br" and (tag in ("td", "th") or tag in _HTML_BLOCK_TAGS):
+            # An unclosed <sup> must not mark the rest of the page.
+            self._scripts.clear()
         if tag in ("td", "th"):
             self._start_cell(attrs)
         elif tag in _HTML_BLOCK_TAGS:
@@ -1309,6 +1361,12 @@ class _HtmlTextExtractor(HTMLParser):
             return
         if tag in _HTML_RCDATA_TAGS:
             self._in_rcdata = False
+        if tag in _HTML_SCRIPT_TAGS:
+            if tag in self._scripts:
+                while self._scripts.pop() != tag:
+                    pass
+        elif tag != "br" and (tag in ("td", "th") or tag in _HTML_BLOCK_TAGS):
+            self._scripts.clear()
         if tag in _HTML_BLOCK_TAGS:
             self._break_line(tag)
             if tag in _HTML_ROW_GROUPS:
@@ -1353,7 +1411,16 @@ class _HtmlTextExtractor(HTMLParser):
             trailing = " " if data[-1] in _HTML_SPACES else ""
         self._pre_opened = False
         if text:
-            self.parts += (self._separator + "\t" * self._tabs, text)
+            script = self._scripts[-1] if self._scripts and text.strip() else None
+            separator = self._separator + "\t" * self._tabs
+            if script and script == self._closed_script and separator in ("", " "):
+                self.parts.pop()
+                self.parts += (separator, text, f"</{script}>")
+            elif script:
+                self.parts += (separator, f"<{script}>", text, f"</{script}>")
+            else:
+                self.parts += (separator, text)
+            self._closed_script = script
             self._separator = trailing
             self._tabs = 0
             self._row_has_text = True
@@ -1369,6 +1436,9 @@ def _extract_html(file_bytes: bytes) -> str:
     Blocks inside one table cell keep their line breaks instead of being
     escaped like a DOCX cell: pages laid out with tables hold whole documents
     in a cell.
+
+    Superscript and subscript text keeps its ``<sup>`` / ``<sub>`` tags: without
+    them, 10 to the power of 5 reads as the number 105.
 
     Character references are decoded, in <title> and <textarea> too. The first
     line keeps its indentation when it comes from a ``<pre>``.

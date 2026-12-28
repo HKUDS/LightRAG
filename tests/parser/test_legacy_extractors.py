@@ -464,6 +464,12 @@ def test_extract_text_xlsx_never_indexes_data_table_formula_object(cached_value)
     assert " object at 0x" not in text
 
 
+def _add_superscript(paragraph, text):
+    run = paragraph.add_run()
+    run.text = text
+    run.font._element.set("baseline", "30000")
+
+
 @pytest.mark.offline
 @pytest.mark.parametrize("group_depth", [0, 1, 2])
 def test_extract_text_pptx_preserves_grouped_text_and_order(group_depth):
@@ -520,6 +526,18 @@ def test_extract_text_pptx_preserves_grouped_text_and_order(group_depth):
     )
     shapes.element.append(ink)
     wrap_alternate(ink, requires="p14")
+    # Text off the baseline is marked: 10 to the power of 5 is not 105.
+    scripts = add_text(shapes, "").text_frame.paragraphs[0]
+    for text, baseline in (
+        ("10", None),
+        ("5", "30000"),
+        (" CO", "0"),
+        ("2", "-25000"),
+    ):
+        run = scripts.add_run()
+        run.text = text
+        if baseline is not None:
+            run.font._element.set("baseline", baseline)
     add_text(shapes, "Group sibling")
     # A text shape that is neither a text box nor has a geometry: python-pptx
     # cannot classify it, but its text must still be extracted. If the guard
@@ -539,6 +557,7 @@ def test_extract_text_pptx_preserves_grouped_text_and_order(group_depth):
     assert extract_text(file_bytes.getvalue(), "pptx") == (
         "Before\nGrouped paragraph\nSecond paragraph\nSoft break\n\n"
         "Energy:\nat rest\nWrapped group\nOnly fallback\n"
+        "10<sup>5</sup> CO<sub>2</sub>\n"
         "Group sibling\nUnclassified shape\nAfter\nNext slide\n"
     )
 
@@ -558,6 +577,7 @@ def test_extract_text_pptx_reads_tables_and_chart_titles_in_shape_order():
     table.cell(0, 1).text = "hidden"
     table.cell(0, 2).text = "Notes"
     table.cell(1, 0).text = "Latency"
+    _add_superscript(table.cell(1, 0).text_frame.paragraphs[0], "a")
     table.cell(1, 1).text = "12\tms"
     table.cell(1, 2).text = "p95\np99\vtail\\ref"
     # All-empty trailing row must not emit blank tab lines.
@@ -584,7 +604,9 @@ def test_extract_text_pptx_reads_tables_and_chart_titles_in_shape_order():
         ).chart
 
     add_chart()  # A chart without a title contributes no line.
-    add_chart().chart_title.text_frame.text = "Units sold\vQuarterly"
+    title = add_chart().chart_title.text_frame
+    title.text = "Units sold\vQuarterly"
+    _add_superscript(title.paragraphs[0], "b")
     linked = add_chart().chart_title
     linked.element.insert(
         0,
@@ -620,9 +642,9 @@ def test_extract_text_pptx_reads_tables_and_chart_titles_in_shape_order():
     assert extract_text(file_bytes.getvalue(), "pptx") == (
         "Heading\n"
         "Metric\t\tNotes\n"
-        "Latency\t12&emsp;&emsp;ms\tp95<br>p99<br>tail\\\\ref\n"
+        "Latency<sup>a</sup>\t12&emsp;&emsp;ms\tp95<br>p99<br>tail\\\\ref\n"
         "Wrapped table\n"
-        "Units sold\nQuarterly\nProjected units\nFooter\n"
+        "Units sold\nQuarterly<sup>b</sup>\nProjected units\nFooter\n"
     )
 
 
@@ -668,6 +690,7 @@ def test_extract_text_pptx_includes_speaker_notes_after_each_slide():
     slide.notes_slide.notes_text_frame.text = (
         "Growth came from the Pune launch,\vnot from pricing."
     )
+    _add_superscript(slide.notes_slide.notes_text_frame.paragraphs[0], "c")
     # A slide without notes (and one with an empty notes slide) adds nothing.
     bare = presentation.slides.add_slide(presentation.slide_layouts[6])
     bare.shapes.add_textbox(0, 0, Inches(2), Inches(1)).text = "No notes"
@@ -685,7 +708,7 @@ def test_extract_text_pptx_includes_speaker_notes_after_each_slide():
 
     assert extract_text(file_bytes.getvalue(), "pptx") == (
         "Q3 results\nRevenue up 12%\n"
-        "Growth came from the Pune launch,\nnot from pricing.\n"
+        "Growth came from the Pune launch,\nnot from pricing.<sup>c</sup>\n"
         "No notes\nEmpty notes\nWrapped notes\nMass and energy\n"
     )
 
@@ -880,6 +903,14 @@ def test_extract_text_docx_reads_runs_nested_in_a_paragraph():
         '<w:r><w:t>p</w:t><w:sym w:font="Symbol" w:char="F0A3"/>'
         '<w:t>0.05 and A</w:t><w:sym w:font="Symbol" w:char="F0B1"/><w:t>B</w:t></w:r>',
         '<w:r><w:t>done </w:t><w:sym w:font="Wingdings" w:char="F0FC"/></w:r>',
+        # Marked like the native walkers do: 10 to the power of 5 is not 105.
+        # A blank run gets no markup, and "baseline" is ordinary text.
+        _run("10")
+        + '<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>5</w:t></w:r>'
+        + '<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr>'
+        + '<w:t xml:space="preserve"> </w:t></w:r>'
+        + '<w:r><w:rPr><w:vertAlign w:val="baseline"/></w:rPr><w:t>CO</w:t></w:r>'
+        + '<w:r><w:rPr><w:vertAlign w:val="subscript"/></w:rPr><w:t>2</w:t></w:r>',
         # An equation, inline or on its own line, is read as the LaTeX the
         # native walkers write, without their tag.
         _run("Energy ")
@@ -914,6 +945,7 @@ def test_extract_text_docx_reads_runs_nested_in_a_paragraph():
     assert extract_text(_built_docx_bytes(build), "docx") == (
         "Signed by Jane Doe\nDose: 20 mg\nUpdated 2024-05-01\nReutlingen"
         "\np\u22640.05 and A\u00b1B\ndone "
+        "\n10<sup>5</sup> CO<sub>2</sub>"
         "\nEnergy E=m{c}^{2} holds"
         "\na\\leq b\\triangleq c"
         "\nx=2\nx+9=3"
@@ -1677,6 +1709,17 @@ _HTML_CASES = {
         "<p>a<i>b</i>c, <a href='x'>link</a>.<br>1 &lt; 2&nbsp;&nbsp;3</p>"
         "<p>\u3000\u3000\u6bb5\u3000\u843d</p>",
         "abc, link.\n1 < 2 3\n\u3000\u3000\u6bb5\u3000\u843d",
+    ),
+    # Without the tags, 10 to the power of 5 is the number 105. Markup inside a
+    # <sup> does not split it, an empty one adds nothing, and an unclosed one
+    # ends with its block or cell.
+    "superscripts_and_subscripts_keep_their_tags": (
+        "html",
+        "<p>10<sup>5</sup> H<sub>2</sub>O<sup></sup> x<sup>i<sub>j</sub>k</sup>"
+        "<sup><a href='#n'><i>[</i>1<i>]</i></a></sup> end"
+        "<p>7<sup>2<p>8<table><tr><td>m<sup>3<td>9</table>",
+        "10<sup>5</sup> H<sub>2</sub>O x<sup>i</sup><sub>j</sub><sup>k[1]</sup> end"
+        "\n7<sup>2</sup>\n8\nm<sup>3</sup>\t9",
     ),
     "table_rows_keep_their_columns": (
         "html",
