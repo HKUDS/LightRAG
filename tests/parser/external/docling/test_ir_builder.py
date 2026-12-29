@@ -262,11 +262,12 @@ def test_docling_adapter_preserves_docling_heading_level(tmp_path: Path) -> None
 
 
 def test_docling_adapter_merges_payloads_under_heading(tmp_path: Path) -> None:
+    example = "Examples: {{TBL:tb1}} and {{IMG:im3}}"
     texts = [
         _text_item(
             label="section_header", text="Section", level=1, self_ref="#/texts/0"
         ),
-        _text_item(label="text", text="Inline body line.", self_ref="#/texts/1"),
+        _text_item(label="text", text=example, self_ref="#/texts/1"),
     ]
     tables = [
         {
@@ -311,10 +312,13 @@ def test_docling_adapter_merges_payloads_under_heading(tmp_path: Path) -> None:
     assert len(ir.blocks) == 1
     block = ir.blocks[0]
     template = block.content_template
-    # one of each placeholder appears in source order
-    assert "{{TBL:tb1}}" in template
-    assert "{{IMG:im2}}" in template
-    assert template.index("{{TBL:tb1}}") < template.index("{{IMG:im2}}")
+    # The writer must expand just the generated markers, in source order.
+    table_key = block.tables[0].placeholder_key
+    drawing_key = block.drawings[0].placeholder_key
+    assert table_key != "tb1"
+    assert drawing_key != "im3"
+    assert example in template
+    assert template.endswith(f"{{{{TBL:{table_key}}}}}\n{{{{IMG:{drawing_key}}}}}")
     assert len(block.tables) == 1
     assert block.tables[0].rows == [["A", "B"]]
     assert len(block.drawings) == 1

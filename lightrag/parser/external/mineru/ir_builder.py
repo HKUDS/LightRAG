@@ -81,6 +81,7 @@ from lightrag.sidecar.ir import (
     IRPosition,
     IRTable,
 )
+from lightrag.sidecar.placeholders import PLACEHOLDER_TOKEN_RE
 from lightrag.utils import logger
 
 
@@ -193,12 +194,34 @@ class MinerUIRBuilder:
         assets: list[AssetSpec] = []
         seen_assets: dict[str, str] = {}  # ref → suggested_name
         doc_title = ""
+
+        # Reserve literal keys before allocating any placeholders. Besides
+        # ordinary text, lists, code and the captions of empty tables can
+        # contribute source text to a block after the payload it describes.
+        source_keys = {
+            match.group(2)
+            for item in content_list
+            if isinstance(item, dict)
+            for text in (
+                _coerce_text(item),
+                *_as_str_list(item.get("list_items")),
+                *_as_str_list(item.get("code_caption")),
+                *_as_str_list(item.get("code_body")),
+                *_as_str_list(item.get("code_footnote")),
+                *_as_str_list(item.get("caption") or item.get("table_caption")),
+                *_as_str_list(item.get("table_footnote") or item.get("footnotes")),
+            )
+            for match in PLACEHOLDER_TOKEN_RE.finditer(text)
+        }
         placeholder_counter = 0
 
         def _next_key(prefix: str) -> str:
             nonlocal placeholder_counter
-            placeholder_counter += 1
-            return f"{prefix}{placeholder_counter}"
+            while True:
+                placeholder_counter += 1
+                key = f"{prefix}{placeholder_counter}"
+                if key not in source_keys:
+                    return key
 
         # Heading hierarchy stack of (level, heading) with strictly increasing
         # levels, so it holds only true ancestors even when levels skip or
