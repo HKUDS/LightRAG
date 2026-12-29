@@ -15,10 +15,12 @@ These tests guard:
 * each description is encoded exactly once per map-reduce iteration
   (the perf property the memoization introduced),
 * the no-LLM join of a short list is decided on the bare texts it stores, and
-* a description the prompt trim does drop is logged.
+* an oversize description is cut to fit the prompt, never sent as an empty
+  list, and whatever is cut or left out is logged.
 """
 
 import json
+import string
 from unittest.mock import AsyncMock
 
 import pytest
@@ -140,40 +142,115 @@ async def test_short_list_whose_bare_texts_fit_is_joined_without_llm():
     assert mock_extract.await_count == 0
 
 
+# 52 characters: its prompt line overflows every window used below.
+_LONG = string.ascii_letters
+
+
 @pytest.mark.offline
 @pytest.mark.asyncio
-async def test_oversize_descriptions_left_out_of_the_prompt_are_logged(
-    lightrag_log_records,
+@pytest.mark.parametrize(
+    "descriptions, window, prompted, loss",
+    [
+        # 25 + 24 tokens in 30: half the window cannot hold the 20-token JSON
+        # wrapper, so the leading description that fits whole is kept.
+        pytest.param(
+            ["alpha", "beta"],
+            30,
+            ["alpha"],
+            "1 of 2 descriptions exceed summary_context_size (30 tokens) and "
+            "are left out of the summary",
+            id="no-room-to-cut",
+        ),
+        # beta's line takes 24 of 60 tokens, which leaves 16 characters.
+        pytest.param(
+            [_LONG, "beta"],
+            60,
+            [_LONG[:16], "beta"],
+            "1 of 2 descriptions were cut to fit summary_context_size (60 tokens)",
+            id="oversize-first",
+        ),
+        pytest.param(
+            ["beta", _LONG],
+            60,
+            ["beta", _LONG[:16]],
+            "1 of 2 descriptions were cut to fit summary_context_size (60 tokens)",
+            id="oversize-last",
+        ),
+        pytest.param(
+            [_LONG, _LONG[::-1]],
+            60,
+            [_LONG[:10], _LONG[::-1][:10]],
+            "2 of 2 descriptions were cut to fit summary_context_size (60 tokens)",
+            id="both-oversize",
+        ),
+        # Each quote is two characters once JSON-escaped.
+        pytest.param(
+            ['"' * 52, "beta"],
+            60,
+            ['"' * 8, "beta"],
+            "1 of 2 descriptions were cut to fit summary_context_size (60 tokens)",
+            id="json-escapes",
+        ),
+    ],
+)
+async def test_oversize_descriptions_are_cut_to_fit_and_the_loss_is_logged(
+    lightrag_log_records, descriptions, window, prompted, loss
 ):
-    """Two descriptions whose lines (25 + 24 tokens) overflow a 30-token window
-    reach the final call together (a merge count of 2 rules out the plain
-    join); its trim keeps only the first, and the loss must be logged rather
-    than silent."""
+    """Two descriptions whose lines overflow the window reach the final call
+    together (a merge count of 2 rules out the plain join). The trim used to
+    keep only whole leading lines, so an oversize first description left the
+    LLM an empty list, and its answer replaced both descriptions."""
     from lightrag.operate import _handle_entity_relation_summary
 
     mock_extract = AsyncMock(side_effect=["SUM_ONE"])
     global_config, _ = _make_chunking_config(mock_extract)
-    global_config["summary_context_size"] = 30
+    global_config["summary_context_size"] = window
     global_config["force_llm_summary_on_merge"] = 2
 
-    description, llm_was_used = await _handle_entity_relation_summary(
+    result = await _handle_entity_relation_summary(
         "Entity",
         "TEST_ENTITY",
-        ["alpha", "beta"],
+        descriptions,
         "<SEP>",
         global_config,
         llm_response_cache=None,
     )
 
     (prompt,) = [call.args[0] for call in mock_extract.await_args_list]
-    assert ("alpha" in prompt, "beta" in prompt) == (True, False)
-    assert (description, llm_was_used) == ("SUM_ONE", True)
-    warnings = [
+    assert [
+        json.loads(line)["Description"]
+        for line in prompt.splitlines()
+        if line.startswith('{"Description": ')
+    ] == prompted
+    assert result == ("SUM_ONE", True)
+    losses = [
         record.getMessage()
         for record in lightrag_log_records
-        if "left out of the summary" in record.getMessage()
+        if "summary_context_size" in record.getMessage()
     ]
-    assert warnings == [
-        "Summarizing Entity:TEST_ENTITY: 1 of 2 descriptions exceed "
-        "summary_context_size (30 tokens) and are left out of the summary"
-    ]
+    assert losses == [f"Summarizing Entity:TEST_ENTITY: {loss}"]
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_window_too_small_for_any_description_fails_the_merge():
+    """When no description fits at all, the merge fails and the LLM is not
+    asked to summarize an empty list."""
+    from lightrag.operate import _handle_entity_relation_summary
+
+    mock_extract = AsyncMock(side_effect=["SUM_ONE"])
+    global_config, _ = _make_chunking_config(mock_extract)
+    global_config["summary_context_size"] = 15
+    global_config["force_llm_summary_on_merge"] = 2
+
+    with pytest.raises(ValueError, match="too small to summarize Entity:TEST_ENTITY"):
+        await _handle_entity_relation_summary(
+            "Entity",
+            "TEST_ENTITY",
+            ["alpha", "beta"],
+            "<SEP>",
+            global_config,
+            llm_response_cache=None,
+        )
+
+    assert mock_extract.await_count == 0
