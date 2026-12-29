@@ -18,8 +18,8 @@ only when a caller actually uses the hf binding, and CI's offline test job
 (.github/workflows/tests.yml) never installs them. So both are stubbed here:
 transformers with a bare placeholder (unused by hf_embed() itself), and
 torch with a minimal, numpy-backed FakeTensor that implements exactly the
-tensor operations hf_embed()'s pooling step performs (unsqueeze, elementwise
-multiply, sum(dim=), clamp_min, divide, dtype comparison, detach/cpu/numpy).
+tensor operations hf_embed()'s pooling step performs (unsqueeze, masked_fill,
+sum(dim=), clamp_min, divide, dtype comparison, detach/cpu/numpy).
 
 FakeTensor backs most dtypes with float64 (ample precision, so ordinary
 correctness assertions aren't sensitive to rounding). The one exception is
@@ -93,8 +93,11 @@ class FakeTensor:
     def mean(self, dim):
         return FakeTensor(self.array.mean(axis=dim), self.dtype)
 
-    def __mul__(self, other):
-        return FakeTensor(self.array * other.array, self.dtype)
+    def __eq__(self, other):
+        return self.array == other
+
+    def masked_fill(self, mask, value):
+        return FakeTensor(np.where(mask, value, self.array), self.dtype)
 
     def __truediv__(self, other):
         return FakeTensor(self.array / other.array, self.dtype)
@@ -215,6 +218,8 @@ async def test_same_text_gets_the_same_embedding_regardless_of_batch_padding(
     rng = np.random.default_rng(0)
     real_tokens = randn(1, 3, dim, rng=rng)
     pad_tokens = full((1, 3, dim), 5.0)  # distinct, non-zero padding
+    # A padded query with no visible keys can produce non-finite attention outputs.
+    pad_tokens.array[0, 0, :2] = [np.nan, np.inf]
 
     hidden_alone = real_tokens
     hidden_batched = cat([real_tokens, pad_tokens], dim=1)

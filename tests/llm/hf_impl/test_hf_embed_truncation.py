@@ -69,8 +69,11 @@ class FakeTensor:
     def clamp_min(self, value):
         return FakeTensor(np.clip(self.array, a_min=value, a_max=None), self.dtype)
 
-    def __mul__(self, other):
-        return FakeTensor(self.array * other.array, self.dtype)
+    def __eq__(self, other):
+        return self.array == other
+
+    def masked_fill(self, mask, value):
+        return FakeTensor(np.where(mask, value, self.array), self.dtype)
 
     def __truediv__(self, other):
         return FakeTensor(self.array / other.array, self.dtype)
