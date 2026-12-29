@@ -1158,7 +1158,7 @@ def _extract_ipynb(file_bytes: bytes) -> str:
 
 # Elements whose content a browser does not show as page text.
 _HTML_SKIPPED_TAGS = frozenset(
-    "iframe noembed noframes noscript script style template".split()
+    "datalist iframe noembed noframes noscript script style template".split()
 )
 # Elements that start and end on a line of their own. Table cells are handled
 # separately: they are joined by tabs.

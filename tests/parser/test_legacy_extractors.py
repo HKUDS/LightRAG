@@ -1670,6 +1670,13 @@ _HTML_CASES = {
         "<template><p>row</p></template></body></html>",
         "Leave policy\nStaff get 24 days & 2 floating holidays.",
     ),
+    "datalist_suggestions_are_not_page_text": (
+        "html",
+        "<p>Plan: Basic</p><input list='plans'><datalist id='plans'>"
+        "<option>Pro<option>Enterprise</datalist>"
+        "<p>Billing</p><select><option>Monthly</option></select>",
+        "Plan: Basic\nBilling\nMonthly",
+    ),
     # A no-break space renders as a space; the ideographic space that indents
     # a CJK paragraph is text, not collapsible whitespace.
     "inline_tags_do_not_split_words": (
