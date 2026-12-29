@@ -45,6 +45,7 @@ from lightrag.utils import (
     split_string_by_multi_markers,
     acount_tokens,
     atruncate_list_by_token_size,
+    truncate_list_by_token_size,
     run_in_tokenizer_executor,
     compute_args_hash,
     resolve_user_prompt,
@@ -463,6 +464,81 @@ def _summary_description_line(description: str) -> str:
     return json.dumps({"Description": description}, ensure_ascii=False)
 
 
+def _cut_description_to_line(
+    description: str, max_line_tokens: int, tokenizer: Tokenizer
+) -> str:
+    """Longest found prefix whose prompt line fits, "" when no text does."""
+
+    def line_tokens(text: str) -> int:
+        return len(tokenizer.encode(_summary_description_line(text) + "\n"))
+
+    room = max_line_tokens - line_tokens("")
+    budget = room
+    while budget > 0:
+        try:
+            span = tokenizer.truncate_by_token_limit(description, budget)
+        except TokenBudgetError:
+            return ""
+        text = description[: span.end].rstrip()
+        used = line_tokens(text) - line_tokens("")
+        if used <= room:
+            return text
+        # JSON escapes (quotes, backslashes, line breaks) made the line longer
+        # than the bare text: scale the budget down by how much it overflowed.
+        budget = min(budget - 1, budget * room // used)
+    return ""
+
+
+def _fit_descriptions_to_summary_window(
+    descriptions: list[str], window: int, tokenizer: Tokenizer
+) -> tuple[list[str], int]:
+    """Fit descriptions into the summary prompt; return them and the cut count.
+
+    Run in the tokenizer executor. When the prompt lines overflow ``window``,
+    the longest descriptions are cut to an equal share of what the shorter ones
+    leave, so every description still reaches the LLM. Dropping whole lines
+    from the tail instead would leave nothing at all once the first line alone
+    overflows, and the summary replaces everything it was asked to merge.
+
+    When a share is too small to hold any text, falls back to the leading
+    descriptions that fit whole, which can be none.
+    """
+
+    def leading(items: list[str]) -> list[str]:
+        return truncate_list_by_token_size(
+            items,
+            key=_summary_description_line,
+            separator="\n",
+            max_token_size=window,
+            tokenizer=tokenizer,
+        )
+
+    whole = leading(descriptions)
+    if len(whole) == len(descriptions):
+        return whole, 0
+
+    sizes = [
+        len(tokenizer.encode(_summary_description_line(description) + "\n"))
+        for description in descriptions
+    ]
+    fitted = list(descriptions)
+    cut_count = 0
+    room = window
+    shortest_first = sorted(range(len(descriptions)), key=sizes.__getitem__)
+    for position, index in enumerate(shortest_first):
+        share = room // (len(descriptions) - position)
+        if sizes[index] > share:
+            fitted[index] = _cut_description_to_line(
+                descriptions[index], share, tokenizer
+            )
+            if not fitted[index]:
+                return whole, 0
+            cut_count += 1
+        room -= min(sizes[index], share)
+
+    return leading(fitted), cut_count
+
+
 async def _handle_entity_relation_summary(
     description_type: str,
     entity_or_relation_name: str,
@@ -683,16 +759,27 @@ async def _summarize_descriptions(
     tokenizer = global_config["tokenizer"]
     summary_context_size = global_config["summary_context_size"]
 
-    # Use truncate_list_by_token_size for length truncation
-    truncated_descriptions = await atruncate_list_by_token_size(
+    truncated_descriptions, cut_count = await run_in_tokenizer_executor(
+        _fit_descriptions_to_summary_window,
         description_list,
-        key=_summary_description_line,
-        separator="\n",
-        max_token_size=summary_context_size,
-        tokenizer=tokenizer,
+        summary_context_size,
+        tokenizer,
     )
     # The map phase sizes groups to fit, so a trim here means an oversize
     # description (a forced pair, or a final list of two): say what is lost.
+    if cut_count:
+        logger.warning(
+            f"Summarizing {description_type}:{description_name}: {cut_count} of "
+            f"{len(description_list)} descriptions were cut to fit "
+            f"summary_context_size ({summary_context_size} tokens)"
+        )
+    # Asked to summarize an empty list, the LLM still answers, and that answer
+    # would replace every description. Fail the merge instead.
+    if not truncated_descriptions:
+        raise ValueError(
+            f"summary_context_size ({summary_context_size} tokens) is too small to "
+            f"summarize {description_type}:{description_name}: no description fits"
+        )
     dropped = len(description_list) - len(truncated_descriptions)
     if dropped:
         logger.warning(
