@@ -442,7 +442,9 @@ async def hf_embed(
             # is unchanged.
             mask = attention_mask.unsqueeze(-1).to(torch.float32)
             hidden_fp32 = outputs.last_hidden_state.to(torch.float32)
-            summed = (hidden_fp32 * mask).sum(dim=1)
+            # A fully masked attention row can contain NaNs even at padding
+            # positions. Multiplying by zero would propagate them into the mean.
+            summed = hidden_fp32.masked_fill(mask == 0, 0.0).sum(dim=1)
             counts = mask.sum(dim=1).clamp_min(1)
             embeddings = (summed / counts).to(outputs.last_hidden_state.dtype)
 

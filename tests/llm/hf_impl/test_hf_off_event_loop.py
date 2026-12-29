@@ -580,7 +580,7 @@ async def test_hf_embed_runs_forward_pass_off_the_event_loop_thread(hf_module):
         def to(self, target):
             return self
 
-        def __mul__(self, other):
+        def masked_fill(self, mask, value):
             return self
 
         def sum(self, dim):
@@ -657,7 +657,7 @@ async def test_hf_embed_runs_cpu_conversion_off_the_event_loop_thread(hf_module)
         def to(self, target):
             return self
 
-        def __mul__(self, other):
+        def masked_fill(self, mask, value):
             return self
 
         def sum(self, dim):
@@ -730,7 +730,7 @@ async def test_hf_embed_logs_and_repropagates_cancellation(hf_module, monkeypatc
         def to(self, target):
             return self
 
-        def __mul__(self, other):
+        def masked_fill(self, mask, value):
             return self
 
         def sum(self, dim):
@@ -818,7 +818,7 @@ async def test_hf_embed_serializes_concurrent_forward_passes(hf_module):
         def to(self, target):
             return self
 
-        def __mul__(self, other):
+        def masked_fill(self, mask, value):
             return self
 
         def sum(self, dim):
