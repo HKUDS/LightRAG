@@ -43,6 +43,9 @@ def extract_queries(file_path):
 
     queries = re.findall(r"- Question \d+: (.+)", data)
 
+    if not queries:
+        raise ValueError(f"{file_path}: no '- Question N: ...' lines found")
+
     return queries
 
 
