@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import numbers
+
 
 MIN_RAG_QUERY_WEIGHT = 3
 
@@ -80,21 +82,37 @@ class RAGQueryTooShortError(QueryValidationError):
 
 
 class QueryTopKError(QueryValidationError):
-    """Raised when ``top_k`` or ``chunk_top_k`` asks for fewer than one item."""
+    """Raised when ``top_k`` or ``chunk_top_k`` is not a positive integer."""
+
+
+def _is_positive_integer(value: object) -> bool:
+    # ``numbers.Integral`` also covers NumPy integers, which are not ``int``
+    # subclasses; ``bool`` is one, and ``True`` asking for one item is a
+    # caller bug, not a size.
+    return (
+        isinstance(value, numbers.Integral)
+        and not isinstance(value, bool)
+        and value >= 1
+    )
 
 
 def validate_query_top_k(top_k: int, chunk_top_k: int | None) -> None:
-    """Reject a retrieval size below 1 before any storage is queried.
+    """Reject a retrieval size that is not a positive integer.
 
     A non-positive size selects nothing meaningful, and the vector backends
     disagree on it (an error, an empty result, or every stored row), so it is
-    refused here rather than left to the backend. ``chunk_top_k`` may be
-    ``None``, which means "use ``top_k``".
+    refused here rather than left to the backend. A non-integer size is
+    refused for the same reason: ``QueryParam`` is a plain dataclass, so a
+    direct caller can pass ``2.5``, ``True``, ``nan`` or ``inf`` past the
+    annotation, and each then fails (or silently retrieves one item) at a
+    different depth in a backend or a slice instead of here. ``chunk_top_k``
+    may be ``None``, which means "use ``top_k``".
+    """
     """
 
-    if top_k is None or top_k < 1:
+    if not _is_positive_integer(top_k):
         raise QueryTopKError(f"top_k must be a positive integer (got {top_k!r}).")
-    if chunk_top_k is not None and chunk_top_k < 1:
+    if chunk_top_k is not None and not _is_positive_integer(chunk_top_k):
         raise QueryTopKError(
             f"chunk_top_k must be a positive integer or None (got {chunk_top_k!r})."
         )
