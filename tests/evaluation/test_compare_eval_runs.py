@@ -235,6 +235,86 @@ def test_decline_within_the_configured_tolerance_passes(tmp_path):
     assert summary["violations"] == []
 
 
+@pytest.mark.parametrize(
+    ("candidate_recall", "floor", "expected_coverage", "passed"),
+    [
+        pytest.param([0.9, None, None, None], 0.75, 0.25, False, id="below-floor"),
+        pytest.param(
+            [1.0, 1.0, 0.0, None], 0.75, 0.75, True, id="at-floor-zero-counts"
+        ),
+        pytest.param([None, None, None, None], 0.0, 0.0, False, id="no-pairs"),
+    ],
+)
+def test_min_paired_coverage_counts_baseline_scored_cases(
+    tmp_path, candidate_recall, floor, expected_coverage, passed
+):
+    # Extends test_unscored_metric_stays_out_of_the_paired_mean: that test
+    # pins the mean excluding unscored values; this one pins how much of
+    # the baseline evidence remains paired. The surviving scores do not
+    # decline, so only the coverage check can fail the comparison.
+    baseline = [record(str(i), context_recall=0.8) for i in range(4)]
+    candidate = [
+        record(str(i), context_recall=value) for i, value in enumerate(candidate_recall)
+    ]
+
+    summary = compare(
+        tmp_path,
+        baseline,
+        candidate,
+        max_decline={"context_recall": 0.2},
+        min_paired_coverage={"context_recall": floor},
+    )
+
+    assert summary["passed"] is passed
+    assert summary["metrics"]["context_recall"]["paired_coverage"] == {
+        "paired_cases": int(expected_coverage * 4),
+        "baseline_scored_cases": 4,
+        "coverage": expected_coverage,
+        "required": floor,
+    }
+    assert summary["thresholds"]["min_paired_coverage"] == {"context_recall": floor}
+    if not passed:
+        kinds = [v["kind"] for v in summary["violations"]]
+        assert "insufficient_paired_coverage" in kinds
+
+
+def test_min_paired_coverage_denominator_includes_baseline_only_cases(tmp_path):
+    baseline = [record(str(i), context_recall=0.8) for i in range(4)]
+    candidate = [record(str(i), context_recall=0.8) for i in range(3)] + [
+        record("new", context_recall=0.8)
+    ]
+
+    summary = compare(
+        tmp_path,
+        baseline,
+        candidate,
+        min_paired_coverage={"context_recall": 0.8},
+        allow_case_mismatch=True,
+    )
+
+    # 3 of the 4 baseline-scored cases remain paired; the candidate-only
+    # case cannot replace the lost one, so coverage is 0.75, not 1.0.
+    assert summary["passed"] is False
+    coverage = summary["metrics"]["context_recall"]["paired_coverage"]
+    assert coverage["baseline_scored_cases"] == 4
+    assert coverage["coverage"] == 0.75
+
+
+def test_min_paired_coverage_without_baseline_scores_is_undefined(tmp_path):
+    baseline = [record("A", context_recall=None)]
+    candidate = [record("A", context_recall=0.8)]
+
+    summary = compare(
+        tmp_path, baseline, candidate, min_paired_coverage={"context_recall": 0.5}
+    )
+
+    assert summary["passed"] is False
+    (violation,) = summary["violations"]
+    assert violation["kind"] == "insufficient_paired_coverage"
+    assert violation["baseline_scored_cases"] == 0
+    assert violation["coverage"] is None
+
+
 def test_failure_increase_fails_the_comparison(tmp_path):
     baseline = [record("A"), record("B")]
     candidate = [record("A", failed=True), record("B")]
