@@ -95,6 +95,21 @@ describe('chat markdown sanitize — preserves legitimate rendering', () => {
     expect(whole).not.toContain('[^1]')
   })
 
+  test('escapes a footnote id instead of injecting its markup', () => {
+    // The id is untrusted answer text interpolated into a raw HTML node:
+    // unescaped, the quote ends the href and the rest becomes live markup
+    // (an ordinary injected link survives the sanitizer).
+    const out = render(
+      'claim[^1"><a href="https://example.invalid/phish">verify</a>]'
+    )
+    expect(out).not.toContain('<a href="https://example.invalid/phish">')
+    expect(out).toContain('footnote-ref')
+    // A label with spaces and an ampersand stays a valid fragment + text.
+    const labelled = render('claim[^Smith & Jones 2024]')
+    expect(labelled).toContain('href="#footnote-Smith%20%26%20Jones%202024"')
+    expect(labelled).toContain('Smith &amp; Jones 2024')
+  })
+
   test('GFM footnote ref/target ids stay consistent (no clobber double-prefix)', () => {
     // Full footnote (reference + definition) exercises remark-rehype's id
     // generation. Without clobberPrefix:'' hast-util-sanitize re-prefixes the
