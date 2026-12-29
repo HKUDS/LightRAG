@@ -34,9 +34,20 @@ def verify_password(plain_password: str, stored_password: str) -> bool:
         if not hashed_password:
             return False
         try:
-            return bcrypt.checkpw(
-                plain_password.encode("utf-8"), hashed_password.encode("utf-8")
-            )
+            plain_bytes = plain_password.encode("utf-8")
+        except UnicodeEncodeError:
+            return False
+        if len(plain_bytes) > BCRYPT_MAX_PASSWORD_BYTES:
+            # hash_password refuses to create such a credential, so no stored
+            # hash can legitimately match a longer password in full. Do not
+            # hand it to checkpw: bcrypt 4 silently ignores every byte past
+            # 72 (a correct 72-byte prefix plus any tail would authenticate),
+            # while bcrypt>=5 raises. Rejecting here makes the verdict the
+            # same on both. Plaintext specs below are unaffected: they are
+            # compared in full, however long they are.
+            return False
+        try:
+            return bcrypt.checkpw(plain_bytes, hashed_password.encode("utf-8"))
         except ValueError:
             return False
 
