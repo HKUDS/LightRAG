@@ -133,13 +133,14 @@ Line order does not matter.
 - `changed_fields` counts, for each property, the changed records in which it
   changed. It shows at a glance whether a re-index only rewrote descriptions
   or also changed entity types.
-- `by_file` groups the changes by the source files named in `file_path`, the
-  old and the new value together, so a changed record counts for every file
-  it names, not only for the file that caused the change. The placeholder
-  that ends a truncated `file_path` list (`...truncated...(KEEP Old)`,
-  `...truncated...(FIFO)` or `...truncated...(KEEP 100/151)`, whatever the
-  placeholder word) is not a file and is left out. It lists the 20 files with the most changes;
-  `files_with_changes` is the total.
+- `by_file` lists the 20 source files with the most changes.
+  `files_with_changes` counts all distinct files with changes. Each record
+  counts once for each file named in its old or new `file_path`.
+  Both summaries skip blank paths, `unknown_source`, `no-file-path` and the
+  marker at the end of a truncated list (`...truncated...(KEEP Old)`,
+  `...truncated...(FIFO)` or `...truncated...(KEEP 100/151)`, even with a
+  custom placeholder word). These values remain in the properties used to
+  compare the graphs and report individual changes.
 - `examples` lists up to 20 node ids or edge pairs for each kind of change.
   Use `--output` for all of them.
 

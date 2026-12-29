@@ -68,6 +68,9 @@ MAX_REPORTED_FILES = 20
 INSERT_BATCH = 1000
 SIDES = ("old", "new")
 CHANGES = ("added", "removed", "changed")
+# Match utils_pipeline.PLACEHOLDER_DOCUMENT_SOURCES without importing the
+# pipeline into this standalone tool. Keep the stored values in the diff.
+_MISSING_FILE_PATHS = {"", "no-file-path", "unknown_source"}
 # The entry operate.py appends to a truncated file_path list names no file, so
 # by_file skips it. Its word is configurable (file_path_more_placeholder), so
 # the shape is matched: "...<word>...(KEEP Old)", "...<word>...(FIFO)" from
@@ -460,7 +463,8 @@ def _files(*rows: list[dict[str, Any]]) -> set[str]:
             names.update(
                 name
                 for name in _split(props.get("file_path"))
-                if not _FILE_PATH_PLACEHOLDER.match(name)
+                if name.strip() not in _MISSING_FILE_PATHS
+                and not _FILE_PATH_PLACEHOLDER.match(name)
             )
     return names
 

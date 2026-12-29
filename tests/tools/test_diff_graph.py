@@ -61,7 +61,7 @@ async def test_round_trip_of_two_exports_reports_each_change(tmp_path):
     }
     edges = [
         ("alice", "bob", {"weight": "1.0", "description": "colleagues"}),
-        ("bob", "carol", {"weight": "1.0", "file_path": "b.txt"}),
+        ("bob", "carol", {"weight": "1.0", "file_path": "b.txt<SEP>no-file-path"}),
     ]
     storage = await _networkx(tmp_path, nodes=nodes, edges=edges)
     await eg.export_graph(storage, str(tmp_path / "before"))
@@ -72,8 +72,8 @@ async def test_round_trip_of_two_exports_reports_each_change(tmp_path):
         {**nodes["alice"], "source_id": "c2<SEP>c1", "description": "a manager"},
     )
     await storage.delete_node("carol")  # also removes bob-carol
-    # The truncation placeholders operate.py appends name no file.
-    dave_files = "c.txt<SEP>...truncated...(KEEP 1/2)"
+    # Missing sources and truncation markers name no file.
+    dave_files = "c.txt<SEP>unknown_source<SEP>...truncated...(KEEP 2/3)"
     await storage.upsert_node(
         "dave", {"entity_id": "dave", "entity_type": "org", "file_path": dave_files}
     )
@@ -106,6 +106,7 @@ async def test_round_trip_of_two_exports_reports_each_change(tmp_path):
         ["alice", "dave"]
     ]
     by_file = {row["file_path"]: row for row in summary["by_file"]}
+    assert summary["files_with_changes"] == 3
     assert sorted(by_file) == ["a.txt", "b.txt", "c.txt"]
     assert by_file["c.txt"] == {
         "file_path": "c.txt",
@@ -119,6 +120,8 @@ async def test_round_trip_of_two_exports_reports_each_change(tmp_path):
     header, *records = _read(out)
     assert header["format"] == "lightrag-graph-diff"
     assert header["old"]["workspace"] == "ws"
+    dave = next(r for r in records if r.get("id") == "dave")
+    assert dave["properties"]["file_path"] == dave_files
     changed = [r for r in records if r["change"] == "changed"]
     assert changed == [
         {
