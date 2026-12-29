@@ -70,6 +70,14 @@ def test_repeated_runs_leave_valid_current_results(script, tmp_path, monkeypatch
     finally:
         loop.close()
 
+    # A rerun with no recognizable questions must leave the last run intact.
+    questions = tmp_path / "questions.txt"
+    questions.write_text("1. What is RAG?", encoding="utf-8")
+    with pytest.raises(
+        ValueError, match="questions.txt: no '- Question N: ...' lines found"
+    ):
+        module.extract_queries(questions)
+
     # Results are overwritten: only the latest run, as one JSON array.
     assert json.loads(output.read_text(encoding="utf-8")) == [
         {"query": "new question", "result": "new answer"}
