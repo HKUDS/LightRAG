@@ -1074,6 +1074,13 @@ def _ipynb_cell_source(cell: object) -> str:
     return ""
 
 
+# A fence info string is one token: letters/digits plus the punctuation real
+# language names carry (``c++``, ``c#``, ``objective-c``). Anything else --
+# whitespace, a newline, a backtick -- would break out of the fence the
+# language is written into, so it is not a language name at all.
+_IPYNB_LANGUAGE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_+.#-]*")
+
+
 def _ipynb_code_language(notebook: dict) -> str:
     """Language to name on code-cell fences.
 
@@ -1081,7 +1088,10 @@ def _ipynb_code_language(notebook: dict) -> str:
     ``metadata.language_info.name`` (written by the kernel on save, so it is
     present on notebooks whose kernelspec was stripped), and only then
     defaulted to ``python``, the language a notebook carrying neither is
-    almost always in.
+    almost always in. A value that is not a single fence-safe token (see
+    ``_IPYNB_LANGUAGE_RE``) is skipped like a missing one: notebook metadata
+    is author-controlled, and a newline in it would otherwise close the
+    code fence and inject the rest as prose.
     """
     metadata = notebook.get("metadata")
     if isinstance(metadata, dict):
@@ -1089,8 +1099,10 @@ def _ipynb_code_language(notebook: dict) -> str:
             entry = metadata.get(section)
             if isinstance(entry, dict):
                 language = entry.get(key)
-                if isinstance(language, str) and language.strip():
-                    return language.strip()
+                if isinstance(language, str):
+                    language = language.strip()
+                    if _IPYNB_LANGUAGE_RE.fullmatch(language):
+                        return language
     return "python"
 
 
