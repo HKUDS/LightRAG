@@ -11,6 +11,7 @@ exist, so its tests are rewritten against the scorer itself.
 """
 
 import asyncio
+import weakref
 from collections import Counter
 from types import SimpleNamespace
 
@@ -58,8 +59,13 @@ async def test_batches_overlap_up_to_the_cap_and_share_the_loop(
     monkeypatch.setattr(scope, "VECTOR_FETCH_CONCURRENCY", 2)
     in_flight, peak, turns_seen, turns, fetched = 0, 0, [], 0, []
 
+    class Batch(dict):
+        """A vector batch whose lifetime the store can observe."""
+
+    previous = None
+
     async def get_vectors_by_ids(ids):
-        nonlocal in_flight, peak
+        nonlocal in_flight, peak, previous
         in_flight += 1
         peak = max(peak, in_flight)
         turns_seen.append(turns)
@@ -67,8 +73,13 @@ async def test_batches_overlap_up_to_the_cap_and_share_the_loop(
         if store_waits:  # a server store: the read waits on the network
             await asyncio.sleep(0)
         in_flight -= 1
+        # Scored vectors must be released before another batch is returned,
+        # even when requests overlap and share the event loop.
+        assert previous is None or previous() is None
         # The store holds no vector for v3: it is left out, not scored 0.
-        return {i: [1.0, 0.0] for i in ids if i != "v3"}
+        batch = Batch({i: [1.0, 0.0] for i in ids if i != "v3"})
+        previous = weakref.ref(batch)
+        return batch
 
     async def other_request():  # counts the turns it gets meanwhile
         nonlocal turns

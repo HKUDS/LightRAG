@@ -43,8 +43,8 @@ from lightrag.utils import (
 )
 
 # Vectors read per get_vectors_by_ids call, and calls in flight at once.
-# Measured peak for 2,000 candidates: about 110 MB at 3,072 dimensions,
-# 38 MB at 1,024.
+# Local tracemalloc peak for 2,000 candidates returned as lists of floats:
+# about 36 MiB at 3,072 dimensions, 12 MiB at 1,024 (excluding store buffers).
 VECTOR_FETCH_BATCH = 256
 VECTOR_FETCH_CONCURRENCY = 4
 
@@ -104,6 +104,9 @@ async def score_vdb_ids(
         async with semaphore:
             vectors = await vdb.get_vectors_by_ids(batch)
             scores.update(cosine_scores(query_embedding, vectors))
+            # A suspended worker would otherwise retain a full batch while
+            # the other workers fetch and score theirs.
+            del vectors
             await asyncio.sleep(0)
 
     tasks = [
