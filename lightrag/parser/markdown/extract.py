@@ -33,7 +33,8 @@ keep existing extraction. Escaped pipes (``\\|``) inside a table cell
 are unescaped into cell text. An escaped
 ``\\![`` and an image inside a single-line inline code span stay literal
 text, and so do a block equation, a pipe/HTML table and an image on a line
-CommonMark reads as indented code (see ``_indented_code_lines``).
+CommonMark reads as indented code (see ``_indented_code_lines``). Images in
+fenced code inside a blockquote stay literal too.
 Reference-style images, nested tables,
 setext headings and list/quote-nested structures are left as verbatim text
 rather than misrecognised. An ATX heading may be indented by up to three spaces, except
@@ -96,6 +97,10 @@ _HEADING_TRAILING_HASHES_RE = re.compile(r"(?:^|(?<!\s)\s++)#++\s*+$")
 # a fence that swallows the rest of the file. Which indents open and close a
 # fence is decided in ``extract_markdown``: see ``_FENCE_MAX_INDENT``.
 _FENCE_RE = re.compile(r"^(\s*)(`{3,}(?=[^`]*$)|~{3,})(.*)$")
+# A quote marker and a fence on the same line, possibly with a list marker
+# between them. Stop at the next quote marker so the scan stays linear.
+_QUOTED_FENCE_CANDIDATE_RE = re.compile(r">[^>\r\n]*(?:`{3}|~{3})")
+_QUOTED_IMAGE_CANDIDATE_RE = re.compile(r"(?:^|[\r\n])[ \t]*>[^\r\n]*!\[")
 # A GFM delimiter row: one or more ``---`` cells with optional ``:`` alignment.
 # Every quantifier is possessive: adjacent tokens never share a character, so
 # giving one back can never help, and a whitespace-only line fails at once.
@@ -886,6 +891,7 @@ def extract_markdown(
     cur_lines.extend(lines[:i])
     block_parse = _BlockParse(text, lines, i)
     code_lines = _indented_code_lines(text, lines, i, block_parse)
+    quoted_code_images = block_parse.quoted_fence_images()
     html_block_ends = _html_block_ends(text, lines, i, block_parse)
     html_block_end = 0  # the line after the raw-text HTML block being read
     while i < n:
@@ -1055,9 +1061,7 @@ def extract_markdown(
                 continue
 
         # --- plain text line (inline images resolved here) -----------------
-        if in_html_block or i in code_lines:
-            # An image or block payload example in indented code or in a
-            # raw-text HTML block stays literal.
+        if in_html_block or i in code_lines or i in quoted_code_images:
             cur_lines.append(line)
         else:
             _emit_inline(line)
@@ -1142,9 +1146,8 @@ def _commonmark_line_map(
 class _BlockParse:
     """One CommonMark block parse of ``text`` after ``start``, run on first use.
 
-    ``_indented_code_lines`` and ``_html_block_ends`` share it, so a document
-    that needs both scans is parsed once, and one that needs neither is never
-    parsed.
+    Indented code, quoted fences and raw HTML share the parse. A document
+    that needs none of these scans is never parsed.
     """
 
     def __init__(self, text: str, lines: list[str], start: int) -> None:
@@ -1152,6 +1155,35 @@ class _BlockParse:
         self._lines = lines
         self._start = start
         self._parsed: tuple[list[Token], list[int]] | None = None
+
+    def _parse(self) -> tuple[list[Token], list[int]]:
+        if self._parsed is None:
+            source, cm_lines = _commonmark_line_map(
+                self._text, self._lines, self._start
+            )
+            self._parsed = (_BLOCK_PARSER.parse(source), cm_lines)
+        return self._parsed
+
+    def quoted_fence_images(self) -> frozenset[int]:
+        """Image examples behind a quote marker the line-based fence scan misses."""
+        if not (
+            _QUOTED_FENCE_CANDIDATE_RE.search(self._text)
+            and _QUOTED_IMAGE_CANDIDATE_RE.search(self._text)
+        ):
+            return frozenset()
+        # A U+2028 can split an image from its quote marker in splitlines().
+        # Take the marker from the start of the whole CommonMark line.
+        _, cm_lines = self._parse()
+        candidates = []
+        for offset, line_number in enumerate(cm_lines):
+            index = self._start + offset
+            if not offset or cm_lines[offset - 1] != line_number:
+                quoted = self._lines[index].lstrip(" \t").startswith(">")
+            if quoted and "![" in self._lines[index]:
+                candidates.append(index)
+        return self.lines_in(
+            lambda token: token.type == "fence" and token.level > 0, candidates
+        )[0]
 
     def lines_in(
         self, keep: Callable[[Token], bool], candidates: Iterable[int]
@@ -1161,12 +1193,7 @@ class _BlockParse:
         Also maps the first such candidate of each token to the index after
         the token's last one.
         """
-        if self._parsed is None:
-            source, cm_lines = _commonmark_line_map(
-                self._text, self._lines, self._start
-            )
-            self._parsed = (_BLOCK_PARSER.parse(source), cm_lines)
-        tokens, cm_lines = self._parsed
+        tokens, cm_lines = self._parse()
         ranges = [token.map for token in tokens if token.map and keep(token)]
         range_starts = [first for first, _ in ranges]
         found: set[int] = set()
