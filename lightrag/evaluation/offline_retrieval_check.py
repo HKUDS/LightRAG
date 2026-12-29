@@ -277,7 +277,9 @@ def audit_samples(
 
     # Only index terms used in this audit. A document with no query term
     # always scores zero, so it cannot appear in the ranking.
-    postings: dict[str, list[int]] = {term: [] for _, terms in queries for term in terms}
+    postings: dict[str, list[int]] = {
+        term: [] for _, terms in queries for term in terms
+    }
     for index, document in enumerate(documents):
         for term in document.tokens.keys() & postings.keys():
             postings[term].append(index)
