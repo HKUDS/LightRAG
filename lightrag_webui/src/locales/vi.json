@@ -120,7 +120,8 @@
         "dropHere": "Thả tệp vào đây",
         "dragAndDrop": "Kéo và thả tệp vào đây, hoặc nhấp để chọn tệp",
         "removeFile": "Xóa tệp",
-        "uploadDescription": "Bạn có thể tải lên {{isMultiple ? 'nhiều' : count}} tệp (tối đa {{maxSize}} mỗi tệp)",
+        "fileCountLimit": "Số tệp tối đa: {{count}}.",
+        "uploadDescription": "Kích thước tối đa mỗi tệp: {{maxSize}}.",
         "duplicateFile": "Tên tệp đã tồn tại trong bộ nhớ cache của máy chủ"
       }
     },

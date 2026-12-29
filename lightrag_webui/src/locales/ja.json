@@ -120,7 +120,8 @@
         "dropHere": "ファイルをここにドロップ",
         "dragAndDrop": "ファイルをここにドラッグ&ドロップするか、クリックしてファイルを選択",
         "removeFile": "ファイルを削除",
-        "uploadDescription": "{{isMultiple ? '複数' : count}}個のファイルをアップロードできます（それぞれ最大{{maxSize}}まで）",
+        "fileCountLimit": "アップロードできるファイル数は最大{{count}}件です。",
+        "uploadDescription": "1ファイルあたりの上限は{{maxSize}}です。",
         "duplicateFile": "ファイル名がサーバーキャッシュに既に存在します"
       }
     },

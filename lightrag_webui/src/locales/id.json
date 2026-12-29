@@ -120,7 +120,8 @@
         "dropHere": "Lepaskan file di sini",
         "dragAndDrop": "Seret dan lepas file di sini, atau klik untuk memilih file",
         "removeFile": "Hapus file",
-        "uploadDescription": "Anda dapat mengunggah {{isMultiple ? 'multiple' : count}} file (maksimum {{maxSize}} per file)",
+        "fileCountLimit": "Jumlah file maksimum: {{count}}.",
+        "uploadDescription": "Ukuran maksimum per file: {{maxSize}}.",
         "duplicateFile": "Nama file sudah ada di cache server"
       }
     },

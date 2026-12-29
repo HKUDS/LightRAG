@@ -120,7 +120,8 @@
         "dropHere": "將檔案拖放至此處",
         "dragAndDrop": "拖放檔案至此處，或點擊選擇檔案",
         "removeFile": "移除檔案",
-        "uploadDescription": "您可以上傳{{isMultiple ? '多個' : count}}個檔案（每個檔案最大{{maxSize}}）",
+        "fileCountLimit": "最多可上傳 {{count}} 個檔案。",
+        "uploadDescription": "每個檔案最大為 {{maxSize}}。",
         "duplicateFile": "檔案名稱與伺服器上的快取重複"
       }
     },
