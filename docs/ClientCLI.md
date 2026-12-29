@@ -56,6 +56,10 @@ cat notes.md | lightrag documents insert-text - --file-source notes.md
 lightrag documents upload ./docs/paper.pdf
 lightrag documents status "<track_id>"
 
+# Plan a folder mirror, then upload only the files the workspace lacks
+lightrag documents sync ./docs --dry-run
+lightrag documents sync ./docs --wait
+
 # Block until an upload is processed (exit 1 if a document failed, 3 on timeout)
 track=$(lightrag documents upload ./docs/paper.pdf | jq -r '.track_id')
 lightrag documents status "$track" --wait --interval 5 --wait-timeout 1800
@@ -103,6 +107,25 @@ REST request.
 `documents insert-text` requires `--file-source`: the server rejects text without a source label, which becomes the document's file path. Text piped through `-` is read as UTF-8 regardless of the locale.
 
 You can also invoke the CLI via `python -m lightrag_cli`. `lightrag --version` prints the client version (`lightrag-cli X.Y.Z`); it is released in lockstep with `lightrag-hku`, so it matches the server's `core_version` (shown by `lightrag status`) when both come from the same release. Every request carries `User-Agent: lightrag-cli/X.Y.Z`.
+
+### Syncing a local folder
+
+`lightrag documents sync <dir> [--dry-run] [--wait [--interval SECONDS] [--wait-timeout SECONDS]]` mirrors a local folder into the server's workspace add-only; it never updates or deletes documents.
+
+1. Walk `<dir>` recursively, skipping hidden entries. Files whose suffix is not in the server's `supported_extensions` (from `documents types`) are listed as `unsupported`. Suffixes are compared case-insensitively, matching the server's upload gate.
+2. Read every document name in the workspace by paging `/documents/paginated`.
+3. Plan by basename:
+   - `new` — no server document has that basename. These are uploaded.
+   - `present` — the server already holds that basename. Skipped, with no upload request sent.
+   - `conflicts` — two or more local files share a basename in different subfolders **and** the server does not already hold that basename (`{"name": ..., "files": [...]}`). None of them is uploaded and all are reported. When the server already holds the name, the files are simply `present` instead.
+   - `server_only` — names the server holds that the folder does not. Reported only, never deleted.
+4. `--dry-run` prints the plan and sends no writes.
+5. Otherwise upload the `new` files with the same per-item reporting as `documents upload` (`response` or `error` for each file, exit `1` if any failed). The server remains the authority for conflicts it detects, such as a parser-hinted name `a.[mineru].pdf` when `a.pdf` already exists.
+6. `--wait` polls each successful upload's track until it is finished (using `--interval` and `--wait-timeout` as on `documents status --wait`) and sets the compact `track` view on that result entry. Exit `1` if any upload or document failed, `3` on timeout.
+
+The local directory is validated (exists and is a directory) before any request is sent, so exit `2` still means nothing was sent. The output is one JSON document with `directory`, `dry_run`, `plan` (`new`, `present`, `conflicts`, `unsupported`, `server_only`) and `results`. `results` is empty with `--dry-run`. A failed upload entry has `error` instead of `response` and no `track`. With `--wait`, every successful upload entry has a `track`: the compact view when polled, or `null` when a timeout stopped polling before it was observed.
+
+Updating a changed file and deleting `server_only` documents are out of scope: the plan lists both so a user can act on them with `documents delete … --yes`. The MCP adapter is unchanged.
 
 ### Deleting documents
 

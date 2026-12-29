@@ -17,6 +17,7 @@ import math
 import os
 import sys
 import time
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Mapping, Sequence, TextIO
 
 from lightrag_cli._version import __version__
@@ -44,6 +45,8 @@ EXIT_WAIT_TIMEOUT = 3
 DEFAULT_WAIT_INTERVAL_SECONDS = 5.0
 # Delay before the poll that confirms an idle pipeline (capped by --interval).
 IDLE_CONFIRM_SECONDS = 2.0
+# Server maximum for /documents/paginated, used to read the whole workspace.
+_SYNC_PAGE_SIZE = 200
 
 
 @dataclass(frozen=True)
@@ -269,6 +272,26 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_dupload.add_argument(
         "files", nargs="+", help="Local file path(s) to upload to /documents/upload"
+    )
+
+    p_dsync = docs_sub.add_parser(
+        "sync",
+        help=(
+            "Upload local files whose basename the workspace does not hold yet "
+            "(add-only, never deletes)"
+        ),
+    )
+    p_dsync.add_argument(
+        "directory", help="Local directory to mirror into the workspace"
+    )
+    p_dsync.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print the sync plan without uploading anything",
+    )
+    _add_wait_flags(
+        p_dsync,
+        "until every uploaded document is processed or failed (exit 1 if any failed)",
     )
 
     p_ddelete = docs_sub.add_parser(
@@ -505,6 +528,33 @@ async def _pipeline_command(
         raw = latest
 
 
+async def _poll_track_until_done(
+    client: LightRAGClient,
+    track_id: str,
+    plan: _WaitPlan,
+    *,
+    stderr: TextIO,
+    sleep: Sleep,
+    clock: Clock,
+) -> tuple[bool, Any]:
+    """Poll one track; returns ``(timed_out, last_raw_state)``."""
+    fetch = lambda: client.get_track_status(track_id)  # noqa: E731
+    raw = await _fetch_within(plan, clock, fetch)
+    if raw is _WAIT_EXPIRED:
+        return True, None
+    while True:
+        _progress(stderr, _track_line(raw))
+        if views.track_is_finished(raw):
+            return False, raw
+        if plan.deadline is not None and clock() + plan.interval > plan.deadline:
+            return True, raw
+        await sleep(plan.interval)
+        latest = await _fetch_within(plan, clock, fetch)
+        if latest is _WAIT_EXPIRED:
+            return True, raw
+        raw = latest
+
+
 async def _track_command(
     client: LightRAGClient,
     args: argparse.Namespace,
@@ -519,23 +569,181 @@ async def _track_command(
 
     if plan is None:
         return DispatchOutcome(render(await client.get_track_status(args.track_id)))
-    fetch = lambda: client.get_track_status(args.track_id)  # noqa: E731
-    raw = await _fetch_within(plan, clock, fetch)
-    if raw is _WAIT_EXPIRED:
-        # Nothing was observed before the deadline: there is no state to show.
-        return _wait_expired(stderr, None)
+    timed_out, raw = await _poll_track_until_done(
+        client, args.track_id, plan, stderr=stderr, sleep=sleep, clock=clock
+    )
+    if timed_out:
+        return _wait_expired(stderr, None if raw is None else render(raw))
+    failed = views.track_has_failures(raw)
+    return DispatchOutcome(render(raw), exit_code=1 if failed else 0)
+
+
+def _validate_sync_directory(directory: str) -> Path:
+    path = Path(directory)
+    try:
+        exists = path.exists()
+        is_dir = exists and path.is_dir()
+    except OSError as exc:
+        raise LightRAGValidationError(f"Cannot access {path}: {exc}") from exc
+    if not exists:
+        raise LightRAGValidationError(f"Directory not found: {path}")
+    if not is_dir:
+        raise LightRAGValidationError(f"Path is not a directory: {path}")
+    return path
+
+
+def _walk_visible_files(directory: str) -> list[tuple[str, str]]:
+    """Return sorted ``(path, basename)`` pairs, skipping hidden entries."""
+
+    def fail(error: OSError) -> None:
+        raise LightRAGValidationError(f"Cannot scan {directory}: {error}") from error
+
+    files: list[tuple[str, str]] = []
+    for dirpath, dirnames, filenames in os.walk(directory, onerror=fail):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        for filename in filenames:
+            if filename.startswith("."):
+                continue
+            full_path = os.path.join(dirpath, filename)
+            if os.path.isfile(full_path):
+                files.append((full_path, filename))
+    return sorted(files)
+
+
+async def _fetch_document_names(client: LightRAGClient) -> set[str]:
+    names: set[str] = set()
+    page = 1
     while True:
-        _progress(stderr, _track_line(raw))
-        if views.track_is_finished(raw):
-            failed = views.track_has_failures(raw)
-            return DispatchOutcome(render(raw), exit_code=1 if failed else 0)
-        if plan.deadline is not None and clock() + plan.interval > plan.deadline:
-            return _wait_expired(stderr, render(raw))
-        await sleep(plan.interval)
-        latest = await _fetch_within(plan, clock, fetch)
-        if latest is _WAIT_EXPIRED:
-            return _wait_expired(stderr, render(raw))
-        raw = latest
+        raw = await client.list_documents(
+            page=page,
+            page_size=_SYNC_PAGE_SIZE,
+            sort_field="file_path",
+            sort_direction="asc",
+        )
+        documents = raw.get("documents") or []
+        for document in documents:
+            if isinstance(document, Mapping):
+                file_path = document.get("file_path")
+                if isinstance(file_path, str) and file_path.strip():
+                    names.add(os.path.basename(file_path))
+        if not documents:
+            break
+        pagination = raw.get("pagination") or {}
+        if not isinstance(pagination, Mapping) or not pagination.get("has_next"):
+            break
+        page += 1
+    return names
+
+
+def _build_sync_plan(
+    files: list[tuple[str, str]],
+    supported_extensions: set[str],
+    server_names: set[str],
+) -> dict[str, Any]:
+    by_name: dict[str, list[str]] = {}
+    unsupported: list[str] = []
+    for full_path, name in files:
+        if Path(name).suffix.lower() in supported_extensions:
+            by_name.setdefault(name, []).append(full_path)
+        else:
+            unsupported.append(full_path)
+
+    new: list[str] = []
+    present: list[str] = []
+    conflicts: list[dict[str, Any]] = []
+    for name in sorted(by_name):
+        paths = sorted(by_name[name])
+        if name in server_names:
+            present.extend(paths)
+        elif len(paths) > 1:
+            conflicts.append({"name": name, "files": paths})
+        else:
+            new.append(paths[0])
+    local_names = {name for _, name in files}
+    return {
+        "new": sorted(new),
+        "present": sorted(present),
+        "conflicts": conflicts,
+        "unsupported": sorted(unsupported),
+        "server_only": sorted(server_names - local_names),
+    }
+
+
+async def _sync_command(
+    client: LightRAGClient,
+    args: argparse.Namespace,
+    wait_plan: _WaitPlan | None,
+    *,
+    stderr: TextIO,
+    sleep: Sleep,
+    clock: Clock,
+) -> DispatchOutcome:
+    directory = args.directory
+    _validate_sync_directory(directory)
+    files = _walk_visible_files(directory)
+    types = await client.get_supported_file_types()
+    # The server lowercases the suffix at upload time (parser_suffix), so the
+    # advertised allowlist is compared case-insensitively here.
+    extensions = {
+        ext.lower()
+        for ext in (types.get("supported_extensions") or [])
+        if isinstance(ext, str)
+    }
+    server_names = await _fetch_document_names(client)
+    payload: dict[str, Any] = {
+        "directory": directory,
+        "dry_run": bool(args.dry_run),
+        "plan": _build_sync_plan(files, extensions, server_names),
+        "results": [],
+    }
+    if args.dry_run:
+        return DispatchOutcome(payload)
+
+    results: list[dict[str, Any]] = []
+    had_error = False
+    for file_path in payload["plan"]["new"]:
+        try:
+            response = await client.upload_file(Path(file_path))
+        except (
+            LightRAGAPIError,
+            LightRAGConnectionError,
+            # A file that vanished or became unreadable after the local scan.
+            LightRAGValidationError,
+        ) as exc:
+            had_error = True
+            results.append({"file": file_path, "error": str(exc)})
+        else:
+            results.append({"file": file_path, "response": response})
+    payload["results"] = results
+
+    if wait_plan is not None:
+        timed_out = False
+        successful = [entry for entry in results if "response" in entry]
+        # Every successful upload promises a track field under --wait, even
+        # when an earlier timeout stops the remaining tracks from being polled.
+        for entry in successful:
+            entry["track"] = None
+        for entry in successful:
+            response = entry["response"]
+            track_id = (
+                response.get("track_id") if isinstance(response, Mapping) else None
+            )
+            if not isinstance(track_id, str) or not track_id.strip():
+                entry["track_error"] = "upload response has no track_id"
+                had_error = True
+                continue
+            timed_out, raw = await _poll_track_until_done(
+                client, track_id, wait_plan, stderr=stderr, sleep=sleep, clock=clock
+            )
+            entry["track"] = None if raw is None else views.track_view(raw)
+            if timed_out:
+                _progress(stderr, "gave up waiting (--wait-timeout)")
+                break
+            if views.track_has_failures(raw):
+                had_error = True
+        if timed_out:
+            return DispatchOutcome(payload, exit_code=EXIT_WAIT_TIMEOUT)
+    return DispatchOutcome(payload, exit_code=1 if had_error else 0)
 
 
 async def dispatch_command(
@@ -672,6 +880,13 @@ async def dispatch_command(
             return DispatchOutcome(
                 payload={"results": results},
                 exit_code=1 if had_error else 0,
+            )
+        if sub == "sync":
+            wait_plan = _wait_plan(args, clock)
+            if args.dry_run and wait_plan is not None:
+                raise LightRAGValidationError("--wait cannot be used with --dry-run")
+            return await _sync_command(
+                client, args, wait_plan, stderr=err, sleep=sleep, clock=clock
             )
         if sub == "delete":
             _require_yes(args)
