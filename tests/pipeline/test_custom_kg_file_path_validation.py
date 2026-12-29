@@ -148,31 +148,33 @@ def _real_rag(tmp_path):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("invalid_fields", "invalid_text", "field"),
+    ("section", "field", "value", "invalid_text"),
     [
-        ({"file_path": "bad\udcffname.txt"}, "Poisoned chunk.", "file_path"),
-        ({"content": " \t\x00\n"}, "", "content"),
+        ("chunks", "file_path", "bad\udcffname.txt", "Poisoned chunk."),
+        ("chunks", "content", " \t\x00\n", ""),
+        ("entities", "description", None, "Poisoned chunk."),
     ],
 )
-async def test_rejected_chunk_leaves_default_storages_clean_and_writable(
-    tmp_path, invalid_fields, invalid_text, field
+async def test_rejected_batch_leaves_default_storages_clean_and_writable(
+    tmp_path, section, field, value, invalid_text
 ):
-    """On the default file storages the rejected chunk is not stored, and the
+    """On the default file storages a rejected batch leaves no chunks, and the
     namespace still commits the next valid batch."""
     finalize_share_data()
     rag = _real_rag(tmp_path)
     await rag.initialize_storages()
     try:
         first = {"content": "Earlier valid chunk.", "source_id": "c0"}
-        bad_chunk = {"content": "Poisoned chunk.", "source_id": "c1", **invalid_fields}
-        with pytest.raises(ValueError, match=rf"chunks\[1\]\.{field}"):
-            await rag.ainsert_custom_kg(
-                {
-                    "chunks": [first, bad_chunk],
-                    "entities": [{"entity_name": "Rejected", "source_id": "c0"}],
-                    "relationships": [],
-                }
-            )
+        payload = {
+            "chunks": [first, {"content": "Poisoned chunk.", "source_id": "c1"}],
+            "entities": [
+                {"entity_name": "Rejected", "source_id": "c0"},
+                {"entity_name": "Rejected", "source_id": "c1"},
+            ],
+        }
+        payload[section][1][field] = value
+        with pytest.raises(ValueError, match=rf"{section}\[1\]\.{field}"):
+            await rag.ainsert_custom_kg(payload)
         for text in (first["content"], invalid_text):
             bad_id = compute_mdhash_id(text, prefix="chunk-")
             assert await rag.text_chunks.get_by_id(bad_id) is None
@@ -190,17 +192,20 @@ async def test_rejected_chunk_leaves_default_storages_clean_and_writable(
                     }
                 ],
                 "entities": [
+                    # Only the last declaration for the normalized name is used.
+                    {"entity_name": " Alpha ", "description": None},
                     {
                         "entity_name": "Alpha",
                         "description": "A clean entity.",
                         "source_id": "c2",
                         "file_path": "notes\tv2.txt",
-                    }
+                    },
                 ],
                 "relationships": [],
             }
         )
         node = await rag.chunk_entity_relation_graph.get_node("Alpha")
+        assert node["description"] == "A clean entity."
         chunk = await rag.text_chunks.get_by_id(node["source_id"])
         assert chunk["content"] == content
         good_id = compute_mdhash_id(content, prefix="chunk-")

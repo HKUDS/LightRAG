@@ -5923,6 +5923,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         Entity names and relationship endpoints are normalized with the same
         contract used by document extraction before any storage write begins.
+        For each normalized entity name, the last declaration wins. Its
+        ``description``, if supplied, must be a string or the batch raises
+        ``ValueError`` before any write.
         Every ``file_path`` (on chunks, entities and relationships) is checked
         in that same phase against the rule graph attributes follow
         (``lightrag.utils.graph_attribute_value_rejection``): a value holding a
@@ -6017,20 +6020,26 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                         field=f"chunks[{index}].file_path",
                     )
 
-                normalized_entities: list[dict[str, Any]] = []
+                # Only the last declaration for each normalized name supplies
+                # the description used to build the entity vector.
+                deduped_entities: dict[str, tuple[int, dict[str, Any]]] = {}
                 for index, entity_data in enumerate(custom_kg.get("entities", [])):
                     _validate_custom_kg_file_path(
                         entity_data.get("file_path", "custom_kg"),
                         field=f"entities[{index}].file_path",
                     )
-                    normalized_entity_data = dict(entity_data)
-                    normalized_entity_data["entity_name"] = (
-                        _normalize_custom_kg_entity_name(
-                            entity_data["entity_name"],
-                            field=f"entities[{index}].entity_name",
-                        )
+                    entity_name = _normalize_custom_kg_entity_name(
+                        entity_data["entity_name"],
+                        field=f"entities[{index}].entity_name",
                     )
-                    normalized_entities.append(normalized_entity_data)
+                    deduped_entities.pop(entity_name, None)
+                    deduped_entities[entity_name] = (index, dict(entity_data))
+
+                for index, entity_data in deduped_entities.values():
+                    if not isinstance(entity_data.get("description", ""), str):
+                        raise ValueError(
+                            f"Custom KG entities[{index}].description must be a string"
+                        )
 
                 normalized_relationships: list[dict[str, Any]] = []
                 for index, relationship_data in enumerate(
@@ -6164,19 +6173,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                         self.text_chunks.upsert(all_chunks_data),
                     )
 
-                # Keep the last declaration for each entity_name so batch backends
-                # preserve the old serial upsert semantics deterministically.
-                deduped_entities: dict[str, dict[str, Any]] = {}
-                for entity_data in normalized_entities:
-                    entity_name = entity_data["entity_name"]
-                    deduped_entities.pop(entity_name, None)
-                    deduped_entities[entity_name] = entity_data
-
                 # Insert entities into knowledge graph (batch for performance)
                 all_entities_data: list[dict[str, str]] = []
                 entity_nodes: list[tuple[str, dict[str, str]]] = []
-                for entity_data in deduped_entities.values():
-                    entity_name = entity_data["entity_name"]
+                for entity_name, (_, entity_data) in deduped_entities.items():
                     entity_type = entity_data.get("entity_type", "UNKNOWN")
                     description = entity_data.get(
                         "description", "No description provided"
