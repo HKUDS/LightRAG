@@ -196,10 +196,21 @@ def _webp(chunk: bytes, payload: bytes) -> bytes:
 )
 def test_non_jpeg_dimensions_from_file_header(tmp_path, raw, expected):
     # The file entry point decodes these from a short probe; it must cover
-    # the furthest offset each reader touches.
-    path = tmp_path / "image.bin"
-    path.write_bytes(raw + b"\x00" * 64)
-    assert read_image_dimensions(path) == expected
+    # the furthest offset each reader touches, and unpadded minimal headers
+    # (such as a 25-byte VP8L header) must decode identically across all paths.
+    padded = tmp_path / "image.bin"
+    padded.write_bytes(raw + b"\x00" * 64)
+    assert read_image_dimensions(padded) == expected
+
+    unpadded = tmp_path / "minimal.bin"
+    unpadded.write_bytes(raw)
+    assert read_image_dimensions(unpadded) == expected
+    assert _dimensions_from_bytes(raw) == expected
+    [image] = normalize_image_inputs([_b64(raw)])
+    assert (image.width, image.height) == expected
+    # One byte shorter than a WebP or PNG header must still fail closed.
+    if raw[:4] in (b"RIFF", b"\x89PNG"):
+        assert _dimensions_from_bytes(raw[:-1]) is None
 
 
 def test_normalize_rejects_invalid_base64():
