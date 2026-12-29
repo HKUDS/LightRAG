@@ -2,6 +2,30 @@ import { visit } from 'unist-util-visit'
 import type { Plugin } from 'unified'
 import type { Root, Text } from 'mdast'
 
+// A footnote id is untrusted answer text: escape it before it lands in the
+// raw HTML node below, or an id holding a quote or angle bracket breaks out
+// of the href attribute / link text and injects markup of its own (the
+// sanitizer downstream strips script and event handlers, but an injected
+// ordinary link or element would survive it).
+const escapeHtml = (value: string): string =>
+  value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+
+// Percent-encode the id for the href fragment (spaces, quotes, angle
+// brackets); a lone surrogate cannot be encoded, so fall back to the
+// HTML-escaped form rather than throwing inside the render.
+const footnoteFragment = (id: string): string => {
+  try {
+    return escapeHtml(encodeURIComponent(id))
+  } catch {
+    return escapeHtml(id)
+  }
+}
+
 // Simple footnote plugin for remark - only renders inline citations
 export const remarkFootnotes: Plugin<[], Root> = () => {
   return (tree: Root) => {
@@ -33,7 +57,7 @@ export const remarkFootnotes: Plugin<[], Root> = () => {
         const hasConsecutiveFootnote = /^\[\^[^\]]+\]/.test(remainingText)
 
         // Add footnote reference as HTML with placeholder link
-        const footnoteHtml = `<sup><a href="#footnote-${id}" class="footnote-ref">${id}</a></sup>`
+        const footnoteHtml = `<sup><a href="#footnote-${footnoteFragment(id)}" class="footnote-ref">${escapeHtml(id)}</a></sup>`
 
         // Add spacing if there's a consecutive footnote
         const htmlWithSpacing = hasConsecutiveFootnote
