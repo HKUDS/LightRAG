@@ -268,18 +268,29 @@ def audit_samples(
     oracle: dict[str, list[str]],
     documents: list[Document],
 ) -> list[QueryResult]:
-    idf = inverse_document_frequency(documents)
-    results: list[QueryResult] = []
-
+    queries: list[tuple[str, list[str]]] = []
     for case in cases:
         question = str(case.get("question", "")).strip()
         if question not in oracle:
             raise ValueError(f"No oracle entry for question: {question}")
+        queries.append((question, tokenize(question)))
 
-        query_tokens = tokenize(question)
+    # Only index terms used in this audit. A document with no query term
+    # always scores zero, so it cannot appear in the ranking.
+    postings: dict[str, list[int]] = {
+        term: [] for _, terms in queries for term in terms
+    }
+    for index, document in enumerate(documents):
+        for term in document.tokens.keys() & postings.keys():
+            postings[term].append(index)
+
+    idf = inverse_document_frequency(documents)
+    results: list[QueryResult] = []
+    for question, query_tokens in queries:
+        candidates = {index for token in query_tokens for index in postings[token]}
         scored_documents = [
-            (score_query(query_tokens, document, idf), document)
-            for document in documents
+            (score_query(query_tokens, documents[index], idf), documents[index])
+            for index in candidates
         ]
         ranked = [
             document
