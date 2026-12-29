@@ -16,7 +16,10 @@ from typing import Any
 
 import pytest
 
-from lightrag.parser.external.docling.ir_builder import DoclingIRBuilder
+from lightrag.parser.external.docling.ir_builder import (
+    DoclingIRBuilder,
+    _sort_page_anchors,
+)
 
 
 pytestmark = pytest.mark.offline
@@ -1319,3 +1322,26 @@ def test_docling_adapter_kv_form_items_audit_in_split_option(tmp_path: Path) -> 
     ir = DoclingIRBuilder().normalize_from_workdir(raw_dir, document_name="demo.pdf")
     extras = ir.split_option["docling_extras"]
     assert extras == {"key_value_items": 2, "form_items": 1}
+
+
+# ---------------------------------------------------------------------------
+# 13. Unicode digit page labels in _sort_page_anchors
+# ---------------------------------------------------------------------------
+
+
+def test_docling_sort_page_anchors_unicode_digit_labels() -> None:
+    """Superscript digits are valid string page labels but ``int()`` rejects
+    them; they must sort lexically with the other non-decimal labels.
+
+    ``test_docling_adapter_positions_and_bbox_attributes`` only covers
+    bbox-bearing ``prov`` entries, which never reach the page-only summary
+    channel that calls this helper, so the helper is checked directly.
+    """
+    assert _sort_page_anchors({"²", "1"}) == ["²", "1"]
+    assert _sort_page_anchors({"³", "²", "¹", "10", "2"}) == [
+        "²",
+        "³",
+        "¹",
+        "2",
+        "10",
+    ]
