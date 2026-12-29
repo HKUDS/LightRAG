@@ -140,9 +140,14 @@ async def test_paginated_docs_break_sort_ties_by_id(fake, monkeypatch, direction
     scan = fake.scan
     reverse_scan = direction == "desc"
 
-    async def reordered_scan(*args, **kwargs):
-        cursor, keys = await scan(*args, **kwargs)
-        return cursor, keys[::-1] if reverse_scan else keys
+    async def reordered_scan(cursor, **kwargs):
+        _, keys = await scan(0, **kwargs)
+        if reverse_scan:
+            keys.reverse()
+        # SCAN can return a key in more than one batch of a full iteration.
+        if cursor:
+            return 0, keys[8:]
+        return 1, keys[:9]
 
     monkeypatch.setattr(fake, "scan", reordered_scan)
     first, first_total = await storage.get_docs_paginated(
