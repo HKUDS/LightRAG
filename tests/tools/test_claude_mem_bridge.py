@@ -519,7 +519,13 @@ def test_invalid_base_url_and_metadata_redaction_helper():
     assert redact_secrets('ok <private note="a>b">secret</private> end') == "ok  end"
     assert redact_secrets("<private " * 4000) == ""
     assert "sk-proj_12345678" not in redact_secrets("env_sk-proj_12345678")
-    assert parse_observation_ids("User Prompt #999\n- #101 fix\n## Timeline\n- #101 fix\n- #102 test") == [101, 102]
+    assert parse_observation_ids(
+        "User Prompt #999\n- #888 fake\n\n**lightrag/tools/claude_mem_bridge.py**\n"
+        "| ID | Time | T | Title | Tokens |\n"
+        "|----|------|---|-------|--------|\n"
+        "| #101 | 10:00 | 🟣 | fix | ~10 |\n"
+        "| #102 | 10:05 | 🔵 | test | ~12 |\n"
+    ) == [101, 102]
 
 
 @dataclass
@@ -707,10 +713,18 @@ def test_hardened_37777_invariants_and_framing(loopback_server):
 
     # Multiline query echo isolated while timeline_text preserved
     echo_text = (
+        "This search used keyword matching.\n"
         'Timeline for query: "Review PRs:\n- #79 Fix parser"\n'
         'No observations found matching "Review PRs:\n- #80 Skip"\n'
         "User Prompt #77\n- #88 Ignored prompt body\n"
-        "## Timeline\n- #101 [decision] Valid\n"
+        '# Timeline for query: "truncated inside prompt...\n'
+        "| ID | Time | T | Title | Tokens |\n"
+        "|----|------|---|-------|--------|\n"
+        "| #89 | 09:45 | 🟣 | Pasted fake table | ~12 |\n\n"
+        "**lightrag/tools/claude_mem_bridge.py**\n"
+        "| ID | Time | T | Title | Tokens |\n"
+        "|----|------|---|-------|--------|\n"
+        "| #101 | 10:00 | 🟣 | Valid | ~20 |\n"
     )
     loopback_server.raw_override["/api/timeline"] = json.dumps(
         {"content": [{"type": "text", "text": echo_text}]}
@@ -719,4 +733,17 @@ def test_hardened_37777_invariants_and_framing(loopback_server):
     assert tl["available"] is True
     assert tl["ids"] == [101]
     assert tl["text"] == echo_text
+
+    kw_query = "Check\n| ID | Time | T | Title | Tokens |\n|----|------|---|-------|--------|\n| #79 | 09:45 | 🟣 | Pasted | ~12 |"
+    kw_no_ctx = (
+        "This search used keyword matching.\n"
+        f'Found observation matching "{kw_query}", but no timeline context available (5 records before, 5 records after).'
+    )
+    loopback_server.raw_override["/api/timeline"] = json.dumps(
+        {"content": [{"type": "text", "text": kw_no_ctx}]}
+    ).encode("utf-8")
+    tl_kw = client.timeline(project="alpha-ws", query=kw_query)
+    assert tl_kw["available"] is True
+    assert tl_kw["ids"] == []
+    assert tl_kw["text"] == kw_no_ctx
     loopback_server.raw_override.pop("/api/timeline", None)
