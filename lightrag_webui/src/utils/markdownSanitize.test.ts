@@ -99,10 +99,13 @@ describe('chat markdown sanitize — preserves legitimate rendering', () => {
     // The id is untrusted answer text interpolated into a raw HTML node:
     // unescaped, the quote ends the href and the rest becomes live markup
     // (an ordinary injected link survives the sanitizer).
+    // Entity-encoded angle brackets + a relative href keep the id in one
+    // text node (a literal tag, or an https:// URL, would be tokenized /
+    // autolinked apart by micromark before remarkFootnotes ever sees it).
     const out = render(
-      'claim[^1"><a href="https://example.invalid/phish">verify</a>]'
+      'claim[^1">&lt;a href="/phish"&gt;verify&lt;/a&gt;]'
     )
-    expect(out).not.toContain('<a href="https://example.invalid/phish">')
+    expect(out).not.toContain('<a href="/phish">')
     expect(out).toContain('footnote-ref')
     // A label with spaces and an ampersand stays a valid fragment + text.
     const labelled = render('claim[^Smith & Jones 2024]')
