@@ -75,7 +75,7 @@ _QUEUE_COUNTERS: tuple[tuple[str, str, str], ...] = (
     (
         "rejected_total",
         "lightrag_queue_rejected_total",
-        "Calls refused because the queue was full.",
+        "Calls refused because the queue stayed full until timeout or was shutting down.",
     ),
 )
 

@@ -90,7 +90,7 @@ multi-process target.
 | `lightrag_queue_completed_total` | counter | `queue`, `worker` | Calls completed. |
 | `lightrag_queue_failed_total` | counter | `queue`, `worker` | Calls that raised an error. |
 | `lightrag_queue_cancelled_total` | counter | `queue`, `worker` | Calls cancelled. |
-| `lightrag_queue_rejected_total` | counter | `queue`, `worker` | Calls refused because the queue was full. |
+| `lightrag_queue_rejected_total` | counter | `queue`, `worker` | Calls refused because the queue stayed full until timeout or was shutting down. |
 | `lightrag_scrape_error` | gauge | `source` | 1 when a source (`documents`, `pipeline`, `queues`) failed during this scrape. |
 
 The `queue` label is `llm_<role>` for each role LLM (`llm_extract`,
