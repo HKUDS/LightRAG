@@ -1073,6 +1073,8 @@ class RedisDocStatusStorage(DocStatusStorage):
     # abandons half-examined, so it also caps how far a page may overshoot
     # ``limit`` (see list_source_conflicts_page).
     _CONFLICT_SCAN_BATCH: ClassVar[int] = 64
+    # Bound the number of primary rows buffered in a source check pipeline.
+    _SOURCE_LOOKUP_BATCH: ClassVar[int] = 64
     # Bounded retry budget for WATCH/MULTI conflict loops. High contention
     # on a single doc key is not expected (per-doc writes are serialized by
     # the pipeline); the cap turns a pathological livelock into an error.
@@ -1952,6 +1954,11 @@ class RedisDocStatusStorage(DocStatusStorage):
                 logger.error(f"[{self.workspace}] Error in get_doc_by_file_path: {e}")
                 return None
 
+    def _source_primary(self, raw: str | None, canonical: str) -> dict[str, Any] | None:
+        """A missing, renamed or demoted primary leaves a stale set member."""
+        row = json.loads(raw) if raw else None
+        return row if self._basename_of(row) == canonical else None
+
     async def _scan_source_candidates(
         self, redis, canonical: str, *, limit: int | None
     ) -> list[tuple[str, dict[str, Any]]]:
@@ -1974,14 +1981,8 @@ class RedisDocStatusStorage(DocStatusStorage):
             cursor, members = await redis.sscan(set_key, cursor, count=256)
             for doc_id in members:
                 raw = await redis.get(f"{self.final_namespace}:{doc_id}")
-                if not raw:
-                    # stale member: primary row gone — self-heal.
-                    await redis.srem(set_key, doc_id)
-                    continue
-                row = json.loads(raw)
-                if self._basename_of(row) != canonical:
-                    # no longer an eligible primary for this key (demoted to
-                    # duplicate / file_path moved): self-heal.
+                row = self._source_primary(raw, canonical)
+                if row is None:
                     await redis.srem(set_key, doc_id)
                     continue
                 candidates.append((doc_id, row))
@@ -2046,15 +2047,68 @@ class RedisDocStatusStorage(DocStatusStorage):
         if not candidates:
             return SourceAbsent()
         if len(candidates) == 1:
-            doc_id, row = candidates[0]
-            return SourceUnique(
-                doc_id=doc_id,
-                doc=self._scheduling_record_from_row(doc_id, row, strict=True),
-            )
+            return self._unique_source(*candidates[0])
         return SourceConflict(
             candidate_count=None,
             sample_doc_ids=tuple(sorted(doc_id for doc_id, _ in candidates)),
         )
+
+    def _unique_source(self, doc_id: str, row: dict[str, Any]) -> SourceUnique:
+        return SourceUnique(
+            doc_id=doc_id,
+            doc=self._scheduling_record_from_row(doc_id, row, strict=True),
+        )
+
+    async def resolve_doc_sources_strict(
+        self, canonical_source_keys: Sequence[str]
+    ) -> dict[str, SourceResolution]:
+        """Pipeline exact source checks for empty and single-member sets.
+
+        A short SSCAN page proves nothing until its cursor is zero. Leave
+        partial pages, conflicts and stale members to the single resolver,
+        which stops after two valid primaries and repairs stale membership.
+        """
+        self._require_sidecar_ready()
+        result: dict[str, SourceResolution] = dict.fromkeys(
+            canonical_source_keys, SourceAbsent()
+        )
+        keys = [key for key in result if key and key != "unknown_source"]
+        if not keys:
+            return result
+
+        async with self._get_redis_connection() as redis:
+            size = self._SOURCE_LOOKUP_BATCH
+            for start in range(0, len(keys), size):
+                batch = keys[start : start + size]
+                scan = redis.pipeline(transaction=False)
+                for key in batch:
+                    scan.sscan(self._basename_key(key), count=2)
+
+                singles = []
+                for key, (cursor, members) in zip(
+                    batch, await scan.execute(), strict=True
+                ):
+                    if cursor or len(members) > 1:
+                        result[key] = await self.resolve_doc_source_strict(key)
+                    elif members:
+                        singles.append((key, members[0]))
+                if not singles:
+                    continue
+
+                # GET preserves WRONGTYPE errors that MGET reports as nil.
+                reads = redis.pipeline(transaction=False)
+                for _, doc_id in singles:
+                    reads.get(f"{self.final_namespace}:{doc_id}")
+                for (key, doc_id), raw in zip(
+                    singles, await reads.execute(), strict=True
+                ):
+                    row = self._source_primary(raw, key)
+                    if row is None:
+                        # Recheck before removing a possibly stale member.
+                        result[key] = await self.resolve_doc_source_strict(key)
+                    else:
+                        result[key] = self._unique_source(doc_id, row)
+        return result
 
     async def get_doc_by_content_hash(
         self, content_hash: str, *, exclude_doc_id: str | None = None

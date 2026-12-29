@@ -292,6 +292,8 @@ async def test_sidecar_not_ready_raises_never_empty(storage):
         await storage.get_docs_by_statuses_page([DocStatus.PENDING], limit=1)
     with pytest.raises(StorageControlPlaneError):
         await storage.resolve_doc_source_strict("a.pdf")
+    with pytest.raises(StorageControlPlaneError):
+        await storage.resolve_doc_sources_strict(["a.pdf", "b.pdf"])
 
 
 @pytest.mark.asyncio
@@ -453,7 +455,7 @@ async def test_source_multimap_eligibility_state_machine(storage):
 
 
 @pytest.mark.asyncio
-async def test_resolve_source_conflict(storage):
+async def test_resolve_source_conflict(storage, monkeypatch):
     await _bootstrap(storage)
     await storage.upsert(
         {
@@ -465,6 +467,42 @@ async def test_resolve_source_conflict(storage):
     assert isinstance(resolved, SourceConflict)
     assert resolved.candidate_count is None  # only proved "at least two"
     assert set(resolved.sample_doc_ids) == {"doc-1", "doc-2"}
+
+    await storage.upsert(
+        {
+            "doc-3": _doc("pending", file_path="b.pdf"),
+            "doc-4": _doc("processed", file_path="c.pdf"),
+        }
+    )
+    unique = await storage.resolve_doc_source_strict("b.pdf")
+    other = await storage.resolve_doc_source_strict("c.pdf")
+    fake = storage._redis
+    monkeypatch.setattr(storage, "_SOURCE_LOOKUP_BATCH", 2)
+    fake.command_counts.clear()
+    assert await storage.resolve_doc_sources_strict([]) == {}
+    assert await storage.resolve_doc_sources_strict(
+        ["b.pdf", "c.pdf", "b.pdf", "d.pdf", "", "unknown_source"]
+    ) == {
+        "b.pdf": unique,
+        "c.pdf": other,
+        "d.pdf": SourceAbsent(),
+        "": SourceAbsent(),
+        "unknown_source": SourceAbsent(),
+    }
+    # Two scan batches. Both primaries share a single read pipeline.
+    assert fake.command_counts == {"execute": 3, "sscan": 3, "get": 2}
+
+    # SSCAN can return a short (even empty) page before the cursor ends.
+    def partial_scan(key, cursor, count):
+        if key == storage._basename_key("a.pdf"):
+            return (7, ["doc-1"]) if cursor == 0 else (0, ["doc-2"])
+        return (7, []) if cursor == 0 else (0, ["doc-3"])
+
+    monkeypatch.setattr(fake, "_sscan", partial_scan)
+    assert await storage.resolve_doc_sources_strict(["a.pdf", "b.pdf"]) == {
+        "a.pdf": resolved,
+        "b.pdf": unique,
+    }
 
 
 @pytest.mark.asyncio
@@ -480,6 +518,21 @@ async def test_resolve_source_stale_member_self_heals(storage):
     assert isinstance(resolved, SourceUnique) and resolved.doc_id == "doc-1"
     # The stale member was self-healed out of the set.
     assert "gone" not in fake.sets.get(set_key, set())
+
+    # Single-member sets can also be stale: deleted, renamed or demoted.
+    await storage.upsert({"doc-2": _dup("failed", file_path="dup.pdf")})
+    for name, doc_id in [
+        ("gone.pdf", "gone"),
+        ("old.pdf", "doc-1"),
+        ("dup.pdf", "doc-2"),
+    ]:
+        fake.sets[storage._basename_key(name)].add(doc_id)
+    keys = ["gone.pdf", "old.pdf", "dup.pdf"]
+    assert await storage.resolve_doc_sources_strict(keys) == dict.fromkeys(
+        keys, SourceAbsent()
+    )
+    assert all(not fake.sets.get(storage._basename_key(key)) for key in keys)
+    assert await storage.resolve_doc_source_strict("a.pdf") == resolved
 
 
 @pytest.mark.asyncio
@@ -501,6 +554,8 @@ async def test_resolve_source_stops_after_two_valid_candidates(storage):
     assert isinstance(resolved, SourceConflict)
     assert set(resolved.sample_doc_ids) == {"doc-a", "doc-b"}
     assert "zzz-stale" in fake.sets.get(set_key, set())
+    assert await storage.resolve_doc_sources_strict(["a.pdf"]) == {"a.pdf": resolved}
+    assert "zzz-stale" in fake.sets[set_key]
 
 
 @pytest.mark.asyncio
@@ -692,6 +747,19 @@ async def test_count_and_strict_lookup_fail_closed(storage):
     # The legacy method keeps the swallow-and-None behaviour.
     fake.fail_next["sscan"] = RedisError("boom")
     assert await storage.get_doc_by_file_basename("a.pdf") is None
+
+    for command in ("sscan", "get"):
+        fake.fail_next[command] = RedisError("boom")
+        with pytest.raises(RedisError, match="boom"):
+            await storage.resolve_doc_sources_strict(["missing.pdf", "a.pdf"])
+    primary = f"{storage.final_namespace}:doc-1"
+    fake.store[primary] = json.dumps(_doc("invalid-status"))
+    with pytest.raises(ValueError):
+        await storage.resolve_doc_sources_strict(["a.pdf"])
+    fake.store[primary] = "{"
+    with pytest.raises(json.JSONDecodeError):
+        await storage.resolve_doc_sources_strict(["a.pdf"])
+    assert "doc-1" in fake.sets[storage._basename_key("a.pdf")]
 
 
 @pytest.mark.asyncio
