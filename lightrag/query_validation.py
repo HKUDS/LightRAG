@@ -108,7 +108,6 @@ def validate_query_top_k(top_k: int, chunk_top_k: int | None) -> None:
     different depth in a backend or a slice instead of here. ``chunk_top_k``
     may be ``None``, which means "use ``top_k``".
     """
-    """
 
     if not _is_positive_integer(top_k):
         raise QueryTopKError(f"top_k must be a positive integer (got {top_k!r}).")
