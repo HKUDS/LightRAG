@@ -221,6 +221,9 @@ class FakeRedis:
         """Real batched cursor semantics over a stable sorted snapshot so the
         resolver's "stop after two valid candidates" path is exercisable."""
         self._maybe_fail("sscan")
+        return self._apply(("sscan", key, cursor, count))
+
+    def _sscan(self, key: str, cursor: int, count: int):
         members = sorted(self.sets.get(key, ()))
         start = int(cursor)
         batch = members[start : start + count]
@@ -286,6 +289,8 @@ class FakeRedis:
         self.command_counts[kind] += 1
         if kind == "get":
             return self.store.get(op[1])
+        if kind == "sscan":
+            return self._sscan(*op[1:])
         if kind == "script":
             from lightrag.kg.redis_impl import _CREATE_TIME_PREFIX_RE
 
@@ -511,6 +516,9 @@ class FakePipeline:
     def getrange(self, key: str, start: int, end: int):
         return self._command(("getrange", key, start, end))
 
+    def sscan(self, key: str, cursor: int = 0, count: int = 10):
+        return self._command(("sscan", key, cursor, count))
+
     def get(self, key: str):
         if self._immediate:
             # Delegate to the top-level async method so tests can intercept
@@ -579,6 +587,7 @@ class FakePipeline:
         uses to tolerate a duplicate SCAN return producing a benign "no such
         key" RENAME (see ``_publish_rebuilt_index``)."""
         self._fake._maybe_fail("execute")
+        self._fake.command_counts["execute"] += 1
         for key, version in self._watched.items():
             if self._fake.versions[key] != version:
                 self._watched.clear()
