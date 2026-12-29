@@ -368,12 +368,16 @@ async def test_admission_counts_only_live_queued_tasks(global_limit):
         # The third queued request exceeds capacity -> QueueFullError.
         with pytest.raises(lr_utils.QueueFullError):
             await wrapped("overflow", _queue_timeout=0.2)
-        assert (await wrapped.get_queue_stats())["cancelled_total"] == 0
+        stats = await wrapped.get_aggregated_queue_stats()
+        assert stats["submitted_total"] == 3
+        assert stats["cancelled_total"] == 0
+        assert stats["rejected_total"] == 1
 
         release.set()
         assert await running == "running"
         assert sorted(await asyncio.gather(*queued)) == ["q0", "q1"]
     finally:
+        release.set()
         await wrapped.shutdown()
 
 
@@ -423,6 +427,7 @@ async def test_cancel_while_waiting_for_admission_is_not_counted(global_limit):
         stats = await wrapped.get_queue_stats()
         assert stats["submitted_total"] == 2
         assert stats["cancelled_total"] == 0
+        assert stats["rejected_total"] == 0
 
         release.set()
         assert await running == "running"
@@ -1530,7 +1535,7 @@ async def test_bounded_admission_resumes_after_capacity_is_available(abandonment
         stats = await _wait_drained(wrapped)
         assert stats["completed_total"] == len(calls)
         assert stats["submitted_total"] == len(calls)
-        assert stats["rejected_total"] == 0
+        assert stats["rejected_total"] == (1 if abandonment == "timeout" else 0)
     finally:
         release.set()
         for call in pending:

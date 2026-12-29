@@ -2869,6 +2869,7 @@ def priority_limit_async_func_call(
                         else:
                             await admission_cond.wait_for(_admission_open)
                     except asyncio.TimeoutError:
+                        rejected_total += 1
                         raise QueueFullError(
                             f"{queue_name}: Queue full, timeout after {_queue_timeout} seconds"
                         )
@@ -3102,6 +3103,7 @@ def priority_limit_async_func_call(
                     submitted = True
                     await _publish_stats()
                 except asyncio.TimeoutError:
+                    rejected_total += 1
                     raise QueueFullError(
                         f"{queue_name}: Queue full, timeout after {_queue_timeout} seconds"
                     )
