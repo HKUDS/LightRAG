@@ -100,6 +100,7 @@ _FENCE_RE = re.compile(r"^(\s*)(`{3,}(?=[^`]*$)|~{3,})(.*)$")
 # A quote marker and a fence on the same line, possibly with a list marker
 # between them. Stop at the next quote marker so the scan stays linear.
 _QUOTED_FENCE_CANDIDATE_RE = re.compile(r">[^>\r\n]*(?:`{3}|~{3})")
+_QUOTED_IMAGE_CANDIDATE_RE = re.compile(r"(?:^|[\r\n])[ \t]*>[^\r\n]*!\[")
 # A GFM delimiter row: one or more ``---`` cells with optional ``:`` alignment.
 # Every quantifier is possessive: adjacent tokens never share a character, so
 # giving one back can never help, and a whitespace-only line fails at once.
@@ -1155,17 +1156,31 @@ class _BlockParse:
         self._start = start
         self._parsed: tuple[list[Token], list[int]] | None = None
 
+    def _parse(self) -> tuple[list[Token], list[int]]:
+        if self._parsed is None:
+            source, cm_lines = _commonmark_line_map(
+                self._text, self._lines, self._start
+            )
+            self._parsed = (_BLOCK_PARSER.parse(source), cm_lines)
+        return self._parsed
+
     def quoted_fence_images(self) -> frozenset[int]:
         """Image examples behind a quote marker the line-based fence scan misses."""
-        if "![" not in self._text or not _QUOTED_FENCE_CANDIDATE_RE.search(self._text):
+        if not (
+            _QUOTED_FENCE_CANDIDATE_RE.search(self._text)
+            and _QUOTED_IMAGE_CANDIDATE_RE.search(self._text)
+        ):
             return frozenset()
-        candidates = [
-            i
-            for i in range(self._start, len(self._lines))
-            if "![" in self._lines[i] and self._lines[i].lstrip(" \t").startswith(">")
-        ]
-        if not candidates:
-            return frozenset()
+        # A U+2028 can split an image from its quote marker in splitlines().
+        # Take the marker from the start of the whole CommonMark line.
+        _, cm_lines = self._parse()
+        candidates = []
+        for offset, line_number in enumerate(cm_lines):
+            index = self._start + offset
+            if not offset or cm_lines[offset - 1] != line_number:
+                quoted = self._lines[index].lstrip(" \t").startswith(">")
+            if quoted and "![" in self._lines[index]:
+                candidates.append(index)
         return self.lines_in(
             lambda token: token.type == "fence" and token.level > 0, candidates
         )[0]
@@ -1178,12 +1193,7 @@ class _BlockParse:
         Also maps the first such candidate of each token to the index after
         the token's last one.
         """
-        if self._parsed is None:
-            source, cm_lines = _commonmark_line_map(
-                self._text, self._lines, self._start
-            )
-            self._parsed = (_BLOCK_PARSER.parse(source), cm_lines)
-        tokens, cm_lines = self._parsed
+        tokens, cm_lines = self._parse()
         ranges = [token.map for token in tokens if token.map and keep(token)]
         range_starts = [first for first, _ in ranges]
         found: set[int] = set()

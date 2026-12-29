@@ -41,6 +41,8 @@ def _resolved(line: str) -> tuple[list[str], str]:
         "> ```md\n> ![example](example.png)\n> ```\n>",
         # A list inside the quote, with the quote end closing the fence.
         "> - ~~~md\n>   ![example](example.png)\n\n",
+        # U+2028 splits the extractor's lines, but not the quoted source line.
+        "> ~~~md\n> prefix\u2028![example](example.png)\n> ~~~\n\n",
         # Front matter is skipped, so the parser's line numbers are offset.
         "---\ntitle: x\n---\n\n    ![fm](fm.png)\n\n",
         # Block payload examples in indented code stay code, not an equation
@@ -79,7 +81,7 @@ def test_literal_examples_are_preserved_without_resolving(literal):
     assert len(result.drawings) == 1
     assert not result.equations
     assert not result.tables
-    assert literal in result.blocks[0]["content"]
+    assert literal.replace("\u2028", "\n") in result.blocks[0]["content"]
 
 
 @pytest.mark.parametrize(
