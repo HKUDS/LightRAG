@@ -467,6 +467,34 @@ def test_hash_password_accepts_password_at_bcrypt_limit():
     assert bcrypt.checkpw(password.encode("utf-8"), raw_hash.encode("utf-8"))
 
 
+def test_verify_bcrypt_password_rejects_bytes_past_bcrypt_limit(monkeypatch):
+    """A guess longer than 72 bytes must not authenticate on its prefix.
+
+    ``hash_password`` refuses to create such a credential, but verification
+    handed the guess straight to ``checkpw``: bcrypt 4 silently ignores
+    every byte past 72, so a correct 72-byte prefix plus any tail matched,
+    while bcrypt>=5 raised (and was reported as a mismatch). The fake
+    ``checkpw`` pins the bcrypt 4 truncation semantics so this fails on
+    either version without the length guard in ``verify_password``.
+    """
+    from lightrag.api.passwords import verify_password as verify
+
+    monkeypatch.setattr(
+        bcrypt,
+        "checkpw",
+        lambda plain, hashed: hashed == b"fake:" + plain[:72],
+    )
+    stored = BCRYPT_PASSWORD_PREFIX + "fake:" + "a" * 72
+    assert verify("a" * 72, stored)
+    assert not verify("a" * 72 + "any-tail", stored)
+    stored_utf8 = BCRYPT_PASSWORD_PREFIX + "fake:" + "é" * 36
+    assert verify("é" * 36, stored_utf8)
+    assert not verify("é" * 37, stored_utf8)
+    # Plaintext specs are compared in full and keep working past 72 bytes.
+    assert verify("a" * 100, "a" * 100)
+    assert not verify("a" * 100 + "x", "a" * 100)
+
+
 def test_hash_password_cli_reports_password_over_bcrypt_limit(capsys):
     with pytest.raises(SystemExit) as exc_info:
         hash_password_main(["--username", "admin", "a" * 73])
