@@ -49,12 +49,18 @@ class OfflineRetrievalCheckTests(unittest.TestCase):
             )
             dataset = root / "dataset.json"
             dataset.write_text(
-                '{"test_cases":[{"question":"Which file explains vector search?"}]}',
+                '{"test_cases":[{"question":"Which file explains vector search?"},'
+                '{"question":"monitoring monitoring filtering covers"},'
+                '{"question":"monitoring filtering covers"}]}',
                 encoding="utf-8",
             )
             oracle = root / "oracle.json"
             oracle.write_text(
                 '{"oracle":[{"question":"Which file explains vector search?",'
+                '"expected_documents":["alpha.md"]},'
+                '{"question":"monitoring monitoring filtering covers",'
+                '"expected_documents":["beta.md"]},'
+                '{"question":"monitoring filtering covers",'
                 '"expected_documents":["alpha.md"]}]}',
                 encoding="utf-8",
             )
@@ -66,8 +72,12 @@ class OfflineRetrievalCheckTests(unittest.TestCase):
             )
             summary = summarize(results, top_k=1)
 
-        self.assertEqual(results[0].ranked[0], "alpha.md")
-        self.assertEqual(summary["queries"], 1)
+        self.assertEqual(results[0].ranked, ["alpha.md"])
+        # Repeated terms affect scores, but a document matching multiple
+        # terms appears only once. Equal scores break ties by filename.
+        self.assertEqual(results[1].ranked, ["beta.md", "alpha.md"])
+        self.assertEqual(results[2].ranked, ["alpha.md", "beta.md"])
+        self.assertEqual(summary["queries"], 3)
         self.assertEqual(summary["average_recall_at_k"], 1.0)
 
     def test_zero_score_documents_do_not_count_as_hits(self):
