@@ -124,6 +124,8 @@ def test_adapter_preface_block_for_pre_heading_content(tmp_path: Path) -> None:
 def test_adapter_merges_mixed_payloads_under_heading(tmp_path: Path) -> None:
     """Tables / images / equations / code under the same heading merge into
     one block; their placeholders appear in document order."""
+    # EQI and EQ share keys even when the example follows the equation.
+    example = "print('{{EQI:eq3}}')"
     raw = _write_bundle(
         tmp_path,
         [
@@ -139,7 +141,7 @@ def test_adapter_merges_mixed_payloads_under_heading(tmp_path: Path) -> None:
             {"type": "equation", "text": "$$E = mc^2$$"},
             {
                 "type": "code",
-                "code_body": "print('ok')",
+                "code_body": example,
                 "code_caption": ["Listing 1", "Smoke test"],
                 "code_footnote": ["Python 3.12"],
             },
@@ -153,6 +155,7 @@ def test_adapter_merges_mixed_payloads_under_heading(tmp_path: Path) -> None:
     assert len(block.tables) == 1
     assert len(block.drawings) == 1
     assert len(block.equations) == 1
+    assert block.equations[0].placeholder_key != "eq3"
     # Lines are joined in source order; the heading carries its ``#`` prefix.
     expected_lines = [
         "# Methods",
@@ -162,7 +165,7 @@ def test_adapter_merges_mixed_payloads_under_heading(tmp_path: Path) -> None:
         f"{{{{EQ:{block.equations[0].placeholder_key}}}}}",
         "Listing 1",
         "Smoke test",
-        "print('ok')",
+        example,
         "Python 3.12",
     ]
     assert block.content_template == "\n".join(expected_lines)

@@ -73,6 +73,7 @@ from lightrag.sidecar.ir import (
     IRPosition,
     IRTable,
 )
+from lightrag.sidecar.placeholders import PLACEHOLDER_TOKEN_RE
 from lightrag.utils import logger
 
 
@@ -143,12 +144,25 @@ class DoclingIRBuilder:
         assets: list[AssetSpec] = []
         seen_asset_refs: dict[str, str] = {}
         doc_title = ""
+
+        # A later text item can quote a placeholder for an earlier payload.
+        # The writer would expand both, so reserve literal keys before traversal.
+        source_keys = {
+            match.group(2)
+            for ref, item in ref_index.items()
+            if ref.startswith("#/texts/")
+            for text in (_text_of(item), str(item.get("marker") or ""))
+            for match in PLACEHOLDER_TOKEN_RE.finditer(text)
+        }
         placeholder_counter = 0
 
         def _next_key(prefix: str) -> str:
             nonlocal placeholder_counter
-            placeholder_counter += 1
-            return f"{prefix}{placeholder_counter}"
+            while True:
+                placeholder_counter += 1
+                key = f"{prefix}{placeholder_counter}"
+                if key not in source_keys:
+                    return key
 
         # Heading stack + current block accumulator — identical structure
         # to MinerUIRBuilder so downstream P-chunking and provenance behave
