@@ -37,6 +37,10 @@ def _resolved(line: str) -> tuple[list[str], str]:
         "\t![tab](tab.png)\n\n",
         # Code in a quote: the indent follows the container marker.
         ">     ![q](q.png)\n\n",
+        # The quote continues after the fence, with a real image.
+        "> ```md\n> ![example](example.png)\n> ```\n>",
+        # A list inside the quote, with the quote end closing the fence.
+        "> - ~~~md\n>   ![example](example.png)\n\n",
         # Front matter is skipped, so the parser's line numbers are offset.
         "---\ntitle: x\n---\n\n    ![fm](fm.png)\n\n",
         # Block payload examples in indented code stay code, not an equation
