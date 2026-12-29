@@ -1617,6 +1617,24 @@ def test_extract_text_rtf_rejects_input_without_text(file_bytes, message):
             "```python",
             id="blank-language-defaults-to-python",
         ),
+        pytest.param(
+            {"kernelspec": {"name": "x", "language": "c++"}},
+            "```c++",
+            id="language-with-plus-signs",
+        ),
+        pytest.param(
+            {"kernelspec": {"name": "x", "language": "python\n```\nINJECTED"}},
+            "```python",
+            id="newline-in-language-cannot-break-the-fence",
+        ),
+        pytest.param(
+            {
+                "kernelspec": {"name": "x", "language": "py`thon"},
+                "language_info": {"name": "julia"},
+            },
+            "```julia",
+            id="backtick-in-language-falls-through-to-language-info",
+        ),
     ],
 )
 def test_extract_text_ipynb_fence_language(metadata, expected_fence):
