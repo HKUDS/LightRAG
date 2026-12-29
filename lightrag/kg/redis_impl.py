@@ -1791,9 +1791,9 @@ class RedisDocStatusStorage(DocStatusStorage):
         if sort_direction.lower() not in ["asc", "desc"]:
             sort_direction = "desc"
 
-        # For Redis, we need to load all data and sort/filter in memory
-        all_docs = []
-        total_count = 0
+        # SCAN can revisit a key across batches. Count and sort each document
+        # once, keeping only rows that passed filtering and hydration.
+        docs_by_id: dict[str, tuple[DocProcessingStatus, str]] = {}
 
         async with self._get_redis_connection() as redis:
             try:
@@ -1859,7 +1859,7 @@ class RedisDocStatusStorage(DocStatusStorage):
                                         raise TypeError(
                                             "created_at/updated_at must be strings"
                                         )
-                                    all_docs.append((doc_id, doc_status, sort_key))
+                                    docs_by_id[doc_id] = (doc_status, sort_key)
 
                                 except (json.JSONDecodeError, KeyError, TypeError) as e:
                                     logger.error(
@@ -1876,19 +1876,15 @@ class RedisDocStatusStorage(DocStatusStorage):
 
         # Break ties by document ID so changes in SCAN order don't move page boundaries.
         reverse_sort = sort_direction.lower() == "desc"
-        all_docs.sort(key=lambda x: (x[2], x[0]), reverse=reverse_sort)
+        ordered_ids = sorted(
+            docs_by_id,
+            key=lambda doc_id: (docs_by_id[doc_id][1], doc_id),
+            reverse=reverse_sort,
+        )
 
-        # Remove sort key from tuples and keep only (doc_id, doc_status)
-        all_docs = [(doc_id, doc_status) for doc_id, doc_status, _ in all_docs]
-
-        total_count = len(all_docs)
-
-        # Apply pagination
         start_idx = (page - 1) * page_size
-        end_idx = start_idx + page_size
-        paginated_docs = all_docs[start_idx:end_idx]
-
-        return paginated_docs, total_count
+        page_ids = ordered_ids[start_idx : start_idx + page_size]
+        return [(doc_id, docs_by_id[doc_id][0]) for doc_id in page_ids], len(docs_by_id)
 
     async def get_all_status_counts(self) -> dict[str, int]:
         """Get counts of documents in each status for all documents
