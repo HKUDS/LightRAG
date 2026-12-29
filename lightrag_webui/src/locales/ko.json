@@ -120,7 +120,8 @@
         "dropHere": "여기에 파일을 놓으세요",
         "dragAndDrop": "여기에 파일을 드래그 앤 드롭하거나 클릭하여 선택하세요",
         "removeFile": "파일 제거",
-        "uploadDescription": "{{isMultiple ? '여러' : count}}개의 파일을 업로드할 수 있습니다 (각 최대 {{maxSize}})",
+        "fileCountLimit": "최대 {{count}}개의 파일을 업로드할 수 있습니다.",
+        "uploadDescription": "파일당 최대 크기는 {{maxSize}}입니다.",
         "duplicateFile": "파일 이름이 서버 캐시에 이미 존재합니다"
       }
     },

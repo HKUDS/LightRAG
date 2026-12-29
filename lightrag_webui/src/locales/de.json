@@ -120,7 +120,8 @@
         "dropHere": "Dateien hier ablegen",
         "dragAndDrop": "Dateien hierher ziehen oder klicken, um Dateien auszuwählen",
         "removeFile": "Datei entfernen",
-        "uploadDescription": "Sie können {{isMultiple ? 'mehrere' : count}} Dateien hochladen (bis zu {{maxSize}} pro Datei)",
+        "fileCountLimit": "Maximale Anzahl an Dateien: {{count}}.",
+        "uploadDescription": "Maximale Größe pro Datei: {{maxSize}}.",
         "duplicateFile": "Dateiname existiert bereits im Server-Cache"
       }
     },

@@ -120,7 +120,8 @@
         "dropHere": "أفلت الملفات هنا",
         "dragAndDrop": "اسحب وأفلت الملفات هنا، أو انقر للاختيار",
         "removeFile": "إزالة الملف",
-        "uploadDescription": "يمكنك رفع {{isMultiple ? 'عدة' : count}} ملفات (حتى {{maxSize}} لكل منها)",
+        "fileCountLimit": "الحد الأقصى لعدد الملفات: {{count}}.",
+        "uploadDescription": "الحد الأقصى لحجم كل ملف: {{maxSize}}.",
         "duplicateFile": "اسم الملف موجود بالفعل في ذاكرة التخزين المؤقت للخادم"
       }
     },

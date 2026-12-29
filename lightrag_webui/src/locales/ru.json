@@ -120,7 +120,8 @@
         "dropHere": "Перетащите файлы сюда",
         "dragAndDrop": "Перетащите файлы сюда или нажмите для выбора файлов",
         "removeFile": "Удалить файл",
-        "uploadDescription": "Вы можете загрузить {{isMultiple ? 'несколько' : count}} файлов (до {{maxSize}} каждый)",
+        "fileCountLimit": "Максимальное количество файлов: {{count}}.",
+        "uploadDescription": "Максимальный размер файла: {{maxSize}}.",
         "duplicateFile": "Имя файла уже существует в кэше сервера"
       }
     },

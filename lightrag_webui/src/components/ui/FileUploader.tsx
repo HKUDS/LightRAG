@@ -357,11 +357,14 @@ function FileUploader(props: FileUploaderProps) {
                     <p className="text-muted-foreground/70 text-sm">{description}</p>
                   ) : (
                     <p className="text-muted-foreground/70 text-sm">
+                      {Number.isFinite(maxFileCount) && (
+                        <>
+                          {t('documentPanel.uploadDocuments.fileUploader.fileCountLimit', { count: maxFileCount })}{' '}
+                        </>
+                      )}
                       {t('documentPanel.uploadDocuments.fileUploader.uploadDescription', {
-                        count: maxFileCount,
-                        isMultiple: maxFileCount === Infinity,
                         maxSize: formatBytes(maxSize)
-                      })}
+                      })}{' '}
                       {t('documentPanel.uploadDocuments.fileTypes', {
                         types: formatFileTypesLabel([...acceptedExts])
                       })}
