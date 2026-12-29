@@ -130,18 +130,16 @@ def chunk_documents_for_rerank(
     doc_indices = []
 
     for idx, doc in enumerate(documents):
-        tokens = tokenizer.encode(doc)
-
-        if len(tokens) <= max_tokens:
-            # Document fits in one chunk
+        # Tiktoken starts with at most four UTF-8 bytes per character. Even
+        # one token per byte fits here, including the empty document.
+        if len(doc) * 4 <= max_tokens:
             chunked_docs.append(doc)
             doc_indices.append(idx)
-        else:
-            # Token windows can cut through a Unicode code point. Use source
-            # spans so each chunk preserves text and fits after re-encoding.
-            for span in tokenizer.split_by_token_limit(doc, max_tokens, overlap_tokens):
-                chunked_docs.append(doc[span.start : span.end])
-                doc_indices.append(idx)
+            continue
+
+        for span in tokenizer.split_by_token_limit(doc, max_tokens, overlap_tokens):
+            chunked_docs.append(doc[span.start : span.end])
+            doc_indices.append(idx)
 
     return chunked_docs, doc_indices
 

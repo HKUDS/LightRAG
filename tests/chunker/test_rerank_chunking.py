@@ -109,16 +109,26 @@ class TestChunkDocumentsForRerank:
         # Verify doc_indices maps chunks to correct original document
         assert doc_indices[-1] == 1  # Last chunk maps to document 1
 
-    def test_chunking_with_tiktoken_tokenizer(self):
+    def test_chunking_with_tiktoken_tokenizer(self, monkeypatch):
         """Test chunking with actual tokenizer"""
         # Create document with known token count
         # Approximate: "word " = ~1 token, so 200 words ~ 200 tokens
         long_doc = " ".join([f"word{i}" for i in range(200)])
         documents = [long_doc, "short"]
+        encode = TiktokenTokenizer.encode
+        full_encodes = 0
 
+        def count_encode(tokenizer: TiktokenTokenizer, content: str) -> list[int]:
+            nonlocal full_encodes
+            if content == long_doc:
+                full_encodes += 1
+            return encode(tokenizer, content)
+
+        monkeypatch.setattr(TiktokenTokenizer, "encode", count_encode)
         chunked_docs, doc_indices = chunk_documents_for_rerank(
             documents, max_tokens=50, overlap_tokens=10
         )
+        assert full_encodes == 1
 
         # Long doc should be split, short doc should remain
         assert len(chunked_docs) > 2
