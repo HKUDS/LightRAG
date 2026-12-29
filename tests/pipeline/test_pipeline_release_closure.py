@@ -3816,6 +3816,7 @@ def test_build_mm_chunks_respects_process_options_filter(tmp_path):
     by the active process_options.  A document re-processed after opting
     out of i/t/e MUST NOT pick up stale success results from a prior pass.
     """
+    from lightrag.exceptions import MultimodalAnalysisError
 
     async def _run():
         rag = _new_rag(tmp_path)
@@ -3907,6 +3908,19 @@ def test_build_mm_chunks_respects_process_options_filter(tmp_path):
             base_order_index=0,
         )
         assert {ch["sidecar"]["type"] for ch in legacy} == {"drawing", "table"}
+
+        # A corrupt drawing sidecar must fail the build only when requested.
+        drawings.write_text("{", encoding="utf-8")
+        assert (
+            rag._build_mm_chunks_from_sidecars(
+                "doc-1", "demo.pdf", str(blocks), 0, process_options="t"
+            )
+            == only_tables
+        )
+        with pytest.raises(MultimodalAnalysisError, match=r"demo\.drawings\.json"):
+            rag._build_mm_chunks_from_sidecars(
+                "doc-1", "demo.pdf", str(blocks), 0, process_options="it"
+            )
 
         await rag.finalize_storages()
 

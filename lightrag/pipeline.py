@@ -8193,8 +8193,9 @@ class _PipelineMixin:
         ``None`` (e.g. ad-hoc unit tests), every modality is considered.
 
         Raises:
-            MultimodalAnalysisError: when an item carries ``status="failure"``,
-                or when the multimodal chunk cannot be fit under the
+            MultimodalAnalysisError: when an enabled sidecar exists but cannot
+                be read or decoded, an item carries ``status="failure"``,
+                or the multimodal chunk cannot be fit under the
                 extraction token budget even after truncating description
                 to :data:`DEFAULT_MM_CHUNK_DESCRIPTION_MIN_TOKENS`.
         """
@@ -8317,8 +8318,11 @@ class _PipelineMixin:
                 continue
             try:
                 payload = json.loads(sidecar_path.read_text(encoding="utf-8"))
-            except Exception:
-                continue
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise MultimodalAnalysisError(
+                    f"failed to read sidecar {sidecar_path.name}: "
+                    f"{type(exc).__name__}: {exc}"
+                ) from exc
             items = payload.get(root_key, {})
             if not isinstance(items, dict):
                 continue
