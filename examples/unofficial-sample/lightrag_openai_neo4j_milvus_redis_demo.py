@@ -1,7 +1,8 @@
 import os
 import asyncio
 from lightrag import LightRAG, QueryParam
-from lightrag.llm.ollama import ollama_embed, openai_complete_if_cache
+from lightrag.llm.ollama import ollama_embed
+from lightrag.llm.openai import openai_complete_if_cache
 from lightrag.utils import EmbeddingFunc
 
 # WorkingDir
@@ -45,7 +46,8 @@ async def llm_model_func(
 embedding_func = EmbeddingFunc(
     embedding_dim=768,
     max_token_size=512,
-    func=lambda texts: ollama_embed(
+    # Use .func: ollama_embed is already wrapped and would check for its own 1024 dimensions
+    func=lambda texts: ollama_embed.func(
         texts, embed_model="shaw/dmeta-embedding-zh", host="http://117.50.173.35:11434"
     ),
 )
@@ -62,48 +64,53 @@ async def initialize_rag():
         kv_storage="RedisKVStorage",
         graph_storage="Neo4JStorage",
         vector_storage="MilvusVectorDBStorage",
-        doc_status_storage="RedisKVStorage",
+        doc_status_storage="RedisDocStatusStorage",
     )
 
     await rag.initialize_storages()  # Auto-initializes pipeline_status
     return rag
 
 
-def main():
+async def main():
     # Initialize RAG instance
-    rag = asyncio.run(initialize_rag())
+    rag = await initialize_rag()
 
-    with open("./book.txt", "r", encoding="utf-8") as f:
-        rag.insert(f.read())
+    try:
+        with open("./book.txt", "r", encoding="utf-8") as f:
+            await rag.ainsert(f.read())
 
-    # Perform naive search
-    print(
-        rag.query(
-            "What are the top themes in this story?", param=QueryParam(mode="naive")
+        # Perform naive search
+        print(
+            await rag.aquery(
+                "What are the top themes in this story?", param=QueryParam(mode="naive")
+            )
         )
-    )
 
-    # Perform local search
-    print(
-        rag.query(
-            "What are the top themes in this story?", param=QueryParam(mode="local")
+        # Perform local search
+        print(
+            await rag.aquery(
+                "What are the top themes in this story?", param=QueryParam(mode="local")
+            )
         )
-    )
 
-    # Perform global search
-    print(
-        rag.query(
-            "What are the top themes in this story?", param=QueryParam(mode="global")
+        # Perform global search
+        print(
+            await rag.aquery(
+                "What are the top themes in this story?",
+                param=QueryParam(mode="global"),
+            )
         )
-    )
 
-    # Perform hybrid search
-    print(
-        rag.query(
-            "What are the top themes in this story?", param=QueryParam(mode="hybrid")
+        # Perform hybrid search
+        print(
+            await rag.aquery(
+                "What are the top themes in this story?",
+                param=QueryParam(mode="hybrid"),
+            )
         )
-    )
+    finally:
+        await rag.finalize_storages()
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())
