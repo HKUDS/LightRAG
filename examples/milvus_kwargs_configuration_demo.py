@@ -12,7 +12,7 @@ requiring environment variable changes or direct code modifications.
 import os
 import asyncio
 from lightrag import LightRAG, QueryParam
-from lightrag.llm.openai import openai_complete_if_cache, openai_embed
+from lightrag.llm.openai import gpt_4o_mini_complete, openai_embed
 
 
 async def main():
@@ -20,13 +20,14 @@ async def main():
     os.environ["MILVUS_URI"] = "http://localhost:19530"
     # os.environ["MILVUS_USER"] = "root"
     # os.environ["MILVUS_PASSWORD"] = "your_password"
-    # os.environ["MILVUS_DB_NAME"] = "lightrag"
+    # MilvusVectorDBStorage requires MILVUS_DB_NAME to be set
+    os.environ["MILVUS_DB_NAME"] = "lightrag"
 
     # Initialize LightRAG with Milvus index configuration via vector_db_storage_cls_kwargs
     # This is the recommended approach for framework integration (e.g., RAGAnything)
     rag = LightRAG(
         working_dir="./demo_index",
-        llm_model_func=openai_complete_if_cache,
+        llm_model_func=gpt_4o_mini_complete,
         embedding_func=openai_embed,
         # Specify Milvus as the vector storage backend
         vector_storage="MilvusVectorDBStorage",
@@ -60,14 +61,12 @@ async def main():
     print(
         "✅ LightRAG initialized with Milvus index configuration via vector_db_storage_cls_kwargs"
     )
+    print(f"   Index Type: {rag.entities_vdb.index_config.index_type}")
+    print(f"   HNSW M: {rag.entities_vdb.index_config.hnsw_m}")
     print(
-        f"   Index Type: {rag.vector_db_storages['entities'].index_config.index_type}"
+        f"   HNSW EF Construction: {rag.entities_vdb.index_config.hnsw_ef_construction}"
     )
-    print(f"   HNSW M: {rag.vector_db_storages['entities'].index_config.hnsw_m}")
-    print(
-        f"   HNSW EF Construction: {rag.vector_db_storages['entities'].index_config.hnsw_ef_construction}"
-    )
-    print(f"   HNSW EF: {rag.vector_db_storages['entities'].index_config.hnsw_ef}")
+    print(f"   HNSW EF: {rag.entities_vdb.index_config.hnsw_ef}")
 
     # Example: Insert some text
     sample_text = """
