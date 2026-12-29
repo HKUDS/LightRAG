@@ -303,6 +303,25 @@ def test_validate_query_top_k_rejects_sizes_below_one(top_k, chunk_top_k, named)
         validate_query_top_k(top_k, chunk_top_k)
 
 
+@pytest.mark.parametrize(
+    ("top_k", "chunk_top_k", "named"),
+    [
+        (2.5, None, r"^top_k must .*\(got 2\.5\)"),
+        (40.0, None, r"^top_k must .*\(got 40\.0\)"),
+        (True, None, r"^top_k must .*\(got True\)"),
+        (float("nan"), None, r"^top_k must .*\(got nan\)"),
+        (float("inf"), None, r"^top_k must .*\(got inf\)"),
+        ("40", None, r"^top_k must .*\(got '40'\)"),
+        (5, 1.5, r"^chunk_top_k must .*\(got 1\.5\)"),
+        (5, True, r"^chunk_top_k must .*\(got True\)"),
+        (5, float("nan"), r"^chunk_top_k must .*\(got nan\)"),
+    ],
+)
+def test_validate_query_top_k_rejects_non_integer_sizes(top_k, chunk_top_k, named):
+    with pytest.raises(QueryTopKError, match=named):
+        validate_query_top_k(top_k, chunk_top_k)
+
+
 @pytest.mark.parametrize("chunk_top_k", [None, 1])
 def test_validate_query_top_k_accepts_one_and_an_unset_chunk_size(chunk_top_k):
     validate_query_top_k(1, chunk_top_k)
