@@ -256,6 +256,7 @@ To fail CI on a regression, configure the allowed drop explicitly:
 ```bash
 python -m lightrag.evaluation.compare_eval_runs baseline.json candidate.json \
   --max-decline context_recall=0.05 --max-decline faithfulness=0.05 \
+  --min-paired-coverage context_recall=0.75 \
   --max-new-failures 0 --output comparison.json
 ```
 
@@ -268,7 +269,11 @@ as the output returns `2` and preserves both inputs.
 The metric decline is rounded to six decimal places before comparing it to
 the threshold; a decline equal to the threshold passes. `--max-new-failures`
 limits the net increase in failures among paired cases, so a recovered case
-offsets a newly failed case.
+offsets a newly failed case. `--min-paired-coverage METRIC=FRACTION` fails
+when fewer than that fraction of the baseline cases scored on the metric
+still have a finite paired score, so a mean computed from a shrinking
+subset cannot pass on its own; baseline-only cases count in the denominator
+even with `--allow-case-mismatch`.
 
 If the dataset uses `case_id`, every test case must have a unique, non-blank
 string ID. A missing or `null` ID counts as absent. The evaluator validates IDs
