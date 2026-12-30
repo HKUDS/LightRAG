@@ -832,14 +832,16 @@ def _extract_page_anchor(item: dict) -> str | None:
 def _sort_page_anchors(pages: set[str]) -> list[str]:
     """Order page anchors using book pagination convention.
 
-    Non-numeric labels (Roman preface pages ``i``/``ii``/``iv``…, letter
-    pages like ``A``, ``B-1``) come first in lexical order; numeric labels
-    follow, sorted by their integer value so ``"2"`` precedes ``"10"``.
-    Mixing both kinds is safe — the bucketed key avoids the ``TypeError``
-    that ``sorted({"ii", "1"})`` raises when ints and strings mix.
+    Non-decimal labels (Roman preface pages ``i``/``ii``/``iv``…, letter
+    pages like ``A``, ``B-1``, superscript digits like ``²``) come first in
+    lexical order; decimal-digit labels follow, sorted by their integer value
+    so ``"2"`` precedes ``"10"``. Mixing both kinds is safe — the bucketed key
+    avoids the ``TypeError`` that ``sorted({"ii", "1"})`` raises when ints and
+    strings mix. ``isdecimal`` matches ``int()``'s accepted Unicode digits;
+    ``isdigit`` is broader and would send superscript digits to ``key=int``.
     """
-    non_numeric = sorted(p for p in pages if not p.isdigit())
-    numeric = sorted((p for p in pages if p.isdigit()), key=int)
+    non_numeric = sorted(p for p in pages if not p.isdecimal())
+    numeric = sorted((p for p in pages if p.isdecimal()), key=int)
     return non_numeric + numeric
 
 

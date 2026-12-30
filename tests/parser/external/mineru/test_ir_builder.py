@@ -14,6 +14,7 @@ from lightrag.chunker.paragraph_semantic import (
     chunking_by_paragraph_semantic,
 )
 from lightrag.parser.external.mineru import MinerUIRBuilder
+from lightrag.parser.external.mineru.ir_builder import _sort_page_anchors
 from lightrag.sidecar.writer import write_sidecar
 from lightrag.utils import Tokenizer, TokenizerInterface
 from lightrag.utils import logger as lightrag_logger
@@ -309,7 +310,7 @@ def test_adapter_page_sort_books_convention_with_mixed_anchors(
 ) -> None:
     """Block merges items with Roman preface labels and Arabic numerals.
 
-    Two guarantees:
+    Three guarantees:
 
     1. The adapter must not crash when sorting heterogeneous anchors — a
        previous bug surfaced ``TypeError: '<' not supported between
@@ -318,6 +319,9 @@ def test_adapter_page_sort_books_convention_with_mixed_anchors(
        labels first (lexical), then numeric pages by integer value, so
        ``"2"`` precedes ``"10"`` (not ``"10"`` before ``"2"`` as a naive
        lexical sort would do).
+    3. Unicode digit labels such as superscript ``²`` are valid string page
+       labels but ``int()`` rejects them; they belong in the lexical bucket
+       instead of making ``key=int`` raise ``ValueError``.
     """
     raw = _write_bundle(
         tmp_path,
@@ -330,6 +334,7 @@ def test_adapter_page_sort_books_convention_with_mixed_anchors(
             },
             {"type": "text", "text": "preface intro", "page_idx": "i"},
             {"type": "text", "text": "preface tail", "page_idx": "ii"},
+            {"type": "text", "text": "footnote page", "page_idx": "²"},
             {"type": "text", "text": "chapter line A", "page_idx": 1},  # → "2"
             {"type": "text", "text": "chapter line B", "page_idx": 9},  # → "10"
         ],
@@ -338,8 +343,9 @@ def test_adapter_page_sort_books_convention_with_mixed_anchors(
 
     assert len(ir.blocks) == 1
     anchors = [p.anchor for p in ir.blocks[0].positions]
-    # Roman labels first (lex order), then numerics by int value.
-    assert anchors == ["i", "ii", "2", "10"]
+    # Roman / superscript labels first (lex order), then numerics by int value.
+    assert anchors == ["i", "ii", "²", "2", "10"]
+    assert _sort_page_anchors({"²", "1"}) == ["²", "1"]
 
 
 @pytest.mark.offline

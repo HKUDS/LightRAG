@@ -1131,8 +1131,8 @@ def _resolve_local_image_path(raw_dir: Path, uri: str) -> Path | None:
 
 
 def _sort_page_anchors(pages: set[str]) -> list[str]:
-    non_numeric = sorted(p for p in pages if not p.isdigit())
-    numeric = sorted((p for p in pages if p.isdigit()), key=int)
+    non_numeric = sorted(p for p in pages if not p.isdecimal())
+    numeric = sorted((p for p in pages if p.isdecimal()), key=int)
     return non_numeric + numeric
 
 
