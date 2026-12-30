@@ -7,6 +7,7 @@ import asyncio
 import contextvars
 import heapq
 import html
+import html.entities
 import csv
 import inspect
 import json
@@ -78,6 +79,9 @@ from lightrag.kg.write_seq import WRITE_SEQ_FIELD
 # Precompile regex pattern for JSON sanitization (module-level, compiled once)
 _SURROGATE_PATTERN = re.compile(r"[\uD800-\uDFFF\uFFFE\uFFFF]")
 _CONTROL_CHAR_PATTERN_ALL = re.compile(r"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]")
+_CHARACTER_REFERENCE_PATTERN = re.compile(
+    r"&(?:#[0-9]+|#[xX][0-9a-fA-F]+|([A-Za-z][A-Za-z0-9]*));"
+)
 
 
 class SafeStreamHandler(logging.StreamHandler):
@@ -7137,7 +7141,12 @@ def sanitize_and_normalize_extracted_text(
         # stay deleted: turning them into a space would split a name the
         # current rule already merges (see normalize_extracted_info).
         input_text = input_text.replace("\v", "\n").replace("\f", "\n")
-    safe_input_text = sanitize_text_for_encoding(input_text)
+    # A single-line value can be a name: stored names were decoded with the
+    # semicolon-less references, so decoding fewer here would split a name from
+    # its stored key (see the merge-only rule in normalize_extracted_info).
+    safe_input_text = sanitize_text_for_encoding(
+        input_text, semicolonless_references=not multiline
+    )
     if safe_input_text:
         normalized_text = normalize_extracted_info(
             safe_input_text,
@@ -7383,8 +7392,30 @@ def normalize_extracted_info(
     return name
 
 
+def _unescape_complete_references(text: str) -> str:
+    """Decode the HTML character references that end in a semicolon.
+
+    ``html.unescape`` also decodes the legacy names without one, even where
+    they only start a longer word: ``&region=eu`` in a URL becomes ``®ion=eu``
+    and ``&params`` in C code ``¶ms``.
+    """
+
+    def decode(match: re.Match[str]) -> str:
+        name = match[1]
+        # "&region;" is no reference, but html.unescape finds "&reg" in it.
+        if name and f"{name};" not in html.entities.html5:
+            return match[0]
+        return html.unescape(match[0])
+
+    return _CHARACTER_REFERENCE_PATTERN.sub(decode, text)
+
+
 def sanitize_text_for_encoding(
-    text: str, replacement_char: str = "", *, strip: bool = True
+    text: str,
+    replacement_char: str = "",
+    *,
+    strip: bool = True,
+    semicolonless_references: bool = False,
 ) -> str:
     """Sanitize text to ensure safe UTF-8 encoding by removing or replacing problematic characters.
 
@@ -7407,6 +7438,10 @@ def sanitize_text_for_encoding(
             would produce something the consumer of the larger string never
             saw. ``kg_extraction_validator`` is the case in point — the chunk
             sits inside a fenced ``---Input Text---`` section of the prompt.
+        semicolonless_references: Also decode the legacy HTML references
+            written without a semicolon (``&copy``). Only for entity names,
+            whose stored keys were made that way; in any other text it damages
+            URLs such as ``?id=7&copy=1``.
 
     Returns:
         Sanitized text that can be safely encoded as UTF-8
@@ -7422,8 +7457,11 @@ def sanitize_text_for_encoding(
     if not text:
         return text
 
-    # 1. html.unescape first to catch entities that might become surrogates or control chars
-    text = html.unescape(text)
+    # 1. Unescape first to catch entities that might become surrogates or control chars
+    if semicolonless_references:
+        text = html.unescape(text)
+    else:
+        text = _unescape_complete_references(text)
 
     # 2. Use pre-compiled regex to clean surrogates and non-characters in one pass
     # This replaces the slow manual loop and initial .encode() check

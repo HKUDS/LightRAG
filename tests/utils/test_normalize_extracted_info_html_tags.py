@@ -18,6 +18,8 @@ the field:
 
 from __future__ import annotations
 
+import html
+
 import pytest
 
 from lightrag.operate import (
@@ -140,6 +142,21 @@ def test_escaped_line_break_tag_becomes_a_line_break_too():
         )
         == "first line\nsecond line"
     )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Logs: https://example.com/logs?id=7&region=eu&section=errors&copy=1",
+        "Call init(&params, 1); then p = &region;",
+    ],
+)
+def test_only_a_name_decodes_references_without_a_semicolon(text):
+    # "&reg", "&sect", "&copy" and "&para" are legacy HTML references. In a
+    # description they are part of a link or of code; a stored name was already
+    # decoded, so a rebuild must keep decoding it the same way.
+    assert sanitize_and_normalize_extracted_text(text, multiline=True) == text
+    assert normalize_entity_name(text) == html.unescape(text)
 
 
 def test_paragraphs_are_separated_by_one_blank_line_at_most():

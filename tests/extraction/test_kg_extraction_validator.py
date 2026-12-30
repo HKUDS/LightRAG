@@ -590,7 +590,8 @@ async def test_validator_text_is_sanitized_like_the_provider_input():
     # inside the fenced ---Input Text--- section, so its boundary whitespace is
     # interior to the prompt and stays model-visible. Sanitizing it in
     # isolation must therefore not trim it.
-    stored = "\n\n  Alpha content about ALP\x01HA and AT&amp;T.  \n\n"
+    url = "https://example.com/logs?id=7&region=eu&copy=1"
+    stored = f"\n\n  Alpha content about ALP\x01HA and AT&amp;T, see {url} .  \n\n"
     visible = sanitize_text_for_encoding(
         strip_internal_multimodal_markup_for_extraction(stored), strip=False
     )
@@ -624,5 +625,7 @@ async def test_validator_text_is_sanitized_like_the_provider_input():
     # The concrete difference, spelled out.
     assert "\x01" in stored and "\x01" not in seen["chunk-alpha"]
     assert "&amp;" in stored and "AT&T" in seen["chunk-alpha"]
+    # A URL's parameters are no HTML references: the model reads the real link.
+    assert url in seen["chunk-alpha"]
     # ...and the whitespace the model saw is still there.
     assert seen["chunk-alpha"] != seen["chunk-alpha"].strip()
