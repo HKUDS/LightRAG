@@ -1,7 +1,11 @@
 """Pin the token sample passed to the reproduction query generator."""
 
 import ast
+import json
+import runpy
+import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -70,3 +74,28 @@ def test_windows_at_threshold_are_adjacent_and_disjoint():
     tokens = [str(i) for i in range(4000)]
     actual = load_get_summary()(" ".join(tokens), 2000).split()
     assert actual == tokens[1000:3000]
+
+
+def test_step_2_saves_questions_on_first_run_and_rerun(tmp_path, monkeypatch):
+    script = Path(__file__).resolve().parents[2] / "reproduce" / "Step_2.py"
+    contexts = tmp_path / "datasets" / "unique_contexts"
+    contexts.mkdir(parents=True)
+    (contexts / "agriculture_unique_contexts.json").write_text(
+        json.dumps(["soil"]), encoding="utf-8"
+    )
+    scripts = tmp_path / "reproduce"
+    scripts.mkdir()
+    monkeypatch.chdir(scripts)
+
+    transformers = Mock()
+    transformers.GPT2Tokenizer.from_pretrained.return_value = WordTokenizer()
+    monkeypatch.setitem(sys.modules, "transformers", transformers)
+    client = Mock()
+    complete = client.return_value.chat.completions.create
+    monkeypatch.setattr("openai.OpenAI", client)
+
+    output = tmp_path / "datasets" / "questions" / "agriculture_questions.txt"
+    for question in ("- Question 1: Which soil?", "- Question 1: Which crop?"):
+        complete.return_value.choices = [Mock(message=Mock(content=question))]
+        runpy.run_path(str(script))
+        assert output.read_text(encoding="utf-8") == question

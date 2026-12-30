@@ -1,4 +1,6 @@
 import json
+from pathlib import Path
+
 from openai import OpenAI
 from transformers import GPT2Tokenizer
 
@@ -41,6 +43,9 @@ def get_summary(context, tot_tokens=2000):
     return summary
 
 
+questions_dir = Path("../datasets/questions")
+questions_dir.mkdir(parents=True, exist_ok=True)
+
 clses = ["agriculture"]
 for cls in clses:
     with open(f"../datasets/unique_contexts/{cls}_unique_contexts.json", mode="r") as f:
@@ -76,7 +81,7 @@ for cls in clses:
 
     result = openai_complete_if_cache(model="gpt-4o", prompt=prompt)
 
-    file_path = f"../datasets/questions/{cls}_questions.txt"
+    file_path = questions_dir / f"{cls}_questions.txt"
     with open(file_path, "w") as file:
         file.write(result)
 
