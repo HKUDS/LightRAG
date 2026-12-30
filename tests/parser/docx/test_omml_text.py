@@ -55,6 +55,10 @@ def _fraction(num: str | tuple[str, ...], den: str) -> ET.Element:
         # escape: the parity rule must not degrade to "skip when preceded by
         # a backslash".
         ("\\\\}", "n", r"\frac{\\\}}{n}"),
+        # Text underscores in identifiers must not turn into subscripts.
+        ("unit_cost", "__init__", r"\frac{unit\_cost}{\_\_init\_\_}"),
+        # A split escape stays single. After a line break the _ still needs one.
+        (("a\\", "_b"), r"x\\_y", r"\frac{a\_b}{x\\\_y}"),
     ],
 )
 def test_latex_special_characters_in_text_are_escaped(num, den, expected):

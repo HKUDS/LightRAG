@@ -152,21 +152,27 @@ def _normalize_separator(char: str | None) -> str | None:
     return char
 
 
+# Only text underscores need escaping. Keep them distinct from the subscript
+# markers the parser writes until all runs are joined. XML cannot contain U+0004.
+_TEXT_UNDERSCORE = "\x04"
+
+
 def escape_text_specials(latex: str) -> str:
-    """Escape the %, #, $ and & that Word equation text carried into ``latex``.
+    """Escape literal %, #, $, & and _ from Word equation text in ``latex``.
 
     Word stores them as plain text ("50%", "$5"), but in LaTeX % comments out
-    the rest of the equation, # is a parameter character, $ ends math mode and
-    & is an alignment tab. The parser emits none of them itself, so every
-    occurrence comes from text: a matrix cell separator or an equation-array
-    alignment point is the sentinel ``_ALIGNMENT_TAB`` until
-    ``restore_alignment_tabs`` runs.
-    One preceded by an odd number of backslashes is already escaped; after an
-    even number (a line break followed by the character) it is not. Run on the
+    the rest of the equation, # is a parameter character, $ ends math mode,
+    & is an alignment tab and _ starts a subscript. At this point structural
+    tabs are ``_ALIGNMENT_TAB`` and literal underscores are ``_TEXT_UNDERSCORE``,
+    so the underscores emitted for real subscripts stay intact.
+    An odd number of preceding backslashes already escapes the character. An
+    even number leaves it unescaped (for example after a line break). Run on the
     finished string, never per text run: Word may split "50\\%" between two
     runs, and the backslash must still count.
     """
-    return re.sub(r"(?<!\\)((?:\\\\)*)([%#$&])", r"\1\\\2", latex)
+    return re.sub(
+        rf"(?<!\\)((?:\\\\)*)([%#$&{_TEXT_UNDERSCORE}])", r"\1\\\2", latex
+    ).replace(_TEXT_UNDERSCORE, "_")
 
 
 # Emitted for every ``&`` that is LaTeX syntax - a matrix cell separator, an
@@ -358,6 +364,7 @@ class OMMLParser:
                 continue
             for key, value in replacements.items():
                 t = t.replace(key, value)
+            t = t.replace("_", _TEXT_UNDERSCORE)
             # A text brace is grouping in LaTeX; keep it as a sentinel so the
             # braces this module writes stay structural.
             text[i] = t.replace("{", _TEXT_LBRACE).replace("}", _TEXT_RBRACE)
