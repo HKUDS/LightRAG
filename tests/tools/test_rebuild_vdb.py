@@ -998,11 +998,13 @@ async def test_check_only_stub_carries_embedding_model_name(monkeypatch):
 @pytest.mark.asyncio
 async def test_check_only_stub_model_name_none_when_unset(monkeypatch):
     # EMBEDDING_MODEL unset -> model_name None (provider default), matching the
-    # server factory; "None" literal is also treated as unset.
+    # server factory; "None" literal is also treated as unset. This backend does
+    # not name its container by model, so only the dimension has to be known.
     import lightrag.kg.factory as kg_factory
     from lightrag.tools.rebuild_vdb import RebuildTool
 
     monkeypatch.delenv("EMBEDDING_MODEL", raising=False)
+    monkeypatch.setenv("EMBEDDING_DIM", "1024")
     shard_rows = _register_json_workspace_for_fakes(os.environ["WORKING_DIR"], "")
 
     class _DummyStorage(_FakeConfigStorage):
@@ -1021,6 +1023,130 @@ async def test_check_only_stub_model_name_none_when_unset(monkeypatch):
     assert await tool.setup_storages() is True
 
     assert tool.embedding_func.model_name is None
+
+
+@pytest.mark.asyncio
+async def test_check_only_noop_vector_storage_does_not_require_embedding_identity(
+    monkeypatch,
+):
+    # Noop persists no vectors and validates no stored embedding space. It must
+    # not be swept up by the guard that now requires a known dimension for every
+    # persistent backend.
+    import lightrag.kg.factory as kg_factory
+    from lightrag.kg.noop_vector_db_impl import NoopVectorDBStorage
+    from lightrag.tools.rebuild_vdb import RebuildTool
+
+    monkeypatch.delenv("EMBEDDING_MODEL", raising=False)
+    monkeypatch.delenv("EMBEDDING_DIM", raising=False)
+    monkeypatch.setenv("LIGHTRAG_VECTOR_STORAGE", "NoopVectorDBStorage")
+    shard_rows = _register_json_workspace_for_fakes(os.environ["WORKING_DIR"], "")
+
+    class _DummyStorage(_FakeConfigStorage):
+        def iter_rows(self, *, page_size=200):
+            async def gen():
+                for row in shard_rows:
+                    yield row
+
+            return gen()
+
+    monkeypatch.setattr(
+        kg_factory,
+        "get_storage_class",
+        lambda name: (
+            NoopVectorDBStorage if name == "NoopVectorDBStorage" else _DummyStorage
+        ),
+    )
+
+    tool = RebuildTool()
+    monkeypatch.setattr(tool, "build_embedding_func", lambda: None)
+
+    assert await tool.setup_storages() is True
+
+    assert isinstance(tool.entities_vdb, NoopVectorDBStorage)
+    assert tool.embedding_func.embedding_dim == 1024
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "dim", "names_by_model", "missing"),
+    [
+        pytest.param(
+            "text-embedding-3-small",
+            None,
+            True,
+            "EMBEDDING_DIM",
+            id="model-named-provider-default-dim",
+        ),
+        pytest.param(
+            None,
+            "3072",
+            True,
+            "EMBEDDING_MODEL",
+            id="model-named-model-unset",
+        ),
+        pytest.param(
+            "text-embedding-3-small",
+            None,
+            False,
+            "EMBEDDING_DIM",
+            id="non-model-named-provider-default-dim",
+        ),
+    ],
+)
+async def test_check_only_refuses_an_unidentified_vector_space(
+    monkeypatch, capsys, model, dim, names_by_model, missing
+):
+    # A model-named backend (Qdrant/Milvus/PostgreSQL) cannot resolve its
+    # container when either value is missing: guessing 1024 or a legacy name
+    # would probe another store. Every persistent backend also validates the
+    # configured dimension against the stored one during initialization, so a
+    # missing EMBEDDING_DIM (the provider default is unavailable without the api
+    # extra) must be refused even on NanoVectorDB/Faiss/MongoDB/OpenSearch.
+    # Otherwise the 1024 stub can report a healthy 1536/3072 store as
+    # incompatible and demand a rebuild.
+    import lightrag.kg.factory as kg_factory
+    from lightrag.tools.rebuild_vdb import RebuildTool
+
+    if model is None:
+        monkeypatch.delenv("EMBEDDING_MODEL", raising=False)
+    else:
+        monkeypatch.setenv("EMBEDDING_MODEL", model)
+    if dim is None:
+        monkeypatch.delenv("EMBEDDING_DIM", raising=False)
+    else:
+        monkeypatch.setenv("EMBEDDING_DIM", dim)
+
+    if names_by_model:
+
+        class _Backend(_FakeConfigStorage):
+            @staticmethod
+            def model_container_name(model_name, embedding_dim):
+                return f"container_{model_name}_{embedding_dim}d"
+
+    else:
+        from lightrag.kg.nano_vector_db_impl import NanoVectorDBStorage
+
+        class _Backend(NanoVectorDBStorage):
+            pass
+
+    constructed = []
+
+    class _RefuseConstruction(_Backend):
+        def __init__(self, **kwargs):
+            constructed.append(kwargs)
+            raise AssertionError("must refuse before constructing a storage")
+
+    _register_json_workspace_for_fakes(os.environ["WORKING_DIR"], "")
+    monkeypatch.setattr(
+        kg_factory, "get_storage_class", lambda name: _RefuseConstruction
+    )
+    tool = RebuildTool()
+    # Simulate the api extra being unavailable (check-only mode).
+    monkeypatch.setattr(tool, "build_embedding_func", lambda: None)
+
+    assert await tool.setup_storages() is False
+    assert constructed == []
+    assert f"{missing} is not set" in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------------------

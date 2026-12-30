@@ -965,6 +965,18 @@ async def check_vdb_consistency(
     return report
 
 
+def _container_names_by_model(storage_cls: Any) -> bool:
+    """Whether this backend's container name encodes embedding model + dimension."""
+    from lightrag.base import BaseVectorStorage
+
+    return (
+        getattr(
+            storage_cls, "model_container_name", BaseVectorStorage.model_container_name
+        )
+        is not BaseVectorStorage.model_container_name
+    )
+
+
 class RebuildTool:
     """Interactive CLI for the offline VDB rebuild."""
 
@@ -1192,10 +1204,47 @@ class RebuildTool:
             # model_name + embedding_dim. Omitting it falls back to the legacy
             # name, so check-only mode would probe the wrong collection (and
             # could create an empty legacy one) and misreport records as missing.
+            embedding_model = get_env_value("EMBEDDING_MODEL", None, special_none=True)
+            embedding_dim = get_env_value("EMBEDDING_DIM", None, int, special_none=True)
+            # Without the api extra the provider default dimension cannot be
+            # resolved. Do not guess a suffix on a backend whose container name
+            # carries it: that opens a different (or legacy) container than the
+            # server's. The recorded embedding baseline is the last ADOPTED
+            # space, not the configured target identity (it can still name the
+            # previous model after a planned change), so it cannot substitute.
+            #
+            # A model is not the only part of the identity this stub must get
+            # right. Every persistent vector backend checks a recorded
+            # dimension against the configured one during initialize();
+            # substituting 1024 for an unset EMBEDDING_DIM can make a healthy
+            # 1536/3072 store refuse to attach, which check-only mode then
+            # reports as an incompatible space that must be rebuilt. Dimension
+            # is therefore required for every persistent backend, not only for
+            # the backends whose container name also encodes the model.
+            vector_cls = get_storage_class(self.storage_names["vector"])
+            names_by_model = _container_names_by_model(vector_cls)
+            missing_identity = []
+            if getattr(vector_cls, "persists_vectors", True) and embedding_dim is None:
+                missing_identity.append("EMBEDDING_DIM")
+            if names_by_model and not embedding_model:
+                missing_identity.append("EMBEDDING_MODEL")
+            if missing_identity:
+                missing = " and ".join(missing_identity)
+                verb = "is" if len(missing_identity) == 1 else "are"
+                print(
+                    "\n✗ Check-only mode cannot resolve the server's vector "
+                    f"space: {missing} {verb} not set. A persistent vector "
+                    "backend needs the server's actual embedding dimension, "
+                    "and Qdrant/Milvus/PostgreSQL also need its model name to "
+                    "locate the container. Set the missing value(s) to those "
+                    "the server uses, or install the api extra so the provider "
+                    "default can be resolved."
+                )
+                return False
             self.embedding_func = EmbeddingFunc(
                 embedding_dim=get_env_value("EMBEDDING_DIM", 1024, int),
                 func=_no_embedding,
-                model_name=get_env_value("EMBEDDING_MODEL", None, special_none=True),
+                model_name=embedding_model,
             )
 
         self.global_config = self.build_global_config()

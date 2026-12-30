@@ -192,6 +192,36 @@ Menu options:
 
 ## Consistency check
 
+### Check-only mode without the api extra
+
+When the `api` extra cannot be imported, the tool warns and continues in
+check-only mode; only the consistency check is available. Backends whose
+container/table name does not encode the embedding model (NanoVectorDB, Faiss,
+MongoDB, OpenSearch) still need the server's actual `EMBEDDING_DIM`. During
+initialization every persistent vector backend checks a recorded dimension
+against the configured one. Replacing an unset dimension with `1024` can make a
+healthy store using a provider default of 1536 or 3072 refuse to attach, which
+check-only mode would then report as an incompatible space that must be rebuilt.
+
+Qdrant, Milvus and PostgreSQL name the container/table with the embedding model
+and dimension, so the check must use exactly the server's `EMBEDDING_MODEL` and
+`EMBEDDING_DIM`. Other persistent backends do not require `EMBEDDING_MODEL` to
+locate their container, but carry it into the stub when supplied so recorded
+model provenance can still be checked. These values come from `.env`/the
+environment in this mode; a missing `EMBEDDING_DIM` cannot be replaced by the
+provider default because the provider factory is part of the missing `api`
+extra. The recorded embedding baseline is the last adopted space (it can still
+name the previous model after a planned change), so it is not a substitute for
+the configured identity. If `EMBEDDING_DIM` is missing, or if a model-named
+backend is missing `EMBEDDING_MODEL`, check-only mode refuses before opening any
+vector storage instead of guessing `1024` or a legacy name. Set the missing
+values to the ones the server uses and rerun; if you rely on the provider's
+default dimension and do not know it, install the api extra
+(`pip install "lightrag-hku[api]"`) so the tool can resolve it through the
+server's factory. `NoopVectorDBStorage` persists no vectors and needs neither
+value. This is a compatibility change: a check-only configuration that
+previously ran with a guessed dimension or container identity is now refused.
+
 For each target (entities, relationships, chunks) the check walks the source
 in batches, probes every record a rebuild would write by its vector id, and
 then compares the number of source records with the exact number of records
