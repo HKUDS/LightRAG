@@ -225,6 +225,29 @@ class JsonDocStatusStorage(DocStatusStorage):
                     ordered_results.append(None)
         return ordered_results
 
+    @staticmethod
+    def _effective_status(row: dict[str, Any]) -> DocStatus | str:
+        """The status a full read would expose, before filtering or counting.
+
+        ``DocProcessingStatus.__post_init__`` downgrades a persisted
+        ``processed`` row to ``preprocessed`` when
+        ``multimodal_processed`` is literally ``False``.  Counts and the
+        paginated listing never construct that dataclass, so they apply the
+        same rule explicitly.  Scheduling reads deliberately keep the stored
+        status: a row whose text is already indexed but whose multimodal step
+        is pending must remain visible to the repair/rebuild tools.  An
+        unknown status stays its raw value; callers already decide whether
+        that is skipped or raised.
+        """
+        raw = row.get("status")
+        try:
+            status = raw if isinstance(raw, DocStatus) else DocStatus(raw)
+        except (TypeError, ValueError):
+            return raw
+        if status is DocStatus.PROCESSED and row.get("multimodal_processed") is False:
+            return DocStatus.PREPROCESSED
+        return status
+
     async def get_status_counts(self) -> dict[str, int]:
         """Get counts of documents in each status"""
         counts = {status.value: 0 for status in DocStatus}
@@ -232,7 +255,8 @@ class JsonDocStatusStorage(DocStatusStorage):
             raise StorageNotInitializedError("JsonDocStatusStorage")
         async with self._storage_lock:
             for doc in self._data.values():
-                counts[doc["status"]] += 1
+                status = self._effective_status(doc)
+                counts[status.value if isinstance(status, DocStatus) else status] += 1
         return counts
 
     async def get_docs_by_statuses(
@@ -545,11 +569,12 @@ class JsonDocStatusStorage(DocStatusStorage):
         async with self._storage_lock:
             projections: list[tuple[Any, str]] = []
             for doc_id, doc_data in self._data.items():
-                if (
-                    status_filter_values is not None
-                    and doc_data.get("status") not in status_filter_values
-                ):
-                    continue
+                if status_filter_values is not None:
+                    status = self._effective_status(doc_data)
+                    if (
+                        status.value if isinstance(status, DocStatus) else status
+                    ) not in status_filter_values:
+                        continue
                 # Validate via a real (throwaway) construction attempt rather
                 # than checking a fixed set of required-field names: a row
                 # with an extra/unexpected field fails construction too, and

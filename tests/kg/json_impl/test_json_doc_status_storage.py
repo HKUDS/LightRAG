@@ -80,6 +80,66 @@ async def test_get_docs_paginated_with_status_filters(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("multimodal_processed", "processed_count", "preprocessed_count"),
+    [
+        (False, 0, 1),
+        (True, 1, 0),
+        (None, 1, 0),
+        (0, 1, 0),
+        ("false", 1, 0),
+    ],
+    ids=["literal-false", "true", "none", "zero", "string-false"],
+)
+async def test_doc_status_counts_and_paginated_use_effective_multimodal_status(
+    tmp_path, multimodal_processed, processed_count, preprocessed_count
+):
+    """The UI listing/counts match the status a full read exposes.
+
+    Only literal False triggers the existing DocProcessingStatus conversion;
+    0 and "false" are ordinary truthy-when-undeclared values here. Scheduling
+    records and pages intentionally keep using the stored status so a text
+    already indexed for a pending multimodal row is still repairable.
+    """
+    storage = JsonDocStatusStorage(
+        namespace="doc_status",
+        global_config={"working_dir": str(tmp_path)},
+        embedding_func=_DummyEmbeddingFunc(),
+        workspace="test",
+    )
+    await storage.initialize()
+    row = _doc("processed", "a.pdf")
+    row["multimodal_processed"] = multimodal_processed
+    async with storage._storage_lock:
+        storage._data["doc-1"] = row
+
+    counts = await storage.get_status_counts()
+    assert counts[DocStatus.PROCESSED.value] == processed_count
+    assert counts[DocStatus.PREPROCESSED.value] == preprocessed_count
+    assert (await storage.get_all_status_counts())["all"] == 1
+
+    docs, total = await storage.get_docs_paginated(
+        status_filter=DocStatus.PROCESSED,
+        page=1,
+        page_size=10,
+    )
+    assert total == processed_count
+    assert [doc.status for _, doc in docs] == (
+        [DocStatus.PROCESSED] if processed_count else []
+    )
+
+    docs, total = await storage.get_docs_paginated(
+        status_filter=DocStatus.PREPROCESSED,
+        page=1,
+        page_size=10,
+    )
+    assert total == preprocessed_count
+    assert [doc.status for _, doc in docs] == (
+        [DocStatus.PREPROCESSED] if preprocessed_count else []
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("sort_field", ["updated_at", "file_path"])
 @pytest.mark.parametrize("sort_direction", ["asc", "desc"])
 async def test_get_docs_paginated_breaks_sort_ties_by_id(
