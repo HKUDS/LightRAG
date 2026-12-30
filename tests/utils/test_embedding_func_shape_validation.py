@@ -293,6 +293,40 @@ async def test_1d_result_is_rejected():
         await _make(embed)(["only one"])
 
 
+@pytest.mark.parametrize(
+    "result, texts, type_name",
+    [
+        ([[0.1, 0.2, 0.3, 0.4]], ["only one"], "list"),
+        (None, ["only one"], "NoneType"),
+        # The empty-batch path reads .size before the ndim check, so an
+        # empty list crashed there instead; it is rejected by type too,
+        # unlike the empty ndarray the next tests accept.
+        ([], [], "list"),
+    ],
+    ids=["list-of-lists", "none", "empty-list"],
+)
+@pytest.mark.asyncio
+async def test_non_ndarray_result_is_rejected_with_value_error(
+    result, texts, type_name
+):
+    """A custom embedding function returning a plain list of lists (the
+    common provider shape) used to crash the shape validation itself with
+    ``AttributeError: 'list' object has no attribute 'ndim'``, because the
+    checks read numpy-only attributes on the raw result. The documented
+    contract rejects any non-ndarray result with a ValueError naming the
+    received type; the wrapper does not coerce array-likes. Sibling of
+    ``test_1d_result_is_rejected``, which pins the ndim rejection for an
+    ndarray and cannot express the type rejection that precedes it."""
+
+    async def embed(texts):
+        return result
+
+    with pytest.raises(
+        ValueError, match=f"must be a 2D numpy array.*but got {type_name}"
+    ):
+        await _make(embed)(texts)
+
+
 @pytest.mark.asyncio
 async def test_empty_batch_with_bare_empty_array_is_accepted():
     """Zero inputs means zero vectors and no dimension to validate. A
