@@ -1218,6 +1218,9 @@ class _HtmlTextExtractor(HTMLParser):
         self._separator = ""
         self._tabs = 0
         self._skipped_depth = 0
+        self._semantics_depth = 0
+        self._semantics_opened = False
+        self._annotation_depth = 0
         self._pre_depth = 0
         self._pre_opened = False
         self._in_rcdata = False
@@ -1266,11 +1269,29 @@ class _HtmlTextExtractor(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         self._pre_opened = False
+        if self._annotation_depth:
+            if tag == "semantics":
+                self._annotation_depth += 1
+            return
         if tag in _HTML_SKIPPED_TAGS:
+            self._semantics_opened = False
             self._skipped_depth += 1
             return
         if self._skipped_depth:
             return
+        # MathML renders the first child of <semantics>, which can itself be
+        # annotation-xml. Skip the alternatives up to the matching </semantics>
+        # so a missing </annotation> cannot swallow the rest of the page.
+        if (
+            self._semantics_depth
+            and not self._semantics_opened
+            and tag in ("annotation", "annotation-xml")
+        ):
+            self._annotation_depth = 1
+            return
+        self._semantics_opened = tag == "semantics"
+        if self._semantics_opened:
+            self._semantics_depth += 1
         self._in_rcdata = tag in _HTML_RCDATA_TAGS
         if tag in ("td", "th"):
             self._start_cell(attrs)
@@ -1302,11 +1323,20 @@ class _HtmlTextExtractor(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         self._pre_opened = False
+        self._semantics_opened = False
+        if self._annotation_depth:
+            if tag != "semantics":
+                return
+            self._annotation_depth -= 1
+            if self._annotation_depth:
+                return
         if tag in _HTML_SKIPPED_TAGS:
             self._skipped_depth = max(self._skipped_depth - 1, 0)
             return
         if self._skipped_depth:
             return
+        if tag == "semantics":
+            self._semantics_depth = max(self._semantics_depth - 1, 0)
         if tag in _HTML_RCDATA_TAGS:
             self._in_rcdata = False
         if tag in _HTML_BLOCK_TAGS:
@@ -1334,7 +1364,7 @@ class _HtmlTextExtractor(HTMLParser):
                 self._pre_depth = max(self._pre_depth - 1, 0)
 
     def handle_data(self, data: str) -> None:
-        if self._skipped_depth:
+        if self._skipped_depth or self._annotation_depth:
             return
         if self._in_rcdata:
             data = unescape(data)
@@ -1371,7 +1401,8 @@ def _extract_html(file_bytes: bytes) -> str:
     in a cell.
 
     Character references are decoded, in <title> and <textarea> too. The first
-    line keeps its indentation when it comes from a ``<pre>``.
+    line keeps its indentation when it comes from a ``<pre>``. MathML annotations
+    following the expression in ``<semantics>`` are left out.
 
     A page without text returns an empty string, so the parser's no-usable-text
     guard fails it.
