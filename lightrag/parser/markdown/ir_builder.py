@@ -233,13 +233,14 @@ def _build_drawing(
     src = str(spec.get("src") or "")
     if spec.get("kind") == "external":
         # No bytes were materialized (download failed), so path stays empty
-        # (asset_ref="" resolves to path="" in the writer) and the original
-        # URL survives only as src metadata.
+        # (asset_ref="" resolves to path="" in the writer) and the resolver's
+        # URL survives only as src metadata; src is a fallback for metadata
+        # that carries no url.
         return IRDrawing(
             placeholder_key=placeholder,
             asset_ref="",
             fmt=fmt,
-            src=src or str(spec.get("url") or ""),
+            src=str(spec.get("url") or "") or src,
         )
     asset_ref = str(spec.get("asset_ref") or "")
     if asset_ref and asset_ref not in seen_asset_refs:

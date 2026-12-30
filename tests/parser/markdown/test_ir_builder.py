@@ -5,8 +5,10 @@ from __future__ import annotations
 import pytest
 
 from lightrag.parser.markdown.extract import (
+    ResolvedImage,
     drawing_marker,
     equation_marker,
+    extract_markdown,
     table_marker,
 )
 from lightrag.parser.markdown.ir_builder import NativeMarkdownIRBuilder
@@ -171,6 +173,32 @@ def test_local_drawing_dedups_assetspec_across_occurrences():
     assert len(ir.assets) == 1
     assert ir.assets[0].ref == "sha:1"
     assert ir.assets[0].source == b"BYTES"
+
+
+def test_external_drawing_uses_resolver_url_over_raw_markdown_src():
+    class RewritingResolver:
+        def resolve(self, src):
+            return ResolvedImage(
+                kind="external", url="https://cdn.example/rewritten.png", fmt="png"
+            )
+
+    extraction = extract_markdown(
+        "![alt](https://original.example/a.png)",
+        image_resolver=RewritingResolver(),
+    )
+    (spec,) = extraction.drawings.values()
+    assert spec["url"] == "https://cdn.example/rewritten.png"
+    assert spec["src"] == "https://original.example/a.png"
+
+    meta = {
+        "md_drawings": extraction.drawings,
+        "md_assets": extraction.assets,
+        "md_tables": {},
+        "md_equations": {},
+    }
+    ir = _normalize(extraction.blocks, meta)
+    (drawing,) = ir.blocks[0].drawings
+    assert drawing.src == "https://cdn.example/rewritten.png"
 
 
 def test_document_metadata_and_heading_position():
