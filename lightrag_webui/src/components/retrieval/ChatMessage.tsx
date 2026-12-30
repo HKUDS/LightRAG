@@ -150,6 +150,11 @@ export const ChatMessage = ({
     loadKaTeX();
   }, []);
 
+  // `mermaidRendered` turns true with the first complete diagram, but a later
+  // one can still be streaming. A drawn diagram is not redrawn when its source
+  // grows, so wait for the whole answer.
+  const renderDiagrams = !isQuerying && (message.mermaidRendered ?? false)
+
   const mainMarkdownComponents = useMemo(() => ({
     code: (props: any) => {
       const { inline, className, children, ...restProps } = props;
@@ -180,7 +185,7 @@ export const ChatMessage = ({
           inline={inline}
           className={className}
           {...restProps}
-          renderAsDiagram={message.mermaidRendered ?? false}
+          renderAsDiagram={renderDiagrams}
           messageRole={message.role}
         >
           {children}
@@ -197,13 +202,13 @@ export const ChatMessage = ({
     li: ({ children }: { children?: ReactNode }) => <li className="my-1">{children}</li>,
     pre: MarkdownPre,
     table: ScrollableTable
-  }), [message.mermaidRendered, message.role]);
+  }), [renderDiagrams, message.role]);
 
   const thinkingMarkdownComponents = useMemo(() => ({
-    code: (props: any) => (<CodeHighlight {...props} renderAsDiagram={message.mermaidRendered ?? false} messageRole={message.role} />),
+    code: (props: any) => (<CodeHighlight {...props} renderAsDiagram={renderDiagrams} messageRole={message.role} />),
     pre: MarkdownPre,
     table: ScrollableTable
-  }), [message.mermaidRendered, message.role]);
+  }), [renderDiagrams, message.role]);
 
   // Whether the assistant has begun emitting visible answer text. Drives both
   // where the timing row is placed and whether retrieval progress is shown.
@@ -596,25 +601,6 @@ const CodeHighlight = memo(({ inline, className, children, renderAsDiagram = fal
           // Preprocess mermaid content
           const rawContent = String(children).replace(/\n$/, '').trim();
 
-          // Heuristic check for potentially complete graph definition
-          const looksPotentiallyComplete = rawContent.length > 10 && (
-            rawContent.startsWith('graph') ||
-            rawContent.startsWith('sequenceDiagram') ||
-            rawContent.startsWith('classDiagram') ||
-            rawContent.startsWith('stateDiagram') ||
-            rawContent.startsWith('gantt') ||
-            rawContent.startsWith('pie') ||
-            rawContent.startsWith('flowchart') ||
-            rawContent.startsWith('erDiagram')
-          );
-
-          if (!looksPotentiallyComplete) {
-            console.log('Mermaid content might be incomplete, skipping render attempt:', rawContent);
-            // Optionally keep loading indicator or show a message
-            // container.innerHTML = '<p class="text-sm text-muted-foreground">Waiting for complete diagram...</p>';
-            return;
-          }
-
           const processedContent = rawContent
             .split('\n')
             .map(line => {
@@ -623,10 +609,12 @@ const CodeHighlight = memo(({ inline, className, children, renderAsDiagram = fal
                 const parts = trimmedLine.split(' ');
                 if (parts.length > 1) {
                   const title = parts.slice(1).join(' ').replace(/["']/g, '');
-                  return `subgraph "${title}"`;
+                  const indent = line.slice(0, line.indexOf('subgraph'));
+                  return `${indent}subgraph "${title}"`;
                 }
               }
-              return trimmedLine;
+              // Keep the indentation: it is the structure of a mindmap.
+              return line;
             })
             .filter(line => !line.trim().startsWith('linkStyle'))
             .join('\n');
