@@ -432,6 +432,60 @@ async def test_cli_refuses_an_override_of_the_named_workspace(
     assert "'staging'" in out["error"] and "'prod'" in out["error"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "backend,built",
+    [
+        # Neo4j's precheck knows the default ("base") and refuses before
+        # constructing anything.
+        pytest.param("Neo4JStorage", [], id="before-connecting"),
+        # No precheck exists for Memgraph/Mongo; the resolved-workspace
+        # backstop still refuses after initialization and before a write.
+        pytest.param("MemgraphStorage", [""], id="memgraph-after-initialization"),
+        pytest.param("MongoGraphStorage", [""], id="mongo-after-initialization"),
+    ],
+)
+async def test_cli_refuses_an_override_of_the_explicit_default_workspace(
+    tmp_path, monkeypatch, capsys, backend, built
+):
+    """--workspace "" names the backend default; an override must not move it."""
+    path = _write(tmp_path, _node("a"))
+    storage, requested = _overridden_storage(monkeypatch)
+
+    code = await ig._async_main(_cli_args(path, workspace="", graph_storage=backend))
+    out = json.loads(capsys.readouterr().out)
+
+    assert (code, requested, storage.writes) == (2, built, [])
+    assert list(out) == ["error"]
+    assert "prod" in out["error"]
+
+
+async def test_cli_explicit_empty_workspace_uses_the_backend_default(
+    tmp_path, monkeypatch, capsys
+):
+    """An explicit default is accepted when no override moves it."""
+    path = _write(tmp_path, _node("a"))
+    storage = RecordingGraph(workspace="base")
+    requested = []
+
+    async def _build(backend, workspace):
+        requested.append(workspace)
+        return storage
+
+    monkeypatch.delenv("NEO4J_WORKSPACE", raising=False)
+    monkeypatch.setattr(ig, "_build_graph_storage", _build)
+
+    code = await ig._async_main(
+        _cli_args(path, workspace="", graph_storage="Neo4JStorage")
+    )
+    out = json.loads(capsys.readouterr().out)
+
+    assert code == 0
+    assert requested == [""]
+    assert out["workspace"] == ""
+    assert storage.writes == [("nodes", [("a", {"entity_id": "a"})]), ("commit", None)]
+
+
 async def test_cli_follows_an_override_of_the_workspace_env_default(
     tmp_path, monkeypatch, capsys
 ):

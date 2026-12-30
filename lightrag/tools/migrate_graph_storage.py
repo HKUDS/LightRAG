@@ -638,6 +638,7 @@ COMPENSATION_HOOKS: dict[str, Any] = {}
 _DEFAULT_WORKSPACE: dict[str, str] = {
     "NetworkXStorage": "",
     "Neo4JStorage": "base",
+    "MemgraphStorage": "base",
     "PGGraphStorage": "default",
     "PGTableGraphStorage": "default",
 }
@@ -1201,7 +1202,9 @@ def _is_default_workspace(storage: Any) -> bool:
     )
 
 
-def _check_resolved_workspace(requested: str, source: Any, target: Any) -> None:
+def _check_resolved_workspace(
+    requested: str, source: Any, target: Any, *, require_match: bool = False
+) -> None:
     """Fail closed when the backends did not land on the workspace we asked for.
 
     The graph backends resolve their workspace as ``POSTGRES_WORKSPACE`` env >
@@ -1212,7 +1215,9 @@ def _check_resolved_workspace(requested: str, source: Any, target: Any) -> None:
     because this tool has a destructive mode: without this check,
     ``--workspace staging --force-empty-target`` could drop a slice the
     operator never named. An empty request means the operator named nothing, so
-    any resolution is legitimate.
+    any resolution is legitimate -- unless ``require_match`` is set, which
+    makes an explicit empty default name a workspace even though its spelling
+    is empty.
 
     Two backends that name the default workspace differently (NetworkX ``""``,
     Neo4j ``"base"``, see ``_DEFAULT_WORKSPACE``) both resolved to their
@@ -1230,7 +1235,9 @@ def _check_resolved_workspace(requested: str, source: Any, target: Any) -> None:
             "source and target resolved to different workspaces "
             f"({resolved_source!r} vs {resolved_target!r}); refusing to migrate"
         )
-    if requested and not _same_workspace(target_name, resolved_target, requested):
+    if (requested or require_match) and not _same_workspace(
+        target_name, resolved_target, requested
+    ):
         raise MigrationPreconditionError(
             f"requested workspace {requested!r} but the storage resolved to "
             f"{resolved_target!r} (an environment or config.ini workspace "
