@@ -37,7 +37,7 @@ import type { MessageWithError } from '@/types/retrieval'
 const DIAGRAM = 'graph TD;\n  A-->B;'
 const LOAD_ERROR = 'Loading chunk mermaid-a1b2c3 failed'
 
-let ChatMessage: ComponentType<{ message: MessageWithError }>
+let ChatMessage: ComponentType<{ message: MessageWithError; isQuerying?: boolean }>
 let realLoaderModule: Record<string, unknown>
 let consoleErrors: unknown[][]
 let originalConsoleError: typeof console.error
@@ -230,6 +230,61 @@ describe('mermaid renderer loads but the diagram does not', () => {
     // really does fill the container when the renderer works.
     expect(container().innerHTML).toContain('data-testid="diagram"')
     expect(container().textContent ?? '').not.toContain('failed to load')
+  })
+})
+
+describe('every diagram type reaches mermaid as it was written', () => {
+  let sources: string[]
+
+  beforeEach(() => {
+    sources = []
+    stubLoader(
+      workingLoader({
+        initialize: () => {},
+        render: async (_id: string, source: string) => {
+          sources.push(source)
+          return { svg: '<svg data-testid="rendered-diagram"></svg>' }
+        }
+      })
+    )
+  })
+
+  const answer = (content: string, isQuerying = false) => (
+    <ChatMessage message={{ ...diagramMessage(), content }} isQuerying={isQuerying} />
+  )
+  const fence = (source: string) => '```mermaid\n' + source + '\n```'
+
+  test.each([
+    ['mindmap', 'mindmap', 'mindmap\n  Root\n    Leaf'],
+    ['timeline', 'timeline', 'timeline\n  2020 : Start'],
+    ['gitGraph', 'gitGraph', 'gitGraph\n  commit'],
+    ['journey', 'journey', 'journey\n  title Day\n  section Work\n    Tea: 5: Me'],
+    ['a leading comment', 'flowchart-v2', '%% a comment comes first\ngraph TD\n  A-->B'],
+    ['front matter', 'flowchart-v2', '---\ntitle: Demo\n---\ngraph TD\n  A-->B'],
+    ['a subgraph', 'flowchart-v2', 'graph TD\n  subgraph "Group"\n    A-->B\n  end']
+  ])('%s', async (_name, type, source) => {
+    renderWithProviders(answer(fence(source)))
+    await settleDiagram()
+
+    expect(sources).toEqual([source])
+    // Mermaid itself accepts what it was given; only the drawing is stubbed.
+    const mermaid = (await import('mermaid')).default
+    expect((await mermaid.parse(sources[0])).diagramType).toBe(type)
+  })
+
+  test('a diagram that is still streaming is not drawn before it is complete', async () => {
+    // A finished first diagram sets `mermaidRendered` for the whole message. A
+    // half-written second one must not be drawn yet: it shows a parse error,
+    // or it draws and then never updates, as a drawn diagram is not redrawn.
+    const first = fence(DIAGRAM)
+    const second = 'mindmap\n  Root'
+    const { rerender } = renderWithProviders(answer(first + '\n\n```mermaid\n' + second, true))
+    await settleDiagram()
+    expect(sources).toEqual([])
+
+    rerender(answer(first + '\n\n' + fence(second + '\n    Leaf')))
+    await settleDiagram()
+    expect(sources).toEqual([DIAGRAM, second + '\n    Leaf'])
   })
 })
 
