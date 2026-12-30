@@ -965,6 +965,18 @@ async def check_vdb_consistency(
     return report
 
 
+def _container_names_by_model(storage_cls: Any) -> bool:
+    """Whether this backend's container name encodes embedding model + dimension."""
+    from lightrag.base import BaseVectorStorage
+
+    return (
+        getattr(
+            storage_cls, "model_container_name", BaseVectorStorage.model_container_name
+        )
+        is not BaseVectorStorage.model_container_name
+    )
+
+
 class RebuildTool:
     """Interactive CLI for the offline VDB rebuild."""
 
@@ -1192,10 +1204,32 @@ class RebuildTool:
             # model_name + embedding_dim. Omitting it falls back to the legacy
             # name, so check-only mode would probe the wrong collection (and
             # could create an empty legacy one) and misreport records as missing.
+            embedding_model = get_env_value("EMBEDDING_MODEL", None, special_none=True)
+            embedding_dim = get_env_value("EMBEDDING_DIM", None, int, special_none=True)
+            # Without the api extra the provider default dimension cannot be
+            # resolved. Do not guess a suffix on a backend whose container name
+            # carries it: that opens a different (or legacy) container than the
+            # server's. The recorded embedding baseline is the last ADOPTED
+            # space, not the configured target identity (it can still name the
+            # previous model after a planned change), so it cannot substitute.
+            # File-backed vector stores do not encode either in the name, so
+            # they keep their existing fallback.
+            if _container_names_by_model(
+                get_storage_class(self.storage_names["vector"])
+            ) and (not embedding_model or embedding_dim is None):
+                print(
+                    "\n✗ Check-only mode cannot locate the server's vector "
+                    f"container: {self.storage_names['vector']} names it by "
+                    "embedding model and dimension, but EMBEDDING_MODEL and "
+                    "EMBEDDING_DIM are not both set. Set both to the values "
+                    "the server uses, or install the api extra so the provider "
+                    "default can be resolved."
+                )
+                return False
             self.embedding_func = EmbeddingFunc(
                 embedding_dim=get_env_value("EMBEDDING_DIM", 1024, int),
                 func=_no_embedding,
-                model_name=get_env_value("EMBEDDING_MODEL", None, special_none=True),
+                model_name=embedding_model,
             )
 
         self.global_config = self.build_global_config()

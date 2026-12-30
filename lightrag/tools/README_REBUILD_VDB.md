@@ -192,6 +192,28 @@ Menu options:
 
 ## Consistency check
 
+### Check-only mode without the api extra
+
+When the `api` extra cannot be imported, the tool warns and continues in
+check-only mode; only the consistency check is available. Backends whose
+container/table name does not encode the embedding model (NanoVectorDB, Faiss,
+MongoDB, OpenSearch) keep working as before.
+
+Qdrant, Milvus and PostgreSQL name the container/table with the embedding model
+and dimension, so the check must use exactly the server's `EMBEDDING_MODEL` and
+`EMBEDDING_DIM`. Both come from `.env`/the environment in this mode; a missing
+`EMBEDDING_DIM` cannot be replaced by the provider default because the provider
+factory is part of the missing `api` extra. The recorded embedding baseline is
+the last adopted space (it can still name the previous model after a planned
+change), so it is not a substitute for the configured identity. If either
+value is missing, check-only mode refuses before opening any vector storage
+instead of guessing `1024` or a legacy name. Set both to the values the server
+uses and rerun; if you rely on the provider's default dimension and do not know
+it, install the api extra (`pip install "lightrag-hku[api]"`) so the tool can
+resolve it through the server's factory. This is a compatibility change: a
+check-only configuration that previously ran with a guessed container identity
+is now refused.
+
 For each target (entities, relationships, chunks) the check walks the source
 in batches, probes every record a rebuild would write by its vector id, and
 then compares the number of source records with the exact number of records

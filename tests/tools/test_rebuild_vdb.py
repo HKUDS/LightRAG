@@ -1023,6 +1023,63 @@ async def test_check_only_stub_model_name_none_when_unset(monkeypatch):
     assert tool.embedding_func.model_name is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "dim"),
+    [
+        pytest.param("text-embedding-3-small", None, id="provider-default-dim"),
+        pytest.param(None, "3072", id="model-unset"),
+    ],
+)
+async def test_check_only_refuses_a_container_it_cannot_name(
+    monkeypatch, capsys, model, dim
+):
+    # test_check_only_stub_carries_embedding_model_name (above) pins that both
+    # env vars are carried when present, and
+    # test_check_only_stub_model_name_none_when_unset uses a backend whose
+    # container name does not encode the model; neither can take a model-named
+    # backend with a missing value. A model-named backend
+    # (Qdrant/Milvus/PostgreSQL) cannot resolve its container when either value
+    # is missing: guessing 1024 or a legacy name would probe another store.
+    import lightrag.kg.factory as kg_factory
+    from lightrag.tools.rebuild_vdb import RebuildTool
+
+    if model is None:
+        monkeypatch.delenv("EMBEDDING_MODEL", raising=False)
+    else:
+        monkeypatch.setenv("EMBEDDING_MODEL", model)
+    if dim is None:
+        monkeypatch.delenv("EMBEDDING_DIM", raising=False)
+    else:
+        monkeypatch.setenv("EMBEDDING_DIM", dim)
+
+    class _ModelNamed(_FakeConfigStorage):
+        @staticmethod
+        def model_container_name(model_name, embedding_dim):
+            return f"container_{model_name}_{embedding_dim}d"
+
+    constructed = []
+
+    class _RefuseConstruction(_ModelNamed):
+        def __init__(self, **kwargs):
+            constructed.append(kwargs)
+            raise AssertionError("must refuse before constructing a storage")
+
+    _register_json_workspace_for_fakes(os.environ["WORKING_DIR"], "")
+    monkeypatch.setattr(
+        kg_factory, "get_storage_class", lambda name: _RefuseConstruction
+    )
+    tool = RebuildTool()
+    # Simulate the api extra being unavailable (check-only mode).
+    monkeypatch.setattr(tool, "build_embedding_func", lambda: None)
+
+    assert await tool.setup_storages() is False
+    assert constructed == []
+    assert (
+        "EMBEDDING_MODEL and EMBEDDING_DIM are not both set" in capsys.readouterr().out
+    )
+
+
 # ---------------------------------------------------------------------------
 # CLI exit-code semantics: run() must report success/failure
 # ---------------------------------------------------------------------------
