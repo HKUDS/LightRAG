@@ -67,6 +67,10 @@ async def test_ties_break_on_label_not_insertion_order():
     # loses data for the caller.
     assert await storage.get_popular_labels(limit=2) == ["Hub", "Alpha"]
 
+    # A later batch has to displace earlier leaves tied at the cutoff.
+    graph.add_edges_from(("Hub", f"A{i:04d}") for i in reversed(range(2048)))
+    assert await storage.get_popular_labels(limit=2) == ["Hub", "A0000"]
+
 
 @pytest.mark.asyncio
 async def test_isolated_nodes_are_ranked_last_but_still_ranked():

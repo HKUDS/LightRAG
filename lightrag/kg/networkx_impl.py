@@ -2,7 +2,7 @@ import asyncio
 import os
 from collections import deque
 from dataclasses import dataclass
-from operator import itemgetter
+from itertools import islice
 from typing import ClassVar, final
 
 from lightrag.exceptions import CommitBookkeepingError, GraphMutationsDiscardedError
@@ -54,6 +54,28 @@ def _walk_live_view(view, method: str):
                 "run on this graph until the iteration finishes"
             ) from exc
         yield item
+
+
+def _highest_degree_nodes(graph: nx.Graph, limit: int) -> list[str]:
+    """Rank all nodes, including isolates, by degree descending then label ascending."""
+    # Keep the same slice semantics as ranking the whole graph and taking [:limit].
+    keep = slice(None, limit).indices(len(graph))[1]
+    if not keep:
+        return []
+
+    # A node outside the top k of a prefix cannot enter the final top k.
+    # Take several k per batch to amortize re-sorting the retained nodes.
+    batch_size = max(1024, 8 * keep)
+    nodes = iter(graph)
+    best = []
+    for _ in range(0, len(graph), batch_size):
+        best.extend(islice(nodes, batch_size))
+        # The stable degree pass preserves code-point order on ties, even
+        # when the smallest label is in the last batch.
+        best.sort(key=str)
+        best.sort(key=graph.degree.__getitem__, reverse=True)
+        del best[keep:]
+    return best
 
 
 @final
@@ -1110,23 +1132,7 @@ class NetworkXStorage(BaseGraphStorage):
         """
         graph = await self._get_graph()
 
-        # Degree descending, then label ascending. The tie-break is not
-        # cosmetic: `sorted(..., key=degree, reverse=True)` is stable, so ties
-        # used to come back in node INSERTION order, and when more labels share
-        # the cutoff degree than fit in `limit` that decided which ones the
-        # caller never sees — a graph that happened to insert "Zeta" before
-        # "Alpha" returned Zeta and dropped Alpha. Every other backend orders
-        # ties by label (SQL `ORDER BY degree DESC, label ASC` / COLLATE "C",
-        # Cypher `ORDER BY degree DESC, label ASC`), and this is the default
-        # backend the contract in BaseGraphStorage points at. Comparing on
-        # str() gives the same code-point order as COLLATE "C".
-        degrees = dict(graph.degree())
-        sorted_nodes = sorted(
-            degrees.items(), key=lambda item: (-item[1], str(item[0]))
-        )
-
-        # Return top labels limited by the specified limit
-        popular_labels = [str(node) for node, _ in sorted_nodes[:limit]]
+        popular_labels = [str(node) for node in _highest_degree_nodes(graph, limit)]
 
         logger.debug(
             f"[{self.workspace}] Retrieved {len(popular_labels)} popular labels (limit: {limit})"
@@ -1223,31 +1229,13 @@ class NetworkXStorage(BaseGraphStorage):
 
         # Handle special case for "*" label
         if node_label == "*":
-            # Get degrees of all nodes
-            degrees = dict(graph.degree())
-            # Degree descending, then label ascending — same contract as
-            # get_popular_labels / BaseGraphStorage. Stable degree-only sort
-            # kept insertion order on ties, so max_nodes truncation dropped
-            # different isolates depending on insert order.
-            #
-            # Two stable passes rather than one `(-degree, label)` tuple key:
-            # this ranks EVERY node in the graph, and building a tuple per node
-            # costs about 3x the sort (measured 56ms -> 189ms at 500k nodes,
-            # against 74ms for the two passes). The label pass runs FIRST and
-            # the degree pass second — `list.sort` is stable, so equal degrees
-            # keep the label order established by the first pass. Swapping them
-            # silently restores the insertion-order bug.
-            sorted_nodes = sorted(degrees.items(), key=lambda item: str(item[0]))
-            sorted_nodes.sort(key=itemgetter(1), reverse=True)
-
-            # Check if graph is truncated
-            if len(sorted_nodes) > max_nodes:
+            if len(graph) > max_nodes:
                 result.is_truncated = True
                 logger.info(
-                    f"[{self.workspace}] Graph truncated: {len(sorted_nodes)} nodes found, limited to {max_nodes}"
+                    f"[{self.workspace}] Graph truncated: {len(graph)} nodes found, limited to {max_nodes}"
                 )
 
-            limited_nodes = [node for node, _ in sorted_nodes[:max_nodes]]
+            limited_nodes = _highest_degree_nodes(graph, max_nodes)
             # Create subgraph with the highest degree nodes
             subgraph = graph.subgraph(limited_nodes)
         else:
