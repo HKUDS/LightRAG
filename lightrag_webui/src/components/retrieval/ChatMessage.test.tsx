@@ -27,6 +27,15 @@ const ANSWER = [
   '',
   'Dollar formulas keep working: $x^2$ calls.',
   '',
+  // Two prices are no formula, and leave the Markdown between them alone.
+  'Plans run from **$5**–$8 a month.',
+  '',
+  'In Brazil from R$ 5 to R$ 9.',
+  '',
+  // Neither are a price and the start of the next formula; a formula may
+  // still touch a digit.
+  'At $5 for $n$ calls, or $7 ($m$ calls), use a 3$\\times$3 kernel.',
+  '',
   '\\[',
   'E = mc^2',
   '\\]',
@@ -47,7 +56,7 @@ const ANSWER = [
   'Unclosed \\(T_{ext and the tail.'
 ].join('\n')
 
-test('formulas in LaTeX delimiters render in the answer and in the reasoning', async () => {
+test('formulas render and prices stay text, in the answer and in the reasoning', async () => {
   // Inside act, so the plugin-loaded state update is flushed with the render.
   const { container } = await act(async () =>
     renderWithProviders(
@@ -56,7 +65,7 @@ test('formulas in LaTeX delimiters render in the answer and in the reasoning', a
           id: 'a1',
           role: 'assistant',
           content: '',
-          thinkingContent: 'Check \\(a_1\\) first.',
+          thinkingContent: 'From $5 to $8, check \\(a_1\\) first.',
           displayContent: ANSWER,
           thinkingTime: 1
         }}
@@ -69,13 +78,24 @@ test('formulas in LaTeX delimiters render in the answer and in the reasoning', a
       node.querySelector('annotation')?.textContent?.trim()
     )
 
-  await waitFor(() => expect(formulas('.katex')).toHaveLength(4))
-  expect(formulas('.katex')).toEqual(['T_{\\text{extract}}', 'x^2', 'E = mc^2', 'a = b\n+ c'])
+  await waitFor(() => expect(formulas('.katex')).toHaveLength(7))
+  expect(formulas('.katex')).toEqual([
+    'T_{\\text{extract}}',
+    'x^2',
+    'n',
+    'm',
+    '\\times',
+    'E = mc^2',
+    'a = b\n+ c'
+  ])
   // The \[ ... \] blocks are display formulas, the others inline.
   expect(formulas('.katex-display .katex')).toEqual(['E = mc^2', 'a = b\n+ c'])
 
   const text = container.textContent ?? ''
   expect(text.includes('At $5 each, the cost is')).toBe(true)
+  expect(text.includes('Plans run from $5–$8 a month.')).toBe(true)
+  expect(text.includes('In Brazil from R$ 5 to R$ 9.')).toBe(true)
+  expect(Array.from(container.querySelectorAll('strong'), (node) => node.textContent)).toEqual(['$5'])
   expect(text.includes('\\(code\\)')).toBe(true)
   expect(text.includes('\\(fenced\\) \\[block\\]')).toBe(true)
   expect(text.includes('Unclosed (T_{ext and the tail.')).toBe(true)
@@ -86,4 +106,5 @@ test('formulas in LaTeX delimiters render in the answer and in the reasoning', a
   // The reasoning block starts collapsed next to an answer.
   fireEvent.click(container.querySelector<HTMLElement>('.cursor-pointer')!)
   await waitFor(() => expect(formulas('.katex')).toContain('a_1'))
+  expect(container.textContent?.includes('From $5 to $8, check')).toBe(true)
 })

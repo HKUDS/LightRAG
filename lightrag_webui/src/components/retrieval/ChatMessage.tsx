@@ -13,6 +13,7 @@ import rehypeSanitize from 'rehype-sanitize'
 // so code, link addresses and an unclosed delimiter stay as they are.
 import remarkMath from 'remark-math-extended'
 import { remarkFootnotes } from '@/utils/remarkFootnotes'
+import { remarkPrices } from '@/utils/remarkPrices'
 import { chatMarkdownSanitizeSchema } from '@/utils/markdownSanitizeSchema'
 
 
@@ -327,7 +328,7 @@ export const ChatMessage = ({
                 </div>
               )}
               <ReactMarkdown
-                remarkPlugins={[remarkGfm, remarkFootnotes, remarkMath]}
+                remarkPlugins={[remarkGfm, remarkFootnotes, remarkMath, remarkPrices]}
                 rehypePlugins={[
                   rehypeRaw,
                   // Thinking content is untrusted (derived from ingested
@@ -437,7 +438,7 @@ const MessageMarkdown = memo(function MessageMarkdown({
           : '[&_.footnotes]:border-border [&_a[href^="#fn"]]:text-primary [&_a[href^="#fn"]]:no-underline [&_a[href^="#fn"]]:hover:underline [&_a[href^="#fnref"]]:text-primary [&_a[href^="#fnref"]]:no-underline [&_a[href^="#fnref"]]:hover:underline'
       }`}>
         <ReactMarkdown
-          remarkPlugins={[remarkGfm, remarkFootnotes, remarkMath]}
+          remarkPlugins={[remarkGfm, remarkFootnotes, remarkMath, remarkPrices]}
           rehypePlugins={[
             rehypeRaw,
             // Answer content is untrusted (derived from ingested documents);
