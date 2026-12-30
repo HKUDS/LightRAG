@@ -700,6 +700,7 @@ class RAGEvaluator:
                 result = {
                     "test_number": idx,
                     "question": question,
+                    "project": test_case.get("project", "unknown"),
                     "error": str(e),
                     "metrics": {},
                     "ragas_score": 0,
@@ -828,6 +829,7 @@ class RAGEvaluator:
                     result = {
                         "test_number": idx,
                         "question": question,
+                        "project": test_case.get("project", "unknown"),
                         "error": str(e),
                         "metrics": {},
                         "ragas_score": 0,

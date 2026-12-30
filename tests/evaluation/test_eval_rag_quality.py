@@ -284,6 +284,7 @@ async def _evaluate_one_case(
     *,
     generate_response=fake_generate_rag_response,
     client=None,
+    ragas_results=None,
 ) -> dict:
     """Run evaluate_single_case with RAGAS stubbed to return ``scores``."""
 
@@ -291,7 +292,9 @@ async def _evaluate_one_case(
         def to_pandas(self):
             return pd.DataFrame([{name: scores[name] for name in _METRIC_COLUMNS}])
 
-    _patch_ragas_stack(monkeypatch, _FakeResults())
+    _patch_ragas_stack(
+        monkeypatch, _FakeResults() if ragas_results is None else ragas_results
+    )
 
     evaluator = object.__new__(RAGEvaluator)
     evaluator.eval_llm = None
@@ -314,22 +317,60 @@ async def _evaluate_one_case(
     )
 
 
-async def test_generation_error_keeps_the_dataset_case_id(monkeypatch):
-    """A case that fails before scoring keeps its ID, so the export stays pairable."""
+async def failing_generation(question, client):
+    raise RuntimeError("generation failed")
 
-    async def fail_generation(question, client):
-        raise RuntimeError("generation failed")
 
+class _RaisingResults:
+    def to_pandas(self):
+        raise RuntimeError("ragas evaluation failed")
+
+
+@pytest.mark.parametrize(
+    ("generate_response", "ragas_results", "error_message"),
+    [
+        pytest.param(
+            failing_generation, None, "generation failed", id="generation_error"
+        ),
+        pytest.param(
+            fake_generate_rag_response,
+            _RaisingResults(),
+            "ragas evaluation failed",
+            id="ragas_error",
+        ),
+    ],
+)
+async def test_failed_case_keeps_the_dataset_metadata(
+    tmp_path, monkeypatch, generate_response, ragas_results, error_message
+):
+    """A case that fails in either stage stays attributable in every export."""
     result = await _evaluate_one_case(
         monkeypatch,
         dict.fromkeys(_METRIC_COLUMNS, 0.8),
-        {"question": "q", "ground_truth": "gt", "case_id": "case-007"},
-        generate_response=fail_generation,
+        {
+            "question": "q",
+            "ground_truth": "gt",
+            "project": "projA",
+            "case_id": "case-007",
+        },
+        generate_response=generate_response,
+        ragas_results=ragas_results,
     )
 
     assert result["case_id"] == "case-007"
-    assert result["error"] == "generation failed"
+    assert result["project"] == "projA"
+    assert result["error"] == error_message
     assert result["metrics"] == {}
+    assert result["ragas_score"] == 0
+
+    exporter = object.__new__(RAGEvaluator)
+    exporter.results_dir = tmp_path
+    path = exporter._export_to_csv([result], "sample")
+    with path.open(newline="", encoding="utf-8") as file:
+        header, row = list(csv.reader(file))
+
+    assert row[header.index("project")] == "projA"
+    assert row[header.index("status")] == "error"
 
 
 async def test_all_nan_metrics_is_a_failed_case_not_a_zero_score(monkeypatch):
