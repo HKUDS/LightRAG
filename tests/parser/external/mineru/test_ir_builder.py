@@ -93,6 +93,38 @@ def test_adapter_simple_text_and_heading(tmp_path: Path) -> None:
 
 
 @pytest.mark.offline
+@pytest.mark.parametrize("item_type", ["title", "section_header"])
+@pytest.mark.parametrize("bad_level", ["auto", "1.5", ["a"]])
+def test_adapter_heading_with_unparseable_level_falls_back_to_one(
+    tmp_path: Path, item_type: str, bad_level
+) -> None:
+    """Non-numeric text_level on explicit heading items falls back to level 1."""
+    raw = _write_bundle(
+        tmp_path,
+        [{"type": item_type, "text": "Intro", "text_level": bad_level}],
+    )
+    ir = MinerUIRBuilder().normalize_from_workdir(raw, document_name="a.pdf")
+
+    assert len(ir.blocks) == 1
+    assert ir.blocks[0].heading == "Intro"
+    assert ir.blocks[0].level == 1
+    assert ir.blocks[0].content_template == "# Intro"
+
+
+@pytest.mark.offline
+def test_adapter_text_with_unparseable_level_is_body(tmp_path: Path) -> None:
+    """Malformed text_level on a text item continues to be treated as body text."""
+    raw = _write_bundle(
+        tmp_path,
+        [{"type": "text", "text": "Intro", "text_level": "auto"}],
+    )
+    ir = MinerUIRBuilder().normalize_from_workdir(raw, document_name="a.pdf")
+
+    assert len(ir.blocks) == 1
+    assert ir.blocks[0].content_template == "Intro"
+
+
+@pytest.mark.offline
 def test_adapter_preface_block_for_pre_heading_content(tmp_path: Path) -> None:
     """Items emitted before the first heading land in a synthetic
     ``Preface/Uncategorized`` block at level 0."""
