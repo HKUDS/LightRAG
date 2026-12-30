@@ -70,8 +70,9 @@ RAGAS.
 
 To check your own corpus instead, pass `--dataset`, `--oracle` and `--docs-dir`
 (a folder of Markdown files), shaped like the bundled samples. The ranker
-normalizes text with NFKC (so full-width `ＲＡＧ` matches `RAG`) and indexes CJK
-runs as overlapping character bigrams. Words in other scripts, such as `café`,
+normalizes text with NFKC (so full-width `ＲＡＧ` matches `RAG`), folds case
+(so `Straße` matches `STRASSE`), and indexes CJK runs as overlapping
+character bigrams. Words in other scripts, such as `café`,
 `поиск` or `हिन्दी`, are kept whole with their combining marks; single
 characters outside CJK and common English stopwords are skipped. Thai, Lao,
 Khmer and Myanmar text is not segmented: each run between spaces is one term.

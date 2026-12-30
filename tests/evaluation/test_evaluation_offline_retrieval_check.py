@@ -124,6 +124,7 @@ class OfflineRetrievalCheckTests(unittest.TestCase):
             ["rag", "system", "2026"],
         )
         self.assertEqual(tokenize("CAFÉ_Москва"), ["café", "москва"])
+        self.assertEqual(tokenize("Straße STRASSE ß"), ["strasse", "strasse"])
         self.assertEqual(tokenize("Поиск图谱RAG"), ["поиск", "图谱", "rag"])
         self.assertEqual(tokenize("हिन्दी العَرَبِيَّة"), ["हिन्दी", "العَرَبِيَّة"])
 
