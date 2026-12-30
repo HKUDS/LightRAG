@@ -1670,6 +1670,20 @@ _HTML_CASES = {
         "<template><p>row</p></template></body></html>",
         "Leave policy\nStaff get 24 days & 2 floating holidays.",
     ),
+    "mathml_annotations_do_not_repeat_the_expression": (
+        "html",
+        "<p>Latency: <math><semantics><mn>42</mn>"
+        '<annotation-xml encoding="application/mathml-content+xml">'
+        "<cn>42</cn></annotation-xml>"
+        '<annotation encoding="application/x-tex">42</annotation>'
+        "</semantics></math> ms.</p>"
+        # The first child is visible even when it is annotation-xml. An
+        # unclosed alternative must not hide the text after </semantics>.
+        "<math><semantics>"
+        '<annotation-xml encoding="text/html"><b>Median</b></annotation-xml>'
+        "<annotation>alternate</semantics></math> per request.",
+        "Latency: 42 ms.\nMedian per request.",
+    ),
     # A no-break space renders as a space; the ideographic space that indents
     # a CJK paragraph is text, not collapsible whitespace.
     "inline_tags_do_not_split_words": (
