@@ -63,6 +63,7 @@ from lightrag.tools.export_graph import (
 from lightrag.tools.migrate_graph_storage import (
     PRECONDITION_HOOKS,
     MigrationPreconditionError,
+    _DEFAULT_WORKSPACE,
     _check_resolved_workspace,
 )
 
@@ -586,7 +587,12 @@ async def _async_main(args: argparse.Namespace) -> int:
     # the server itself runs, and the graph it moves is the one it serves.
     # Where the override can be predicted, refuse before connecting, because
     # initializing a storage already touches the workspace it lands in.
-    named_workspace = args.workspace or ""
+    explicit_default = args.workspace == ""
+    named_workspace = (
+        _DEFAULT_WORKSPACE.get(backend, "")
+        if explicit_default
+        else (args.workspace or "")
+    )
     precheck = PRECONDITION_HOOKS.get(backend)
     if precheck is not None:
         try:
@@ -603,7 +609,9 @@ async def _async_main(args: argparse.Namespace) -> int:
         return 1
     try:
         # Backstop for the overrides no precheck covers, before the first write.
-        _check_resolved_workspace(named_workspace, storage, storage)
+        _check_resolved_workspace(
+            named_workspace, storage, storage, require_match=explicit_default
+        )
         report = await import_graph(
             storage,
             args.input,
