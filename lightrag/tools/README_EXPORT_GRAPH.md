@@ -26,7 +26,10 @@ selects the backend (or pass `--graph-storage`), its usual connection
 variables (`NEO4J_URI`, `POSTGRES_*`, `MONGO_URI`, ...) locate it, and
 `WORKSPACE` selects the workspace unless `--workspace` names one exactly
 (`--workspace ""` is the default workspace). `NetworkXStorage` reads the
-GraphML file under `WORKING_DIR`.
+GraphML file under `WORKING_DIR`. When `--workspace` is given, a
+per-backend `*_WORKSPACE` environment variable or `config.ini` workspace
+that would move the export to another workspace is refused; omitting the
+flag keeps the server's override behavior.
 
 | Option | Default | Meaning |
 |---|---|---|
