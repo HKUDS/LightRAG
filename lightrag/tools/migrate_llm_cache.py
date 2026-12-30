@@ -146,6 +146,7 @@ class MigrationTool:
         self.source_workspace = ""
         self.target_workspace = ""
         self.batch_size = DEFAULT_BATCH_SIZE
+        self.failed = False
 
     def get_workspace_for_storage(self, storage_name: str) -> str:
         """Get workspace for a specific storage type
@@ -1143,6 +1144,7 @@ class MigrationTool:
                 print(f"- Configuration Source: {config_source}")
 
         except Exception as e:
+            self.failed = True
             print(f"✗ Initialization failed: {e}")
             print(f"\nFor {storage_name}, you can configure using:")
             print("  1. Environment variables (highest priority)")
@@ -1191,6 +1193,7 @@ class MigrationTool:
                     print(f"- default:{cache_type}: {counts[cache_type]:,} records")
                 print(f"- Total: {total_count:,} records")
         except Exception as e:
+            self.failed = True
             print(f"✗ {'Counting' if use_streaming else 'Loading'} failed: {e}")
             return None, None, None, 0
 
@@ -1428,7 +1431,13 @@ class MigrationTool:
             print("✓ SUCCESS: All records migrated successfully!")
             print("=" * 60)
 
-    async def run(self):
+    async def run(self) -> int:
+        """Run the tool and return its exit status."""
+        self.failed = False
+        await self._run()
+        return 1 if self.failed else 0
+
+    async def _run(self):
         """Run the migration tool with streaming approach and early validation"""
         try:
             # Initialize shared storage (REQUIRED for storage classes to work)
@@ -1454,6 +1463,7 @@ class MigrationTool:
             # Check if there are at least 2 storage types available
             available_count = self.count_available_storage_types()
             if available_count <= 1:
+                self.failed = True
                 print("\n" + "=" * 60)
                 print("⚠️  Warning: Migration Not Possible")
                 print("=" * 60)
@@ -1493,7 +1503,8 @@ class MigrationTool:
             )
 
             if not self.target_storage:
-                print("\n✗ Target storage setup failed")
+                if self.failed:
+                    print("\n✗ Target storage setup failed")
                 # Cleanup source
                 await self.source_storage.finalize()
                 return
@@ -1534,6 +1545,7 @@ class MigrationTool:
                 target_storage_name,
                 source_count,
             )
+            self.failed = self.failed or bool(stats.errors)
 
             # Print comprehensive migration report
             self.print_migration_report(stats)
@@ -1543,8 +1555,10 @@ class MigrationTool:
             await self.target_storage.finalize()
 
         except KeyboardInterrupt:
+            self.failed = True
             print("\n\n✗ Migration interrupted by user")
         except Exception as e:
+            self.failed = True
             print(f"\n✗ Migration failed: {e}")
             import traceback
 
@@ -1571,15 +1585,17 @@ class MigrationTool:
                 pass
 
 
-async def async_main():
-    """Async main entry point"""
+async def async_main() -> int:
+    """Async main entry point; returns the process exit status."""
     tool = MigrationTool()
-    await tool.run()
+    return await tool.run()
 
 
 def main():
     """Synchronous entry point for CLI command"""
-    asyncio.run(async_main())
+    exit_code = asyncio.run(async_main())
+    if exit_code:
+        raise SystemExit(exit_code)
 
 
 if __name__ == "__main__":

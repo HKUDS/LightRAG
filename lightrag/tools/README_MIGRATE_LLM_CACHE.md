@@ -276,6 +276,10 @@ After migration completes, a detailed report includes:
 - **Error Details**: Batch number, error type, message, and records lost
 - **Recommendations**: Clear indication of success or need for review
 
+### Exit Code
+- `0` when all records migrated cleanly, the source is empty, or the user cancels at a prompt
+- `1` when storage setup/loading or the two-storage configuration check fails, a batch/persist error is recorded in the report, or the migration fails or is interrupted
+
 ### No Double Data Loading
 - Unlike traditional verification approaches, the tool does NOT reload all target data
 - Errors are detected during migration, not after
