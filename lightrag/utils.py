@@ -1131,6 +1131,27 @@ class EmbeddingFunc:
             len(input_batch) if isinstance(input_batch, (list, tuple)) else None
         )
 
+        # The checks below read numpy-only attributes (.size/.ndim/.shape),
+        # so a non-ndarray result -- a plain list of lists is the common
+        # provider shape -- must be rejected here, by type, instead of
+        # crashing with AttributeError. The result is not coerced: the
+        # contract above is ndarray-only, and accepting array-likes would
+        # silently widen it.
+        if not isinstance(result, np.ndarray):
+            logger.error(
+                f"Embedding result is not a numpy array (got "
+                f"{type(result).__name__}): this wrapper requires a 2D "
+                f"numpy array of exactly one row per input text, i.e. "
+                f"(len(texts), {expected_dim}). Convert the provider "
+                f"output before returning it, e.g. "
+                f"np.asarray(rows, dtype=np.float32); the wrapper never "
+                f"coerces, reshapes, slices or pads the result."
+            )
+            raise ValueError(
+                f"Embedding result must be a 2D numpy array "
+                f"(vectors, dimension) but got {type(result).__name__}."
+            )
+
         # An empty batch carries no vectors and no dimension to validate. A
         # provider that short-circuits with `if not texts: return np.array([])`
         # yields a 1D (0,) array, which is a correct answer to a zero-input
