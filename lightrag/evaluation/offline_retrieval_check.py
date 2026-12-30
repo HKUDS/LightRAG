@@ -152,12 +152,15 @@ def tokenize(text: str, *, index_characters: bool = False) -> list[str]:
     keep bigrams only, so a multi-character query is scored as before.
     """
     tokens: list[str] = []
-    normalized = unicodedata.normalize("NFKC", text).lower()
+    normalized = unicodedata.normalize("NFKC", text)
     for match in _TOKEN_PATTERN.finditer(normalized):
         run = match.group()
         if match.lastgroup != "cjk":
-            if run not in STOPWORDS and len(run) > 1:
-                tokens.append(run)
+            # Check length before case folding can expand a single letter (ß → ss).
+            if len(run) > 1:
+                term = run.casefold()
+                if term not in STOPWORDS:
+                    tokens.append(term)
         elif len(run) == 1:
             tokens.append(run)
         else:
