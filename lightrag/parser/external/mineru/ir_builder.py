@@ -714,9 +714,11 @@ def _detect_heading(item: dict, item_type: str) -> tuple[str, int]:
     ``text`` block whose ``text_level`` is positive (MinerU's convention).
     """
     if item_type in {"title", "section_header"}:
-        text = _coerce_text(item).strip()
-        level = max(int(item.get("text_level") or item.get("level") or 1), 1)
-        return text, level
+        try:
+            level = int(item.get("text_level") or item.get("level") or 1)
+        except (TypeError, ValueError):
+            level = 1
+        return _coerce_text(item).strip(), max(level, 1)
     if item_type == "text":
         try:
             tl = int(item.get("text_level") or 0)
