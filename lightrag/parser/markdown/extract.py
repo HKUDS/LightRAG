@@ -1281,6 +1281,14 @@ def _indented_code_lines(
 _FENCE_MAX_INDENT = 3
 
 
+def _has_unescaped_dollar_pair(text: str) -> bool:
+    """Whether ``text`` contains a ``$$`` pair whose first dollar is unescaped."""
+    closer = text.find("$$")
+    while closer >= 0 and _is_escaped_at(text, closer):
+        closer = text.find("$$", closer + 1)
+    return closer >= 0
+
+
 def _consume_block_equation(lines: list[str], start: int) -> tuple[int, str]:
     """Parse a ``$$``-delimited block equation starting at ``lines[start]``.
 
@@ -1293,19 +1301,18 @@ def _consume_block_equation(lines: list[str], start: int) -> tuple[int, str]:
     first = lines[start].strip()
     inner_first = first[2:]
     # Single-line ``$$ … $$``.
-    if inner_first.rstrip().endswith("$$") and len(inner_first.rstrip()) >= 2:
-        latex = inner_first.rstrip()[:-2].strip()
+    if inner_first.endswith("$$") and not _is_escaped_at(
+        inner_first, len(inner_first) - 2
+    ):
+        latex = inner_first[:-2].strip()
         # ``$$a$$ and $$b$$`` closes its first ``$$`` before the line ends:
         # two spans with prose between, not one block. A pair that opens with
         # an escaped dollar (``\$$p$`` inside ``\text{}``) is not a closer.
-        closer = latex.find("$$")
-        while closer >= 0:
-            if not _is_escaped_at(latex, closer):
-                return 0, ""
-            closer = latex.find("$$", closer + 1)
+        if _has_unescaped_dollar_pair(latex):
+            return 0, ""
         return 1, latex
     # ``$$ … $$`` followed by prose closes on its own line: not a block.
-    if "$$" in inner_first:
+    if _has_unescaped_dollar_pair(inner_first):
         return 0, ""
     # Multi-line: collect until a line whose stripped text ends with ``$$``.
     body: list[str] = []
@@ -1325,7 +1332,7 @@ def _consume_block_equation(lines: list[str], start: int) -> tuple[int, str]:
         if fence_match and fence_match.group(2)[0] == "`":
             return 0, ""
         s = lines[j].strip()
-        if s.endswith("$$"):
+        if s.endswith("$$") and not _is_escaped_at(s, len(s) - 2):
             tail = s[:-2].strip()
             if tail:
                 body.append(tail)

@@ -1072,12 +1072,15 @@ def test_block_equation_single_and_multiline():
         "$$ E = mc^2 $$\n\ntext\n\n$$\n\\sum x\n$$\n\n"
         "$$\na &= b \\\\\n~~~~&= c\n$$\n\n"
         # An escaped dollar before inline math is not a second ``$$`` span.
-        "$$\\text{price: \\$$p$}$$\n\n# Next\n"
+        "$$\\text{price: \\$$p$}$$\n\n"
+        # A pair beginning with an escaped dollar is literal on any line.
+        "$$\\text{gross: \\$$\np$; net: \\$$\nq$}\n$$\n\n# Next\n"
     )
     ex = _extract(md)
     latexes = list(ex.equations.values())
-    assert len(latexes) == 4
+    assert len(latexes) == 5
     assert "\\text{price: \\$$p$}" in latexes
+    assert "\\text{gross: \\$$\np$; net: \\$$\nq$}" in latexes
     assert "E = mc^2" in latexes
     assert "\\sum x" in latexes
     assert "a &= b \\\\\n~~~~&= c" in latexes
