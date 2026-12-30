@@ -705,6 +705,28 @@ def test_pipe_table_stops_at_heading_or_fence_with_pipe(fence, heading_indent):
     assert "Confirm the shipment date." in ex.blocks[1]["content"]
 
 
+@pytest.mark.parametrize(
+    "html",
+    [
+        "<div>x|y</div>",
+        "<p>x|y</p>",
+        "<!-- note | x -->",
+    ],
+    ids=["div", "p", "comment"],
+)
+def test_pipe_table_stops_at_any_html_block_with_pipe(html):
+    """A table ends at the next block-level structure, not only an HTML table.
+
+    A generic HTML block line containing a pipe used to be consumed as a body
+    row and split into cells, destroying the HTML block.
+    """
+    ex = _extract(f"| a | b |\n| - | - |\n| 1 | 2 |\n{html}\n")
+
+    (table,) = ex.tables.values()
+    assert table["rows"] == [["1", "2"]]
+    assert html in ex.blocks[0]["content"]
+
+
 def test_pipe_table_requires_delimiter_row():
     # A pipe-containing line with no delimiter row underneath is plain text.
     md = "| just | text |\nnot a delimiter\n"

@@ -46,7 +46,7 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import Protocol
@@ -883,6 +883,7 @@ def extract_markdown(
     # Front matter is metadata, not markdown: its ``# comment`` lines are no
     # headings. It stays verbatim at the start of the preface block.
     i = _front_matter_length(lines)
+    block_parse_start = i
     cur_lines.extend(lines[:i])
     block_parse = _BlockParse(text, lines, i)
     code_lines = _indented_code_lines(text, lines, i, block_parse)
@@ -1042,7 +1043,21 @@ def extract_markdown(
             and i + 1 < n
             and _is_pipe_table_delimiter(line, lines[i + 1])
         ):
-            consumed, rows, header = _consume_pipe_table(lines, i, code_lines)
+            # A pipe table ends at any HTML block, not only the raw-text
+            # types 1-5 checked above. Parse lazily here: a document without
+            # a pipe table must not pay for a block parse merely because it
+            # contains prose/HTML examples.
+            html_block_starts: set[int] = set()
+            if any("<" in line for line in lines[i + 2 :]):
+                html_block_starts = set(
+                    block_parse.lines_in(
+                        lambda token: token.type == "html_block",
+                        range(block_parse_start, n),
+                    )[1]
+                )
+            consumed, rows, header = _consume_pipe_table(
+                lines, i, code_lines, html_block_starts
+            )
             if consumed > 0:
                 if i + consumed <= html_block_end:
                     cur_lines.extend(lines[i : i + consumed])
@@ -1439,7 +1454,10 @@ def _consume_html_table(lines: list[str], start: int) -> tuple[int, str, str]:
 
 
 def _consume_pipe_table(
-    lines: list[str], start: int, code_lines: frozenset[int]
+    lines: list[str],
+    start: int,
+    code_lines: frozenset[int],
+    html_block_starts: Collection[int] = (),
 ) -> tuple[int, list[list[str]], list[list[str]] | None]:
     """Parse a GFM pipe table whose header is ``lines[start]`` and delimiter is
     ``lines[start+1]``. Returns ``(consumed, body_rows, header_grid)``.
@@ -1460,6 +1478,7 @@ def _consume_pipe_table(
         line = lines[j]
         if (
             j in code_lines
+            or j in html_block_starts
             or "|" not in line
             or _HEADING_RE.match(line)
             or _FENCE_RE.match(line.rstrip())
