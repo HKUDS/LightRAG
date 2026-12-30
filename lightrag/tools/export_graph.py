@@ -68,6 +68,19 @@ DEFAULT_OUTPUT_DIR = "./graph_export"
 MAX_REPORTED_EXAMPLES = 20
 LOCK_FILENAME = ".lightrag-export.lock"
 
+# The workspace each supported graph backend resolves an empty name to. Used
+# only to tell an explicit `--workspace ""` (the backend default) from a
+# per-backend override that would move the export to another workspace.
+_GRAPH_DEFAULT_WORKSPACES = {
+    "NetworkXStorage": "",
+    "Neo4JStorage": "base",
+    "MemgraphStorage": "base",
+    "PGGraphStorage": "default",
+    "PGTableGraphStorage": "default",
+    "MongoGraphStorage": "",
+    "OpenSearchGraphStorage": "",
+}
+
 FORMATS = ("jsonl", "csv", "graphml")
 OUTPUT_FILES = {
     "jsonl": ("graph.jsonl",),
@@ -753,6 +766,11 @@ def _workspace_argument(value: str) -> str:
 
 async def _async_main(args: argparse.Namespace) -> int:
     from lightrag.kg.shared_storage import initialize_share_data
+    from lightrag.tools.migrate_graph_storage import (
+        PRECONDITION_HOOKS,
+        MigrationPreconditionError,
+        _same_workspace,
+    )
     from lightrag.utils import normalize_server_workspace
 
     backend = args.graph_storage or os.getenv(
@@ -763,6 +781,14 @@ async def _async_main(args: argparse.Namespace) -> int:
         if args.workspace is not None
         else normalize_server_workspace(os.getenv("WORKSPACE", "")) or ""
     )
+    # An explicit --workspace names the exact workspace; the backend's
+    # environment/config.ini override must not silently move it. Omitted means
+    # the server's WORKSPACE path, where the override is how it runs.
+    explicit_workspace = None
+    if args.workspace is not None:
+        explicit_workspace = args.workspace or _GRAPH_DEFAULT_WORKSPACES.get(
+            backend, ""
+        )
     # Refuse before connecting: an existing output would fail the run anyway.
     existing = [p for p in _output_paths(args.output, args.format) if os.path.exists(p)]
     if existing and not args.overwrite:
@@ -776,6 +802,15 @@ async def _async_main(args: argparse.Namespace) -> int:
         )
         return 2
 
+    if explicit_workspace:
+        precheck = PRECONDITION_HOOKS.get(backend)
+        if precheck is not None:
+            try:
+                precheck(explicit_workspace)
+            except MigrationPreconditionError as exc:
+                print_json({"error": str(exc)})
+                return 2
+
     initialize_share_data(workers=1)
     try:
         storage = await _build_graph_storage(backend, workspace)
@@ -783,6 +818,19 @@ async def _async_main(args: argparse.Namespace) -> int:
         print(json.dumps({"error": f"graph storage initialization failed: {exc}"}))
         return 1
     try:
+        if explicit_workspace is not None and not _same_workspace(
+            backend, getattr(storage, "workspace", None), explicit_workspace
+        ):
+            print_json(
+                {
+                    "error": f"requested workspace {args.workspace!r} but the "
+                    f"graph storage resolved to {getattr(storage, 'workspace', None)!r} "
+                    f"(expected {explicit_workspace!r}; an environment or "
+                    "config.ini workspace override outranks --workspace); "
+                    "refusing to export a workspace that was not named"
+                }
+            )
+            return 2
         report = await export_graph(
             storage,
             args.output,

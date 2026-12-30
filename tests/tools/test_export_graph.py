@@ -392,6 +392,118 @@ async def test_cli_exports_the_configured_networkx_graph(tmp_path, monkeypatch, 
     assert "already exists" in capsys.readouterr().out
 
 
+# These refusal cases cannot be folded into the existing CLI tests:
+# test_cli_exports_the_configured_networkx_graph uses a real NetworkX storage to
+# assert the success/ownership path, and test_concurrent_changes_are_reported
+# uses FakeGraph to assert the mid-export inconsistency report. The cases here
+# need a failing pre-connect hook or a storage resolving another workspace, and
+# assert exit code 2 with no output; they reuse the existing FakeGraph and _args
+# fixtures in new functions.
+@pytest.mark.parametrize("workspace", ["ws", ""])
+async def test_cli_refuses_explicit_workspace_moved_by_backend_override(
+    tmp_path, monkeypatch, capsys, workspace
+):
+    monkeypatch.setenv("NEO4J_WORKSPACE", "prod")
+    built = []
+
+    async def _build(*args):
+        built.append(args)
+        raise AssertionError("the override must be refused before connecting")
+
+    monkeypatch.setattr(eg, "_build_graph_storage", _build)
+
+    code = await eg._async_main(
+        _args(
+            output=str(tmp_path / "out"),
+            workspace=workspace,
+            graph_storage="Neo4JStorage",
+        )
+    )
+
+    assert code == 2
+    assert built == []
+    assert "NEO4J_WORKSPACE" in capsys.readouterr().out
+
+
+async def test_cli_refuses_a_resolved_workspace_different_from_an_explicit_one(
+    tmp_path, monkeypatch, capsys
+):
+    fake = FakeGraph([], {}, [])
+    fake.workspace = "prod"
+
+    async def _build(_backend, _workspace):
+        return fake
+
+    monkeypatch.setattr(eg, "_build_graph_storage", _build)
+    out = tmp_path / "out"
+
+    code = await eg._async_main(
+        _args(
+            output=str(out),
+            workspace="ws",
+            graph_storage="MongoGraphStorage",
+        )
+    )
+
+    assert code == 2
+    assert "resolved to 'prod'" in capsys.readouterr().out
+    assert not out.exists()
+
+
+async def test_cli_allows_explicit_empty_workspace_at_backend_default(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv("NEO4J_WORKSPACE", raising=False)
+    fake = FakeGraph([], {}, [])
+    fake.workspace = "base"
+    opened = []
+
+    async def _build(backend, workspace):
+        opened.append((backend, workspace))
+        return fake
+
+    monkeypatch.setattr(eg, "_build_graph_storage", _build)
+    out = tmp_path / "out"
+
+    code = await eg._async_main(
+        _args(output=str(out), workspace="", graph_storage="Neo4JStorage")
+    )
+
+    assert code == 0
+    assert opened == [("Neo4JStorage", "")]
+    assert _outputs(out) == ["graph.jsonl"]
+
+
+async def test_cli_allows_backend_override_where_workspace_was_omitted(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("WORKSPACE", "prod")
+    monkeypatch.setenv("NEO4J_WORKSPACE", "prod")
+    fake = FakeGraph(["a"], {"a": {"entity_id": "a"}}, [])
+    fake.workspace = "prod"
+
+    async def _build(_backend, _workspace):
+        return fake
+
+    monkeypatch.setattr(eg, "_build_graph_storage", _build)
+    out = tmp_path / "out"
+
+    code = await eg._async_main(
+        _args(output=str(out), workspace=None, graph_storage="Neo4JStorage")
+    )
+
+    assert code == 0
+    assert _read_jsonl(out / "graph.jsonl")[0]["workspace"] == "prod"
+
+
+def test_workspace_defaults_cover_every_registered_graph_storage():
+    from lightrag.kg import STORAGE_IMPLEMENTATIONS
+
+    assert set(eg._GRAPH_DEFAULT_WORKSPACES) == set(
+        STORAGE_IMPLEMENTATIONS["GRAPH_STORAGE"]["implementations"]
+    )
+
+
 def _args(**overrides):
     import argparse
 
