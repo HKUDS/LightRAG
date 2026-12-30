@@ -1212,16 +1212,31 @@ class RebuildTool:
             # server's. The recorded embedding baseline is the last ADOPTED
             # space, not the configured target identity (it can still name the
             # previous model after a planned change), so it cannot substitute.
-            # File-backed vector stores do not encode either in the name, so
-            # they keep their existing fallback.
-            if _container_names_by_model(
-                get_storage_class(self.storage_names["vector"])
-            ) and (not embedding_model or embedding_dim is None):
+            #
+            # A model is not the only part of the identity this stub must get
+            # right. Every persistent vector backend checks a recorded
+            # dimension against the configured one during initialize();
+            # substituting 1024 for an unset EMBEDDING_DIM can make a healthy
+            # 1536/3072 store refuse to attach, which check-only mode then
+            # reports as an incompatible space that must be rebuilt. Dimension
+            # is therefore required for every persistent backend, not only for
+            # the backends whose container name also encodes the model.
+            vector_cls = get_storage_class(self.storage_names["vector"])
+            names_by_model = _container_names_by_model(vector_cls)
+            missing_identity = []
+            if getattr(vector_cls, "persists_vectors", True) and embedding_dim is None:
+                missing_identity.append("EMBEDDING_DIM")
+            if names_by_model and not embedding_model:
+                missing_identity.append("EMBEDDING_MODEL")
+            if missing_identity:
+                missing = " and ".join(missing_identity)
+                verb = "is" if len(missing_identity) == 1 else "are"
                 print(
-                    "\n✗ Check-only mode cannot locate the server's vector "
-                    f"container: {self.storage_names['vector']} names it by "
-                    "embedding model and dimension, but EMBEDDING_MODEL and "
-                    "EMBEDDING_DIM are not both set. Set both to the values "
+                    "\n✗ Check-only mode cannot resolve the server's vector "
+                    f"space: {missing} {verb} not set. A persistent vector "
+                    "backend needs the server's actual embedding dimension, "
+                    "and Qdrant/Milvus/PostgreSQL also need its model name to "
+                    "locate the container. Set the missing value(s) to those "
                     "the server uses, or install the api extra so the provider "
                     "default can be resolved."
                 )
