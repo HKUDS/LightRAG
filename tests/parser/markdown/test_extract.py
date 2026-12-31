@@ -22,6 +22,7 @@ from lightrag.parser.markdown.extract import (
     PREFACE_HEADING,
     ResolvedImage,
     _PAREN_SOURCE_MAX_CHARS,
+    _consume_html_table,
     _has_unescaped_pipe,
     _replace_inline_images,
     _split_pipe_row,
@@ -844,6 +845,41 @@ def test_html_table_ignores_closing_tag_text_inside_attribute():
     (table,) = ex.tables.values()
     assert table["html"] == ('<table data-note="</table>"><tr><td>a</td></tr></table>')
     assert ex.blocks[0]["content"].endswith(" tail")
+
+
+def test_consume_html_table_self_closing_with_gt_in_quoted_attribute():
+    consumed, html, trailing = _consume_html_table(['<table title="if a > b"/>'], 0)
+
+    assert consumed == 1
+    assert html == '<table title="if a > b"/>'
+    assert trailing == ""
+
+
+def test_html_table_self_closing_with_gt_in_quoted_attribute():
+    ex = _extract('<table title="if a > b"/>')
+
+    (table,) = ex.tables.values()
+    assert table["html"] == '<table title="if a > b"/>'
+    assert ex.blocks[0]["content"] == '<mdtable ref="t1"/>'
+
+
+def test_consume_html_table_multiline_self_closing_with_gt_in_attribute():
+    lines = ["<table", '  title="if a > b"', "/> tail"]
+    consumed, html, trailing = _consume_html_table(lines, 0)
+
+    assert consumed == 3
+    assert html == '<table\n  title="if a > b"\n/>'
+    assert trailing == " tail"
+
+
+def test_consume_html_table_end_tag_followed_by_same_line_void_tag():
+    consumed, html, trailing = _consume_html_table(
+        ["<table><tr><td>a</td></tr></table><br/>"], 0
+    )
+
+    assert consumed == 1
+    assert html == "<table><tr><td>a</td></tr></table>"
+    assert trailing == "<br/>"
 
 
 def test_html_table_ignores_quotes_inside_comments():
