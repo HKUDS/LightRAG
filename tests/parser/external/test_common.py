@@ -307,8 +307,31 @@ def _load_mineru_manifest(raw: Path):
         {"critical_file": "oops"},
         # JSON Infinity in a size field -> OverflowError from int().
         {"source_size_bytes": float("inf")},
+        # Missing, blank or non-string paths used to synthesize path="" or coerce.
+        {"critical_file": {}},
+        {"critical_file": {"path": ""}},
+        {"critical_file": {"path": 123}},
+        # Non-list files and invalid entries used to be silently dropped.
+        {"files": "not-a-list"},
+        {"files": None},
+        {"files": ["not-a-dict"]},
+        {"files": [{}]},
+        {"files": [{"path": ""}]},
+        {"files": [{"path": 123}]},
     ],
-    ids=["non_dict_critical_file", "infinite_size"],
+    ids=[
+        "non_dict_critical_file",
+        "infinite_size",
+        "critical_file_missing_path",
+        "critical_file_empty_path",
+        "critical_file_non_str_path",
+        "non_list_files",
+        "null_files",
+        "non_dict_file_entry",
+        "file_entry_missing_path",
+        "file_entry_empty_path",
+        "file_entry_non_str_path",
+    ],
 )
 def test_manifest_load_treats_malformed_field_as_missing(
     tmp_path: Path, engine: str, loader, bad_field: dict
@@ -318,7 +341,13 @@ def test_manifest_load_treats_malformed_field_as_missing(
     # escaped error would fail every retry.
     raw = tmp_path / f"demo.{engine}_raw"
     raw.mkdir()
-    payload = {"version": "1.0", "engine": engine, "files": [], **bad_field}
+    payload = {
+        "version": "1.0",
+        "engine": engine,
+        "critical_file": {"path": "demo.json", "size": 1},
+        "files": [],
+        **bad_field,
+    }
     (raw / "_manifest.json").write_text(json.dumps(payload), encoding="utf-8")
     assert loader(raw) is None
 

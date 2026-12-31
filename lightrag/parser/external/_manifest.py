@@ -37,6 +37,25 @@ class ManifestFile:
     sha256: str | None = None  # ``"sha256:<hex>"`` or ``None``
 
 
+def _parse_manifest_file(raw: object, *, field: str) -> tuple[str, int, str | None]:
+    if not isinstance(raw, dict):
+        raise ValueError(f"{field} must be an object")
+    path = raw.get("path")
+    if not isinstance(path, str) or not path.strip():
+        raise ValueError(f"{field}.path must be a non-empty string")
+    sha256_raw = raw.get("sha256")
+    return path, int(raw.get("size") or 0), str(sha256_raw) if sha256_raw else None
+
+
+def _parse_manifest_files(raw: object) -> list[tuple[str, int, str | None]]:
+    if not isinstance(raw, list):
+        raise ValueError("files must be a list")
+    return [
+        _parse_manifest_file(entry, field=f"files[{index}]")
+        for index, entry in enumerate(raw)
+    ]
+
+
 @dataclass
 class Manifest:
     """Generic manifest schema. ``engine`` is filled by the caller (docling /
@@ -81,8 +100,13 @@ class Manifest:
 
     @classmethod
     def from_dict(cls, payload: dict) -> "Manifest":
-        critical_raw = payload.get("critical_file") or {}
-        files_raw = payload.get("files") or []
+        critical_path, critical_size, critical_sha256 = _parse_manifest_file(
+            payload.get("critical_file"), field="critical_file"
+        )
+        files = [
+            ManifestFile(path=path, size=size, sha256=sha256)
+            for path, size, sha256 in _parse_manifest_files(payload.get("files"))
+        ]
         return cls(
             version=str(payload.get("version") or MANIFEST_VERSION),
             engine=str(payload.get("engine") or ""),
@@ -96,21 +120,11 @@ class Manifest:
             task_id=str(payload.get("task_id") or ""),
             downloaded_at=str(payload.get("downloaded_at") or ""),
             critical_file=ManifestFile(
-                path=str(critical_raw.get("path") or ""),
-                size=int(critical_raw.get("size") or 0),
-                sha256=(
-                    str(critical_raw["sha256"]) if critical_raw.get("sha256") else None
-                ),
+                path=critical_path,
+                size=critical_size,
+                sha256=critical_sha256,
             ),
-            files=[
-                ManifestFile(
-                    path=str(f.get("path") or ""),
-                    size=int(f.get("size") or 0),
-                    sha256=(str(f["sha256"]) if f.get("sha256") else None),
-                )
-                for f in files_raw
-                if isinstance(f, dict)
-            ],
+            files=files,
             total_size_bytes=int(payload.get("total_size_bytes") or 0),
             extras=dict(payload.get("extras") or {}),
         )
@@ -118,6 +132,30 @@ class Manifest:
 
 def manifest_path(raw_dir: Path) -> Path:
     return raw_dir / MANIFEST_FILENAME
+
+
+def resolve_manifest_path(raw_dir: Path, entry_path: str) -> Path:
+    """Resolve ``entry_path`` and require it to name a file inside ``raw_dir``.
+
+    Raises ``ValueError`` for empty, absolute, drive-relative, parent-traversing
+    or otherwise escaping paths so cache validators treat them as a cache miss.
+    """
+    if not isinstance(entry_path, str) or not entry_path.strip():
+        raise ValueError("manifest entry path must be a non-empty string")
+    rel = Path(entry_path)
+    if rel.is_absolute() or rel.drive or rel.anchor or os.pardir in rel.parts:
+        raise ValueError(f"manifest entry path must stay inside bundle: {entry_path!r}")
+    base = raw_dir.resolve()
+    target = (base / rel).resolve()
+    try:
+        target.relative_to(base)
+    except ValueError as exc:
+        raise ValueError(
+            f"manifest entry path escapes bundle directory: {entry_path!r}"
+        ) from exc
+    if target == base:
+        raise ValueError(f"manifest entry path must name a file: {entry_path!r}")
+    return target
 
 
 def load_manifest(raw_dir: Path, *, expected_engine: str) -> Manifest | None:
@@ -145,11 +183,11 @@ def load_manifest(raw_dir: Path, *, expected_engine: str) -> Manifest | None:
     try:
         return Manifest.from_dict(payload)
     except (TypeError, ValueError, AttributeError, OverflowError):
-        # A hand-edited or corrupted field reads as a stale bundle: a
-        # non-object ``critical_file`` has no ``.get`` (AttributeError), and
-        # JSON ``Infinity`` in a size field fails ``int()`` (OverflowError).
-        # Raising instead would fail every retry, because the parse template
-        # checks the bundle before it clears raw_dir.
+        # A hand-edited or corrupted field reads as a stale bundle: malformed
+        # shapes and blank paths raise ValueError, and JSON ``Infinity`` in a
+        # size field fails ``int()`` (OverflowError). Raising instead would
+        # fail every retry, because the parse template checks the bundle
+        # before it clears raw_dir.
         return None
 
 
@@ -172,5 +210,6 @@ __all__ = [
     "ManifestFile",
     "load_manifest",
     "manifest_path",
+    "resolve_manifest_path",
     "write_manifest",
 ]

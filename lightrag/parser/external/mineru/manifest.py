@@ -21,6 +21,11 @@ import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from lightrag.parser.external._manifest import (
+    _parse_manifest_file,
+    _parse_manifest_files,
+)
+
 MANIFEST_FILENAME = "_manifest.json"
 MANIFEST_VERSION = "1.0"
 MANIFEST_ENGINE = "mineru"
@@ -79,8 +84,13 @@ class Manifest:
 
     @classmethod
     def from_dict(cls, payload: dict) -> "Manifest":
-        critical_raw = payload.get("critical_file") or {}
-        files_raw = payload.get("files") or []
+        critical_path, critical_size, critical_sha256 = _parse_manifest_file(
+            payload.get("critical_file"), field="critical_file"
+        )
+        files = [
+            ManifestFile(path=path, size=size, sha256=sha256)
+            for path, size, sha256 in _parse_manifest_files(payload.get("files"))
+        ]
         return cls(
             version=str(payload.get("version") or MANIFEST_VERSION),
             engine=str(payload.get("engine") or MANIFEST_ENGINE),
@@ -94,21 +104,11 @@ class Manifest:
             task_id=str(payload.get("task_id") or ""),
             downloaded_at=str(payload.get("downloaded_at") or ""),
             critical_file=ManifestFile(
-                path=str(critical_raw.get("path") or ""),
-                size=int(critical_raw.get("size") or 0),
-                sha256=(
-                    str(critical_raw["sha256"]) if critical_raw.get("sha256") else None
-                ),
+                path=critical_path,
+                size=critical_size,
+                sha256=critical_sha256,
             ),
-            files=[
-                ManifestFile(
-                    path=str(f.get("path") or ""),
-                    size=int(f.get("size") or 0),
-                    sha256=(str(f["sha256"]) if f.get("sha256") else None),
-                )
-                for f in files_raw
-                if isinstance(f, dict)
-            ],
+            files=files,
             total_size_bytes=int(payload.get("total_size_bytes") or 0),
         )
 
@@ -139,11 +139,11 @@ def load_manifest(raw_dir: Path) -> Manifest | None:
     try:
         return Manifest.from_dict(payload)
     except (TypeError, ValueError, AttributeError, OverflowError):
-        # A hand-edited or corrupted field reads as a stale bundle: a
-        # non-object ``critical_file`` has no ``.get`` (AttributeError), and
-        # JSON ``Infinity`` in a size field fails ``int()`` (OverflowError).
-        # Raising instead would fail every retry, because the parse template
-        # checks the bundle before it clears raw_dir.
+        # A hand-edited or corrupted field reads as a stale bundle: malformed
+        # shapes and blank paths raise ValueError, and JSON ``Infinity`` in a
+        # size field fails ``int()`` (OverflowError). Raising instead would
+        # fail every retry, because the parse template checks the bundle
+        # before it clears raw_dir.
         return None
 
 
