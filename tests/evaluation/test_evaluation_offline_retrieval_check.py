@@ -1,5 +1,6 @@
 import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -380,6 +381,14 @@ def test_main_rejects_invalid_inputs(
     assert exit_code == 2
     assert captured.err == f"Sample retrieval check failed: {expected}\n"
     assert captured.out == ""
+
+
+def test_main_honors_explicit_empty_argv(monkeypatch, capsys):
+    # An explicit [] means "no CLI flags", not "reuse the host process's argv".
+    monkeypatch.setattr(sys, "argv", ["offline_retrieval_check.py", "--top-k", "0"])
+
+    assert main([]) == 0
+    assert "Top-k: 2" in capsys.readouterr().out
 
 
 def _response(question_id, hits, **stages):

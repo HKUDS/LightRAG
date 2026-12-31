@@ -525,7 +525,7 @@ def diagnose_evidence(dataset: dict, traces: dict) -> dict[str, Any]:
     }
 
 
-def parse_args(argv: list[str]) -> argparse.Namespace:
+def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Check sample retrieval or analyze saved LightRAG retrieval diagnostics."
     )
@@ -565,7 +565,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv or sys.argv[1:])
+    args = parse_args(argv)
     if args.top_k <= 0:
         print("--top-k must be positive", file=sys.stderr)
         return 2
