@@ -46,6 +46,8 @@ def chunk(tokenizer, content, split_by_character, split_by_character_only,
 
 Both synchronous and async callbacks are supported, and receive exactly these six positional arguments (no private `_emit_source_span` keyword). Default invocation is on the event loop, including synchronous factories returning awaitables. Exceptions fail the document rather than selecting a different algorithm. Existing downstream chunk validation and embedding-size handling still apply; custom text is not eligible for source-span sidecar backfill.
 
+An optional string `chunk_id` is local to the document, even if it already starts with the document ID. Use the document's `chunks_list` for the actual storage keys. For example, `report` / `2025-Q1` and `report-2025` / `Q1` now get distinct keys. Existing records keep their keys until reprocessing. See [shared keys after an upgrade](design/PurgeRecoveryContract.md#upgraded-manifests-that-share-a-chunk) for recovery.
+
 For CPU-bound, synchronous, thread-safe code, set `executor_safe=True` to use LightRAG's existing bounded chunking executor. Such code must not need the running event loop or return awaitables. An async function/async callable object with that flag is rejected at startup. Leave it false for loop-dependent implementations, or offload explicitly inside an async callback. The declaration is an author promise, not a sandbox or a proof of thread safety.
 
 That executor is a **single-worker** pool shared with the built-in strategies, so the flag buys the event loop back, not parallelism: a slow plugin queues ahead of every other document's chunking instead of blocking the loop. Prefer it anyway for CPU-bound code, but do not read it as extra parallel capacity.

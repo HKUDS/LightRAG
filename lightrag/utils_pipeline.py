@@ -61,6 +61,7 @@ from lightrag.parser.routing import (
     default_chunker_config,
 )
 from lightrag.utils import (
+    compute_args_hash,
     compute_mdhash_id,
     get_content_summary,
     LLM_TRUNCATION_METADATA_KEY,
@@ -179,11 +180,9 @@ def build_chunks_dict_from_chunking_result(
 ) -> dict[str, dict[str, Any]]:
     """Assemble the per-doc chunks dict written into chunks_vdb / text_chunks.
 
-    Resolves a stable ``chunk_key`` for each entry — preferring an explicit
-    ``chunk_id`` (auto-prefixed with ``doc_id-`` if not already), falling back
-    to a positional ``chunk-NNN`` derived from ``chunk_order_index``, and
-    hashing on collision. If the hash is occupied too, try numeric suffixes
-    starting at the input index until the key is free.
+    Callback IDs are local to a document, even when already prefixed.
+    Keep the original ID in the row. Ordered and generated multimodal
+    chunks retain their existing keys.
     """
     chunks: dict[str, dict[str, Any]] = {}
     for input_index, dp in enumerate(chunking_result):
@@ -193,28 +192,24 @@ def build_chunks_dict_from_chunking_result(
         raw_chunk_id = dp.get("chunk_id", "")
         order = dp.get("chunk_order_index")
         if isinstance(raw_chunk_id, str) and raw_chunk_id.strip():
-            chunk_key = (
-                raw_chunk_id
-                if raw_chunk_id.startswith(f"{doc_id}-")
-                else f"{doc_id}-{raw_chunk_id}"
-            )
+            # Only the fixed multimodal suffix (including hard splits) has
+            # an unambiguous boundary. For arbitrary IDs, length-prefix both
+            # fields and keep the key disjoint from all old hyphenated IDs.
+            if raw_chunk_id.startswith(f"{doc_id}-mm-") and re.fullmatch(
+                r"mm-(drawing|table|equation)-[0-9]{3,}(-s[0-9]{2,})?",
+                raw_chunk_id[len(doc_id) + 1 :],
+            ):
+                chunk_key = raw_chunk_id
+            else:
+                chunk_key = f"chunk_{compute_args_hash(doc_id, raw_chunk_id)}"
         elif isinstance(order, int):
             chunk_key = f"{doc_id}-chunk-{order:03d}"
         else:
-            chunk_key = compute_mdhash_id(f"{doc_id}:{chunk_content}", prefix="chunk-")
+            chunk_key = f"chunk_{compute_args_hash(doc_id, 'content', chunk_content)}"
 
-        # Collision guard: two entries of one document must never share a
-        # key, or the later one silently overwrites the earlier.
+        # Only duplicates can have this suffix, and each input index is unique.
         if chunk_key in chunks:
-            fallback_key = compute_mdhash_id(
-                f"{doc_id}:{order}:{chunk_content}",
-                prefix="chunk-",
-            )
-            chunk_key = fallback_key
-            suffix = input_index
-            while chunk_key in chunks:
-                chunk_key = f"{fallback_key}-{suffix}"
-                suffix += 1
+            chunk_key = f"chunk_{compute_args_hash(doc_id, chunk_key)}_{input_index}"
         # Preserve any pre-populated cache ids on dp (multimodal chunks
         # arrive with analysis cache ids already attached so document
         # deletion can find them via the per-chunk llm_cache_list).

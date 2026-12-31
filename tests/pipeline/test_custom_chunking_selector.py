@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from lightrag import LightRAG, ROLES, RoleLLMConfig
+from lightrag import LightRAG, QueryParam, ROLES, RoleLLMConfig
 from lightrag.base import DocStatus
 from lightrag.chunker import chunking_by_token_size
 from lightrag.chunker import ChunkingContext, accepts_chunking_context
@@ -104,6 +104,81 @@ def test_constructor_callback_can_receive_document_context(tmp_path, options):
         parse_engine=None,
         process_options=options,
     )
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    "options, first_id, second_id",
+    [("C!", "2025-Q1", "Q1"), ("!", "report-2025-Q1", "report-2025-Q1")],
+)
+@pytest.mark.asyncio
+async def test_custom_chunk_ids_are_local_to_the_document(
+    creation_rag, options, first_id, second_id
+):
+    """Both documents used to write report-2025-Q1, even with a prefixed ID."""
+    rag = creation_rag
+
+    def callback(tokenizer, content, *args):
+        return [
+            {
+                "tokens": len(content),
+                "content": content,
+                "chunk_order_index": 0,
+                "chunk_id": first_id if content == "first" else second_id,
+            }
+        ]
+
+    rag.chunking_func = callback
+    first = await _ingest(rag, doc_id="report", process_options=options, body="first")
+    second = await _ingest(
+        rag, doc_id="report-2025", process_options=options, body="second"
+    )
+    assert first["status"] == second["status"] == DocStatus.PROCESSED
+    (a,) = first["chunks_list"]
+    (b,) = second["chunks_list"]
+    assert a != b
+    row = await rag.text_chunks.get_by_id(a)
+    assert row["full_doc_id"] == "report" and row["chunk_id"] == first_id
+    assert row["content"] == "first"
+
+    result = await rag.adelete_by_doc_id("report")
+    assert result.status_code == 200, result.message
+    assert await rag.text_chunks.get_by_id(a) is None
+    assert (await rag.text_chunks.get_by_id(b))["full_doc_id"] == "report-2025"
+    assert await rag.chunk_kg_refs.get_by_id(b) is not None
+    found = await rag.aquery_data(
+        "second", QueryParam(mode="naive", doc_ids=["report-2025"], enable_rerank=False)
+    )
+    assert [c["content"] for c in found["data"]["chunks"]] == ["second"]
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_old_custom_chunk_claim_blocks_overwrite_and_purge(creation_rag):
+    rag = creation_rag
+    # An older callback returned "2025-chunk-000" for "report".
+    key = "report-2025-chunk-000"
+    manifest = {"status": DocStatus.PROCESSED, "chunks_list": [key], "chunks_count": 1}
+    await rag.apipeline_enqueue_documents(
+        "first", ids=["report"], file_paths=["report.txt"]
+    )
+    await rag.doc_status.update_doc_status_fields("report", manifest)
+    await rag.text_chunks.upsert({key: {"full_doc_id": "report", "content": "first"}})
+
+    other = await _ingest(
+        rag, doc_id="report-2025", process_options="F!", body="second"
+    )
+    assert other["status"] == DocStatus.FAILED and key in other["error_msg"]
+    assert not other.get("chunks_list")
+    assert (await rag.text_chunks.get_by_id(key))["content"] == "first"
+
+    # On an already affected workspace either manifest can start a purge.
+    await rag.doc_status.update_doc_status_fields("report-2025", manifest)
+    first = await rag.adelete_by_doc_id("report")
+    second = await rag.adelete_by_doc_id("report-2025")
+    assert first.status_code == second.status_code == 409
+    assert key in first.message and key in second.message
+    assert (await rag.text_chunks.get_by_id(key))["content"] == "first"
 
 
 @pytest.mark.offline
