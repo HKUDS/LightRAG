@@ -22,9 +22,11 @@ two engines exercise the same CLI code path:
 
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 import sys
+from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any
 
@@ -164,15 +166,22 @@ def test_cli_writes_sidecar_from_existing_raw_dir_with_doc_id_override(
     assert all(tid.startswith("tb-" + "a" * 32 + "-") for tid in tables)
 
 
+def _cp1252_stdout() -> io.TextIOWrapper:
+    # A redirected Windows stdout can encode café but not Chinese text.
+    return io.TextIOWrapper(io.BytesIO(), encoding="cp1252", write_through=True)
+
+
 def test_cli_custom_sidecar_parent_dir(tmp_path: Path) -> None:
     source = tmp_path / "demo.pdf"
     source.write_bytes(b"%PDF-1.4\n")
-    custom_parent = tmp_path / "elsewhere"
+    custom_parent = tmp_path / "报告"
     custom_parent.mkdir()
     _seed_raw_dir(custom_parent / "demo.pdf.docling_raw")
 
-    rc = main([str(source), "--engine", "docling", "-o", str(custom_parent)])
+    with redirect_stdout(_cp1252_stdout()) as stdout:
+        rc = main([str(source), "--engine", "docling", "-o", str(custom_parent)])
     assert rc == 0
+    assert rb"\u62a5\u544a" in stdout.buffer.getvalue()
     assert (custom_parent / "demo.pdf.parsed" / "demo.blocks.jsonl").is_file()
     # Nothing should land in the source's parent directory.
     assert not (tmp_path / "demo.pdf.parsed").exists()
@@ -208,7 +217,6 @@ def test_cli_rejects_suffix_engine_mismatch(
 
 def test_cli_legacy_engine_prints_raw_summary(
     tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # legacy is registry-selectable and emits plain content with no sidecar
@@ -218,14 +226,17 @@ def test_cli_legacy_engine_prints_raw_summary(
     # python-docx and defusedxml (the ``api`` extra), so make it unimportable.
     monkeypatch.setitem(sys.modules, "lightrag.parser.docx.parse_document", None)
     source = tmp_path / "notes.txt"
-    source.write_text("hello world\nsecond line\n", encoding="utf-8")
+    source.write_text("hello world\ncafé 中文\n", encoding="utf-8")
 
-    rc = main([str(source), "--engine", "legacy"])
+    with redirect_stdout(_cp1252_stdout()) as stdout:
+        rc = main([str(source), "--engine", "legacy"])
     assert rc == 0
-    out = capsys.readouterr().out
+    out = stdout.buffer.getvalue().decode("cp1252")
     assert "engine     : legacy" in out
     assert "format     : raw" in out
     assert "hello world" in out
+    assert r"café \u4e2d\u6587" in out
+    assert stdout.errors == "strict"
 
 
 def test_cli_direct_script_native_does_not_shadow_python_docx(
