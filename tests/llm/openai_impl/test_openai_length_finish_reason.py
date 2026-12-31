@@ -276,17 +276,30 @@ async def test_empty_content_reasoning_only_diagnostics(caplog):
 
 
 @pytest.mark.asyncio
-async def test_empty_content_length_truncation_diagnostics(caplog):
+@pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
+async def test_empty_content_length_truncation_diagnostics(caplog, stream):
     """Token-limit truncation with no content is identified as such.
 
     When thinking exhausts the completion budget before any content token is
     emitted, the response has ``finish_reason="length"`` and empty content;
-    usage may lack ``completion_tokens_details`` entirely.
+    usage may lack ``completion_tokens_details`` entirely. A stream whose
+    reasoning is hidden has shown the caller nothing either, so it raises
+    instead of ending empty.
     """
     from lightrag.exceptions import EmptyTruncatedResponseError
 
     completion = _make_completion("", finish_reason="length")
-    fake_client = _make_fake_client(completion)
+    if stream:
+        response = _FakeAsyncStream(
+            [
+                _make_stream_chunk(reasoning_content="hidden"),
+                _make_stream_chunk(content="", finish_reason="length"),
+                SimpleNamespace(choices=[], usage=completion.usage),
+            ]
+        )
+    else:
+        response = completion
+    fake_client = _make_fake_client(response)
     tracked: list[dict] = []
     tracker = SimpleNamespace(add_usage=tracked.append)
 
@@ -302,12 +315,14 @@ async def test_empty_content_length_truncation_diagnostics(caplog):
             # re-buying two more full-budget generations plus backoff (Codex
             # review on PR #3607, flagged on the Gemini twin of this check).
             with pytest.raises(EmptyTruncatedResponseError) as excinfo:
-                await openai_complete_if_cache(
+                result = await openai_complete_if_cache(
                     model="test-model",
                     prompt="Describe the image",
                     response_format={"type": "json_object"},
+                    stream=stream,
                     token_tracker=tracker,
                 )
+                await anext(result)
 
     assert fake_client.chat.completions.create.await_count == 1, (
         "a deterministic token-limit failure must not retry"
@@ -315,7 +330,8 @@ async def test_empty_content_length_truncation_diagnostics(caplog):
     message = str(excinfo.value)
     assert "finish_reason=length" in message
     assert "reasoning_tokens=n/a" in message
-    assert "reasoning_content_len=0" in message
+    if not stream:
+        assert "reasoning_content_len=0" in message
     assert "hit the token limit" in caplog.text
     # The hint travels with the exception too, so the document's error_msg
     # names the knob — same contract as the Ollama/Gemini/Bedrock bindings.

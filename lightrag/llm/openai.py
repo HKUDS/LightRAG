@@ -42,6 +42,7 @@ from lightrag.utils import (
     safe_unicode_decode,
     StreamingUnicodeDecoder,
     empty_length_truncated_hint,
+    format_response_diagnostics,
     logger,
     TruncatedResponse,
 )
@@ -609,6 +610,8 @@ async def openai_complete_if_cache(
 
     Raises:
         InvalidResponseError: If the response from OpenAI is invalid or empty.
+        EmptyTruncatedResponseError: If the token limit stopped generation
+            before any output. Not retried.
         ContentPolicyViolationError: If provider moderation rejected the
             request or stopped generation (``content_filter``). Not retried.
         APIConnectionError: If there is a connection error with the OpenAI API.
@@ -913,6 +916,7 @@ async def openai_complete_if_cache(
                     else:
                         # COT disabled, only process regular content
                         if content:
+                            initial_content_seen = True
                             if text := content_decoder.feed(content):
                                 yield text
 
@@ -947,6 +951,29 @@ async def openai_complete_if_cache(
                 elif token_tracker:
                     logger.debug("No usage information available in streaming response")
                 if stream_truncated:
+                    if not initial_content_seen and not cot_started:
+                        # Nothing reached the consumer, so there is no partial
+                        # output to mark: fail like the non-streaming path.
+                        usage_details = getattr(
+                            final_chunk_usage, "completion_tokens_details", None
+                        )
+                        reasoning_tokens = getattr(
+                            usage_details, "reasoning_tokens", None
+                        )
+                        diagnostics = format_response_diagnostics(
+                            finish_reason="length",
+                            completion_tokens=getattr(
+                                final_chunk_usage, "completion_tokens", None
+                            ),
+                            reasoning_tokens=reasoning_tokens,
+                        )
+                        hint = empty_length_truncated_hint(
+                            "consider raising max_tokens or disabling thinking mode",
+                            reasoning_consumed_budget=bool(reasoning_tokens),
+                        )
+                        raise EmptyTruncatedResponseError(
+                            f"Received empty content from OpenAI stream ({diagnostics}): {hint}"
+                        )
                     logger.warning(
                         "OpenAI stream truncated by token limit "
                         "(finish_reason=length), returning partial content"
