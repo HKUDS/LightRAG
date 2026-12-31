@@ -304,18 +304,28 @@ def test_source_check_storage_error_is_not_read_as_absent(tmp_path, monkeypatch)
     assert resp.status_code == 500
 
 
-def test_source_check_row_read_error_is_not_read_as_changed(tmp_path, monkeypatch):
+@pytest.mark.parametrize("failure", ["read-error", "unstable-owner"])
+def test_source_check_row_read_error_is_not_read_as_changed(
+    tmp_path, monkeypatch, failure
+):
     """After the name resolves, the row (with its recorded digest) is read with
     the strict point read: an error must surface, not drop the digest and
     send an unchanged file to be replaced."""
 
+    reads = []
+
     async def failing(self, doc_id):
+        reads.append(doc_id)
+        if failure == "unstable-owner" and len(reads) <= 2:
+            # Both resolutions name doc-1, but neither point read confirms it.
+            return _row("processed", "other.pdf", source_sha256=_OTHER_SHA)
         raise RuntimeError("doc_status unavailable")
 
     monkeypatch.setattr(_DocStatus, "get_by_id_strict", failing)
     rows = {"doc-1": _row("processed", source_sha256=_LOCAL_SHA)}
     resp = _check(tmp_path, rows, [{"name": "report.pdf", "sha256": _LOCAL_SHA}])
     assert resp.status_code == 500
+    assert reads == (["doc-1"] * 2 if failure == "unstable-owner" else ["doc-1"])
 
 
 class _Rows(dict):
@@ -408,10 +418,11 @@ def test_source_check_batches_json_status_scans(tmp_path):
         pytest.param({"file_path": "renamed.pdf"}, id="renamed"),
     ],
 )
-def test_source_check_rechecks_a_row_changed_after_the_batch_scan(tmp_path, change):
-    """A row the batch scan selected but that a delete or a conflict repair
-    changed before its point read is resolved again, never offered as the
-    name's document."""
+@pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
+def test_source_check_rechecks_a_row_changed_before_the_point_read(
+    tmp_path, change, batch
+):
+    """A delete or conflict repair can race even a single-name lookup."""
 
     class ChangedOnRead(_Rows):
         def get(self, key, default=None):
@@ -422,10 +433,41 @@ def test_source_check_rechecks_a_row_changed_after_the_batch_scan(tmp_path, chan
             return super().get(key, default)
 
     rows = ChangedOnRead({"gone": _row("processed", source_sha256=_LOCAL_SHA)})
-    files = [{"name": n, "sha256": _LOCAL_SHA} for n in ("report.pdf", "new.pdf")]
+    names = ["report.pdf", "new.pdf"] if batch else ["report.pdf"]
+    files = [{"name": n, "sha256": _LOCAL_SHA} for n in names]
     response = _check(tmp_path, {}, files, storage=_json_status(tmp_path, rows))
     assert response.status_code == 200, response.text
-    assert [r["state"] for r in response.json()["files"]] == ["new", "new"]
+    assert [r["state"] for r in response.json()["files"]] == ["new"] * len(names)
+    assert rows.scans == 2
+
+
+@pytest.mark.parametrize(
+    "successors", [("current",), ("first", "second")], ids=["unique", "conflict"]
+)
+def test_source_check_follows_a_reassigned_name(tmp_path, successors):
+    """Unlike a name becoming free, a handoff needs a fresh spelling lookup."""
+    nfd = unicodedata.normalize("NFD", "café.pdf")
+
+    class ReassignedOnRead(_Rows):
+        def get(self, key, default=None):
+            if key == "former":
+                self[key] = _row("failed", "retired.pdf")
+                for doc_id in successors:
+                    self[doc_id] = _row("processed", nfd, source_sha256=_LOCAL_SHA)
+            return super().get(key, default)
+
+    rows = ReassignedOnRead({"former": _row("processed", "café.pdf")})
+    files = [{"name": "café.[native].pdf", "sha256": _LOCAL_SHA}]
+    response = _check(tmp_path, {}, files, storage=_json_status(tmp_path, rows))
+    assert response.status_code == 200, response.text
+    result = response.json()["files"][0]
+    if len(successors) == 1:
+        assert result["state"] == "unchanged"
+        assert result["doc_id"] == "current"
+    else:
+        assert result["state"] == "source_conflict"
+        assert result["doc_id"] is None
+        assert result["conflict_doc_ids"] == ["first", "second"]
 
 
 def test_source_check_hint_unicode_and_duplicates_resolve_to_one_record(tmp_path):
