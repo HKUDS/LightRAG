@@ -5946,6 +5946,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         ``max(custom weight, stored weight, evidence count)``. Without the
         merge, deleting an earlier document would delete the curated object
         with it (see ``docs/ProgramingWithCore.md``, *Insert Custom KG*).
+        Several chunks may share one ``source_id`` alias; every entity or
+        relation that names that alias is attributed to all of those chunks,
+        and a relation weight is checked against that full evidence count.
 
         .. warning:: (direct-writer audit)
            This path is OUTSIDE the document-level recovery guarantee. It has
@@ -6091,7 +6094,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
                 # Insert chunks into vector storage
                 all_chunks_data: dict[str, dict[str, str]] = {}
-                chunk_to_source_map: dict[str, str] = {}
+                chunk_to_source_map: dict[str, list[str]] = {}
 
                 def _build_custom_kg_chunks() -> None:
                     """Encode and assemble every custom-KG chunk in one hop.
@@ -6134,9 +6137,17 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                             "status": DocStatus.PROCESSED,
                         }
                         all_chunks_data[chunk_id] = chunk_entry
-                        chunk_to_source_map[source_id] = chunk_id
+                        mapped_ids = chunk_to_source_map.setdefault(source_id, [])
+                        if chunk_id not in mapped_ids:
+                            mapped_ids.append(chunk_id)
 
                 await run_in_chunking_executor(_build_custom_kg_chunks)
+
+                def _resolve_custom_kg_chunk_alias(alias: str) -> str:
+                    chunk_ids = chunk_to_source_map.get(alias)
+                    if not chunk_ids:
+                        return "UNKNOWN"
+                    return GRAPH_FIELD_SEP.join(chunk_ids)
 
                 # Validate the source IDs that will actually be persisted. Custom
                 # KG relationships refer to chunk aliases, and even a historical
@@ -6146,7 +6157,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 for index, relationship_data in enumerate(normalized_relationships):
                     source_alias = relationship_data["source_id"]
                     source_id = (
-                        chunk_to_source_map.get(source_alias, "UNKNOWN")
+                        _resolve_custom_kg_chunk_alias(source_alias)
                         if source_alias
                         else ""
                     )
@@ -6182,7 +6193,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                         "description", "No description provided"
                     )
                     source_chunk_id = entity_data.get("source_id", "UNKNOWN")
-                    source_id = chunk_to_source_map.get(source_chunk_id, "UNKNOWN")
+                    source_id = _resolve_custom_kg_chunk_alias(source_chunk_id)
                     file_path = normalize_document_file_path(
                         entity_data.get("file_path", "custom_kg")
                     )
