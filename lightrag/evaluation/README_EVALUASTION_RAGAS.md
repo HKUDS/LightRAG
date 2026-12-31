@@ -251,6 +251,11 @@ denominator, unscored `null` metrics, excluded baseline-only and candidate-only
 cases, and success/failure transitions. Mismatched case sets are rejected unless
 `--allow-case-mismatch` is passed.
 
+When the two runs scored different metrics for a case, its `ragas_score` is
+averaged again over the metrics both scored, so it can differ from the score in
+the result files. If they share none, the case is left out of the `ragas_score`
+comparison.
+
 To fail CI on a regression, configure the allowed drop explicitly:
 
 ```bash

@@ -125,7 +125,7 @@ def test_stable_case_ids_disambiguate_duplicate_questions(tmp_path):
 @pytest.mark.parametrize("unscored", [None, math.nan], ids=["null", "nan"])
 def test_unscored_metric_stays_out_of_the_paired_mean(tmp_path, unscored):
     baseline = [record("q", faithfulness=unscored, context_recall=0.9)]
-    candidate = [record("q", faithfulness=0.7, context_recall=0.8)]
+    candidate = [record("q", ragas_score=0.825, faithfulness=0.7, context_recall=0.8)]
 
     summary = compare(tmp_path, baseline, candidate, max_decline={"faithfulness": 0.1})
 
@@ -141,6 +141,12 @@ def test_unscored_metric_stays_out_of_the_paired_mean(tmp_path, unscored):
         "baseline": None,
         "candidate": 0.7,
         "delta": None,
+    }
+    # Without faithfulness, the candidate's score is (0.9 + 0.8 + 0.9) / 3.
+    assert case["metrics"]["ragas_score"] == {
+        "baseline": 0.9,
+        "candidate": 0.866667,
+        "delta": -0.033333,
     }
     # A configured metric with nothing paired cannot be judged, so it fails.
     assert summary["passed"] is False
@@ -223,6 +229,60 @@ def test_configured_metric_decline_fails_the_comparison(tmp_path):
     assert violation["metric"] == "context_recall"
     assert violation["decline"] == pytest.approx(0.2)
     assert violation["allowed_decline"] == 0.1
+
+
+@pytest.mark.parametrize(
+    "baseline_metrics, candidate_metrics, allowed, violations",
+    [
+        # Every metric falls by 0.1; the stored scores only fall from 0.8 to 0.75.
+        pytest.param(
+            [(0.9, 0.9, 0.9, 0.5), (0.9, 0.9, 0.9, 0.5)],
+            [(0.8, 0.8, 0.8, 0.4), (0.8, 0.8, 0.8, None)],
+            0.05,
+            ["metric_decline"],
+            id="worse",
+        ),
+        # Nothing changes; the stored scores fall from 0.85 to 0.8.
+        pytest.param(
+            [(0.9, 0.9, 0.9, 0.5), (0.9, 0.9, 0.9, None)],
+            [(0.9, 0.9, 0.9, 0.5), (0.9, 0.9, 0.9, 0.5)],
+            0.04,
+            [],
+            id="unchanged",
+        ),
+        pytest.param(
+            [(0.9, 0.9, None, None)],
+            [(None, None, 0.9, 0.9)],
+            0.05,
+            ["insufficient_paired_data"],
+            id="no-shared-metric",
+        ),
+    ],
+)
+def test_ragas_score_gate_compares_the_metrics_both_runs_scored(
+    tmp_path, baseline_metrics, candidate_metrics, allowed, violations
+):
+    def run(cases):
+        records = []
+        for index, values in enumerate(cases):
+            scored = [value for value in values if value is not None]
+            records.append(
+                record(
+                    f"q{index}",
+                    ragas_score=round(sum(scored) / len(scored), 4),
+                    **dict(zip(_METRICS, values)),
+                )
+            )
+        return records
+
+    summary = compare(
+        tmp_path,
+        run(baseline_metrics),
+        run(candidate_metrics),
+        max_decline={"ragas_score": allowed},
+    )
+
+    assert [v["kind"] for v in summary["violations"]] == violations
 
 
 def test_decline_within_the_configured_tolerance_passes(tmp_path):
