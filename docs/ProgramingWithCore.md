@@ -1872,7 +1872,9 @@ provenance: the custom chunk is added to the chunk tracking rows
 (`entity_chunks` / `relation_chunks`), to `source_id` and to `file_path`, and
 an existing relationship endpoint gains the relationship's chunk, as a document
 merge does. Deleting a document that contributed to the object therefore keeps
-it, attributed to the custom chunk.
+it, attributed to the custom chunk. Several chunks may share one `source_id`
+alias; every entity or relation that names that alias is attributed to all of
+those chunks, and a relation weight must be at least that evidence count.
 
 * Other Entity and Relation Operations
   - **create_entity**: Creates a new entity with specified attributes

@@ -58,7 +58,8 @@ custom_kg = {
         },
     ],
     "relationships": [
-        # Each real source_id contributes an evidence-count floor of 1.0.
+        # Each distinct mapped chunk contributes one unit to the evidence-count
+        # floor. Source1 names two chunks, so that relation needs weight >= 2.0.
         # Larger values are optional boosts; omit source_id for a source-less
         # non-negative fractional weight.
         {
@@ -66,7 +67,7 @@ custom_kg = {
             "tgt_id": "ProductX",
             "description": "CompanyA develops ProductX",
             "keywords": "develop, produce",
-            "weight": 1.0,
+            "weight": 2.0,
             "source_id": "Source1",
         },
         {
