@@ -441,6 +441,35 @@ def test_source_check_rechecks_a_row_changed_before_the_point_read(
     assert rows.scans == 2
 
 
+@pytest.mark.parametrize(
+    "successors", [("current",), ("first", "second")], ids=["unique", "conflict"]
+)
+def test_source_check_follows_a_reassigned_name(tmp_path, successors):
+    """Unlike a name becoming free, a handoff needs a fresh spelling lookup."""
+    nfd = unicodedata.normalize("NFD", "café.pdf")
+
+    class ReassignedOnRead(_Rows):
+        def get(self, key, default=None):
+            if key == "former":
+                self[key] = _row("failed", "retired.pdf")
+                for doc_id in successors:
+                    self[doc_id] = _row("processed", nfd, source_sha256=_LOCAL_SHA)
+            return super().get(key, default)
+
+    rows = ReassignedOnRead({"former": _row("processed", "café.pdf")})
+    files = [{"name": "café.[native].pdf", "sha256": _LOCAL_SHA}]
+    response = _check(tmp_path, {}, files, storage=_json_status(tmp_path, rows))
+    assert response.status_code == 200, response.text
+    result = response.json()["files"][0]
+    if len(successors) == 1:
+        assert result["state"] == "unchanged"
+        assert result["doc_id"] == "current"
+    else:
+        assert result["state"] == "source_conflict"
+        assert result["doc_id"] is None
+        assert result["conflict_doc_ids"] == ["first", "second"]
+
+
 def test_source_check_hint_unicode_and_duplicates_resolve_to_one_record(tmp_path):
     """Hinted and NFD spellings resolve to the stored NFC canonical record, and
     names sharing a canonical name are each answered, not refused: telling
