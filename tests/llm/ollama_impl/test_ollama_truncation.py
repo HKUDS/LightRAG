@@ -55,15 +55,25 @@ async def test_ollama_length_done_reason_marks_partial_content_truncated():
     assert is_truncated_response(result) is True
 
 
-@pytest.mark.parametrize("reason, truncated", [("length", True), ("stop", False)])
-async def test_ollama_stream_empty_terminal_chunk(monkeypatch, reason, truncated):
+@pytest.mark.parametrize(
+    "content, reason",
+    [
+        ("Steps one and", "length"),
+        ("Steps one and", "stop"),
+        ("", "length"),
+        (" ", "length"),
+        ("", "stop"),
+    ],
+)
+async def test_ollama_stream_empty_terminal_chunk(monkeypatch, content, reason):
     def handle(request):
-        message = {"role": "assistant", "content": "Steps one and"}
+        message = {"role": "assistant", "content": content, "thinking": "plan"}
         first = {"done": False, "message": message}
         end = {
             "done": True,
             "done_reason": reason,
-            "message": {**message, "content": ""},
+            "eval_count": 8,
+            "message": {"role": "assistant", "content": ""},
         }
         return httpx.Response(200, content=f"{json.dumps(first)}\n{json.dumps(end)}\n")
 
@@ -72,12 +82,21 @@ async def test_ollama_stream_empty_terminal_chunk(monkeypatch, reason, truncated
         "AsyncClient",
         partial(ollama.AsyncClient, transport=httpx.MockTransport(handle)),
     )
-    stream = await _ollama_model_if_cache("test-model", "List steps", stream=True)
-    text, end = [chunk async for chunk in stream]
-    assert text == "Steps one and"
+    tracker = TokenTracker()
+    stream = await _ollama_model_if_cache(
+        "test-model", "List steps", stream=True, token_tracker=tracker
+    )
+    text = await anext(stream)
+    assert text == content
+    if reason == "length" and not content.strip():
+        with pytest.raises(InvalidResponseError, match="budget consumed by reasoning"):
+            await anext(stream)
+        assert tracker.get_usage()["total_tokens"] == 8
+        return
+    (end,) = [chunk async for chunk in stream]
     assert not is_truncated_response(text)
     assert end == ""
-    assert is_truncated_response(end) is truncated
+    assert is_truncated_response(end) is (reason == "length")
 
 
 @pytest.mark.parametrize(

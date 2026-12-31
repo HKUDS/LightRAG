@@ -150,6 +150,22 @@ def _response_message_field(response: Any, field: str) -> Any:
         return None
 
 
+def _empty_length_error(response: Any, thinking_len: int) -> InvalidResponseError:
+    diagnostics = format_response_diagnostics(
+        done_reason="length",
+        eval_count=response.get("eval_count"),
+        prompt_eval_count=response.get("prompt_eval_count"),
+        thinking_len=thinking_len,
+    )
+    hint = empty_length_truncated_hint(
+        "consider raising OLLAMA_LLM_NUM_PREDICT or disabling thinking mode",
+        reasoning_consumed_budget=bool(thinking_len),
+    )
+    return InvalidResponseError(
+        f"Received empty content from Ollama API ({diagnostics}): {hint}"
+    )
+
+
 def _normalize_ollama_response_format(kwargs: dict) -> None:
     """Translate OpenAI-style response_format into Ollama's native format field.
 
@@ -444,6 +460,9 @@ async def _ollama_model_if_cache(
 
             async def inner():
                 usage_counts = None
+                has_content = False
+                thinking_len = 0
+                empty_length_chunk = None
                 try:
                     chunk = await stream_retry(read_first_chunk)
                     # Once a chunk arrives, another request could repeat output.
@@ -458,9 +477,16 @@ async def _ollama_model_if_cache(
                             if chunk_usage is not None:
                                 usage_counts = chunk_usage
                         message = chunk["message"]
+                        content = message.get("content") or ""
+                        if not has_content:
+                            has_content = bool(content.strip())
+                            thinking_len += len((message.get("thinking") or "").strip())
                         if chunk.get("done_reason") == "length":
-                            # The terminal chunk can carry only the reason, no text.
-                            yield TruncatedResponse(message.get("content") or "")
+                            if has_content:
+                                yield TruncatedResponse(content)
+                            else:
+                                # Drain the SDK stream and account for usage before raising.
+                                empty_length_chunk = chunk
                         else:
                             yield message["content"]
                         chunk = await anext(response, None)
@@ -475,6 +501,8 @@ async def _ollama_model_if_cache(
                         logger.debug(f"Streaming token usage: {usage_counts}")
                     elif token_tracker:
                         logger.debug("No usage information in Ollama stream response")
+                    if empty_length_chunk is not None:
+                        raise _empty_length_error(empty_length_chunk, thinking_len)
                 except Exception as e:
                     logger.error(f"Error in stream response: {str(e)}")
                     raise
@@ -529,23 +557,9 @@ async def _ollama_model_if_cache(
                     # and re-running the same prompt against the same budget
                     # would just burn three calls before failing anyway.
                     thinking = _response_message_field(response, "thinking") or ""
-                    diagnostics = format_response_diagnostics(
-                        done_reason="length",
-                        eval_count=response.get("eval_count"),
-                        prompt_eval_count=response.get("prompt_eval_count"),
-                        thinking_len=len(thinking.strip()),
-                    )
-                    hint = empty_length_truncated_hint(
-                        "consider raising OLLAMA_LLM_NUM_PREDICT or disabling "
-                        "thinking mode",
-                        reasoning_consumed_budget=bool(thinking.strip()),
-                    )
-                    error_message = (
-                        f"Received empty content from Ollama API "
-                        f"({diagnostics}): {hint}"
-                    )
-                    logger.error(error_message)
-                    raise InvalidResponseError(error_message)
+                    error = _empty_length_error(response, len(thinking.strip()))
+                    logger.error(str(error))
+                    raise error
                 logger.warning(
                     "Ollama response truncated by token limit "
                     f"(done_reason=length, content_len={len(model_response)}), returning partial content"
