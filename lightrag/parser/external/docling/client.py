@@ -46,6 +46,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
 from lightrag.parser.external._common import (
+    coerce_bool_override,
     download_deadline_seconds,
     download_max_bytes,
     download_timeout,
@@ -169,8 +170,8 @@ class DoclingRawClient:
                     "(for example minicpm_ocr)"
                 )
             configured = _non_default_ocr_envs()
-            if "force_ocr" in self._overrides and bool(
-                self._overrides["force_ocr"]
+            if "force_ocr" in self._overrides and coerce_bool_override(
+                self._overrides["force_ocr"], env_bool("DOCLING_FORCE_OCR", True)
             ) != env_bool("DOCLING_FORCE_OCR", True):
                 configured.append("force_ocr (per-file override)")
             key = tuple(configured)
@@ -192,11 +193,11 @@ class DoclingRawClient:
                 )
 
         self.do_ocr = env_bool("DOCLING_DO_OCR", True)
-        self.force_ocr = (
-            bool(self._overrides["force_ocr"])
-            if "force_ocr" in self._overrides
-            else env_bool("DOCLING_FORCE_OCR", True)
-        )
+        self.force_ocr = env_bool("DOCLING_FORCE_OCR", True)
+        if "force_ocr" in self._overrides:
+            self.force_ocr = coerce_bool_override(
+                self._overrides["force_ocr"], self.force_ocr
+            )
         self.ocr_engine = os.getenv("DOCLING_OCR_ENGINE", "auto").strip() or "auto"
         self.ocr_preset = os.getenv("DOCLING_OCR_PRESET", "auto").strip() or "auto"
         self.ocr_lang_raw = os.getenv("DOCLING_OCR_LANG", "").strip()
