@@ -1414,6 +1414,10 @@ def _consume_html_table(lines: list[str], start: int) -> tuple[int, str, str]:
         if finder.end_pos is not None:
             break
     if finder.end_pos is None:
+        # Flush any buffered trailing chunk (CPython 3.12+ HTMLParser batches
+        # unterminated start tags until enough bytes arrive or close() is called).
+        finder.close()
+    if finder.end_pos is None:
         return 0, "", ""
 
     line, col = finder.end_pos  # 1-indexed line relative to what was fed
