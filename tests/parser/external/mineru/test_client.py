@@ -226,6 +226,15 @@ def _flat_mineru_zip() -> bytes:
     return buf.getvalue()
 
 
+def _empty_content_list_zip() -> bytes:
+    """Nested layout whose content list has zero extracted items."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("demo/auto/demo_content_list.json", "[]")
+        zf.writestr("demo/auto/demo.md", "# Empty\n")
+    return buf.getvalue()
+
+
 def _multi_doc_mineru_zip() -> bytes:
     """Zip carrying two parse subtrees; only the entry matching the source
     stem should be picked as the canonical content_list."""
@@ -965,6 +974,40 @@ async def test_client_multi_doc_zip_picks_source_stem(
     assert (raw / "other" / "auto" / "other_content_list.json").is_file()
 
 
+class _LocalEmptyContentListDispatcher(_LocalDispatcher):
+    def get(self, url: str, **_: Any) -> _FakeResponse:
+        if url == "http://127.0.0.1:8000/tasks/L-1/result":
+            return _FakeResponse(
+                content=_empty_content_list_zip(),
+                headers={"Content-Type": "application/zip"},
+            )
+        return super().get(url)
+
+
+@pytest.mark.offline
+async def test_client_local_empty_content_list_from_nested_bundle(
+    tmp_path: Path,
+    fake_httpx: type,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A blank PDF yields a nested ``demo_content_list.json`` of ``[]``."""
+    monkeypatch.setenv("MINERU_API_MODE", "local")
+    monkeypatch.setenv("MINERU_LOCAL_ENDPOINT", "http://127.0.0.1:8000")
+    monkeypatch.setenv("MINERU_POLL_INTERVAL_SECONDS", "0")
+
+    src = tmp_path / "demo.pdf"
+    src.write_bytes(b"PDF" * 50)
+    raw = tmp_path / "demo.mineru_raw"
+    raw.mkdir()
+
+    _CURRENT.dispatcher = _LocalEmptyContentListDispatcher()
+    await MinerURawClient().download_into(raw, src)
+
+    assert (raw / "content_list.json").is_file()
+    assert json.loads((raw / "content_list.json").read_text()) == []
+    assert is_bundle_valid(raw, src) is True
+
+
 # ---------------------------------------------------------------------------
 # Official mode: multiple non-terminal poll rounds before "done"
 # ---------------------------------------------------------------------------
@@ -1252,3 +1295,15 @@ def test_select_content_list_candidate_skips_unreadable_candidate(
     readable.write_text(json.dumps([{"type": "text", "text": "readable"}]))
 
     assert _select_content_list_candidate(raw, tmp_path / "demo.pdf") == readable
+
+
+@pytest.mark.offline
+def test_find_content_list_accepts_empty_list() -> None:
+    """An empty list is a valid content list, and sibling empty lists do not shadow non-empty ones."""
+    from lightrag.parser.external.mineru.client import _find_content_list
+
+    assert _find_content_list([], "content") == []
+    # A sibling empty list in a wrapper dict must not shadow a non-empty content list.
+    assert _find_content_list(
+        {"warnings": [], "blocks": [{"type": "text", "text": "hello"}]}, "content"
+    ) == [{"type": "text", "text": "hello"}]

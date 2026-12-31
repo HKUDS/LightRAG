@@ -659,7 +659,9 @@ def _find_content_list(payload: Any, content_field: str) -> list[dict] | None:
     3. Recursive descent.
     """
     if isinstance(payload, list):
-        if payload and all(isinstance(x, dict) for x in payload):
+        # An empty list is a valid content list (MinerU returns one for a
+        # blank document), so all() must stay vacuously true here.
+        if all(isinstance(x, dict) for x in payload):
             return payload
         return None
     if not isinstance(payload, dict):
@@ -676,11 +678,14 @@ def _find_content_list(payload: Any, content_field: str) -> list[dict] | None:
         if candidate is not None:
             return candidate
 
+    empty_fallback: list[dict] | None = None
     for value in payload.values():
         candidate = _find_content_list(value, content_field)
-        if candidate is not None:
+        if candidate:
             return candidate
-    return None
+        if candidate is not None and empty_fallback is None:
+            empty_fallback = candidate
+    return empty_fallback
 
 
 def _bool_form(value: bool) -> str:
