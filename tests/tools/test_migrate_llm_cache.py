@@ -114,7 +114,8 @@ def _stub_shared_storage(monkeypatch):
 
 
 class _Storage:
-    def __init__(self, finalize_error=None):
+    def __init__(self, finalize_error=None, *, workspace="default"):
+        self.workspace = workspace
         self._finalize_error = finalize_error
 
     async def finalize(self):
@@ -151,6 +152,26 @@ async def test_source_initialization_failure_exits_one(monkeypatch, capsys):
 
 
 @pytest.mark.asyncio
+async def test_counting_failure_exits_one(monkeypatch, capsys):
+    _stub_shared_storage(monkeypatch)
+
+    async def _initialize_storage(_self, _storage_name, _workspace):
+        return _Storage()
+
+    async def _fail_count(_self, _storage, _storage_name):
+        raise RuntimeError("count failed")
+
+    monkeypatch.setattr(MigrationTool, "initialize_storage", _initialize_storage)
+    monkeypatch.setattr(MigrationTool, "count_default_caches", _fail_count)
+    monkeypatch.setattr(builtins, "input", lambda _prompt="": "3")  # PGKVStorage
+
+    assert await MigrationTool().run() == 1
+    out = capsys.readouterr().out
+    assert "✗ Counting failed: count failed" in out
+    assert "SUCCESS" not in out
+
+
+@pytest.mark.asyncio
 async def test_batch_errors_exit_one_after_the_report(monkeypatch, capsys):
     _stub_shared_storage(monkeypatch)
     _fake_setup(monkeypatch, source=_Storage(), target=_Storage())
@@ -174,6 +195,18 @@ async def test_user_cancel_exits_zero(monkeypatch, capsys):
 
     assert await MigrationTool().run() == 0
     assert "Migration cancelled by user" in capsys.readouterr().out
+
+
+@pytest.mark.asyncio
+async def test_run_resets_failed_from_a_previous_run(monkeypatch):
+    _stub_shared_storage(monkeypatch)
+    monkeypatch.setattr(builtins, "input", lambda _prompt="": "")
+
+    tool = MigrationTool()
+    tool.failed = True
+
+    assert await tool.run() == 0
+    assert tool.failed is False
 
 
 @pytest.mark.asyncio
