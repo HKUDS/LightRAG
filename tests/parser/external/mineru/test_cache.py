@@ -383,6 +383,56 @@ def test_invalid_when_aux_file_missing(
     assert is_bundle_valid(raw, source_file) is False
 
 
+@pytest.mark.parametrize("target", ["critical_file", "files"])
+def test_invalid_when_entry_is_directory(
+    fresh_bundle: tuple[Path, Manifest], source_file: Path, target: str
+) -> None:
+    raw, _ = fresh_bundle
+    payload = json.loads((raw / "_manifest.json").read_text(encoding="utf-8"))
+    if target == "critical_file":
+        entry_path = raw / "content_list.json"
+        entry_path.unlink()
+        entry_path.mkdir()
+        payload["critical_file"]["size"] = entry_path.stat().st_size
+        payload["critical_file"]["sha256"] = None
+    else:
+        entry_path = raw / "images" / "img1.png"
+        entry_path.unlink()
+        entry_path.mkdir()
+        payload["files"][0]["size"] = entry_path.stat().st_size
+    (raw / "_manifest.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    assert is_bundle_valid(raw, source_file) is False
+
+
+@pytest.mark.parametrize("target", ["critical_file", "files"])
+@pytest.mark.parametrize("kind", ["traversal", "absolute"])
+def test_invalid_when_entry_path_escapes_raw_dir(
+    fresh_bundle: tuple[Path, Manifest],
+    tmp_path: Path,
+    source_file: Path,
+    target: str,
+    kind: str,
+) -> None:
+    raw, _ = fresh_bundle
+    outside = tmp_path / "outside.json"
+    outside.write_text("{}", encoding="utf-8")
+    escaped_path = "../outside.json" if kind == "traversal" else str(outside)
+    entry = {
+        "path": escaped_path,
+        "size": outside.stat().st_size,
+        "sha256": None,
+    }
+    payload = json.loads((raw / "_manifest.json").read_text(encoding="utf-8"))
+    if target == "critical_file":
+        payload["critical_file"] = entry
+    else:
+        payload["files"][0] = entry
+    (raw / "_manifest.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    assert is_bundle_valid(raw, source_file) is False
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------

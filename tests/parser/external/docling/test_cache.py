@@ -267,3 +267,54 @@ def test_is_bundle_valid_other_file_size_mismatch(
     raw = _build_valid_bundle(tmp_path, source_file)
     (raw / "src.md").write_text("totally different content here that is longer")
     assert is_bundle_valid(raw, source_file) is False
+
+
+@pytest.mark.parametrize("target", ["critical_file", "files"])
+def test_is_bundle_valid_rejects_directory_in_place_of_file(
+    tmp_path: Path, source_file: Path, target: str
+) -> None:
+    import json as _json
+
+    raw = _build_valid_bundle(tmp_path, source_file)
+    if target == "critical_file":
+        entry_path = raw / "src.json"
+        entry_path.unlink()
+        entry_path.mkdir()
+        data = _json.loads((raw / "_manifest.json").read_text(encoding="utf-8"))
+        data["critical_file"]["size"] = entry_path.stat().st_size
+        data["critical_file"]["sha256"] = None
+    else:
+        entry_path = raw / "src.md"
+        entry_path.unlink()
+        entry_path.mkdir()
+        data = _json.loads((raw / "_manifest.json").read_text(encoding="utf-8"))
+        data["files"][0]["size"] = entry_path.stat().st_size
+    (raw / "_manifest.json").write_text(_json.dumps(data), encoding="utf-8")
+
+    assert is_bundle_valid(raw, source_file) is False
+
+
+@pytest.mark.parametrize("target", ["critical_file", "files"])
+@pytest.mark.parametrize("kind", ["traversal", "absolute"])
+def test_is_bundle_valid_rejects_entry_outside_raw_dir(
+    tmp_path: Path, source_file: Path, target: str, kind: str
+) -> None:
+    import json as _json
+
+    raw = _build_valid_bundle(tmp_path, source_file)
+    outside = tmp_path / "outside.json"
+    outside.write_text("{}", encoding="utf-8")
+    escaped_path = "../outside.json" if kind == "traversal" else str(outside)
+    entry = {
+        "path": escaped_path,
+        "size": outside.stat().st_size,
+        "sha256": None,
+    }
+    data = _json.loads((raw / "_manifest.json").read_text(encoding="utf-8"))
+    if target == "critical_file":
+        data["critical_file"] = entry
+    else:
+        data["files"][0] = entry
+    (raw / "_manifest.json").write_text(_json.dumps(data), encoding="utf-8")
+
+    assert is_bundle_valid(raw, source_file) is False

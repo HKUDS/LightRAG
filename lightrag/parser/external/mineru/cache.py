@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Any
 
 from lightrag.constants import MINERU_RAW_DIR_SUFFIX, PARSED_DIR_SUFFIX
+from lightrag.parser.external._manifest import resolve_manifest_path
 from lightrag.parser.external.mineru.manifest import load_manifest
 from lightrag.utils import logger
 
@@ -395,24 +396,24 @@ def is_bundle_valid(
 
     # 7. Critical file: size + sha256
     crit = manifest.critical_file
-    crit_path = raw_dir / crit.path
     try:
-        if crit_path.stat().st_size != int(crit.size):
+        crit_path = resolve_manifest_path(raw_dir, crit.path)
+        if not crit_path.is_file() or crit_path.stat().st_size != int(crit.size):
             return False
-    except OSError:
+        if crit.sha256:
+            _, crit_actual = compute_size_and_hash(crit_path)
+            if crit_actual != crit.sha256:
+                return False
+    except (OSError, ValueError):
         return False
-    if crit.sha256:
-        _, crit_actual = compute_size_and_hash(crit_path)
-        if crit_actual != crit.sha256:
-            return False
 
     # 8. Other files: size only
     for entry in manifest.files:
-        ep = raw_dir / entry.path
         try:
-            if ep.stat().st_size != int(entry.size):
+            ep = resolve_manifest_path(raw_dir, entry.path)
+            if not ep.is_file() or ep.stat().st_size != int(entry.size):
                 return False
-        except OSError:
+        except (OSError, ValueError):
             return False
 
     return True
