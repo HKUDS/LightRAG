@@ -192,6 +192,26 @@ def _metric_values(record: Dict[str, Any], source: str, index: int) -> Dict[str,
     return values
 
 
+def _align_ragas_score(baseline: Dict[str, float], candidate: Dict[str, float]) -> None:
+    """Average both scores of a case over the metrics that both runs scored.
+
+    ``ragas_score`` leaves unscored metrics out, so the stored scores of a case
+    average different metrics when the runs scored different ones.
+    """
+    if "ragas_score" not in baseline or "ragas_score" not in candidate:
+        return
+    baseline_metrics = baseline.keys() - {"ragas_score"}
+    candidate_metrics = candidate.keys() - {"ragas_score"}
+    if baseline_metrics == candidate_metrics:
+        return
+    shared = sorted(baseline_metrics & candidate_metrics)
+    for values in (baseline, candidate):
+        if shared:
+            values["ragas_score"] = sum(values[name] for name in shared) / len(shared)
+        else:
+            del values["ragas_score"]
+
+
 def _rounded_metric(value: float | None) -> float | None:
     return None if value is None else round(value, 6)
 
@@ -229,7 +249,9 @@ def compare_eval_runs(
     result; otherwise they are paired by exact ``question`` and each question
     must be unique. A result's ``metrics`` object decides success: an empty
     object is a failed case. Null (and non-finite) metric values are unscored
-    and stay out of both the paired denominator and the averages.
+    and stay out of both the paired denominator and the averages. A case's
+    ``ragas_score`` is averaged again over the metrics both runs scored when
+    they scored different ones.
 
     ``max_decline`` maps metric names to the largest allowed drop in their
     paired mean, measured to six decimal places. ``max_new_failures`` limits
@@ -315,6 +337,7 @@ def compare_eval_runs(
         candidate_values[key] = _metric_values(
             candidate_record, candidate_source, candidate_position
         )
+        _align_ragas_score(baseline_values[key], candidate_values[key])
         metric_names.update(_metric_names(baseline_record))
         metric_names.update(_metric_names(candidate_record))
 
