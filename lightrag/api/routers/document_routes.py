@@ -142,6 +142,7 @@ from lightrag.utils import (
 from lightrag.kg.shared_storage import append_pipeline_history
 from lightrag.utils_pipeline import (
     count_active_documents,
+    doc_status_field,
     document_source_spellings,
     document_text_bytes_over_limit,
     hash_source_file,
@@ -2463,6 +2464,25 @@ async def _prefetch_source_resolutions(
     return resolved
 
 
+async def _read_source_owner(
+    doc_status: Any, match: SourceUnique
+) -> dict[str, Any] | None:
+    """Read the full row only if it still owns the resolved spelling."""
+    if getattr(doc_status, "supports_strict_point_reads", False):
+        row = await doc_status.get_by_id_strict(match.doc_id)
+    else:
+        row = await doc_status.get_by_id(match.doc_id)
+
+    # The resolver may have matched an alternate Unicode spelling. Compare
+    # with that exact stored name, not the spelling supplied by the client.
+    if not row or row.get("file_path") != doc_status_field(match.doc, "file_path"):
+        return None
+    metadata = row.get("metadata")
+    if isinstance(metadata, dict) and metadata.get("is_duplicate"):
+        return None
+    return row
+
+
 async def find_existing_upload_name(
     doc_status: Any,
     filename: str,
@@ -2487,33 +2507,27 @@ async def find_existing_upload_name(
     """
     canonical_name = normalize_file_path(filename)
     if canonical_name != UNKNOWN_FILE_SOURCE and strict:
-        resolution = await resolve_source_key_spellings(
-            doc_status, canonical_name, prefetched=prefetched
-        )
-        if isinstance(resolution, SourceConflict):
-            return ExistingUploadName(canonical_name, conflict=resolution)
-        if isinstance(resolution, SourceUnique):
-            # The resolver may return a scheduling projection; read the row,
-            # failing loud where the backend can tell an error from absence.
-            if getattr(doc_status, "supports_strict_point_reads", False):
-                row = await doc_status.get_by_id_strict(resolution.doc_id)
-            else:
-                row = await doc_status.get_by_id(resolution.doc_id)
-            if prefetched is not None and (
-                not row
-                or row.get("file_path") != resolution.doc.file_path
-                or (
-                    isinstance(row.get("metadata"), dict)
-                    and row["metadata"].get("is_duplicate")
+        # Even a single lookup can race a delete or conflict repair between
+        # resolution and the point read. Retry once without the batch snapshot.
+        for snapshot in (prefetched, None):
+            resolution = await resolve_source_key_spellings(
+                doc_status, canonical_name, prefetched=snapshot
+            )
+            if isinstance(resolution, SourceAbsent):
+                break
+            if isinstance(resolution, SourceConflict):
+                return ExistingUploadName(canonical_name, conflict=resolution)
+            row = await _read_source_owner(doc_status, resolution)
+            if row is not None:
+                return ExistingUploadName(
+                    canonical_name, doc_id=resolution.doc_id, doc=row
                 )
-            ):
-                # A delete or conflict repair can run while we check earlier
-                # files. Never recommend replacing a row that changed owners.
-                return await find_existing_upload_name(
-                    doc_status, filename, find_input_file, strict=True
-                )
-            doc = row or resolution.doc
-            return ExistingUploadName(canonical_name, doc_id=resolution.doc_id, doc=doc)
+        else:
+            # A sync client may delete the returned ID. A scheduling
+            # projection alone is never enough to recommend replacement.
+            raise StorageControlPlaneError(
+                "Could not confirm the document source owner after retry"
+            )
     elif canonical_name != UNKNOWN_FILE_SOURCE:
         for spelling in document_source_spellings(canonical_name):
             match = await doc_status.get_doc_by_file_basename(spelling)
