@@ -173,7 +173,7 @@ def extract_unique_contexts(input_directory, output_directory):
 
 ### Step-1 Insert Contexts
 
-Insert the extracted contexts into the LightRAG system.
+Insert the extracted contexts into the LightRAG system. Both Step 1 scripts wait ten seconds between attempts and exit with the last error if all three attempts fail.
 
 **Code**
 
@@ -182,18 +182,16 @@ def insert_text(rag, file_path):
     with open(file_path, mode='r') as f:
         unique_contexts = json.load(f)
 
-    retries = 0
-    max_retries = 3
-    while retries < max_retries:
+    max_attempts = 3
+    for attempt in range(1, max_attempts + 1):
         try:
             rag.insert(unique_contexts)
-            break
+            return
         except Exception as e:
-            retries += 1
-            print(f"Insertion failed, retrying ({retries}/{max_retries}), error: {e}")
+            if attempt == max_attempts:
+                raise
+            print(f"Insertion failed, retrying ({attempt}/{max_attempts}), error: {e}")
             time.sleep(10)
-    if retries == max_retries:
-        print("Insertion failed after exceeding the maximum number of retries")
 ```
 
 ### Step-2 Generate Queries
