@@ -10,8 +10,8 @@ docs/design/DocIdsGraphQueries.md.
 
 Rules a caller must know:
 
-* Nothing here runs without ``doc_ids``: the unfiltered query path never
-  calls into this module.
+* The unfiltered query path never calls into this module. Custom-chunk
+  retries share the forward-row parser with document-scoped queries.
 * Scores are exact cosine similarities computed in process from stored
   vectors, and the store's ``cosine_better_than_threshold`` applies
   unchanged.
@@ -207,14 +207,11 @@ async def search_chunk_pool(
     return [list(by_text[text]) if text else [] for text, _ in searches]
 
 
-def _row_entities(row: Any) -> list[str]:
+def parse_chunk_kg_refs(row: Any) -> tuple[list[str], list[tuple[str, str]]]:
+    """Keep valid candidates in storage order, normalizing undirected pairs."""
     names = row.get("entity_names") if isinstance(row, dict) else None
-    return [n for n in names or [] if isinstance(n, str) and n]
-
-
-def _row_relations(row: Any) -> list[tuple[str, str]]:
     pairs = row.get("relation_pairs") if isinstance(row, dict) else None
-    return [
+    return [n for n in names or [] if isinstance(n, str) and n], [
         tuple(sorted(p))
         for p in pairs or []
         if isinstance(p, list | tuple)
@@ -244,13 +241,14 @@ async def build_sub_graph(
         if row is None:
             sub_graph.chunks_without_row += 1
             continue
-        for name in _row_entities(row):
+        names, pairs = parse_chunk_kg_refs(row)
+        for name in names:
             support = sub_graph.entities.get(name)
             if support is None and len(sub_graph.entities) < max_objects:
                 support = sub_graph.entities[name] = []
             if support is not None and chunk_id not in support:
                 support.append(chunk_id)
-        for pair in _row_relations(row):
+        for pair in pairs:
             support = sub_graph.relations.get(pair)
             if support is None and len(sub_graph.relations) < max_objects:
                 support = sub_graph.relations[pair] = []

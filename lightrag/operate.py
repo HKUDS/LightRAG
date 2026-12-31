@@ -4160,6 +4160,7 @@ async def merge_nodes_and_edges(
     | None = None,
     chunk_ids: list[str] | None = None,
     chunk_kg_refs_storage: BaseKVStorage | None = None,
+    retained_chunk_ids: list[str] | None = None,
 ) -> None:
     """Merge extracted entities/relations into the KG behind write-ahead anchors.
 
@@ -4193,6 +4194,8 @@ async def merge_nodes_and_edges(
             create AND patch mode (unlike the anchors), not flushed here: it
             is a query candidate list, not recovery evidence. See
             docs/design/PurgeRecoveryContract.md.
+        retained_chunk_ids: Chunks whose earlier graph contributions survive
+            this merge. Keep their existing forward references as well.
         current_file_number: Current file number for logging
         total_files: Total files for logging
         file_path: File path for logging
@@ -4236,6 +4239,20 @@ async def merge_nodes_and_edges(
         if chunk_kg_refs_storage is not None
         else None
     )
+    if chunk_kg_refs_storage is not None and chunk_kg_refs and retained_chunk_ids:
+        previous = await chunk_kg_refs_storage.get_by_ids(retained_chunk_ids)
+        for cid, old in zip(retained_chunk_ids, previous, strict=True):
+            if old is None and getattr(
+                type(chunk_kg_refs_storage), "supports_strict_point_reads", False
+            ):
+                old = await chunk_kg_refs_storage.get_by_id_strict(cid)
+            if not old:
+                continue
+            names, pairs = query_doc_scope.parse_chunk_kg_refs(old)
+            row = chunk_kg_refs[cid]
+            row["entity_names"] = sorted(set(row["entity_names"]).union(names))
+            combined = set(pairs).union(map(tuple, row["relation_pairs"]))
+            row["relation_pairs"] = [list(pair) for pair in sorted(combined)]
 
     # Operation-scoped status logger shared by all entity/relation merge tasks
     # of this document: the first history write fetches the shared list once;

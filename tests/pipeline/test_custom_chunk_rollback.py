@@ -289,6 +289,11 @@ async def test_rollback_keeps_anchors_and_truncation_of_a_retained_merge(
 
         row = await rag.doc_status.get_by_id("doc-1")
         assert row["chunks_list"] == [alice_id]
+        refs = await rag.chunk_kg_refs.get_by_id(alice_id)
+        assert refs is not None
+        assert refs["entity_names"] == (
+            ["DAVE"] if base_anchors == "pre_graph" else ["ALICE", "DAVE"]
+        )
         record = (row.get("metadata") or {}).get(LLM_TRUNCATION_METADATA_KEY)
         assert record is not None and record["samples"] == [alice_id]
         anchors = await rag.full_entities.get_by_id("doc-1")
@@ -859,6 +864,10 @@ async def test_resume_with_a_different_sample_keeps_both_attempts_candidates(
         )
         assert "BOB" in anchors["entity_names"]
         assert "CAROL" in anchors["entity_names"]
+        # The first merge never ran. Its journal is not evidence for this chunk.
+        refs = await rag.chunk_kg_refs.get_by_id(_chunk_id("doc-1", "dave is there"))
+        assert refs is not None
+        assert refs["entity_names"] == ["BOB"]
     finally:
         await rag.finalize_storages()
 
@@ -1112,6 +1121,9 @@ async def test_hard_crash_after_summary_truncation_survives_resume(
             "attempt 1's summary truncation was lost: only the FAILED write "
             "knew about it, and a hard crash never runs the FAILED write"
         )
+        refs = await rag.chunk_kg_refs.get_by_id(_chunk_id("doc-1", "alice is here"))
+        assert refs is not None
+        assert refs["entity_names"] == ["ALICE", "BOB"]
     finally:
         await rag.finalize_storages()
 
