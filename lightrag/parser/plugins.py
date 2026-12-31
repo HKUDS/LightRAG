@@ -27,6 +27,8 @@ from __future__ import annotations
 import logging
 from importlib.metadata import entry_points
 
+from lightrag.parser import registry
+
 ENTRY_POINT_GROUP = "lightrag.parsers"
 
 logger = logging.getLogger("lightrag")
@@ -39,9 +41,10 @@ def load_third_party_parsers(*, force: bool = False) -> list[str]:
 
     Idempotent per process (``force=True`` re-runs, for tests).  Returns the
     names of the entry points that loaded successfully.  A failing plugin is
-    logged with its origin and skipped — one broken third-party package must
-    not take down server startup or the debug CLI; the built-in engines are
-    registered statically and are never affected.
+    logged with its origin and skipped, and any registrations it made before
+    failing are rolled back — one broken third-party package must not take
+    down server startup or the debug CLI; the built-in engines are registered
+    statically and are never affected.
     """
     global _loaded
     if _loaded and not force:
@@ -51,10 +54,13 @@ def load_third_party_parsers(*, force: bool = False) -> list[str]:
 
     loaded: list[str] = []
     for ep in eps:
+        registry_snapshot = registry.parser_specs_snapshot()
         try:
             register = ep.load()
             register()
         except Exception as e:
+            registry._REGISTRY.clear()
+            registry._REGISTRY.update(registry_snapshot)
             logger.error(
                 "[parser-plugins] failed to load parser plugin %r (%s): %s",
                 ep.name,

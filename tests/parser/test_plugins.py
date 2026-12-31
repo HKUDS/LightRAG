@@ -83,6 +83,37 @@ def test_load_is_idempotent_per_process(monkeypatch):
 
 
 def test_broken_plugin_is_skipped_not_fatal(monkeypatch, third_party_cleanup):
+    existing_spec = registry.ParserSpec(
+        engine_name="existing-engine",
+        impl="existing:Parser",
+        suffixes=frozenset({"orig"}),
+        queue_group="existing-engine",
+        concurrency=1,
+    )
+    registry.register_parser(existing_spec)
+    third_party_cleanup.extend(["existing-engine", "half-loaded", "good-engine"])
+
+    def _partial_register():
+        registry.register_parser(
+            registry.ParserSpec(
+                engine_name="existing-engine",
+                impl="broken:Parser",
+                suffixes=frozenset({"broken"}),
+                queue_group="existing-engine",
+                concurrency=1,
+            )
+        )
+        registry.register_parser(
+            registry.ParserSpec(
+                engine_name="half-loaded",
+                impl="broken:PartialParser",
+                suffixes=frozenset({"partial"}),
+                queue_group="half-loaded",
+                concurrency=1,
+            )
+        )
+        raise RuntimeError("boom after registration")
+
     def _good_register():
         registry.register_parser(
             registry.ParserSpec(
@@ -97,14 +128,16 @@ def test_broken_plugin_is_skipped_not_fatal(monkeypatch, third_party_cleanup):
     _install_eps(
         monkeypatch,
         [
-            _FakeEntryPoint("broken", "bad.mod:register", ImportError("boom")),
+            _FakeEntryPoint("broken-load", "bad.mod:register", ImportError("boom")),
+            _FakeEntryPoint("broken-register", "bad.mod:partial", _partial_register),
             _FakeEntryPoint("good", "ok.mod:register", _good_register),
         ],
     )
-    third_party_cleanup.append("good-engine")
 
     # The broken plugin is logged + skipped; the good one still loads.
     assert plugins.load_third_party_parsers() == ["good"]
+    assert registry.parser_specs_snapshot()["existing-engine"] == existing_spec
+    assert "half-loaded" not in registry.supported_parser_engines()
     assert "good-engine" in registry.supported_parser_engines()
 
 
