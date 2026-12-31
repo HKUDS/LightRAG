@@ -119,7 +119,7 @@ _HTML_BLOCK_CANDIDATE_RE = re.compile(r"(?i)<(?:pre|script|style|textarea)\b|<[!
 _HTML_LITERAL_BLOCK_RE = re.compile(
     r"^(?:"
     r"<(?i:pre|script|style|textarea)(?=[\s>]|$)"
-    r"|<!--|<\?|<!\[CDATA\[|<![A-Z]"
+    r"|<!--|<\?|<!\[CDATA\[|<![A-Za-z]"
     r")"
 )
 # A top-level YAML mapping key line: a key that starts with a word character

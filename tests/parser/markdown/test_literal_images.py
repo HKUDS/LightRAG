@@ -57,6 +57,15 @@ def _resolved(line: str) -> tuple[list[str], str]:
         "<!--\n![example](example.png)\n-->\n\n",
         "<?php\n![example](example.png)\n?>\n\n",
         "<!DOCTYPE\n![example](example.png)>\n\n",
+        pytest.param(
+            "<!doctype html>![example](example.png)\n\n",
+            marks=pytest.mark.skipif(
+                extract_module._BLOCK_PARSER.parse("<!doctype html>")[0].type
+                != "html_block",
+                reason="Older markdown-it-py requires uppercase declarations",
+            ),
+            id="lowercase-declaration",
+        ),
         "<![CDATA[\n![example](example.png)\n]]>\n\n",
     ],
 )
