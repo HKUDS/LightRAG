@@ -178,6 +178,7 @@ async def _merge(chunk_results, order: _OrderLog, **overrides):
             "chunk_ids", [f"c{i}" for i in range(1, len(chunk_results) + 1)]
         ),
         chunk_kg_refs_storage=stores["chunk_kg_refs"],
+        retained_chunk_ids=overrides.get("retained_chunk_ids"),
     )
     return graph, stores
 
@@ -261,9 +262,26 @@ async def test_reprocess_with_fewer_candidates_overwrites_stale_anchor():
     initialize_share_data()
     full_entities = _MemKV(order, "full_entities")
     full_entities.data["d1"] = {"entity_names": ["STALE"], "count": 1}
+    refs = _MemKV(order, "chunk_kg_refs")
+    refs.data["c1"] = {"entity_names": ["STALE"], "relation_pairs": []}
+    refs.data["c2"] = {
+        "entity_names": ["CAROL", "DAVE", 7, ""],
+        "relation_pairs": [["DAVE", "CAROL"], ["A"], ["A", None]],
+    }
 
-    _, stores = await _merge(_chunk_results(), order, full_entities=full_entities)
+    _, stores = await _merge(
+        [({}, {})] + _chunk_results("c2"),
+        order,
+        full_entities=full_entities,
+        chunk_kg_refs=refs,
+        retained_chunk_ids=["c2"],
+    )
     assert "STALE" not in stores["full_entities"].data["d1"]["entity_names"]
+    assert refs.data["c1"] == {"entity_names": [], "relation_pairs": []}
+    assert refs.data["c2"] == {
+        "entity_names": ["ACME", "ALICE", "BOB", "CAROL", "DAVE"],
+        "relation_pairs": [["ALICE", "BOB"], ["CAROL", "DAVE"]],
+    }
 
 
 @pytest.mark.offline

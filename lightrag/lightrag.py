@@ -3786,6 +3786,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                         logger.warning("This document is already in the storage.")
                         return
 
+                committed_ids: list[str] = []
                 if mode == "patch":
                     # Committed-content dedup: drop chunks whose content the
                     # base document already owns, so repeating an
@@ -4092,6 +4093,16 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     # rows only at commit. Create mode uses the merge's normal
                     # write-ahead anchor prewrite.
                     if chunk_results:
+                        chunk_ids = list(inserting_chunks)
+                        # A resume or a re-created committed chunk keeps its
+                        # earlier graph contributions even if extraction changes.
+                        retained_ids = (
+                            chunk_ids
+                            if resume
+                            else [
+                                cid for cid in committed_ids if cid in inserting_chunks
+                            ]
+                        )
                         await merge_nodes_and_edges(
                             chunk_results=chunk_results,
                             knowledge_graph_inst=self.chunk_entity_relation_graph,
@@ -4110,8 +4121,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                             llm_response_cache=self.llm_response_cache,
                             entity_chunks_storage=self.entity_chunks,
                             relation_chunks_storage=self.relation_chunks,
-                            chunk_ids=list(inserting_chunks),
+                            chunk_ids=chunk_ids,
                             chunk_kg_refs_storage=self.chunk_kg_refs,
+                            retained_chunk_ids=retained_ids,
                             file_path=file_path,
                             truncation_tally=truncation_tally,
                             truncation_write_ahead=_journal_truncation_write_ahead,
