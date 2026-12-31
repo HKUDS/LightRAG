@@ -119,6 +119,19 @@ def test_client_config_normalizes_and_hides_api_key():
         (
             "retrieve",
             ("graph context",),
+            {"include_retrieval_diagnostics": True},
+            "POST",
+            "/api/query/data",
+            {},
+            {
+                "query": "graph context",
+                "mode": "mix",
+                "include_retrieval_diagnostics": True,
+            },
+        ),
+        (
+            "retrieve",
+            ("graph context",),
             {
                 "mode": "hybrid",
                 "top_k": 13,
@@ -126,6 +139,7 @@ def test_client_config_normalizes_and_hides_api_key():
                 "hl_keywords": ["RAG "],
                 "ll_keywords": ["Neo4j"],
                 "enable_rerank": True,
+                "include_retrieval_diagnostics": False,
                 "max_entity_tokens": 1200,
                 "max_relation_tokens": 1500,
                 "max_total_tokens": 5000,
@@ -141,6 +155,7 @@ def test_client_config_normalizes_and_hides_api_key():
                 "hl_keywords": ["RAG "],
                 "ll_keywords": ["Neo4j"],
                 "enable_rerank": True,
+                "include_retrieval_diagnostics": False,
                 "max_entity_tokens": 1200,
                 "max_relation_tokens": 1500,
                 "max_total_tokens": 5000,
@@ -428,6 +443,12 @@ async def test_client_upload_file_track_status_and_status_aggregation(tmp_path: 
         ("query", ("hi",), {"top_k": True}, "'top_k'"),
         ("query", ("Explain indexing",), {"response_type": " \t\n"}, "'response_type'"),
         ("retrieve", ("hi",), {"mode": "bypass"}, "'mode'"),
+        (
+            "retrieve",
+            ("hi",),
+            {"include_retrieval_diagnostics": "false"},
+            "'include_retrieval_diagnostics'",
+        ),
         ("search_graph_labels", ("a",), {"limit": "20"}, "'limit'"),
         ("get_knowledge_graph", ("a",), {"max_depth": False}, "'max_depth'"),
         ("list_documents", (), {"page_size": True}, "'page_size'"),

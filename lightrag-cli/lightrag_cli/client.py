@@ -538,6 +538,7 @@ class LightRAGClient:
         max_entity_tokens: int | None = None,
         max_relation_tokens: int | None = None,
         max_total_tokens: int | None = None,
+        include_retrieval_diagnostics: bool | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "query": _require_non_empty_str(query, "query"),
@@ -555,8 +556,12 @@ class LightRAGClient:
         for key, raw in (("hl_keywords", hl_keywords), ("ll_keywords", ll_keywords)):
             if (val := _optional_str_list(raw, key, strip=False)) is not None:
                 payload[key] = val
-        if (rerank := _optional_bool(enable_rerank, "enable_rerank")) is not None:
-            payload["enable_rerank"] = rerank
+        for key, raw in (
+            ("enable_rerank", enable_rerank),
+            ("include_retrieval_diagnostics", include_retrieval_diagnostics),
+        ):
+            if (val := _optional_bool(raw, key)) is not None:
+                payload[key] = val
         return await self._request("POST", "/query/data", json_body=payload)
 
     async def search_graph_labels(self, query: str, *, limit: int = 20) -> list[str]:

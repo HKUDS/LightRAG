@@ -163,6 +163,7 @@ class _RecordingClient:
                 "max_total_tokens": 3000,
             },
         ),
+        (["retrieve", "graph"], "retrieve", ("graph",), {}),
         (
             [
                 "retrieve",
@@ -171,6 +172,7 @@ class _RecordingClient:
                 "hybrid",
                 "--top-k",
                 "8",
+                "--include-retrieval-diagnostics",
                 "--max-entity-tokens",
                 "900",
                 "--max-relation-tokens",
@@ -183,6 +185,7 @@ class _RecordingClient:
             {
                 "mode": "hybrid",
                 "top_k": 8,
+                "include_retrieval_diagnostics": True,
                 "max_entity_tokens": 900,
                 "max_relation_tokens": 1100,
                 "max_total_tokens": 3500,
