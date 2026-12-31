@@ -47,7 +47,7 @@ def initialize_lmdeploy_pipeline(
         chat_template_config=(
             ChatTemplateConfig(model_name=chat_template) if chat_template else None
         ),
-        log_level="WARNING",
+        log_level=log_level,
     )
     return lmdeploy_pipe
 
