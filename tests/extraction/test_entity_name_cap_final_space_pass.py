@@ -16,8 +16,11 @@ guillemets ``« »``, runs behind the Hangul quote rule.
 
 The Arabic tatweel rule shortens a name too, so it runs after the cap.
 
-NFC runs after it, last of all. It can lengthen a few characters (U+0958
-becomes two code points), so the composed key is cut again.
+NFC runs after it. It can lengthen a few characters (U+0958 becomes two code
+points), so the composed key is cut again.
+
+The kaf and yeh rule keeps a name's length, but the cap can remove the letter
+that shows the name is Urdu or Persian, so it runs on the cut key, last of all.
 
 The merge-only rule is in "Entity name normalization changes",
 docs/design/PurgeRecoveryContract.md.
@@ -143,6 +146,7 @@ async def test_spellings_cut_to_one_key_still_share_it(parse):
         (["مكتبة الكتـاب", "مكتبة الكتاب", '"مكتبة الكتـاب"'], "مكتبة الكتاب"),
         (["Sa\u0303o Paulo", "São Paulo", '"Sa\u0303o Paulo"'], "São Paulo"),
         (["Open\u200bAI", "OpenAI", '"Open\u200bAI"', "\ufeffOpenAI\u200e"], "OpenAI"),
+        (["پا\u0643ستان", "پا\u06a9ستان", '"پا\u0643ستان"'], "پا\u06a9ستان"),
     ],
     ids=[
         "quotes",
@@ -156,6 +160,7 @@ async def test_spellings_cut_to_one_key_still_share_it(parse):
         "arabic_tatweel",
         "nfc",
         "invisible_characters",
+        "kaf_and_yeh",
     ],
 )
 async def test_a_name_within_the_cap_still_gets_the_final_passes(
@@ -202,12 +207,20 @@ _NFC_TAIL_PIECES = ["e", "é", "\u0301", "\u0958"]
 # character next to a space (collapsed, stripped), a quote and a digit (the
 # numeric filters). One is enough: the rule removes them all alike.
 _INVISIBLE_TAIL_PIECES = ["A", "苹", " ", '"', "1", "\u200b"]
+# The Arabic kaf and yeh in front of the letters that change them, which the
+# cut can remove.
+_KAF_AND_YEH_TAIL_PIECES = ["\u0643", "\u064a", "\u06cc", "\u0679", "\u067e", " "]
 
 
 @pytest.mark.parametrize(
     "tail_pieces",
-    [_TAIL_PIECES, _NFC_TAIL_PIECES, _INVISIBLE_TAIL_PIECES],
-    ids=["rules", "nfc", "invisible"],
+    [
+        _TAIL_PIECES,
+        _NFC_TAIL_PIECES,
+        _INVISIBLE_TAIL_PIECES,
+        _KAF_AND_YEH_TAIL_PIECES,
+    ],
+    ids=["rules", "nfc", "invisible", "kaf_and_yeh"],
 )
 def test_the_capped_key_only_merges_names(tail_pieces):
     new_key_by_old_key: dict[str, str] = {}

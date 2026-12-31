@@ -31,6 +31,7 @@ from lightrag.utils import (
     compose_unicode,
     remove_arabic_tatweel,
     remove_invisible_format_characters,
+    write_urdu_and_persian_kaf_and_yeh,
     remove_exposed_outer_quotes,
     remove_spaces_next_to_chinese,
     remove_quotes_next_to_hangul,
@@ -290,9 +291,10 @@ def _finalize_extracted_identifier(
     ``identifier`` must come from ``normalize_entity_name(...,
     final_space_pass=False)``. The passes (the second space pass, the
     interpunct rule, the Hangul quote rule, the second outer quote pass, the
-    tatweel rule, NFC and, last, the invisible character rule) run after the
-    cap, never before it: each can make a name shorter (the interpunct rule in
-    bytes), so cutting its output can
+    tatweel rule, NFC, the invisible character rule and, last, the kaf and yeh
+    rule) run after the cap, never before it: each but the last can make a
+    name shorter (the interpunct rule in bytes), and the last depends on
+    letters the cap can remove, so cutting its output can
     give two spellings different keys where the cut of the previous rules gave
     them one, which breaks the merge-only rule of
     :func:`normalize_extracted_info`.
@@ -311,13 +313,16 @@ def _finalize_extracted_identifier(
     )
     # NFC can lengthen a few characters (U+0958 becomes two code points), so
     # the composed key is cut again. The invisible character rule only
-    # shortens, so it runs on that cut. Each step takes only the previous key.
-    return remove_invisible_format_characters(
-        _truncate_entity_identifier(
-            compose_unicode(finalized),
-            DEFAULT_ENTITY_NAME_MAX_LENGTH,
-            chunk_key,
-            identifier_role,
+    # shortens, and the kaf and yeh rule keeps the length, so they run on that
+    # cut. Each step takes only the previous key.
+    return write_urdu_and_persian_kaf_and_yeh(
+        remove_invisible_format_characters(
+            _truncate_entity_identifier(
+                compose_unicode(finalized),
+                DEFAULT_ENTITY_NAME_MAX_LENGTH,
+                chunk_key,
+                identifier_role,
+            )
         )
     )
 
