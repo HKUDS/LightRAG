@@ -35,7 +35,11 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from lightrag.parser.external._common import compute_size_and_hash, env_bool
+from lightrag.parser.external._common import (
+    coerce_bool_override,
+    compute_size_and_hash,
+    env_bool,
+)
 from lightrag.parser.external._manifest import load_manifest
 from lightrag.parser.external.docling import MANIFEST_ENGINE
 from lightrag.utils import logger
@@ -167,11 +171,9 @@ def snapshot_tunable_env(
     request and the cache signature.
     """
     overrides = overrides or {}
-    force_ocr = (
-        bool(overrides["force_ocr"])
-        if "force_ocr" in overrides
-        else env_bool("DOCLING_FORCE_OCR", True)
-    )
+    force_ocr = env_bool("DOCLING_FORCE_OCR", True)
+    if "force_ocr" in overrides:
+        force_ocr = coerce_bool_override(overrides["force_ocr"], force_ocr)
     values = {
         "DOCLING_DO_OCR": str(
             env_bool("DOCLING_DO_OCR", OCR_ENV_DEFAULTS["DOCLING_DO_OCR"])

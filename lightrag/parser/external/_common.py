@@ -75,11 +75,34 @@ def raw_dir_for_parsed_dir(parsed_dir: Path, *, suffix: str) -> Path:
     return parsed_dir.parent / f"{stem}{suffix}"
 
 
+_BOOL_TRUE = frozenset({"1", "true", "yes", "on"})
+_BOOL_FALSE = frozenset({"0", "false", "no", "off"})
+
+
 def env_bool(name: str, default: bool) -> bool:
     raw = os.getenv(name, "").strip().lower()
-    if raw in {"1", "true", "yes", "on"}:
+    if raw in _BOOL_TRUE:
         return True
-    if raw in {"0", "false", "no", "off"}:
+    if raw in _BOOL_FALSE:
+        return False
+    return default
+
+
+def coerce_bool_override(value: Any, default: bool) -> bool:
+    """Coerce a per-file boolean override using the same tokens as env_bool.
+
+    Override values are typed ``Any``: the decoded directive yields a real
+    ``bool``, but a caller can pass the raw text (e.g. ``"false"``), where
+    ``bool("false")`` is True and would silently invert the request.
+    """
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    raw = str(value).strip().lower()
+    if raw in _BOOL_TRUE:
+        return True
+    if raw in _BOOL_FALSE:
         return False
     return default
 
@@ -314,6 +337,7 @@ def raise_for_status_with_detail(
 
 __all__ = [
     "clear_dir_contents",
+    "coerce_bool_override",
     "compute_size_and_hash",
     "download_deadline_seconds",
     "download_max_bytes",

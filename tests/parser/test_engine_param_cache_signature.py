@@ -84,27 +84,42 @@ def test_mineru_local_form_reflects_parse_method(monkeypatch):
 # --------------------------------------------------------------------------- #
 
 
-def test_docling_snapshot_and_signature_reflect_force_ocr():
+@pytest.mark.parametrize(
+    ("override", "expected"),
+    [(False, "false"), ("false", "false"), (True, "true"), ("true", "true")],
+)
+def test_docling_snapshot_and_signature_reflect_force_ocr(override, expected):
     from lightrag.parser.external.docling.cache import (
         compute_options_signature,
         snapshot_tunable_env,
     )
     from lightrag.parser.external.docling.client import FIXED_CONSTANTS
 
-    assert snapshot_tunable_env({"force_ocr": False})["DOCLING_FORCE_OCR"] == "false"
+    tunable = snapshot_tunable_env({"force_ocr": override})
+    assert tunable["DOCLING_FORCE_OCR"] == expected
     base = compute_options_signature(
         tunable_env=snapshot_tunable_env(), fixed_constants=FIXED_CONSTANTS
     )
-    ov = compute_options_signature(
-        tunable_env=snapshot_tunable_env({"force_ocr": False}),
-        fixed_constants=FIXED_CONSTANTS,
-    )
-    assert base != ov
+    ov = compute_options_signature(tunable_env=tunable, fixed_constants=FIXED_CONSTANTS)
+    # The env default is true, so only a false override changes the signature.
+    assert (base != ov) is (expected == "false")
 
 
-def test_docling_client_reflects_force_ocr_override(monkeypatch):
+@pytest.mark.parametrize(
+    ("override", "expected_bool", "expected_form"),
+    [
+        (False, False, "false"),
+        ("false", False, "false"),
+        (True, True, "true"),
+        ("true", True, "true"),
+    ],
+)
+def test_docling_client_reflects_force_ocr_override(
+    monkeypatch, override, expected_bool, expected_form
+):
     monkeypatch.setenv("DOCLING_ENDPOINT", "http://localhost:5001")
     from lightrag.parser.external.docling.client import DoclingRawClient
 
-    client = DoclingRawClient(overrides={"force_ocr": False})
-    assert client.force_ocr is False
+    client = DoclingRawClient(overrides={"force_ocr": override})
+    assert client.force_ocr is expected_bool
+    assert client._build_multipart_data()["force_ocr"] == expected_form
