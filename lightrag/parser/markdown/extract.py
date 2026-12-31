@@ -1359,6 +1359,9 @@ class _HTMLTableBoundaryFinder(HTMLParser):
         self._depth = 0
         self._template_depth = 0
         self.end_pos: tuple[int, int] | None = None
+        # Exact text of the self-closing "<table/>" that closed the boundary,
+        # when the boundary was closed by one (None for a "</table>" end tag).
+        self.end_tag_text: str | None = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag == "template":
@@ -1372,8 +1375,11 @@ class _HTMLTableBoundaryFinder(HTMLParser):
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         # A self-closing "<table/>": open then immediately close, same as a
         # real browser would for an element that isn't actually void.
+        was_unset = self.end_pos is None
         self.handle_starttag(tag, attrs)
         self.handle_endtag(tag)
+        if was_unset and self.end_pos is not None:
+            self.end_tag_text = self.get_starttag_text()
 
     def handle_endtag(self, tag: str) -> None:
         if tag == "template":
@@ -1412,24 +1418,43 @@ def _consume_html_table(lines: list[str], start: int) -> tuple[int, str, str]:
 
     line, col = finder.end_pos  # 1-indexed line relative to what was fed
     # getpos() lands at the start of the closing tag ("</table" or a
-    # case-varied/whitespace-padded equivalent); find its terminating ">" in
-    # the consumed source rather than reconstructing the tag ourselves. The
+    # case-varied/whitespace-padded equivalent), or at the "<" that opens a
+    # self-closing "<table/>"; find its terminating ">" in the consumed
+    # source rather than reconstructing the tag ourselves. The
     # parser can report a token's start only after receiving later input, so
     # search forward through the lines it consumed. Inputs for which
     # HTMLParser emits no end-tag event remain unsupported and fall back to
     # plain text.
     gt_line_idx = start + line - 1
     search_col = col
-    gt = -1
-    while gt_line_idx < len(lines):
-        gt = lines[gt_line_idx].find(">", search_col)
-        if gt != -1:
-            break
-        gt_line_idx += 1
-        search_col = 0
-    if gt == -1:
-        return 0, "", ""
-    end_col = gt + 1
+    if finder.end_tag_text is not None:
+        # getpos() points at the "<" that opens a self-closing "<table/>", and
+        # the exact start-tag text HTMLParser tokenized includes any ">" inside
+        # a quoted attribute. Walk it across the fed lines (each separated by
+        # one "\n") to get the position just past the real terminator.
+        remaining = len(finder.end_tag_text)
+        offset = col
+        while (
+            gt_line_idx < len(lines)
+            and remaining > len(lines[gt_line_idx]) + 1 - offset
+        ):
+            remaining -= len(lines[gt_line_idx]) + 1 - offset
+            gt_line_idx += 1
+            offset = 0
+        if gt_line_idx >= len(lines) or offset + remaining > len(lines[gt_line_idx]):
+            return 0, "", ""
+        end_col = offset + remaining
+    else:
+        gt = -1
+        while gt_line_idx < len(lines):
+            gt = lines[gt_line_idx].find(">", search_col)
+            if gt != -1:
+                break
+            gt_line_idx += 1
+            search_col = 0
+        if gt == -1:
+            return 0, "", ""
+        end_col = gt + 1
 
     target_line = lines[gt_line_idx]
     html_lines = lines[start:gt_line_idx] + [target_line[:end_col]]
