@@ -142,6 +142,7 @@ Notes:
 - A local OpenAI-compatible server that rejects `reasoning_effort` is the usual reason
   to keep that option role-level (`EXTRACT_OPENAI_LLM_REASONING_EFFORT=…`) rather than
   global.
+- Jarbird is an OpenRouter-compatible endpoint. Use `LLM_BINDING=openai`, `LLM_BINDING_HOST=https://jarbird.com/api/v1`, and a model such as `anthropic/claude-sonnet-5.6`. Ordinary relays can see non-ZDR prompts, so set `OPENAI_LLM_EXTRA_BODY='{"provider": {"zdr": true}}'` to pin sensitive calls to OpenRouter (https://jarbird.com/safety/).
 
 ## 4. Ollama LLM options
 
