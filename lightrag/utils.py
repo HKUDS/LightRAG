@@ -6950,8 +6950,9 @@ def remove_exposed_outer_quotes(text: str) -> str:
     This is the last quote rule of :func:`normalize_extracted_info`, which
     runs it itself on the final value, so it is a function of the previous
     result and can only merge names; only :func:`remove_arabic_tatweel`,
-    :func:`compose_unicode` and :func:`remove_invisible_format_characters`,
-    which remove no mark, run after it. It makes a name shorter, so a caller
+    :func:`compose_unicode`, :func:`remove_invisible_format_characters` and
+    :func:`write_urdu_and_persian_kaf_and_yeh`, which remove no mark, run
+    after it. It makes a name shorter, so a caller
     that cuts a name to a length limit runs it on the cut name, after
     :func:`remove_quotes_next_to_hangul`. Do not move it in front of the other
     quote passes: they remove marks too, and a pair removed before them
@@ -7088,10 +7089,10 @@ def remove_invisible_format_characters(text: str) -> str:
     as it is when nothing would be left, or only what the numeric filters
     reject, because the parsers check for an empty name before this rule runs.
 
-    This is the last rule of :func:`normalize_extracted_info`, on the final
-    value, so it is a function of the previous result and can only merge
-    names. It makes a name shorter, so a caller that cuts a name to a length
-    limit runs it on the cut name, after :func:`compose_unicode`.
+    This is a rule of :func:`normalize_extracted_info`, on the final value,
+    so it is a function of the previous result and can only merge names. It
+    makes a name shorter, so a caller that cuts a name to a length limit runs
+    it on the cut name, after :func:`compose_unicode`.
     """
     cleaned = _INVISIBLE_FORMAT_CHARACTERS.sub("", text)
     if cleaned == text:
@@ -7104,6 +7105,47 @@ def remove_invisible_format_characters(text: str) -> str:
     if not cleaned or _is_filtered_numeric_name(cleaned):
         return text
     return cleaned
+
+
+# Letters only Urdu and its neighbours write (ٹ ڈ ڑ ں ہ ۂ): a name with one
+# spells its kaf and yeh ک and ی.
+_URDU_LETTER = re.compile("[\u0679\u0688\u0691\u06ba\u06c1\u06c2]")
+# ی, ے and ۓ go with ک, but not always with ی: Pashto writes ي next to them.
+_YEH_WITH_KEHEH = re.compile("[\u06cc\u06d2\u06d3]")
+# Uyghur and Kazakh letters (ى ې ە ۆ ۇ ۈ ڭ ۋ), which go with the Arabic kaf.
+_UYGHUR_LETTER = re.compile("[\u0649\u06d0\u06d5\u06c6-\u06c8\u06ad\u06cb]")
+# A word with پ, چ, ژ or گ.
+_PERSIAN_LETTER_WORD = re.compile(r"(?<!\S)\S*[\u067e\u0686\u0698\u06af]\S*")
+
+
+def write_urdu_and_persian_kaf_and_yeh(text: str) -> str:
+    """Write ``ك`` as ``ک``, and ``ي`` as ``ی``, where a name shows it is not Arabic.
+
+    Arabic keyboards, old fonts and many web pages write ``ك`` (U+0643) and
+    ``ي`` (U+064A) in Urdu and Persian words, whose own letters are ``ک``
+    (U+06A9) and ``ی`` (U+06CC), so ``پاكستان`` and ``پاکستان`` were two names
+    for one entity.
+
+    Both letters change in a name with a letter only Urdu writes. The kaf
+    alone changes in a name with ``ی`` or ``ے``, and, unless the name has a
+    Uyghur letter, in a word with ``پ``, ``چ``, ``ژ`` or ``گ``. So the yeh of a
+    Persian name stays, and so does a name that shows nothing (``علي``).
+
+    This is the last rule of :func:`normalize_extracted_info`, on the final
+    value, so it is a function of the previous result and can only merge
+    names. It keeps a name's length, but what a name shows can be cut off, so
+    a caller that cuts a name to a length limit runs it on the cut name, after
+    :func:`remove_invisible_format_characters`.
+    """
+    if _URDU_LETTER.search(text):
+        return text.replace("\u0643", "\u06a9").replace("\u064a", "\u06cc")
+    if _YEH_WITH_KEHEH.search(text):
+        return text.replace("\u0643", "\u06a9")
+    if _UYGHUR_LETTER.search(text):
+        return text
+    return _PERSIAN_LETTER_WORD.sub(
+        lambda word: word[0].replace("\u0643", "\u06a9"), text
+    )
 
 
 def sanitize_and_normalize_extracted_text(
@@ -7157,9 +7199,9 @@ def normalize_entity_name(input_text: str, *, final_space_pass: bool = True) -> 
     then :func:`replace_araea_with_middle_dot`,
     :func:`remove_quotes_next_to_hangul`,
     :func:`remove_exposed_outer_quotes`, :func:`remove_arabic_tatweel`,
-    :func:`compose_unicode` and :func:`remove_invisible_format_characters`,
-    on the capped result, as the extraction parsers in ``lightrag.operate``
-    do (see
+    :func:`compose_unicode`, :func:`remove_invisible_format_characters` and
+    :func:`write_urdu_and_persian_kaf_and_yeh`, on the capped result, as the
+    extraction parsers in ``lightrag.operate`` do (see
     :func:`normalize_extracted_info`).
     """
     return sanitize_and_normalize_extracted_text(
@@ -7218,9 +7260,12 @@ def normalize_extracted_info(
         - Then, in a single-line value: write the value in Unicode NFC, so
           a letter written with a combining mark is the same name as the
           precomposed letter; see :func:`compose_unicode`
-        - Finally, in a single-line value: remove the invisible format
+        - Then, in a single-line value: remove the invisible format
           characters (bidirectional marks, zero width space, soft hyphen,
           byte order mark); see :func:`remove_invisible_format_characters`
+        - Finally, in a single-line value: write the Arabic kaf, and in
+          an Urdu name the yeh, as ``ک`` and ``ی`` where the name shows it
+          is not Arabic (``پاكستان`` gives ``پاکستان``); see :func:`write_urdu_and_persian_kaf_and_yeh`
 
     Args:
         name: Entity name to normalize
@@ -7230,19 +7275,12 @@ def normalize_extracted_info(
             contains no corresponding quote characters.
         multiline: whether the value is free text whose line breaks are
             kept (descriptions) or a single-line value (the default).
-        final_space_pass: ``False`` leaves out the last seven rules above
-            (the second run of the space rules, the interpunct rule, the
-            Hangul quote rule, the second outer quote pass, the tatweel rule,
-            NFC and the invisible character rule). A caller that cuts the
-            value to a length limit passes ``False`` and runs, on the cut
-            value, :func:`remove_spaces_next_to_chinese`,
-            :func:`replace_araea_with_middle_dot`,
-            :func:`remove_quotes_next_to_hangul`,
-            :func:`remove_exposed_outer_quotes`, :func:`remove_arabic_tatweel`,
-            :func:`compose_unicode` and
-            :func:`remove_invisible_format_characters`, in that order: each
-            can change a value's length (NFC can lengthen it), so run before
-            the cut they let two spellings cut to one key get different ones.
+        final_space_pass: ``False`` leaves out the last eight rules above,
+            from the second run of the space rules on. A caller that cuts the
+            value to a length limit passes ``False`` and runs them on the cut
+            value, in the order :func:`normalize_entity_name` lists: run
+            before the cut they let two spellings cut to one key get
+            different ones.
 
     Returns:
         Normalized entity name
@@ -7379,6 +7417,8 @@ def normalize_extracted_info(
         # which the rules above no longer see: accepted, it only leaves names
         # apart. Last, so it only merges.
         name = remove_invisible_format_characters(name)
+        # Changes no character the rules above look for. Last, so it only merges.
+        name = write_urdu_and_persian_kaf_and_yeh(name)
 
     return name
 

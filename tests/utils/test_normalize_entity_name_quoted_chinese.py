@@ -28,6 +28,10 @@ looks the same as the precomposed letter: ``São Paulo`` and ``São Paulo``, or
 ``آ`` as ``ا`` and U+0653, were two names. A last rule now writes the name in
 Unicode NFC.
 
+Urdu and Persian text is often typed with the Arabic kaf and yeh, so
+``پاكستان`` and ``پاکستان`` were two names. A last rule now writes the letters
+of those languages where the name shows it is not Arabic.
+
 A change to what a name normalizes to may only merge names that used to
 differ, never split names that used to be equal (see "Entity name normalization
 changes" in docs/design/PurgeRecoveryContract.md).
@@ -123,6 +127,22 @@ pytestmark = pytest.mark.offline
         # Nothing, or a number the filters reject, would be left: it stays.
         ("\u200e", "\u200e"),
         ("12\u200b", "12\u200b"),
+        # The Arabic kaf and yeh become the Urdu ones in every word of a name
+        # with an Urdu letter.
+        ("محمد عل\u064a جناح روڈ", "محمد عل\u06cc جناح روڈ"),
+        *((f"\u0643\u064a {c}", f"\u06a9\u06cc {c}") for c in "ٹڈڑںہۂ"),
+        # The kaf alone does in a name with ی or ے: Pashto writes ي with them.
+        ("بان\u0643 مل\u06cc", "بان\u06a9 مل\u06cc"),
+        *((f"\u0643\u064a {c}", f"\u06a9\u064a {c}") for c in "یےۓ"),
+        # ...and in a word with a Persian letter, but not in the next word.
+        ("پا\u0643ستان", "پا\u06a9ستان"),
+        *((f"\u0643\u064a{c} \u0643", f"\u06a9\u064a{c} \u0643") for c in "پچژگ"),
+        ("شر\u0643ة گوگل", "شر\u0643ة گوگل"),
+        # Uyghur writes the Arabic kaf with those letters.
+        ("ناۋا\u064a \u0643وچا", "ناۋا\u064a \u0643وچا"),
+        *((f"\u0643وچا {c}", f"\u0643وچا {c}") for c in "ىېەۆۇۈڭۋ"),
+        # A name that shows nothing keeps the Arabic letters.
+        ("مل\u0643 عل\u064a", "مل\u0643 عل\u064a"),
         # One standing alone, or between spaces, stays: nothing joins it.
         ("ـ", "ـ"),
         ("ابن ـ سينا", "ابن ـ سينا"),
@@ -244,6 +264,13 @@ _GUILLEMET_PIECES = ["A", "1", ".", " ", '"', "“", "《", "«", "»"]
 # filters), a space, a quote and a Chinese character.
 _INVISIBLE_PIECES = ["A", "1", ".", " ", '"', "苹", "\u200b", "\u200f", "\u00ad"]
 
+# The Arabic kaf and yeh next to their Urdu and Persian letters, a letter of
+# each kind the rule looks for (Urdu, Persian, Uyghur), a space and a quote.
+_KAF_AND_YEH_PIECES = [
+    *("\u0643", "\u06a9", "\u064a", "\u06cc", "\u0679", "\u067e", "\u06d0"),
+    *(" ", '"'),
+]
+
 
 def _generated_names(pieces):
     for length in range(1, 5):
@@ -261,6 +288,7 @@ def _generated_names(pieces):
         _GUILLEMET_PIECES,
         _COMBINING_PIECES,
         _INVISIBLE_PIECES,
+        _KAF_AND_YEH_PIECES,
     ],
     ids=[
         "quotes",
@@ -270,6 +298,7 @@ def _generated_names(pieces):
         "guillemets",
         "combining",
         "invisible",
+        "kaf_and_yeh",
     ],
 )
 def test_the_second_pass_only_merges_names(pieces):
