@@ -570,13 +570,12 @@ class MinerURawClient:
             return
 
         # Move the critical file first; then hoist sibling files/dirs that
-        # don't already exist at raw_dir root.
+        # don't already exist at raw_dir root. Colliding directories are merged
+        # so a root images/ dir doesn't hide images referenced by the hoisted
+        # content_list.json.
         shutil.move(str(candidate), str(raw_dir / CONTENT_LIST_FILENAME))
         for entry in list(source_dir.iterdir()):
-            target = raw_dir / entry.name
-            if target.exists():
-                continue
-            shutil.move(str(entry), str(target))
+            _hoist_sibling(entry, raw_dir / entry.name)
 
         # Best-effort cleanup of the now-empty parse subtree.
         cursor = source_dir
@@ -716,6 +715,25 @@ def _select_official_extract_result(
         str(dict_results[0].get("file_name") or dict_results[0].get("name") or ""),
     )
     return dict_results[0]
+
+
+def _hoist_sibling(entry: Path, target: Path) -> None:
+    """Move ``entry`` to ``target``, merging children of colliding directories.
+
+    Existing root files win over colliding siblings: only two directories are
+    merged recursively, children whose own target exists are left in place.
+    """
+    if not target.exists():
+        shutil.move(str(entry), str(target))
+        return
+    if not (entry.is_dir() and target.is_dir()):
+        return
+    for child in list(entry.iterdir()):
+        _hoist_sibling(child, target / child.name)
+    try:
+        entry.rmdir()
+    except OSError:
+        pass
 
 
 def _select_content_list_candidate(

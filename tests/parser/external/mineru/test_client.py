@@ -249,6 +249,22 @@ def _multi_doc_mineru_zip() -> bytes:
     return buf.getvalue()
 
 
+def _colliding_images_mineru_zip() -> bytes:
+    """Zip with a root images/ dir and a nested parse subtree's images/."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("images/root.png", b"\x89PNGroot")
+        zf.writestr(
+            "demo/auto/demo_content_list.json",
+            json.dumps(
+                [{"type": "image", "img_path": "images/img_001.png"}],
+                ensure_ascii=False,
+            ),
+        )
+        zf.writestr("demo/auto/images/img_001.png", b"\x89PNGnested")
+    return buf.getvalue()
+
+
 # ---------------------------------------------------------------------------
 # official mode: signed upload + batch poll + full_zip_url
 # ---------------------------------------------------------------------------
@@ -963,6 +979,45 @@ async def test_client_multi_doc_zip_picks_source_stem(
     assert (raw / "images" / "img_001.png").read_bytes() == b"\x89PNGmulti"
     assert not (raw / "demo").exists()
     assert (raw / "other" / "auto" / "other_content_list.json").is_file()
+
+
+class _LocalCollidingImagesDispatcher(_LocalDispatcher):
+    def get(self, url: str, **_: Any) -> _FakeResponse:
+        if url == "http://127.0.0.1:8000/tasks/L-1/result":
+            return _FakeResponse(
+                content=_colliding_images_mineru_zip(),
+                headers={"Content-Type": "application/zip"},
+            )
+        return super().get(url)
+
+
+@pytest.mark.offline
+async def test_client_colliding_images_dir_is_merged_on_hoist(
+    tmp_path: Path,
+    fake_httpx: type,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A root images/ dir must not shadow the nested parse subtree's images/.
+
+    The hoisted content_list.json references images/img_001.png at the raw root,
+    so that image has to be merged into the existing root images/ dir.
+    """
+    monkeypatch.setenv("MINERU_API_MODE", "local")
+    monkeypatch.setenv("MINERU_LOCAL_ENDPOINT", "http://127.0.0.1:8000")
+    monkeypatch.setenv("MINERU_POLL_INTERVAL_SECONDS", "0")
+
+    src = tmp_path / "demo.pdf"
+    src.write_bytes(b"PDF" * 50)
+    raw = tmp_path / "demo.mineru_raw"
+    raw.mkdir()
+
+    _CURRENT.dispatcher = _LocalCollidingImagesDispatcher()
+    await MinerURawClient().download_into(raw, src)
+
+    content_list = json.loads((raw / "content_list.json").read_text())
+    assert content_list[0]["img_path"] == "images/img_001.png"
+    assert (raw / "images" / "root.png").read_bytes() == b"\x89PNGroot"
+    assert (raw / "images" / "img_001.png").read_bytes() == b"\x89PNGnested"
 
 
 # ---------------------------------------------------------------------------
