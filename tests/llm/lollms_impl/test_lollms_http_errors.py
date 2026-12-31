@@ -17,6 +17,7 @@ from tenacity import wait_none
 
 from lightrag.llm.lollms import (
     InvalidResponseError,
+    _embed_one,
     lollms_embed,
     lollms_model_if_cache,
 )
@@ -28,6 +29,7 @@ pytestmark = pytest.mark.offline
 def _no_backoff(monkeypatch):
     """Drop the 4s/8s sleeps; the request count is what these tests assert."""
     monkeypatch.setattr(lollms_model_if_cache.retry, "wait", wait_none())
+    monkeypatch.setattr(_embed_one.retry, "wait", wait_none())
 
 
 @asynccontextmanager
@@ -94,7 +96,7 @@ async def test_stream_raises_before_yielding_the_error_body():
 async def test_embedding_raises_before_parsing_the_body(
     api_key, expected_authorization
 ):
-    """The status blocks a valid vector body; the raw auth header is pinned."""
+    """The status blocks a valid vector body; transient 503 retries with the same auth header."""
     async with _error_server(503, '{"vector": [1.0, 2.0]}') as (
         base_url,
         auth_headers,
@@ -103,7 +105,71 @@ async def test_embedding_raises_before_parsing_the_body(
             await lollms_embed.func(["hello"], base_url=base_url, api_key=api_key)
 
     assert exc_info.value.status == 503
-    assert auth_headers == [expected_authorization]
+    assert auth_headers == [expected_authorization] * 3
+
+
+async def test_embedding_fails_fast_on_permanent_status():
+    async with _error_server(401, '{"vector": [1.0, 2.0]}') as (
+        base_url,
+        auth_headers,
+    ):
+        with pytest.raises(ClientResponseError) as exc_info:
+            await lollms_embed.func(["hello"], base_url=base_url)
+
+    assert exc_info.value.status == 401
+    assert len(auth_headers) == 1
+
+
+async def test_embedding_retries_only_the_failed_text_in_batch():
+    """A transient 503 on the second text retries only that text, not the first."""
+    seen: list[str] = []
+    fail_second = True
+
+    async def respond(request):
+        nonlocal fail_second
+        payload = await request.json()
+        text = payload["text"]
+        seen.append(text)
+        if text == "second" and fail_second:
+            fail_second = False
+            return web.Response(status=503, text="temporarily unavailable")
+        vec = [1.0, 0.0] if text == "first" else [0.0, 1.0]
+        return web.json_response({"vector": vec})
+
+    app = web.Application()
+    app.router.add_post("/api/lollms_embed", respond)
+    async with TestServer(app) as server:
+        result = await lollms_embed.func(
+            ["first", "second"], base_url=str(server.make_url("/api/"))
+        )
+
+    assert seen == ["first", "second", "second"]
+    assert result.tolist() == [[1.0, 0.0], [0.0, 1.0]]
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_msg"),
+    [
+        pytest.param(
+            '{"status": false, "error": "Vectorizer not loaded"}',
+            "Vectorizer not loaded",
+            id="error-message",
+        ),
+        pytest.param('{"status": false}', "status=false", id="no-error-field"),
+        pytest.param("null", "no vectorizer", id="null-body"),
+        pytest.param('{"ok": true}', "malformed embedding", id="missing-vector"),
+        pytest.param('{"vector": []}', "malformed embedding", id="empty-vector"),
+        pytest.param("not json", "non-JSON", id="non-json"),
+    ],
+)
+async def test_embedding_raises_invalid_response_without_retrying(
+    payload, expected_msg
+):
+    async with _error_server(200, payload) as (base_url, auth_headers):
+        with pytest.raises(InvalidResponseError, match=expected_msg):
+            await lollms_embed.func(["hello"], base_url=base_url)
+
+    assert len(auth_headers) == 1
 
 
 async def _generate(base_url, stream):

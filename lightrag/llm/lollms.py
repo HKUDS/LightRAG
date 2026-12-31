@@ -23,7 +23,15 @@ from tenacity import (
 from typing import Any, List, Union
 import numpy as np
 
-from lightrag.llm._aiohttp_retry import is_transient_aiohttp_error
+from lightrag.llm._aiohttp_retry import (
+    aiohttp_retry_after,
+    is_aiohttp_rate_limit_error,
+    is_transient_aiohttp_error,
+)
+from lightrag.llm._rate_limit_retry import (
+    RateLimitAwareRetry,
+    embedding_rate_limit_budget,
+)
 from lightrag.llm_roles import apply_llm_timeout
 from lightrag.utils import (
     embedding_timeout,
@@ -268,6 +276,58 @@ async def lollms_model_complete(
     )
 
 
+# A throughput 429 is waited out within the call's embedding timeout (the
+# shared schedule in lightrag.llm._rate_limit_retry); every other transient
+# error gets three attempts.
+_EMBED_RETRY = RateLimitAwareRetry(
+    wait_exponential(multiplier=1, min=4, max=60),
+    embedding_rate_limit_budget,
+    is_rate_limit=is_aiohttp_rate_limit_error,
+    retry_after=aiohttp_retry_after,
+)
+
+
+@retry(
+    stop=_EMBED_RETRY.stop,
+    wait=_EMBED_RETRY.wait,
+    retry=retry_if_exception(is_transient_aiohttp_error),
+    reraise=True,
+)
+async def _embed_one(
+    session: aiohttp.ClientSession, embed_url: str, text: str
+) -> list[float]:
+    async with session.post(embed_url, json={"text": text}) as response:
+        try:
+            result = await response.json(content_type=None)
+        except ValueError as exc:
+            raise InvalidResponseError(
+                "LoLLMs server returned a non-JSON embedding response"
+            ) from exc
+    if result is None:
+        raise InvalidResponseError(
+            "LoLLMs server returned no embedding (null body: no vectorizer is loaded)"
+        )
+    if isinstance(result, dict) and result.get("status") is False:
+        error = result.get("error")
+        detail = str(error).strip() if error is not None else ""
+        message = (
+            f"LoLLMs server returned an error: {detail}"
+            if detail
+            else "LoLLMs server returned an error (status=false)"
+        )
+        raise InvalidResponseError(message)
+    if (
+        not isinstance(result, dict)
+        or not isinstance(result.get("vector"), list)
+        or not result["vector"]
+    ):
+        raise InvalidResponseError(
+            "LoLLMs server returned a malformed embedding response: "
+            "expected a JSON object with a non-empty 'vector' list"
+        )
+    return result["vector"]
+
+
 @wrap_embedding_func_with_attrs(
     embedding_dim=1024, max_token_size=8192, model_name="lollms_embedding_model"
 )
@@ -276,6 +336,11 @@ async def lollms_embed(
 ) -> np.ndarray:
     """
     Generate embeddings for a list of texts using lollms server.
+
+    Each text request retries transient transport and HTTP failures (408, 409,
+    429 with Retry-After, 5xx, connection errors, timeouts) without re-sending
+    earlier texts that already succeeded. HTTP 200 error envelopes or malformed
+    payloads raise :class:`InvalidResponseError` without retrying.
 
     Args:
         texts: List of strings to embed
@@ -305,12 +370,6 @@ async def lollms_embed(
         session_kwargs["timeout"] = aiohttp.ClientTimeout(total=timeout)
     embed_url = f"{str(base_url).rstrip('/')}/lollms_embed"
     async with aiohttp.ClientSession(**session_kwargs) as session:
-        embeddings = []
-        for text in texts:
-            request_data = {"text": text}
-
-            async with session.post(embed_url, json=request_data) as response:
-                result = await response.json()
-                embeddings.append(result["vector"])
+        embeddings = [await _embed_one(session, embed_url, text) for text in texts]
 
         return np.array(embeddings)
