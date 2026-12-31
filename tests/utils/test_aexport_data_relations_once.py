@@ -49,3 +49,32 @@ async def test_undirected_relation_is_exported_once(tmp_path: Path) -> None:
     )
     assert exported == [("ALICE", "BOB"), ("BOB", "CAROL")]
     assert {row["source_id"] for row in rows} == {"chunk-1", "chunk-2"}
+
+
+@pytest.mark.asyncio
+async def test_self_loop_relation_is_exported_once(tmp_path: Path) -> None:
+    """A legacy self-loop is listed once, not hidden by the pair probe.
+
+    Ingress refuses self-loops, but a graph that still holds one must stay
+    visible in listings so it can be found and removed (the contract on
+    ``BaseGraphStorage.get_node_edges``); the export is such a listing.
+    """
+    graph = nx.Graph()
+    graph.add_edge("ALICE", "ALICE", description="self", source_id="chunk-self")
+    graph.add_edge("ALICE", "BOB", description="knows", source_id="chunk-1")
+    output = tmp_path / "export.csv"
+
+    await aexport_data(
+        make_networkx_storage(graph),
+        NullVdb(),
+        NullVdb(),
+        str(output),
+        file_format="csv",
+    )
+
+    rows = _relation_rows(output)
+    exported = sorted(
+        tuple(sorted((row["src_entity"], row["tgt_entity"]))) for row in rows
+    )
+    assert exported == [("ALICE", "ALICE"), ("ALICE", "BOB")]
+    assert {row["source_id"] for row in rows} == {"chunk-self", "chunk-1"}

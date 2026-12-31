@@ -5717,9 +5717,12 @@ async def aexport_data(
     # --- Relations ---
     # Relations are undirected: has_edge(a, b) and has_edge(b, a) answer for
     # the same edge, so probe each unordered pair once. Probing ordered pairs
-    # exported every relation twice, once per orientation.
+    # exported every relation twice, once per orientation. The pair (a, a)
+    # is included: a self-loop must not be in the store, but a legacy graph
+    # that still holds one must export it once rather than hide it, matching
+    # the edge-listing contract in ``BaseGraphStorage.get_node_edges``.
     for src_index, src_entity in enumerate(all_entities):
-        for tgt_entity in all_entities[src_index + 1 :]:
+        for tgt_entity in all_entities[src_index:]:
             edge_exists = await chunk_entity_relation_graph.has_edge(
                 src_entity, tgt_entity
             )
