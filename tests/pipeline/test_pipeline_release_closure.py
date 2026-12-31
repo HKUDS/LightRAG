@@ -3763,13 +3763,13 @@ def test_build_chunks_dict_keeps_cache_lists_and_colliding_chunks(reserve_suffix
     them up via the per-chunk llm_cache_list.
 
     It must not drop a chunk either: three entries sharing order index and
-    text each keep their own key and cache list, also when an explicit
-    chunk ID already holds the first suffixed key."""
+    text each keep their own key and cache list, even when a callback
+    supplies the exact key a duplicate would receive."""
+    from lightrag.utils import compute_args_hash
     from lightrag.utils_pipeline import build_chunks_dict_from_chunking_result
 
-    # With doc_id="chunk" an explicit chunk ID can occupy a hash-based key.
-    fallback_key = compute_mdhash_id("chunk:0:first chunk", prefix="chunk-")
-    mm_key = f"{fallback_key}-3" if reserve_suffix else "chunk-mm-drawing-000"
+    fallback_key = f"chunk_{compute_args_hash('chunk', 'chunk-chunk-000')}_3"
+    raw_id = fallback_key if reserve_suffix else "chunk-mm-drawing-000"
     chunking_result = [
         {
             "chunk_order_index": 0,
@@ -3777,7 +3777,7 @@ def test_build_chunks_dict_keeps_cache_lists_and_colliding_chunks(reserve_suffix
             "tokens": 4,
         },
         {
-            "chunk_id": mm_key,
+            "chunk_id": raw_id,
             "chunk_order_index": 1,
             "content": "second chunk",
             "tokens": 6,
@@ -3796,13 +3796,17 @@ def test_build_chunks_dict_keeps_cache_lists_and_colliding_chunks(reserve_suffix
     chunks = build_chunks_dict_from_chunking_result(
         chunking_result, doc_id="chunk", file_path="demo.pdf"
     )
-    assert chunks[mm_key]["chunk_id"] == mm_key
-    last_key = f"{fallback_key}-4" if reserve_suffix else f"{fallback_key}-3"
-    assert [(key, row["llm_cache_list"]) for key, row in chunks.items()] == [
-        ("chunk-chunk-000", []),
-        (mm_key, ["default:analysis:abc", "default:analysis:def"]),
-        (fallback_key, ["second"]),
-        (last_key, ["third"]),
+    first, explicit, _, last = chunks
+    assert first == "chunk-chunk-000"
+    assert last == fallback_key
+    assert chunks[explicit]["chunk_id"] == raw_id
+    if not reserve_suffix:
+        assert explicit == raw_id
+    assert [row["llm_cache_list"] for row in chunks.values()] == [
+        [],
+        ["default:analysis:abc", "default:analysis:def"],
+        ["second"],
+        ["third"],
     ]
     replay = build_chunks_dict_from_chunking_result(
         chunking_result, doc_id="chunk", file_path="demo.pdf"

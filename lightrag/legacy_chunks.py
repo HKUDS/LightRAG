@@ -1,7 +1,8 @@
-"""Workspace ownership check for content-keyed pipeline chunks written before upgrade."""
+"""Ownership checks for pipeline chunks written before upgrade."""
 
 import re
 from collections import defaultdict
+from collections.abc import Collection
 
 from lightrag.base import DocStatus
 from lightrag.config_store import (
@@ -108,7 +109,42 @@ async def scan_manifests(rag):
     return docs, owners
 
 
+async def guard_legacy_chunk_prefixes(
+    rag, doc_id: str, chunk_ids: Collection[str]
+) -> None:
+    """Refuse to overwrite or purge another document's old callback chunks."""
+    # Old callbacks wrote doc_id + "-" + chunk_id. Only prefixes ending at
+    # a hyphen can be other owners, even for a key that looks positional.
+    # The physical row knows only the last writer. Check both directions
+    # against manifests, independently of the content-hash verification.
+    prefix = f"{doc_id}-"
+    keys = {key for key in chunk_ids if key.startswith(prefix)}
+    candidates = {
+        key[: match.start()]
+        for key in keys
+        for match in re.finditer("-", key)
+        if match.start() > 0 and match.start() != len(doc_id)
+    }
+    if not candidates:
+        return
+    docs = await rag.doc_status.get_full_docs_by_ids(sorted(candidates), strict=True)
+    for owner, status in docs.items():
+        manifest = doc_status_field(status, "chunks_list", None)
+        if manifest is None:
+            continue
+        if not isinstance(manifest, list):
+            raise ValueError(f"Invalid chunk manifest on {owner}")
+        shared = keys.intersection(manifest)
+        if shared:
+            raise SharedChunkConflict(
+                f"Chunk {min(shared)} for {doc_id} is claimed by {owner}. "
+                "Restore a consistent backup or re-index the original documents "
+                "in a clean workspace."
+            )
+
+
 async def guard_legacy_purge(rag, doc_id, chunk_ids):
+    await guard_legacy_chunk_prefixes(rag, doc_id, chunk_ids)
     legacy = {key for key in chunk_ids if LEGACY_ID.fullmatch(key)}
     if not legacy:
         return

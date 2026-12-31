@@ -90,6 +90,7 @@ from lightrag.chunker.registry import (
     invoke_chunker,
 )
 from lightrag.kg.pipeline_ingress import PipelineIngressMessage
+from lightrag.legacy_chunks import guard_legacy_chunk_prefixes
 from lightrag.operate import collect_chunk_kg_refs, merge_nodes_and_edges
 from lightrag.parser.base import ParseContext
 from lightrag.parser.exceptions import (
@@ -5780,9 +5781,13 @@ class _PipelineMixin:
                         backfill_chunk_sidecars, chunking_result, blocks_path
                     )
 
-                chunks = build_chunks_dict_from_chunking_result(
+                pending_chunks = build_chunks_dict_from_chunking_result(
                     chunking_result, doc_id=doc_id, file_path=file_path
                 )
+                # A failed attempt snapshots `chunks` into its manifest. Never
+                # let it claim keys the ownership check refused to write.
+                await guard_legacy_chunk_prefixes(self, doc_id, pending_chunks)
+                chunks = pending_chunks
 
                 if not chunks:
                     logger.warning("No document chunks to process")
