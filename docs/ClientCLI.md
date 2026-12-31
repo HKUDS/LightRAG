@@ -75,6 +75,13 @@ To inspect raw retrieval results, use `lightrag retrieve`. It accepts
 parts of the retrieved context (`max_entity_tokens` and `max_relation_tokens` on
 `LightRAGClient.retrieve()`).
 
+To see where a chunk drops out of the results, run
+`lightrag retrieve "graph indexing" --include-retrieval-diagnostics` or pass
+`include_retrieval_diagnostics=True` to `LightRAGClient.retrieve()`.
+When retrieval runs, `metadata.retrieval_diagnostics` shows which chunk IDs
+survived each stage of that query. See [Retrieval Stage Diagnostics](LightRAG-API-Server.md#retrieval-stage-diagnostics)
+for the response format and how to interpret missing or empty stages.
+
 Both commands accept repeatable `--hl-keyword` and `--ll-keyword` options
 (`hl_keywords` and `ll_keywords` on the Python methods). Each supplied
 keyword, response type, and user prompt must contain a non-whitespace

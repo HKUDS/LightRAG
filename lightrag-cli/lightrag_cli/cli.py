@@ -194,6 +194,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_ret.add_argument("--max-entity-tokens", type=int, default=None)
     p_ret.add_argument("--max-relation-tokens", type=int, default=None)
     p_ret.add_argument("--max-total-tokens", type=int, default=None)
+    p_ret.add_argument(
+        "--include-retrieval-diagnostics",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Include the chunk IDs retained at each retrieval stage",
+    )
 
     # graph
     p_graph = subparsers.add_parser("graph", help="Inspect the knowledge graph")
@@ -598,6 +604,7 @@ async def dispatch_command(
             max_entity_tokens=args.max_entity_tokens,
             max_relation_tokens=args.max_relation_tokens,
             max_total_tokens=args.max_total_tokens,
+            include_retrieval_diagnostics=args.include_retrieval_diagnostics,
         )
         return DispatchOutcome(await client.retrieve(args.query, **kwargs))
 

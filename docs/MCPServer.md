@@ -42,7 +42,7 @@ All tools delegate directly to `lightrag_cli.LightRAGClient` and mirror the CLI 
 | `lightrag_status` | No | Server health, document status counts, and pipeline summary (`full=true` for raw output) |
 | `lightrag_pipeline` | No | Indexing pipeline state. Set `history` to a positive integer for the last N messages. Omit it or pass `0` to leave history out of the compact view. Use `full=true` for the raw response. |
 | `lightrag_query` | No | Synthesized answer with references (`mix`, `local`, `global`, `hybrid`, `naive`, `bypass`) |
-| `lightrag_retrieve` | No | Raw entities, relationships, chunks, and references via `/query/data` |
+| `lightrag_retrieve` | No | Raw entities, relationships, chunks, and references via `/query/data`. Set `include_retrieval_diagnostics=true` to see the chunk IDs retained at each stage in `metadata.retrieval_diagnostics`. |
 | `lightrag_graph_search` | No | Fuzzy-search canonical entity labels |
 | `lightrag_graph_subgraph` | No | Fetch a connected subgraph around an entity label |
 | `lightrag_documents_list` | No | Paginated document listing with status filters and sorting |

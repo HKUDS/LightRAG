@@ -241,7 +241,8 @@ def create_mcp_server(
         description=(
             "Retrieve raw entities, relationships, text chunks, and source "
             "references via /query/data without invoking LightRAG's answering "
-            "LLM."
+            "LLM. Set include_retrieval_diagnostics to see which chunk IDs "
+            "survive each retrieval stage."
         ),
         annotations=read_only,
     )
@@ -256,6 +257,7 @@ def create_mcp_server(
         max_entity_tokens: int | None = None,
         max_relation_tokens: int | None = None,
         max_total_tokens: int | None = None,
+        include_retrieval_diagnostics: bool | None = None,
     ) -> dict[str, Any]:
         kwargs = _omit_none(
             mode=mode,
@@ -267,6 +269,7 @@ def create_mcp_server(
             max_entity_tokens=max_entity_tokens,
             max_relation_tokens=max_relation_tokens,
             max_total_tokens=max_total_tokens,
+            include_retrieval_diagnostics=include_retrieval_diagnostics,
         )
         return await _run_call(_get_client().retrieve(query, **kwargs))
 
