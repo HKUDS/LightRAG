@@ -1221,6 +1221,71 @@ async def test_reprocess_clears_stale_chunk_list_after_purge(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stop_at", ["extraction", "completed_journal"])
+@pytest.mark.parametrize("then", ["retry", "delete"])
+async def test_a_rerun_that_stops_after_its_resume_purge_is_not_refused(
+    tmp_path, stop_at, then
+):
+    """A rerun that fails between its resume purge and the merge stays usable.
+
+    The purge took both anchors and the journal was retired (or lost with the
+    FAILED write), while ``kg_write_state`` stayed ``graph_mutation_started``:
+    every later retry and deletion was refused. The test above lets its rerun
+    succeed, so it never stands in that window.
+    """
+    rag = await _build_rag(tmp_path, f"dfc-{uuid4().hex[:8]}")
+    try:
+        doc_id = await _ingest(rag)
+        fired: list[str] = []
+        original_extract = rag._process_extract_entities
+        original_write_phase = rag._write_kg_purge_phase
+
+        async def failing_extract(*args, **kwargs):
+            fired.append("extraction")
+            raise RuntimeError("LLM unavailable")
+
+        async def failing_write_phase(doc_id, phase, **kwargs):
+            if phase == KG_PURGE_PHASE_COMPLETED:
+                fired.append("completed_journal")
+                raise RuntimeError("doc_status unavailable")
+            await original_write_phase(doc_id, phase, **kwargs)
+
+        if stop_at == "extraction":
+            rag._process_extract_entities = failing_extract
+        else:
+            rag._write_kg_purge_phase = failing_write_phase
+        await rag.doc_status.update_doc_status_fields(
+            doc_id, {"status": DocStatus.PENDING}
+        )
+        await rag.apipeline_process_enqueue_documents()
+        rag._process_extract_entities = original_extract
+        rag._write_kg_purge_phase = original_write_phase
+
+        assert fired == [stop_at]
+        row = await rag.doc_status.get_by_id(doc_id)
+        assert row["status"] == DocStatus.FAILED
+        assert row["chunks_list"]
+        assert (
+            row["metadata"][KG_WRITE_STATE_METADATA_KEY]
+            == KG_WRITE_STATE_GRAPH_MUTATION_STARTED
+        )
+
+        if then == "retry":
+            await request_failed_retry(rag)
+            await rag.apipeline_process_enqueue_documents()
+            row = await rag.doc_status.get_by_id(doc_id)
+            assert row["status"] == DocStatus.PROCESSED, row
+            assert await rag.chunk_entity_relation_graph.get_node("ALICE")
+        else:
+            result = await rag.adelete_by_doc_id(doc_id)
+            assert result.status == "success", result.message
+            assert await rag.doc_status.get_by_id(doc_id) is None
+            assert await rag.chunk_entity_relation_graph.get_node("ALICE") is None
+    finally:
+        await rag.finalize_storages()
+
+
+@pytest.mark.asyncio
 async def test_anchorless_certification_reads_doc_status_strictly(tmp_path):
     """The certification is a proof of absence, so its enumeration must be
     complete-or-raise.

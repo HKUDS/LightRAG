@@ -571,7 +571,8 @@ class _AdminHoldCeiling:
 #   prepared          — proof verified, journal durable, NOTHING deleted yet
 #   derived_committed — graph/vector/tracking contributions repaired or removed
 #   anchors_pending   — chunks deleted too; only the anchor rows remain
-#   completed         — anchors deleted; the caller's finalization is all that's left
+#   completed         — anchors deleted (a resume purge empties them instead); the
+#                       caller's finalization is all that's left
 # Only phases at/after ``derived_committed`` are proof in their own right: they
 # are the ones that may legitimately have removed the anchors.
 _KG_PURGE_PHASE_ORDER: tuple[str, ...] = (
@@ -7689,6 +7690,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         doc_id: str,
         chunk_ids: list[str],
         *,
+        keep_empty_anchors: bool = False,
         pipeline_status: dict,
         pipeline_status_lock: Any,
     ) -> None:
@@ -7697,7 +7699,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         Thin wrapper over :py:meth:`_purge_kg_contributions` in whole-document
         mode: candidates are discovered from the per-doc ``full_entities`` /
         ``full_relations`` recovery rows and those rows are deleted at the
-        end. See the primitive for the detailed contract.
+        end, or emptied with ``keep_empty_anchors``. See the primitive for the
+        detailed contract.
 
         Used by:
             - The pipeline resume branch in ``process_document`` when a
@@ -7711,6 +7714,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         await self._purge_kg_contributions(
             doc_id,
             chunk_ids,
+            keep_empty_anchors=keep_empty_anchors,
             pipeline_status=pipeline_status,
             pipeline_status_lock=pipeline_status_lock,
         )
@@ -8102,6 +8106,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         candidate_relations: list[tuple[str, str]] | None = None,
         patch_only: bool = False,
         stamp_deleting: bool = False,
+        keep_empty_anchors: bool = False,
         rebuild_policy: Literal["best_effort", "rollback"] = "best_effort",
         pipeline_status: dict,
         pipeline_status_lock: Any,
@@ -8152,7 +8157,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                intermediate failure keeps the recovery anchors and stays
                retryable. A patch rollback must NOT drop the base
                document's recovery rows — the document keeps owning its
-               previously committed contributions.
+               previously committed contributions. ``keep_empty_anchors``
+               (the resume purge, which keeps the document) empties the two
+               rows instead of deleting them.
 
         Does NOT touch:
             - ``doc_status`` / ``full_docs`` records — caller manages those.
@@ -8339,22 +8346,34 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 chunk_count=len(chunk_ids),
             )
 
-        # ---- 8. Delete per-doc full_entities / full_relations index rows ----
+        # ---- 8. Delete or empty per-doc full_entities / full_relations rows ----
         # LAST, so every intermediate purge failure keeps the recovery
         # anchors and stays retryable. Patch-only rollback keeps the base
         # document's recovery rows: the document still owns its previously
         # committed contributions.
         if not patch_only:
             try:
-                await self.full_entities.delete([doc_id])
-                await self.full_relations.delete([doc_id])
+                if keep_empty_anchors:
+                    # The document stays and keeps its kg_write_state. With the
+                    # rows gone, a failure before the next merge writes them
+                    # again leaves chunks with no proof, and every later retry
+                    # and deletion is refused.
+                    await self.full_entities.upsert(
+                        {doc_id: {"entity_names": [], "count": 0}}
+                    )
+                    await self.full_relations.upsert(
+                        {doc_id: {"relation_pairs": [], "count": 0}}
+                    )
+                else:
+                    await self.full_entities.delete([doc_id])
+                    await self.full_relations.delete([doc_id])
                 await self._flush_storages([self.full_entities, self.full_relations])
             except Exception as e:
                 logger.error(
-                    f"[purge] Failed to delete full_entities/full_relations rows for {doc_id}: {e}"
+                    f"[purge] Failed to clear full_entities/full_relations rows for {doc_id}: {e}"
                 )
                 raise _PurgeStageError(
-                    f"Failed to delete from full_entities/full_relations: {e}",
+                    f"Failed to clear full_entities/full_relations: {e}",
                     stage="delete_doc_graph_metadata",
                 ) from e
 

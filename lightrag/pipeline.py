@@ -6128,6 +6128,7 @@ class _PipelineMixin:
         await self._purge_doc_chunks_and_kg(
             doc_id,
             stored_chunk_ids,
+            keep_empty_anchors=True,
             pipeline_status=pipeline_status,
             pipeline_status_lock=pipeline_status_lock,
         )
