@@ -95,7 +95,7 @@ describe('useLightragGraph', () => {
       id: `${source}-${target}`, source, target, type: 'DIRECTED', properties: { keywords }
     })
     const queryGraphs = spyOn(api, 'queryGraphs')
-      .mockResolvedValueOnce({ nodes: ['A', 'A-B', 'C'].map(node), edges: [] })
+      .mockResolvedValueOnce({ nodes: ['A', 'A-B', 'C'].map(node), edges: [edge('A', 'C', 'original')] })
       .mockResolvedValueOnce({
         nodes: ['A', 'A-B', 'C', 'B-C'].map(node),
         edges: [edge('A', 'B-C', 'first'), edge('A-B', 'C', 'second')]
@@ -112,15 +112,20 @@ describe('useLightragGraph', () => {
 
       act(() => useGraphStore.getState().triggerNodeExpand('A'))
       await waitFor(() => expect(rawEdges()).toEqual([
-        ['A', 'B-C', 'first'], ['A-B', 'C', 'second']
+        ['A', 'C', 'original'], ['A', 'B-C', 'first'], ['A-B', 'C', 'second']
       ]))
       const { sigmaGraph, rawGraph, updateEdgeAndSelect } = useGraphStore.getState()
-      expect(sigmaGraph?.size).toBe(2)
+      expect(sigmaGraph?.size).toBe(3)
+      expect(rawGraph?.getNode('C')?.degree).toBe(2)
 
-      const { dynamicId } = rawGraph!.edges[0]
+      const { dynamicId } = rawGraph!.edges[1]
       await act(() => updateEdgeAndSelect(dynamicId, 'A', 'B-C', 'keywords', 'edited'))
-      expect(rawEdges()).toEqual([['A', 'B-C', 'edited'], ['A-B', 'C', 'second']])
+      expect(rawEdges()).toEqual([['A', 'C', 'original'], ['A', 'B-C', 'edited'], ['A-B', 'C', 'second']])
       expect(sigmaGraph?.getEdgeAttribute(dynamicId, 'label')).toBe('edited')
+
+      act(() => useGraphStore.getState().triggerNodePrune('A'))
+      await waitFor(() => expect(sigmaGraph?.size).toBe(1))
+      expect(rawGraph?.getNode('C')?.degree).toBe(1)
     } finally {
       queryGraphs.mockRestore()
     }
