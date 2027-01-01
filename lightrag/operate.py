@@ -33,6 +33,7 @@ from lightrag.utils import (
     remove_invisible_format_characters,
     remove_exposed_outer_quotes,
     remove_spaces_next_to_chinese,
+    remove_spaces_next_to_late_han,
     remove_quotes_next_to_hangul,
     replace_araea_with_middle_dot,
     sanitize_and_normalize_extracted_text,
@@ -311,13 +312,17 @@ def _finalize_extracted_identifier(
     )
     # NFC can lengthen a few characters (U+0958 becomes two code points), so
     # the composed key is cut again. The invisible character rule only
-    # shortens, so it runs on that cut. Each step takes only the previous key.
-    return remove_invisible_format_characters(
-        _truncate_entity_identifier(
-            compose_unicode(finalized),
-            DEFAULT_ENTITY_NAME_MAX_LENGTH,
-            chunk_key,
-            identifier_role,
+    # shortens, so it runs on that cut, and the space rules for the Chinese
+    # characters after U+9FA5 only shorten too, so they run last. Each step
+    # takes only the previous key.
+    return remove_spaces_next_to_late_han(
+        remove_invisible_format_characters(
+            _truncate_entity_identifier(
+                compose_unicode(finalized),
+                DEFAULT_ENTITY_NAME_MAX_LENGTH,
+                chunk_key,
+                identifier_role,
+            )
         )
     )
 
