@@ -274,7 +274,9 @@ async def test_rebuild_single_relationship_keyword_deduplication_and_formatting(
     chunk_relationships = {
         "c1": {
             ("A", "B"): [
-                {"keywords": "AI, Machine Learning", "description": "rel desc 1"}
+                # A cached keyword list joined by the ideographic comma is
+                # split like an ASCII one.
+                {"keywords": "AI、Machine Learning", "description": "rel desc 1"}
             ]
         },
         "c2": {
