@@ -1255,7 +1255,7 @@ def _render_window(
             index_map.append(i)
             lines.append(line)
             continue
-        if used + cost + reserve > cap and index_map:
+        if used + cost + reserve > cap and (index_map or mandatory is not None):
             truncated = True
             if mandatory is None:
                 break  # multi-paragraph window: tail truncation
