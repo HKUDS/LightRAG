@@ -26,7 +26,7 @@ import io
 import json
 import subprocess
 import sys
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any
 
@@ -166,8 +166,8 @@ def test_cli_writes_sidecar_from_existing_raw_dir_with_doc_id_override(
     assert all(tid.startswith("tb-" + "a" * 32 + "-") for tid in tables)
 
 
-def _cp1252_stdout() -> io.TextIOWrapper:
-    # A redirected Windows stdout can encode café but not Chinese text.
+def _cp1252_stream() -> io.TextIOWrapper:
+    # A redirected Windows stream can encode café but not Chinese text.
     return io.TextIOWrapper(io.BytesIO(), encoding="cp1252", write_through=True)
 
 
@@ -178,7 +178,7 @@ def test_cli_custom_sidecar_parent_dir(tmp_path: Path) -> None:
     custom_parent.mkdir()
     _seed_raw_dir(custom_parent / "demo.pdf.docling_raw")
 
-    with redirect_stdout(_cp1252_stdout()) as stdout:
+    with redirect_stdout(_cp1252_stream()) as stdout:
         rc = main([str(source), "--engine", "docling", "-o", str(custom_parent)])
     assert rc == 0
     assert rb"\u62a5\u544a" in stdout.buffer.getvalue()
@@ -187,6 +187,20 @@ def test_cli_custom_sidecar_parent_dir(tmp_path: Path) -> None:
     assert not (tmp_path / "demo.pdf.parsed").exists()
     # Source file is preserved in place.
     assert source.is_file()
+
+
+def test_cli_invalid_docx_escapes_unencodable_error_path(tmp_path: Path) -> None:
+    source = tmp_path / "报告.docx"
+    source.touch()
+
+    with redirect_stderr(_cp1252_stream()) as stderr:
+        rc = main([str(source), "--engine", "native"])
+
+    assert rc == 1
+    err = stderr.buffer.getvalue()
+    assert b"not a valid DOCX" in err
+    assert rb"\u62a5\u544a.docx" in err
+    assert stderr.errors == "strict"
 
 
 def test_cli_missing_input_file_returns_error(
@@ -228,7 +242,7 @@ def test_cli_legacy_engine_prints_raw_summary(
     source = tmp_path / "notes.txt"
     source.write_text("hello world\ncafé 中文\n", encoding="utf-8")
 
-    with redirect_stdout(_cp1252_stdout()) as stdout:
+    with redirect_stdout(_cp1252_stream()) as stdout:
         rc = main([str(source), "--engine", "legacy"])
     assert rc == 0
     out = stdout.buffer.getvalue().decode("cp1252")

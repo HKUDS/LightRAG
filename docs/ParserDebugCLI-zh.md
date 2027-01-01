@@ -28,7 +28,7 @@ python -m lightrag.parser.cli <input_file> \
 | `--force-reparse` | 仅对外部服务引擎（`mineru` / `docling` 及继承 `ExternalParserBase` 的第三方引擎）生效：清空 raw 目录、强制重新下载与解析。默认行为是 raw 目录非空即复用。 |
 | `--preview N` | 解析完成后打印前 N 个 block 的预览（headings + 内容片段），默认 5；`0` 关闭。对无 sidecar 的引擎（如 `legacy`），改为打印解析文本的前 400 字符。 |
 
-如果输出编码无法表示摘要或预览中的某个字符，命令行会用反斜杠转义该字符，例如把 `中` 显示为 `\u4e2d`。磁盘上的文件仍保留原文。
+如果输出编码无法表示摘要、预览或 DOCX 内容错误消息中的某个字符，命令行会用反斜杠转义该字符，例如把 `中` 显示为 `\u4e2d`。磁盘上的文件仍保留原文。
 
 ## 输出目录布局
 

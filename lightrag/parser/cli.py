@@ -294,6 +294,9 @@ async def _run(args: argparse.Namespace) -> int:
             # content-limit violation so the server pipeline can fail just the
             # offending document. Preserve the friendly CLI UX: print the
             # formatted message and return a non-zero exit code, no traceback.
+            if hasattr(sys.stderr, "reconfigure"):
+                stack.callback(sys.stderr.reconfigure, errors=sys.stderr.errors)
+                sys.stderr.reconfigure(errors="backslashreplace")
             print(str(exc), file=sys.stderr)
             return 1
 
