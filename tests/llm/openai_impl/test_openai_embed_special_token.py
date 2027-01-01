@@ -9,19 +9,8 @@ regardless of length. Fixed by encoding the markers as ordinary text, which is
 what every other tokenizing path in the codebase already does via
 ``lightrag.utils.Tokenizer.encode``.
 
-Scope: the truncation block only runs where ``max_token_size`` actually arrives,
-i.e. direct library use (``LightRAG(embedding_func=openai_embed)``), because
-``EmbeddingFunc.__call__`` injects it only when the wrapped function's own
-signature declares the parameter. The API server wraps the binding in an
-``optimized_embedding_function`` whose signature does not, and
-``azure_openai_embed`` never forwards it either -- separate gaps, not covered
-here.
-
-The truncation itself (slice the token list, decode it back) is deliberately
-left as it was: it fills the budget exactly, which no character-prefix scheme
-can do, and its only artefact is at most one trailing U+FFFD when the cut lands
-inside a multi-byte code point -- pinned below, and negligible for an embedding
-vector.
+A cut inside a code point can leave a trailing U+FFFD. The decoded input
+must still fit the budget when the embedding service tokenizes it again.
 """
 
 from types import SimpleNamespace
@@ -108,8 +97,7 @@ async def test_oversized_text_containing_a_special_token(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Stability: these pass before and after the fix, and pin the properties that
-# the one-line change deliberately preserves.
+# The budget applies to the text sent to the API.
 # ---------------------------------------------------------------------------
 
 
@@ -129,21 +117,33 @@ async def test_truncation_still_fills_the_budget(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_cut_inside_a_code_point_costs_one_trailing_replacement(monkeypatch):
-    """The accepted artefact, bounded: at most one U+FFFD, only at the end.
-
-    Every token before the cut decodes to complete characters; only the code
-    point whose remaining bytes lived in the next token is lost. The result
-    still fits the budget, which is what the API cares about.
-    """
-    text = "hello world " * 10 + "\U0001f44d" * 5
-    budget = 24
-
+@pytest.mark.parametrize(
+    ("text", "budget", "prefix"),
+    [
+        pytest.param(
+            "hello world " * 10 + "\U0001f44d" * 5,
+            24,
+            "hello world " * 10 + "\U0001f44d",
+            id="split-emoji",
+        ),
+        # In cl100k_base the eighth token holds " ра" and the first
+        # byte of "д". Even without the replacement, " ра" takes two tokens.
+        pytest.param(f"{MARKER} радиус", 8, f"{MARKER} р", id="split-cyrillic"),
+        # The first token contains the Khmer coeng and part of the next
+        # letter. The coeng alone would need two tokens.
+        pytest.param("\u17d2\u1780", 1, "", id="no-whole-character-fits"),
+    ],
+)
+async def test_a_cut_inside_a_code_point_stays_within_budget(
+    monkeypatch, text, budget, prefix
+):
     (sent,) = await _embed(monkeypatch, [text], max_token_size=budget)
 
+    assert sent
     assert sent.count(REPLACEMENT) <= 1
     assert REPLACEMENT not in sent[:-1]
     assert _token_count(sent) <= budget
+    assert sent.removesuffix(REPLACEMENT) == prefix
 
 
 @pytest.mark.asyncio

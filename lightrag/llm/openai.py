@@ -1426,8 +1426,17 @@ async def openai_embed(
             # Tokenizer.encode does for every other tokenizing path.
             tokens = encoding.encode(text, disallowed_special=())
             if len(tokens) > max_token_size:
-                truncated_tokens = tokens[:max_token_size]
-                truncated_texts.append(encoding.decode(truncated_tokens))
+                truncated = encoding.decode(tokens[:max_token_size])
+                # A token may contain whole characters and part of the next.
+                # After decoding, even dropping the trailing replacement can
+                # leave too many tokens for the embeddings endpoint.
+                if truncated.endswith("\ufffd"):
+                    while len(encoding.encode_ordinary(truncated)) > max_token_size:
+                        truncated = truncated[:-1]
+                    # If no whole character fits, keep the single replacement
+                    # as for a split emoji. The API rejects empty strings.
+                    truncated = truncated or "\ufffd"
+                truncated_texts.append(truncated)
                 truncation_count += 1
                 logger.debug(
                     f"Text truncated from {len(tokens)} to {max_token_size} tokens"
