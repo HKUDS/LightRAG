@@ -2261,6 +2261,15 @@ def create_app(args):
         bedrock_aws_options = {}
         if role_binding == "bedrock":
             override_bedrock_aws_options = override_meta.get("bedrock_aws_options", {})
+            # A session token is valid only with the access key it was issued
+            # for, so a role that brings its own key pair must not inherit the
+            # base AWS_SESSION_TOKEN: AWS would reject every signed request.
+            role_has_own_keys = any(
+                override_meta.get(key)
+                or override_bedrock_aws_options.get(key)
+                or getattr(args, f"{attr}_{key}", None)
+                for key in ("aws_access_key_id", "aws_secret_access_key")
+            )
             bedrock_aws_options = {
                 "aws_region": override_meta.get("aws_region")
                 or override_bedrock_aws_options.get("aws_region")
@@ -2277,7 +2286,11 @@ def create_app(args):
                 "aws_session_token": override_meta.get("aws_session_token")
                 or override_bedrock_aws_options.get("aws_session_token")
                 or getattr(args, f"{attr}_aws_session_token", None)
-                or getattr(args, "aws_session_token", None),
+                or (
+                    None
+                    if role_has_own_keys
+                    else getattr(args, "aws_session_token", None)
+                ),
             }
 
         return {

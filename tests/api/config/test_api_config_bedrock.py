@@ -153,3 +153,48 @@ def test_bedrock_role_requires_complete_role_sigv4_pair(monkeypatch, bearer_toke
 
     with pytest.raises(ValueError, match="Bedrock role 'query' requires"):
         parse_args()
+
+
+# An STS session token only signs with the key it was issued for: a role with
+# its own pair must not pick up the base AWS_SESSION_TOKEN.
+@pytest.mark.parametrize(
+    ("role_keys", "expected"),
+    [
+        pytest.param(
+            ("AKIA_ROLE", "role-secret"),
+            ("AKIA_ROLE", "role-secret", None),
+            id="own-pair-drops-base-token",
+        ),
+        pytest.param(
+            None,
+            ("ASIA_BASE", "base-secret", "base-token"),
+            id="no-pair-inherits-base-credentials",
+        ),
+    ],
+)
+def test_bedrock_role_session_token_follows_its_key_pair(
+    prepare_startup, role_keys, expected
+):
+    access_key, secret_key = role_keys or (None, None)
+    startup = prepare_startup(
+        {
+            "AWS_ACCESS_KEY_ID": "ASIA_BASE",
+            "AWS_SECRET_ACCESS_KEY": "base-secret",
+            "AWS_SESSION_TOKEN": "base-token",
+            "AWS_BEARER_TOKEN_BEDROCK": None,
+            "EXTRACT_LLM_BINDING": "bedrock",
+            "EXTRACT_LLM_MODEL": "us.amazon.nova-lite-v1:0",
+            "EXTRACT_AWS_ACCESS_KEY_ID": access_key,
+            "EXTRACT_AWS_SECRET_ACCESS_KEY": secret_key,
+            "EXTRACT_AWS_SESSION_TOKEN": None,
+        }
+    )
+
+    role = startup.constructor_kwargs()["role_llm_configs"]["extract"]
+    aws = role.metadata["bedrock_aws_options"]
+
+    assert (
+        aws["aws_access_key_id"],
+        aws["aws_secret_access_key"],
+        aws["aws_session_token"],
+    ) == expected
