@@ -799,7 +799,7 @@ def gate_candidates(
         decisions.append(decision)
         admitted.add(i)
 
-    non_empty = len(para_indices)
+    non_empty = sum(1 for i in para_indices if _record_weight(records[i]) > 0)
     density = (len(decisions) / non_empty) if non_empty else 0.0
     return GateResult(
         decisions=decisions,

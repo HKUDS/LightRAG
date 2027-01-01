@@ -1339,6 +1339,67 @@ def test_cb1_extreme_sample_trips_breaker(monkeypatch, caplog) -> None:
     assert "outline-only fallback" in regate.getMessage()
 
 
+def _blank_density_records() -> list[ParagraphRecord]:
+    """4 outline headings interleaved with 6 non-TOC blank/placeholder paras.
+
+    Both blank shapes occur in real docs: an empty ``kind="para"`` spacer and
+    a ``<drawing/>`` placeholder line with zero visible source chars. Neither
+    is a statistical paragraph (``_stat_paragraphs`` drops them)."""
+    records: list[ParagraphRecord] = []
+    for i in range(4):
+        records.append(_para(f"第{i + 1}章 范围", size=12.0, outline_level=0))
+        records.append(_para("", size=12.0))
+        if i < 2:
+            records.append(_para("<drawing/>", size=12.0, visible_char_count=0))
+    assert len(records) == 10
+    return records
+
+
+# Considered test_zero_weight_placeholder_not_size_promoted and
+# test_outline_zero_weight_placeholder_demoted: each uses one placeholder
+# among long body and asserts candidacy only, so neither reaches a density
+# denominator that still counts blanks.
+def test_gate_density_denominator_excludes_blank_and_placeholder_paras() -> None:
+    """``GateResult.non_empty`` counts statistical paragraphs only, so blank
+    spacers and zero-visible-char placeholders must not deflate density."""
+    from lightrag.parser.docx.smart_heading.style_key import FsBase
+
+    records = _blank_density_records()
+    fs = FsBase(size_pt=12.0, dominant_ratio=1.0, confidence_high=True)
+    result = _gate(records, fs_base=fs)
+
+    assert len(result.decisions) == 4
+    assert result.non_empty == 4
+    assert result.density == pytest.approx(len(result.decisions) / 4)
+
+
+# Considered test_cb1_threshold_is_baseline_aware and
+# test_cb1_low_baseline_still_trips_same_density: their density denominators
+# are all real body paragraphs, so no blank-inflated denominator is present.
+def test_cb1_trips_on_blank_inflated_denominator(monkeypatch) -> None:
+    """With blanks out of the denominator, 4 headings / 4 statistical paras
+    is 100% dense and CB1 must engage; counting the 6 blanks as body (4/10)
+    silently withholds the trip."""
+    from lightrag.parser.docx.smart_heading.style_key import FsBase
+
+    monkeypatch.setenv("DOCX_SMART_DENSITY_MAX", "0.5")
+    monkeypatch.setenv("DOCX_SMART_MIN_INTER_HEADING_CHARS", "0")
+    records = _blank_density_records()
+    indices = list(range(len(records)))
+    fs = FsBase(size_pt=12.0, dominant_ratio=1.0, confidence_high=True)
+
+    result = gate_with_cb1(
+        records,
+        indices,
+        fs_base=fs,
+        strong_body=_stub_strong_body,
+        numbering_veto=_stub_no_veto,
+        caption_veto=_stub_no_caption,
+    )
+    assert result.non_empty == 4
+    assert result.cb1_reestimated or result.cb1_graduated_stages
+
+
 # ---------------------------------------------------------------------------
 # CB1 graduated demotion peels same-size candidates one evidence tier
 # at a time instead of the blanket re-estimation wiping every same-size heading.
