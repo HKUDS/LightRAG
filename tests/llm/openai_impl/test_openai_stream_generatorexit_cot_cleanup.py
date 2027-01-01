@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from lightrag.llm.openai import openai_complete_if_cache
+from lightrag.utils import is_truncated_response
 
 
 class _FakeOpenAIStream:
@@ -100,9 +101,9 @@ async def test_stream_closed_on_early_close_while_cot_open():
 @pytest.mark.offline
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "first_answer_chunk",
+    ("last_chunk", "last_output"),
     [
-        pytest.param({"content": "answer"}, id="answer_only"),
+        pytest.param({"content": "answer"}, "answer", id="answer_only"),
         # Gateways batch the last reasoning fragment and the first answer
         # fragment into one chunk. The open block must still be closed, or
         # the client receives "<think>" with no "</think>" and treats the
@@ -110,16 +111,21 @@ async def test_stream_closed_on_early_close_while_cot_open():
         # dropped: reasoning that arrives together with content is ignored.
         pytest.param(
             {"content": "answer", "reasoning_content": " tail"},
+            "answer",
             id="answer_with_reasoning_tail",
         ),
+        # The token limit stopped the model before any answer, but the caller
+        # already has the reasoning: the stream ends with the empty truncation
+        # marker instead of raising.
+        pytest.param({"finish_reason": "length"}, "", id="truncated_in_reasoning"),
     ],
 )
-async def test_stream_closed_after_full_consumption_with_cot(first_answer_chunk):
+async def test_stream_closed_after_full_consumption_with_cot(last_chunk, last_output):
     """Draining a COT stream to completion still closes stream and client."""
     stream = _FakeOpenAIStream(
         [
             _make_chunk(reasoning_content="thinking"),
-            _make_chunk(**first_answer_chunk),
+            _make_chunk(**last_chunk),
         ]
     )
     fake_client = _make_stream_client(stream)
@@ -136,7 +142,8 @@ async def test_stream_closed_after_full_consumption_with_cot(first_answer_chunk)
         )
         chunks = [chunk async for chunk in gen]
 
-    assert chunks == ["<think>", "thinking", "</think>", "answer"]
+    assert chunks == ["<think>", "thinking", "</think>", last_output]
+    assert is_truncated_response(chunks[-1]) is (last_output == "")
     stream.aclose.assert_awaited()
     fake_client.close.assert_awaited()
 
