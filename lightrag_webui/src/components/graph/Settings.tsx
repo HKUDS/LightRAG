@@ -382,7 +382,7 @@ export default function Settings() {
                     variant="ghost"
                     size="icon"
                     className="h-6 w-6 flex-shrink-0 hover:bg-muted text-muted-foreground hover:text-foreground"
-                    onClick={() => useSettingsStore.setState({ minEdgeSize: 1, maxEdgeSize: 5 })}
+                    onClick={() => useSettingsStore.setState({ minEdgeSize: 1, maxEdgeSize: 1 })}
                     type="button"
                     title={t('graphPanel.sideBar.settings.resetToDefault')}
                   >
