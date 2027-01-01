@@ -33,6 +33,10 @@ deleted) is pinned by ``tests/pipeline/test_graph_merge_rename_tracking_order.py
    deletion can remove an edge between the merge's ``get_node_edges`` and
    ``get_edge``; the merge used to crash with ``AttributeError`` after it had
    already written the target node.
+
+6. **An UNKNOWN placeholder type yields to a real one.** ``keep_first`` took
+   a source's placeholder over the target's extracted type. Not chunk
+   tracking, but this file holds the merge harness.
 """
 
 import pytest
@@ -298,3 +302,30 @@ async def test_merge_skips_an_edge_removed_after_it_was_listed():
         ("B", "C"): "chunk-b1"
     }
     assert rcs.data == rows
+
+
+@pytest.mark.parametrize(
+    ("types", "expected"),
+    [
+        pytest.param(
+            {"A": "UNKNOWN", "B": "ORG"}, "ORG", id="placeholder-yields-to-target"
+        ),
+        pytest.param(
+            {"A": "PERSON", "B": "ORG"}, "PERSON", id="real-source-type-kept-first"
+        ),
+        pytest.param(
+            {"A": "UNKNOWN", "B": "UNKNOWN"}, "UNKNOWN", id="only-placeholders"
+        ),
+    ],
+)
+async def test_merge_lets_a_placeholder_type_yield(types, expected):
+    """A is a relation endpoint never extracted as an entity (the UNKNOWN
+    placeholder), merged into the extracted B, e.g. by a rename with
+    allow_merge. As in _merge_nodes_then_upsert, the placeholder is no vote."""
+    graph = _MergeGraphStorage()
+    for name, entity_type in types.items():
+        graph.nodes[name]["entity_type"] = entity_type
+
+    await _run_merge(_KV(), source_entities=["A"], target_entity="B", graph=graph)
+
+    assert graph.nodes["B"].get("entity_type") == expected

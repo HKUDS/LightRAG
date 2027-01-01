@@ -2409,6 +2409,8 @@ When merging entities:
 - All relationships from source entities are redirected to the target entity
 - Duplicate relationships are intelligently merged
 - Self-relationships (loops) are prevented
+- An `UNKNOWN` entity type (the placeholder of a relation endpoint never
+  extracted as an entity) yields to a real type of another input
 - Source entities are removed after merging
 - Relationship attributes are merged, and each resulting weight is the larger
   of every input weight and the distinct merged real-source count
