@@ -28,6 +28,8 @@ python -m lightrag.parser.cli <input_file> \
 | `--force-reparse` | Effective only for external-service engines (`mineru` / `docling` and third-party engines subclassing `ExternalParserBase`): clears the raw directory and forces re-download and re-parse. By default, a non-empty raw directory is reused. |
 | `--preview N` | After parsing completes, prints a preview of the first N blocks (headings + content snippets). Default 5; `0` disables it. For engines without a sidecar (e.g. `legacy`), prints the first 400 characters of the extracted text instead. |
 
+If the output encoding cannot represent a character in the summary, preview, or a DOCX content error, the CLI prints a backslash escape for it (for example, `\u4e2d` for `中`). The files on disk keep the original text.
+
 ## Output Directory Layout
 
 Taking input `./inputs/workspace/sample.pdf` + the default sidecar parent directory (i.e., `./inputs/workspace/`) as an example:

@@ -294,16 +294,26 @@ async def _run(args: argparse.Namespace) -> int:
             # content-limit violation so the server pipeline can fail just the
             # offending document. Preserve the friendly CLI UX: print the
             # formatted message and return a non-zero exit code, no traceback.
+            if hasattr(sys.stderr, "reconfigure"):
+                stack.callback(sys.stderr.reconfigure, errors=sys.stderr.errors)
+                sys.stderr.reconfigure(errors="backslashreplace")
             print(str(exc), file=sys.stderr)
             return 1
 
-    blocks_path = result.get("blocks_path") or ""
-    if blocks_path:
-        _print_summary(Path(blocks_path), raw_dir, args.preview)
-    else:
-        # No sidecar (legacy / non-sidecar third-party engine): the result
-        # carries plain content, so summarize that instead of a blocks file.
-        _print_raw_summary(result, args.preview)
+    with ExitStack() as stack:
+        # A redirected stdout may not encode the path or preview. Escape only
+        # those characters and restore the caller's stream settings afterwards.
+        if hasattr(sys.stdout, "reconfigure"):
+            stack.callback(sys.stdout.reconfigure, errors=sys.stdout.errors)
+            sys.stdout.reconfigure(errors="backslashreplace")
+
+        blocks_path = result.get("blocks_path") or ""
+        if blocks_path:
+            _print_summary(Path(blocks_path), raw_dir, args.preview)
+        else:
+            # No sidecar (legacy / non-sidecar third-party engine): the result
+            # carries plain content, so summarize that instead of a blocks file.
+            _print_raw_summary(result, args.preview)
     return 0
 
 
