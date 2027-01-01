@@ -296,7 +296,7 @@ async def generic_rerank_api(
             ``top_n``; with chunking enabled it limits documents after
             aggregation instead, and neither limit is sent to the provider.
         response_format: Response format type ("standard" for Jina/Cohere, "aliyun" for Aliyun)
-        request_format: Request format type
+        request_format: Request payload format ("standard" or "aliyun").
         enable_chunking: Whether to chunk documents exceeding token limit
         max_tokens_per_doc: Maximum tokens per document for chunking
         timeout: Total request timeout in seconds for one attempt. None (the
@@ -317,8 +317,8 @@ async def generic_rerank_api(
             ``tenacity.RetryError``.
         TimeoutError: If an attempt exceeds ``timeout``; retried the same way.
         ValueError: If ``top_n`` is negative, ``extra_body["top_n"]`` is not a
-            non-negative integer with chunking enabled, or ``response_format``
-            is unsupported.
+            non-negative integer with chunking enabled, or the request or
+            response format is unsupported.
     """
     if not base_url:
         raise ValueError("Base URL is required")
@@ -326,6 +326,9 @@ async def generic_rerank_api(
     if top_n is not None and top_n < 0:
         # A negative slice stop would silently drop the last |top_n| results.
         raise ValueError(f"top_n must be non-negative, got {top_n}")
+
+    if request_format not in ("aliyun", "standard"):
+        raise ValueError(f"Unsupported request format: {request_format}")
 
     if response_format not in ("aliyun", "standard"):
         raise ValueError(f"Unsupported response format: {response_format}")

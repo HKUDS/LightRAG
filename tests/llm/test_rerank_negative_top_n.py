@@ -36,6 +36,11 @@ pytestmark = pytest.mark.offline
             id="negative-extra-top-n-with-chunking",
         ),
         pytest.param(
+            {"request_format": "aliyn"},
+            "Unsupported request format",
+            id="unsupported-request-format",
+        ),
+        pytest.param(
             {"response_format": "bogus"},
             "Unsupported response format",
             id="unsupported-response-format",
