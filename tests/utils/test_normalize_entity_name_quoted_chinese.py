@@ -28,6 +28,10 @@ looks the same as the precomposed letter: ``São Paulo`` and ``São Paulo``, or
 ``آ`` as ``ا`` and U+0653, were two names. A last rule now writes the name in
 Unicode NFC.
 
+The space rules stop at U+9FA5, so ``鿏 元素`` (U+9FCF, meitnerium) kept its
+space while ``铁 元素`` lost it: two names for one entity. A last rule now
+removes a space next to a Chinese character after U+9FA5.
+
 A change to what a name normalizes to may only merge names that used to
 differ, never split names that used to be equal (see "Entity name normalization
 changes" in docs/design/PurgeRecoveryContract.md).
@@ -126,6 +130,14 @@ pytestmark = pytest.mark.offline
         # One standing alone, or between spaces, stays: nothing joins it.
         ("ـ", "ـ"),
         ("ابن ـ سينا", "ابن ـ سينا"),
+        # A Chinese character after U+9FA5 loses the space next to it, as
+        # the others do.
+        ("鿏 元素", "鿏元素"),
+        ("元素 鿫", "元素鿫"),
+        ("Oganesson 鿫", "Oganesson鿫"),
+        ("鿫 (Og)", "鿫(Og)"),
+        # ...but not next to Hangul, which no space rule joins.
+        ("鿏 가", "鿏 가"),
     ],
 )
 def test_a_quoted_spelling_lands_on_the_unquoted_name(spelling, expected):
@@ -244,6 +256,10 @@ _GUILLEMET_PIECES = ["A", "1", ".", " ", '"', "“", "《", "«", "»"]
 # filters), a space, a quote and a Chinese character.
 _INVISIBLE_PIECES = ["A", "1", ".", " ", '"', "苹", "\u200b", "\u200f", "\u00ad"]
 
+# A Chinese character after U+9FA5 next to one before it, Latin text, a digit,
+# whitespace, a quote and an invisible character.
+_LATE_HAN_PIECES = ["A", "1", "苹", "鿏", " ", "\t", '"', "\u200b"]
+
 
 def _generated_names(pieces):
     for length in range(1, 5):
@@ -261,6 +277,7 @@ def _generated_names(pieces):
         _GUILLEMET_PIECES,
         _COMBINING_PIECES,
         _INVISIBLE_PIECES,
+        _LATE_HAN_PIECES,
     ],
     ids=[
         "quotes",
@@ -270,6 +287,7 @@ def _generated_names(pieces):
         "guillemets",
         "combining",
         "invisible",
+        "late_han",
     ],
 )
 def test_the_second_pass_only_merges_names(pieces):

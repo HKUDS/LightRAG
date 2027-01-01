@@ -6877,6 +6877,33 @@ def remove_spaces_next_to_chinese(text: str, *, multiline: bool = False) -> str:
     )
 
 
+# The CJK Unified Ideographs that Unicode added after the range the space rules
+# were written for (U+4E00 to U+9FA5), such as the element names 鿏 (U+9FCF,
+# meitnerium) and 鿫 (U+9FEB, oganesson).
+_LATE_HAN = "\u9fa6-\u9fff"
+_SPACE_RULE_LATIN = r"a-zA-Z0-9\(\)\[\]@#$%!&\*\-=+_"
+_SPACES_NEXT_TO_LATE_HAN = re.compile(
+    rf"(?<=[{_LATE_HAN}])\s+(?=[\u4e00-\u9fff{_SPACE_RULE_LATIN}])"
+    rf"|(?<=[\u4e00-\u9fff{_SPACE_RULE_LATIN}])\s+(?=[{_LATE_HAN}])"
+)
+
+
+def remove_spaces_next_to_late_han(text: str) -> str:
+    """Apply the space rules of :func:`remove_spaces_next_to_chinese` to the
+    Chinese characters after U+9FA5.
+
+    Those rules stop at U+9FA5, so ``鿏 元素`` kept its space while ``铁 元素``
+    lost it, and the two spellings of one entity became two names. Widening
+    the range of those rules would split names instead: they run before the
+    length cap, so a removed space can pull a later character into the cut
+    key. This rule runs last on the final single-line value, so it is a
+    function of the previous result and can only merge names. It makes a name
+    shorter, so a caller that cuts a name to a length limit runs it on the cut
+    name, last of all.
+    """
+    return _SPACES_NEXT_TO_LATE_HAN.sub("", text)
+
+
 def replace_araea_with_middle_dot(text: str) -> str:
     """Write the Korean interpunct ``ㆍ`` (U+318D) as ``·`` (U+00B7).
 
@@ -7379,6 +7406,9 @@ def normalize_extracted_info(
         # which the rules above no longer see: accepted, it only leaves names
         # apart. Last, so it only merges.
         name = remove_invisible_format_characters(name)
+        # The space rules for the Chinese characters after U+9FA5. They run
+        # after every other rule, so they too only merge.
+        name = remove_spaces_next_to_late_han(name)
 
     return name
 
