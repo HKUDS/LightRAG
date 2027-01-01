@@ -1031,7 +1031,10 @@ const useLightrangeGraph = () => {
           rawGraph.edgeDynamicIdMap[newEdge.dynamicId] = rawGraph.edges.length - 1
         }
 
-        // Update the dynamic edge map and invalidate search cache
+        // Refresh degrees and the dynamic edge map after adding edges
+        for (const node of rawGraph.nodes) {
+          node.degree = sigmaGraph.degree(node.id)
+        }
         rawGraph.buildDynamicMap()
 
         // Reset search engine to force rebuild
@@ -1055,7 +1058,6 @@ const useLightrangeGraph = () => {
           )
           sigmaGraph.setNodeAttribute(nodeId, 'size', newSize)
           nodeToExpand.size = newSize
-          nodeToExpand.degree = finalDegree
         }
       } catch (error) {
         console.error('Error expanding node:', error)
@@ -1135,7 +1137,9 @@ const useLightrangeGraph = () => {
 
         rawGraph.nodeIdMap = Object.create(null) as Record<string, number>
         for (let i = 0; i < rawGraph.nodes.length; i++) {
-          rawGraph.nodeIdMap[rawGraph.nodes[i].id] = i
+          const node = rawGraph.nodes[i]
+          rawGraph.nodeIdMap[node.id] = i
+          node.degree = sigmaGraph.degree(node.id)
         }
 
         // Rebuild the dynamic edge map and invalidate search cache
