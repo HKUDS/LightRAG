@@ -716,6 +716,28 @@ def test_single_candidate_line_survives_truncation(monkeypatch) -> None:
     assert decision.is_title_block and decision.member_indices == (2,)
 
 
+def test_single_window_cap_trims_leading_context(monkeypatch) -> None:
+    """A single over-cap context paragraph BEFORE the mandatory candidate
+    must be trimmed too, with the usual truncation warning."""
+    from lightrag.parser.docx.smart_heading.title_block import (
+        _estimate_tokens,
+        _render_window,
+    )
+
+    monkeypatch.setenv("DOCX_SMART_LLM_WINDOW_TOKENS", "20")
+    records = [_para("A" * 400), _para("TITLE")]
+    cand = TitleBlockCandidate(start=1, end=2, single=True, trigger="single_line")
+    warnings: dict = {}
+    window, index_map, image_paras = _render_window(records, cand, warnings)
+
+    assert warnings.get("title_block_window_truncated") == 1
+    assert "AAAA" not in window
+    assert _estimate_tokens(window) <= 20
+    assert "TITLE" in window
+    assert index_map == [1]
+    assert image_paras == []
+
+
 def test_single_candidate_main_title_must_be_the_candidate_line() -> None:
     """Review D4: the single-candidate hallucination guard is scoped to the
     candidate paragraph — a main_title lifted from reference-only context
