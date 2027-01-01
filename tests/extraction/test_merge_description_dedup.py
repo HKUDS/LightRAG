@@ -323,3 +323,47 @@ async def test_edge_reprocess_does_not_accumulate_description():
 
     assert counts == [1, 1, 1]
     assert _edge_fragments(graph, "ALICE", "ACME") == ["Alice works at Acme."]
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_edge_merge_normalizes_stored_cjk_comma_keywords():
+    """A stored edge whose keywords predate the CJK/Arabic comma translation
+    is split on that comma during the next merge, so it does not stay one
+    keyword beside the newly extracted split ones."""
+    graph = _MemGraph()
+    graph.nodes["ALICE"] = {
+        "entity_type": "person",
+        "description": "x",
+        "source_id": "chunk-0",
+        "file_path": "doc0.txt",
+    }
+    graph.nodes["ACME"] = {
+        "entity_type": "organization",
+        "description": "y",
+        "source_id": "chunk-0",
+        "file_path": "doc0.txt",
+    }
+    graph.edges[("ALICE", "ACME")] = {
+        "keywords": "supply chain、logistics",
+        "description": "Alice works at Acme.",
+        "weight": 1.0,
+        "source_id": "chunk-0",
+        "file_path": "doc0.txt",
+    }
+    batch = {
+        "src_id": "ALICE",
+        "tgt_id": "ACME",
+        "description": "Alice works at Acme.",
+        "keywords": "logistics,supply chain",
+        "weight": 1.0,
+        "source_id": "chunk-1",
+        "file_path": "doc1.txt",
+        "timestamp": 1,
+    }
+
+    await _merge_edges_then_upsert(
+        "ALICE", "ACME", [batch], graph, None, None, _config()
+    )
+
+    assert graph.edges[("ALICE", "ACME")]["keywords"] == "logistics,supply chain"

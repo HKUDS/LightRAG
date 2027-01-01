@@ -2815,11 +2815,17 @@ async def _rebuild_single_relationship(
 
     # Remove duplicates while preserving order
     description_list = list(dict.fromkeys(descriptions))
-    # Collect and normalize keywords by splitting comma-separated tokens
+    # Collect and normalize keywords by splitting comma-separated tokens.
+    # Cached output and stored edges written before the CJK/Arabic commas were
+    # read as commas still carry them, so translate before splitting.
     all_keywords = set()
     for kw_str in raw_keywords:
         if kw_str:
-            all_keywords.update(k.strip() for k in kw_str.split(",") if k.strip())
+            all_keywords.update(
+                k.strip()
+                for k in kw_str.translate(_LIST_COMMAS).split(",")
+                if k.strip()
+            )
 
     # Joined exactly as _merge_edges_then_upsert joins them, so a rebuilt
     # relation stores and embeds the same keyword string ingestion wrote.
@@ -3810,18 +3816,24 @@ async def _merge_edges_then_upsert(
 
         # 6.2 Finalize keywords by merging existing and new keywords
         all_keywords = set()
-        # Process already_keywords (which are comma-separated)
+        # Process already_keywords (which are comma-separated). A stored edge
+        # written before the CJK/Arabic commas were read as commas still
+        # carries them, so translate before splitting.
         for i, keyword_str in enumerate(already_keywords, start=1):
             if keyword_str:  # Skip empty strings
                 all_keywords.update(
-                    k.strip() for k in keyword_str.split(",") if k.strip()
+                    k.strip()
+                    for k in keyword_str.translate(_LIST_COMMAS).split(",")
+                    if k.strip()
                 )
             await _cooperative_yield(i, every=32)
         # Process new keywords from edges_data
         for i, edge in enumerate(edges_data, start=1):
             if edge.get("keywords"):
                 all_keywords.update(
-                    k.strip() for k in edge["keywords"].split(",") if k.strip()
+                    k.strip()
+                    for k in edge["keywords"].translate(_LIST_COMMAS).split(",")
+                    if k.strip()
                 )
             await _cooperative_yield(i, every=32)
         # Join all unique keywords with commas
