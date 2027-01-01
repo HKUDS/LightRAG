@@ -3156,11 +3156,21 @@ async def _merge_entities_impl(
     # source_entities_data; adding it again would concatenate its description
     # twice, doubling it on every such merge.
     target_listed = target_entity in source_entities_data
+    merge_inputs = list(source_entities_data.values()) + (
+        [existing_target_entity_data] if target_exists and not target_listed else []
+    )
+    # An UNKNOWN type is the placeholder of a relation endpoint never extracted
+    # as an entity. As in _merge_nodes_then_upsert it is not a type and yields
+    # to a real one, so keep_first must not pick it over the target's type.
+    if any(_is_real_entity_type(data.get("entity_type")) for data in merge_inputs):
+        merge_inputs = [
+            data
+            if _is_real_entity_type(data.get("entity_type"))
+            else {**data, "entity_type": None}
+            for data in merge_inputs
+        ]
     merged_entity_data = _merge_attributes(
-        list(source_entities_data.values())
-        + (
-            [existing_target_entity_data] if target_exists and not target_listed else []
-        ),
+        merge_inputs,
         effective_entity_merge_strategy,
         filter_none_only=False,  # Use entity behavior: filter falsy values
     )
@@ -3964,6 +3974,11 @@ async def amerge_entities(
         except Exception as e:
             logger.error(f"Error merging entities: {e}")
             raise
+
+
+def _is_real_entity_type(entity_type: Any) -> bool:
+    """Whether ``entity_type`` is a type, not empty or the UNKNOWN placeholder."""
+    return bool(entity_type) and str(entity_type).strip().upper() != "UNKNOWN"
 
 
 def _merge_attributes(
