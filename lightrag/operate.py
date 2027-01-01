@@ -6429,6 +6429,8 @@ def _vector_chunks(results: list[dict]) -> list[dict]:
             "file_path": result.get("file_path", "unknown_source"),
             "source_type": "vector",  # Mark the source type
             "chunk_id": result.get("id"),  # Add chunk_id for deduplication
+            # Backend-native score, reported by /query/data; never sent to the LLM
+            "vector_score": result.get("distance"),
         }
         for result in results
         if "content" in result
@@ -6488,6 +6490,32 @@ def _resolve_kg_search_queries(
             "low_level_keywords instead (mode=global)"
         )
     return entity_query, relation_query
+
+
+def _relation_pair_key(relation: dict) -> tuple:
+    if "src_tgt" in relation:
+        return tuple(sorted(relation["src_tgt"]))
+    return tuple(sorted([relation.get("src_id"), relation.get("tgt_id")]))
+
+
+def _carry_vector_scores(
+    merged: list[dict], scored: list[dict], key: Callable[[dict], Any]
+) -> list[dict]:
+    """Give each merged record the ``vector_score`` of its vector-retrieved twin.
+
+    Dedup keeps the first copy of a record, which may be the one reached by
+    graph traversal (no score) although the vector search also returned it.
+    Records are copied, never mutated: graph-derived dicts may be shared.
+    """
+    scores = {
+        key(r): r["vector_score"] for r in scored if r.get("vector_score") is not None
+    }
+    return [
+        {**r, "vector_score": scores[key(r)]}
+        if r.get("vector_score") is None and key(r) in scores
+        else r
+        for r in merged
+    ]
 
 
 async def _perform_kg_search(
@@ -6687,13 +6715,7 @@ async def _perform_kg_search(
         # First from local
         if i < len(local_relations):
             relation = local_relations[i]
-            # Build relation unique identifier
-            if "src_tgt" in relation:
-                rel_key = tuple(sorted(relation["src_tgt"]))
-            else:
-                rel_key = tuple(
-                    sorted([relation.get("src_id"), relation.get("tgt_id")])
-                )
+            rel_key = _relation_pair_key(relation)
 
             if rel_key not in seen_relations:
                 final_relations.append(relation)
@@ -6702,17 +6724,18 @@ async def _perform_kg_search(
         # Then from global
         if i < len(global_relations):
             relation = global_relations[i]
-            # Build relation unique identifier
-            if "src_tgt" in relation:
-                rel_key = tuple(sorted(relation["src_tgt"]))
-            else:
-                rel_key = tuple(
-                    sorted([relation.get("src_id"), relation.get("tgt_id")])
-                )
+            rel_key = _relation_pair_key(relation)
 
             if rel_key not in seen_relations:
                 final_relations.append(relation)
                 seen_relations.add(rel_key)
+
+    final_entities = _carry_vector_scores(
+        final_entities, local_entities, key=lambda e: e.get("entity_name")
+    )
+    final_relations = _carry_vector_scores(
+        final_relations, global_relations, key=_relation_pair_key
+    )
 
     if doc_scope is not None:
         final_entities = await query_doc_scope.scope_records(
@@ -7289,6 +7312,17 @@ async def _merge_all_chunks(
                     }
                 )
 
+    # A chunk also returned by the chunk vector search keeps that score even
+    # when its entity/relation copy won the dedup above.
+    vector_scores = {
+        chunk.get("chunk_id") or chunk.get("id"): chunk.get("vector_score")
+        for chunk in vector_chunks
+    }
+    for chunk in merged_chunks:
+        score = vector_scores.get(chunk["chunk_id"])
+        if score is not None:
+            chunk["vector_score"] = score
+
     logger.info(
         f"Round-robin merged chunks: {origin_len} -> {len(merged_chunks)} (deduplicated {origin_len - len(merged_chunks)})"
     )
@@ -7795,6 +7829,7 @@ async def _get_node_data(
             **n,
             "entity_name": k["entity_name"],
             "created_at": k.get("created_at"),
+            "vector_score": k.get("distance"),
         }
         for k, n in zip(results, node_datas)
         if n is not None
@@ -8162,6 +8197,7 @@ async def _get_edge_data(
                 "tgt_id": k["tgt_id"],
                 "created_at": k.get("created_at", None),
                 **edge_props,
+                "vector_score": k.get("distance"),
             }
             edge_datas.append(combined)
 
