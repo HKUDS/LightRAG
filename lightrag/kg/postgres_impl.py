@@ -8753,9 +8753,9 @@ class PGGraphStorage(BaseGraphStorage):
         for k in record.keys():
             v = record[k]
             if isinstance(v, str) and "::" in v:
-                if v.startswith("[") and v.endswith("]"):
+                json_content, type_id = parse_agtype_string(v)
+                if json_content.startswith("["):
                     # Handle vertex arrays
-                    json_content, type_id = parse_agtype_string(v)
                     if type_id == "vertex":
                         vertexes = safe_json_parse(
                             json_content, f"vertices array for {k}"
@@ -8765,7 +8765,6 @@ class PGGraphStorage(BaseGraphStorage):
                                 vertices[vertex["id"]] = vertex.get("properties")
                 else:
                     # Handle single vertex
-                    json_content, type_id = parse_agtype_string(v)
                     if type_id == "vertex":
                         vertex = safe_json_parse(json_content, f"single vertex for {k}")
                         if vertex:
@@ -8775,9 +8774,9 @@ class PGGraphStorage(BaseGraphStorage):
         for k in record.keys():
             v = record[k]
             if isinstance(v, str) and "::" in v:
-                if v.startswith("[") and v.endswith("]"):
+                json_content, type_id = parse_agtype_string(v)
+                if json_content.startswith("["):
                     # Handle array types
-                    json_content, type_id = parse_agtype_string(v)
                     if type_id in ["vertex", "edge"]:
                         parsed_data = safe_json_parse(
                             json_content, f"array {type_id} for field {k}"
@@ -8788,7 +8787,6 @@ class PGGraphStorage(BaseGraphStorage):
                         d[k] = None
                 else:
                     # Handle single objects
-                    json_content, type_id = parse_agtype_string(v)
                     if type_id in ["vertex", "edge"]:
                         parsed_data = safe_json_parse(
                             json_content, f"single {type_id} for field {k}"
