@@ -1299,11 +1299,48 @@ def test_select_content_list_candidate_skips_unreadable_candidate(
 
 @pytest.mark.offline
 def test_find_content_list_accepts_empty_list() -> None:
-    """An empty list is a valid content list, and sibling empty lists do not shadow non-empty ones."""
+    """An empty list is accepted for top-level/content keys without shadowing non-empty lists or matching error dicts."""
     from lightrag.parser.external.mineru.client import _find_content_list
 
     assert _find_content_list([], "content") == []
-    # A sibling empty list in a wrapper dict must not shadow a non-empty content list.
+    assert _find_content_list({"content_list": []}, "content") == []
+    assert _find_content_list({"data": {"content_list": []}}, "content") == []
+    # Non-content dicts with unrelated empty lists must not be treated as content lists.
+    assert _find_content_list({"status": "error", "warnings": []}, "content") is None
+    assert (
+        _find_content_list({"status": "error", "meta": {"warnings": []}}, "content")
+        is None
+    )
+    # Empty lists in earlier stages or sibling keys must not shadow a later non-empty list.
     assert _find_content_list(
         {"warnings": [], "blocks": [{"type": "text", "text": "hello"}]}, "content"
     ) == [{"type": "text", "text": "hello"}]
+    assert _find_content_list(
+        {"content_list": [], "items": [{"type": "text", "text": "hello"}]}, "content"
+    ) == [{"type": "text", "text": "hello"}]
+    assert _find_content_list(
+        {"content": {"warnings": []}, "result": [{"type": "text", "text": "hello"}]},
+        "content",
+    ) == [{"type": "text", "text": "hello"}]
+    assert _find_content_list(
+        {"content": [], "result": [{"type": "text", "text": "hello"}]}, "content"
+    ) == [{"type": "text", "text": "hello"}]
+
+
+@pytest.mark.offline
+def test_select_content_list_candidate_skips_error_dict_with_empty_list(
+    tmp_path: Path,
+) -> None:
+    """An error JSON containing an unrelated empty list must not beat a valid nested file."""
+    from lightrag.parser.external.mineru.client import _select_content_list_candidate
+
+    raw = tmp_path / "demo.mineru_raw"
+    (raw / "nested").mkdir(parents=True)
+    # Exact-stem file is an error payload with an unrelated empty list.
+    (raw / "demo_content_list.json").write_text(
+        json.dumps({"status": "error", "warnings": []})
+    )
+    valid = raw / "nested" / "other_content_list.json"
+    valid.write_text(json.dumps([{"type": "text", "text": "ok"}]))
+
+    assert _select_content_list_candidate(raw, tmp_path / "demo.pdf") == valid
