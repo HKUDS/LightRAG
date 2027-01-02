@@ -73,7 +73,8 @@ _DEFAULT_MAX_RETRIES = 4
 # Stop reasons that mean generation hit a limit rather than finishing. The
 # non-streaming path wraps partial text in TruncatedResponse; the streaming
 # path has already yielded its text, so it emits the empty marker the
-# Ollama-compatible routes use to report done_reason="length".
+# Ollama-compatible routes use to report done_reason="length". When no visible
+# text was produced, both paths raise EmptyTruncatedResponseError instead.
 _TRUNCATION_STOP_REASONS = frozenset({"max_tokens", "model_context_window_exceeded"})
 
 
@@ -92,6 +93,36 @@ def _refusal_error(stop_details: Any) -> ContentPolicyViolationError:
     return ContentPolicyViolationError(
         f"Anthropic API refused to generate a response ({detail})"
     )
+
+
+def _empty_truncated_error(
+    *,
+    stop_reason: str,
+    output_tokens: int | None,
+    block_types: list[Any],
+    thinking_len: int,
+) -> EmptyTruncatedResponseError:
+    """Build and log the non-retryable error for an empty truncated response."""
+    diagnostics = format_response_diagnostics(
+        stop_reason=stop_reason,
+        output_tokens=output_tokens,
+        content_block_types=block_types,
+        thinking_len=thinking_len,
+    )
+    if stop_reason == "model_context_window_exceeded":
+        hint = "shorten the input or use a model with a larger context window"
+    else:
+        # Redacted thinking spends budget despite having no readable length.
+        hint = empty_length_truncated_hint(
+            "consider raising max_tokens or lowering thinking.budget_tokens",
+            reasoning_consumed_budget=(
+                thinking_len > 0
+                or any(t in ("thinking", "redacted_thinking") for t in block_types)
+            ),
+        )
+    message = f"Anthropic API returned no usable text ({diagnostics}): {hint}"
+    logger.error(message)
+    return EmptyTruncatedResponseError(message)
 
 
 def _tracker_usage(read: Any) -> dict[str, int]:
@@ -385,7 +416,6 @@ async def anthropic_complete_if_cache(
                 # any text that survived: flagged partial output must never be
                 # returned or cached as a complete answer.
                 raise _refusal_error(getattr(response, "stop_details", None))
-            hit_context_limit = stop_reason == "model_context_window_exceeded"
             truncated = stop_reason in _TRUNCATION_STOP_REASONS
             if content is None or (truncated and not content.strip()):
                 if truncated:
@@ -400,30 +430,12 @@ async def anthropic_complete_if_cache(
                         for block in response.content
                     )
                     usage = getattr(response, "usage", None)
-                    diagnostics = format_response_diagnostics(
+                    raise _empty_truncated_error(
                         stop_reason=stop_reason,
                         output_tokens=getattr(usage, "output_tokens", None),
-                        content_block_types=block_types,
+                        block_types=block_types,
                         thinking_len=thinking_len,
                     )
-                    if hit_context_limit:
-                        hint = "shorten the input or use a model with a larger context window"
-                    else:
-                        # Redacted thinking spends budget despite having no
-                        # readable length.
-                        hint = empty_length_truncated_hint(
-                            "consider raising max_tokens or lowering "
-                            "thinking.budget_tokens",
-                            reasoning_consumed_budget=any(
-                                t in ("thinking", "redacted_thinking")
-                                for t in block_types
-                            ),
-                        )
-                    message = (
-                        f"Anthropic API returned no usable text ({diagnostics}): {hint}"
-                    )
-                    logger.error(message)
-                    raise EmptyTruncatedResponseError(message)
                 raise InvalidResponseError(
                     f"Anthropic API returned no text content block (stop_reason={stop_reason})"
                 )
@@ -440,6 +452,9 @@ async def anthropic_complete_if_cache(
         usage_counts: dict[str, int] = {}
         decoder = StreamingUnicodeDecoder()
         truncation_stop_reason: str | None = None
+        has_visible_text = False
+        block_types: list[Any] = []
+        thinking_len = 0
         try:
             async for event in response:
                 usage = getattr(event, "usage", None)
@@ -455,10 +470,21 @@ async def anthropic_complete_if_cache(
                         value = getattr(usage, field, None)
                         if value is not None:
                             usage_counts[field] = value
+                content_block = getattr(event, "content_block", None)
+                if content_block is not None:
+                    block_type = getattr(content_block, "type", None)
+                    if block_type is not None:
+                        block_types.append(block_type)
+                    initial_thinking = getattr(content_block, "thinking", None)
+                    if isinstance(initial_thinking, str):
+                        thinking_len += len(initial_thinking)
                 # ``message_delta`` carries the terminal stop_reason. Raise
                 # before yielding more text: a refusal must reach the consumer
                 # as an error, never as a completed stream.
                 delta = getattr(event, "delta", None)
+                thinking_delta = getattr(delta, "thinking", None)
+                if isinstance(thinking_delta, str):
+                    thinking_len += len(thinking_delta)
                 stop_reason = getattr(delta, "stop_reason", None)
                 if stop_reason == "refusal":
                     # The request is billed: count what it spent first.
@@ -477,17 +503,30 @@ async def anthropic_complete_if_cache(
                 if content is None:
                     continue
                 if text := decoder.feed(content):
+                    if text.strip():
+                        has_visible_text = True
                     yield text
             if tail := decoder.flush():
+                if tail.strip():
+                    has_visible_text = True
                 yield tail
             if token_tracker and usage_counts:
                 token_tracker.add_usage(_tracker_usage(usage_counts.get))
             if truncation_stop_reason is not None:
+                if not has_visible_text:
+                    raise _empty_truncated_error(
+                        stop_reason=truncation_stop_reason,
+                        output_tokens=usage_counts.get("output_tokens"),
+                        block_types=block_types,
+                        thinking_len=thinking_len,
+                    )
                 logger.warning(
                     "Anthropic stream truncated by token limit "
                     f"(stop_reason={truncation_stop_reason}), returning partial content"
                 )
                 yield TruncatedResponse("")
+        except EmptyTruncatedResponseError:
+            raise
         except Exception as e:
             logger.error(f"Error in stream response: {str(e)}")
             raise
