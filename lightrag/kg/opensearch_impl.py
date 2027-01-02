@@ -6986,7 +6986,11 @@ class OpenSearchGraphStorage(BaseGraphStorage):
                             {"term": {"entity_id": {"value": query, "boost": 10}}},
                             {
                                 "prefix": {
-                                    "entity_id": {"value": query.lower(), "boost": 5}
+                                    "entity_id": {
+                                        "value": query.lower(),
+                                        "case_insensitive": True,
+                                        "boost": 5,
+                                    }
                                 }
                             },
                             {
