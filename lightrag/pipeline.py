@@ -6791,6 +6791,44 @@ class _PipelineMixin:
             original_doc_id, original_doc = match
             original_track_id = doc_status_field(original_doc, "track_id", "")
             original_status = doc_status_field(original_doc, "status", "unknown")
+
+            # A FAILED/interrupted document can reach this post-parse check
+            # with chunks from an earlier attempt. Retire those contributions
+            # through the same journaled purge used by resume before turning
+            # the row into a chunkless duplicate marker. The common new-upload
+            # duplicate has no chunks and keeps the existing fast path.
+            stale_chunk_ids = list(
+                dict.fromkeys(
+                    chunk_id
+                    for chunk_id in (status_doc.chunks_list or [])
+                    if isinstance(chunk_id, str) and chunk_id
+                )
+            )
+            if stale_chunk_ids:
+                if pipeline_status is None:
+                    pipeline_status = await get_namespace_data(
+                        "pipeline_status", workspace=self.workspace
+                    )
+                if pipeline_status_lock is None:
+                    pipeline_status_lock = get_namespace_lock(
+                        "pipeline_status", workspace=self.workspace
+                    )
+                await self._purge_doc_chunks_and_kg(
+                    doc_id,
+                    stale_chunk_ids,
+                    status_doc=status_doc,
+                    pipeline_status=pipeline_status,
+                    pipeline_status_lock=pipeline_status_lock,
+                )
+                await self._clear_kg_purge_journal(
+                    doc_id,
+                    extra_fields={"chunks_list": [], "chunks_count": 0},
+                )
+                status_doc.chunks_list = []
+                status_doc.chunks_count = 0
+                if isinstance(status_doc.metadata, dict):
+                    status_doc.metadata.pop(KG_PURGE_METADATA_KEY, None)
+
             now = datetime.now(timezone.utc).isoformat()
             message = (
                 "Identical content already exists under another filename. "

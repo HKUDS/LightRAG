@@ -25,6 +25,10 @@ import pytest
 
 from lightrag import LightRAG
 from lightrag.base import DocStatus
+from lightrag.constants import (
+    KG_WRITE_STATE_GRAPH_MUTATION_STARTED,
+    KG_WRITE_STATE_METADATA_KEY,
+)
 from lightrag.kg.json_doc_status_impl import JsonDocStatusStorage
 from lightrag.kg.shared_storage import finalize_share_data, initialize_share_data
 from lightrag.utils import EmbeddingFunc, Tokenizer, compute_mdhash_id
@@ -214,6 +218,155 @@ def test_a_row_demoted_in_favour_of_this_doc_is_not_its_duplicate(tmp_path):
             await get_duplicate_doc_by_content_hash(storage, "dup", "doc-primary")
             is None
         )
+
+    asyncio.run(_run())
+
+
+@pytest.mark.offline
+def test_post_parse_duplicate_cleans_previous_failed_extraction(tmp_path, monkeypatch):
+    """A retry that becomes a duplicate must purge the failed attempt's rows.
+
+    A FAILED row can still own chunks and recovery anchors from an earlier
+    partial extraction. If its parsed content now matches another holder,
+    converting it to a duplicate marker must not erase the only chunk manifest
+    while leaving those artifacts behind.
+    """
+
+    async def _run():
+        rag = await _build_rag(tmp_path)
+        try:
+            original_id = "doc-original"
+            retry_id = "doc-retried"
+            old_chunk_id = "chunk_old_retry_attempt"
+            content_hash = "shared-parsed-content"
+            retry_row = _row(content_hash, "2026-02-01T00:00:00")
+            retry_row.update(
+                {
+                    "status": DocStatus.PARSING,
+                    "file_path": "retry.txt",
+                    "chunks_count": 1,
+                    "chunks_list": [old_chunk_id],
+                    "metadata": {
+                        KG_WRITE_STATE_METADATA_KEY: (
+                            KG_WRITE_STATE_GRAPH_MUTATION_STARTED
+                        )
+                    },
+                }
+            )
+            original_row = _row(content_hash, "2026-01-01T00:00:00")
+            original_row["file_path"] = "original.txt"
+            await rag.doc_status.upsert(
+                {original_id: original_row, retry_id: retry_row}
+            )
+            await rag.full_docs.upsert(
+                {
+                    retry_id: {
+                        "content": "same parsed content",
+                        "file_path": "retry.txt",
+                        "parse_format": "raw",
+                    }
+                }
+            )
+            await rag.full_docs.index_done_callback()
+            await rag.text_chunks.upsert(
+                {
+                    old_chunk_id: {
+                        "content": "old partial extraction",
+                        "full_doc_id": retry_id,
+                        "file_path": "retry.txt",
+                    }
+                }
+            )
+            await rag.text_chunks.index_done_callback()
+            await rag.full_entities.upsert(
+                {retry_id: {"entity_names": ["previous-attempt-entity"]}}
+            )
+            await rag.full_relations.upsert({retry_id: {"relation_pairs": []}})
+            await rag.entity_chunks.upsert(
+                {"previous-attempt-entity": {"chunk_ids": [old_chunk_id]}}
+            )
+            await rag.chunk_entity_relation_graph.upsert_node(
+                "previous-attempt-entity",
+                {
+                    "entity_id": "previous-attempt-entity",
+                    "entity_type": "test",
+                    "description": "left by an earlier partial attempt",
+                    "source_id": old_chunk_id,
+                    "file_path": "retry.txt",
+                },
+            )
+            await rag.full_entities.index_done_callback()
+            await rag.full_relations.index_done_callback()
+            await rag.entity_chunks.index_done_callback()
+            await rag.chunk_entity_relation_graph.index_done_callback()
+
+            status_doc = (
+                await rag.doc_status.get_docs_by_statuses([DocStatus.PARSING])
+            )[retry_id]
+            assert status_doc.chunks_list == [old_chunk_id]
+
+            # An interrupted cleanup must retain its journal in both storage
+            # and the worker's status object, then resume without the old
+            # manifest pointing at already-deleted chunks.
+            original_delete = rag.full_entities.delete
+            delete_calls = 0
+
+            async def fail_first_anchor_delete(ids):
+                nonlocal delete_calls
+                delete_calls += 1
+                if delete_calls == 1:
+                    raise RuntimeError("injected recovery-anchor delete failure")
+                await original_delete(ids)
+
+            monkeypatch.setattr(rag.full_entities, "delete", fail_first_anchor_delete)
+            with pytest.raises(Exception, match="Failed to delete from"):
+                await rag._mark_duplicate_after_parse(
+                    doc_id=retry_id,
+                    status_doc=status_doc,
+                    file_path="retry.txt",
+                    content_hash=content_hash,
+                    content_length=len("same parsed content"),
+                )
+            assert status_doc.metadata["kg_purge"]["phase"] == "anchors_pending"
+            interrupted_row = await rag.doc_status.get_by_id(retry_id)
+            assert interrupted_row["metadata"]["kg_purge"]["phase"] == (
+                "anchors_pending"
+            )
+            assert interrupted_row["chunks_list"] == [old_chunk_id]
+            assert await rag.text_chunks.get_by_id(old_chunk_id) is None
+
+            marked_duplicate = await rag._mark_duplicate_after_parse(
+                doc_id=retry_id,
+                status_doc=status_doc,
+                file_path="retry.txt",
+                content_hash=content_hash,
+                content_length=len("same parsed content"),
+            )
+
+            assert marked_duplicate is True
+            marked_row = await rag.doc_status.get_by_id(retry_id)
+            assert marked_row["metadata"]["duplicate_kind"] == "content_hash"
+            assert marked_row["chunks_list"] == []
+            remaining_chunk = await rag.text_chunks.get_by_id(old_chunk_id)
+            remaining_anchors = await rag.full_entities.get_by_id(retry_id)
+            remaining_entity = await rag.chunk_entity_relation_graph.get_node(
+                "previous-attempt-entity"
+            )
+            remaining_tracking = await rag.entity_chunks.get_by_id(
+                "previous-attempt-entity"
+            )
+            assert delete_calls == 2
+            deletion = await rag.adelete_by_doc_id(retry_id)
+            assert (
+                remaining_chunk is None,
+                remaining_anchors is None,
+                remaining_entity is None,
+                remaining_tracking is None,
+                deletion.status,
+                deletion.status_code,
+            ) == (True, True, True, True, "success", 200)
+        finally:
+            await rag.finalize_storages()
 
     asyncio.run(_run())
 
