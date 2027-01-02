@@ -496,7 +496,7 @@ def test_docling_adapter_table_grid_and_header(tmp_path: Path, source: str) -> N
             "captions": [{"$ref": "#/texts/0"}],
             "footnotes": [{"$ref": "#/texts/1"}],
             "data": {
-                "num_rows": 2,
+                "num_rows": 3,
                 "num_cols": 2,
                 "grid": [
                     [
@@ -514,6 +514,12 @@ def test_docling_adapter_table_grid_and_header(tmp_path: Path, source: str) -> N
                     [
                         {"text": "Station East", "ref": {"$ref": "#/groups/0"}},
                         {"text": "Station West", "ref": {"$ref": "#/tables/2"}},
+                    ],
+                    [
+                        # Docling flattens a nested 1x1 Word table into the
+                        # cell's group, leaving only a newline in the row.
+                        {"text": "\n", "ref": {"$ref": "#/groups/1"}},
+                        {"text": "Station North"},
                     ],
                 ],
             },
@@ -535,12 +541,14 @@ def test_docling_adapter_table_grid_and_header(tmp_path: Path, source: str) -> N
         # Docling serializes rich refs only on the flat cells.
         for cell in data["grid"][1]:
             del cell["ref"]
+        del data["grid"][2][0]["ref"]
         data["table_cells"][0]["text"] = "ignored"
 
     texts = [
         _text_item(label="caption", text="Table caption", self_ref="#/texts/0"),
         _text_item(label="footnote", text="Note: x", self_ref="#/texts/1"),
         _text_item(label="text", text="Station East", self_ref="#/texts/2"),
+        _text_item(label="text", text="Pressure 12 kPa", self_ref="#/texts/3"),
     ]
     pictures = [
         {
@@ -561,7 +569,10 @@ def test_docling_adapter_table_grid_and_header(tmp_path: Path, source: str) -> N
             texts=texts,
             tables=tables,
             pictures=pictures,
-            groups=[{"label": "section", "children": group_children}],
+            groups=[
+                {"label": "section", "children": group_children},
+                {"label": "unspecified", "children": [{"$ref": "#/texts/3"}]},
+            ],
         ),
     )
     ir = DoclingIRBuilder().normalize_from_workdir(raw_dir, document_name="demo.pdf")
@@ -572,10 +583,14 @@ def test_docling_adapter_table_grid_and_header(tmp_path: Path, source: str) -> N
     assert inspection.rows == [["Inspection", "90 days"]]
     assert [d.self_ref for d in block.drawings] == ["#/pictures/0"]
     assert block.content_template == (
-        "{{TBL:tb1}}\n{{TBL:tb2}}\n{{IMG:im3}}\n{{TBL:tb4}}\nStation East"
+        "{{TBL:tb1}}\n{{TBL:tb2}}\n{{IMG:im3}}\n{{TBL:tb4}}\nPressure 12 kPa\nStation East"
     )
-    assert table.rows == [["h1", "h2"], ["Station East", "Station West"]]
-    assert table.num_rows == 2
+    assert table.rows == [
+        ["h1", "h2"],
+        ["Station East", "Station West"],
+        ["\n", "Station North"],
+    ]
+    assert table.num_rows == 3
     assert table.num_cols == 2
     assert table.caption == "Table caption"
     assert table.footnotes == ["Note: x"]
