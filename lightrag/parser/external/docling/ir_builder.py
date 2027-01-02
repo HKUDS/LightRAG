@@ -311,6 +311,7 @@ class DoclingIRBuilder:
             if label not in {
                 "list",
                 "inline",
+                "unspecified",
                 "picture_area",
                 "section",
                 "form_area",
@@ -456,8 +457,8 @@ class DoclingIRBuilder:
             return f"{{{{{token}:{placeholder}}}}}"
 
         def _visit_cell_content(ref: str) -> None:
-            # RichTableCell.text already carries the group's ordinary text, so
-            # only the tables and pictures a rich cell holds are followed.
+            # For populated cells, only follow tables and pictures so we
+            # don't repeat the row's text.
             # Expanded groups are tracked apart from ``visited``: marking one
             # visited here would drop its text if body traversal reached it.
             kind = _ref_kind(ref)
@@ -475,8 +476,16 @@ class DoclingIRBuilder:
             if not isinstance(cells, list):
                 return
             for cell in cells:
-                if isinstance(cell, dict) and cell.get("ref"):
-                    _visit_cell_content(_ref_str(cell["ref"]))
+                if not isinstance(cell, dict) or not cell.get("ref"):
+                    continue
+                ref = _ref_str(cell["ref"])
+                if str(cell.get("text") or "").strip():
+                    _visit_cell_content(ref)
+                else:
+                    # Docling flattens a nested 1x1 Word table into the cell's
+                    # group. When the row has no text for it, read the group
+                    # in full so the nested text reaches the reading flow.
+                    _visit_ref(ref)
 
         def _handle_table(item: dict) -> None:
             table = _build_ir_table(item, ref_index)
