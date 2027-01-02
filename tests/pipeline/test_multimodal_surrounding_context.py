@@ -165,6 +165,27 @@ def test_chunk_r_separators_env_drives_segment_boundary(monkeypatch):
     )
     assert surr["leading"] == "bbbbbbbbb|"
 
+    # Partial text truncation must stop walking immediately: the dropped
+    # segment leaves unused budget (35 - 10 = 25) larger than a distant
+    # <drawing caption="L" /> tag (23), which must NOT be spliced across
+    # the gap.
+    bounded = _surround(
+        "drawings",
+        "d",
+        '<drawing id="far-left" caption="L" />'
+        + "a" * 30
+        + "|bbbbbbbbb|"
+        + '<drawing id="d" />'
+        + "ccccccccc|"
+        + "d" * 30
+        + "|"
+        + '<drawing id="far-right" caption="R" />',
+        leading=35,
+        trailing=35,
+        separators=seps,
+    )
+    assert bounded == {"leading": "bbbbbbbbb|", "trailing": "ccccccccc|"}
+
 
 @pytest.mark.parametrize(
     ("block", "side", "kept_char"),

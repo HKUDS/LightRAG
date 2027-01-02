@@ -578,7 +578,7 @@ def _build_leading(
             # Even a partial fit was not possible; we stop here.
             break
         accumulated = addition + accumulated
-        if _count_tokens(tokenizer, accumulated) >= max_tokens:
+        if addition != atom_text or _count_tokens(tokenizer, accumulated) >= max_tokens:
             break
     return accumulated
 
@@ -690,7 +690,7 @@ def _build_trailing(
         if addition is None:
             break
         accumulated = accumulated + addition
-        if _count_tokens(tokenizer, accumulated) >= max_tokens:
+        if addition != atom_text or _count_tokens(tokenizer, accumulated) >= max_tokens:
             break
     return accumulated
 
