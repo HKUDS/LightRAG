@@ -3899,6 +3899,44 @@ class TestGraphStorage:
             mock_client.search.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_search_labels_prefix_clause_is_case_insensitive(
+        self, global_config, embed_func, mock_client
+    ):
+        mock_client.search = AsyncMock(
+            return_value={"hits": {"hits": [{"_id": "Alpha"}, {"_id": "Alpha Beta"}]}}
+        )
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            s = self._make(global_config, embed_func)
+            await s.initialize()
+            result = await s.search_labels("  Alpha  ", limit=7)
+
+            assert result == ["Alpha", "Alpha Beta"]
+            mock_client.search.assert_awaited_once()
+            body = mock_client.search.call_args.kwargs["body"]
+            assert body["size"] == 7
+            assert body["query"]["bool"]["should"] == [
+                {"term": {"entity_id": {"value": "Alpha", "boost": 10}}},
+                {
+                    "prefix": {
+                        "entity_id": {
+                            "value": "alpha",
+                            "case_insensitive": True,
+                            "boost": 5,
+                        }
+                    }
+                },
+                {
+                    "wildcard": {
+                        "entity_id": {
+                            "value": "*alpha*",
+                            "case_insensitive": True,
+                            "boost": 2,
+                        }
+                    }
+                },
+            ]
+
+    @pytest.mark.asyncio
     async def test_drop_partial_error_marks_indices_not_ready_and_next_upsert_recreates_indices(
         self, global_config, embed_func, mock_client
     ):
