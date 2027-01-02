@@ -212,6 +212,7 @@ class TestPublish:
         assert excinfo.value.cause == ca.IDENTITY_ANCHOR_APPEARED
         assert ca.read_anchor(str(tmp_path)).storage_uuid == UUID_A
 
+    @pytest.mark.skipif(os.name == "nt", reason="exercises the POSIX link() fallback")
     @pytest.mark.parametrize("cleanup_fails", [False, True], ids=["removed", "left"])
     def test_without_hard_links_a_failed_replace_reports_what_remains(
         self, tmp_path, monkeypatch, cleanup_fails
@@ -307,6 +308,8 @@ class TestPublish:
             raise OSError(errno.EIO, "I/O error")
 
         monkeypatch.setattr(ca.os, "link", _eio)
+        # Windows publishes with a no-clobber rename instead of link().
+        monkeypatch.setattr(ca.os, "rename", _eio)
         with pytest.raises(ConfigurationIdentityError) as excinfo:
             ca.publish_anchor(str(tmp_path), self._anchor(), replace=False)
         assert excinfo.value.cause == ca.IDENTITY_ANCHOR_WRITE_FAILED

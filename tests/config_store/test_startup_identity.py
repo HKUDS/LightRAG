@@ -361,7 +361,11 @@ async def test_a_running_instance_excludes_the_migration(tmp_path):
             al.acquire_anchor_lock_exclusive(str(tmp_path))
     finally:
         await rag.finalize_storages()
-    al.acquire_anchor_lock_exclusive(str(tmp_path)).release()
+    # Without flock (Windows) the lock is refused unless exclusivity is
+    # asserted; a starter hold left behind would still be refused.
+    al.acquire_anchor_lock_exclusive(
+        str(tmp_path), assume_exclusive=os.name == "nt"
+    ).release()
 
 
 async def test_a_running_migration_refuses_the_start_without_sticking(tmp_path):

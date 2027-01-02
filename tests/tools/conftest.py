@@ -76,3 +76,23 @@ def _hermetic_working_dir(monkeypatch, tmp_path):
         hold = al._shared_holds.pop(lock_path)
         if hold.handle is not None:
             hold.handle.close()
+
+
+@pytest.fixture(autouse=True)
+def _assume_exclusive_without_flock(monkeypatch):
+    """Let ``lightrag-migrate-config`` take its lock on Windows.
+
+    Windows has no shared file lock, so starters cannot announce themselves
+    and the tool refuses to migrate unless the operator asserts exclusivity
+    (``--assume-exclusive``). Assert it for every test there; the tests of
+    the lock itself need ``fcntl`` and skip on Windows.
+    """
+    if os.name != "nt":
+        return
+    from lightrag.kg import anchor_lock as al
+    from lightrag.tools import migrate_config as mc
+
+    def _acquire(working_dir, *, assume_exclusive=False):
+        return al.acquire_anchor_lock_exclusive(working_dir, assume_exclusive=True)
+
+    monkeypatch.setattr(mc, "acquire_anchor_lock_exclusive", _acquire)

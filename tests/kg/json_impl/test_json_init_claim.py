@@ -176,7 +176,9 @@ async def test_two_live_instances_on_different_files_are_refused(
         await second.initialize()
 
     message = str(excinfo.value)
-    assert str(tmp_path) in message and str(other) in message
+    # The paths are quoted with repr(), which doubles Windows backslashes.
+    assert repr(str(tmp_path))[1:-1] in message
+    assert repr(str(other))[1:-1] in message
 
     # The refusal changed nothing: the holder still has its own rows.
     assert await first.get_by_id("row-a") is not None

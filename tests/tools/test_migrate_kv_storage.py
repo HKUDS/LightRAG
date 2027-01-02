@@ -664,7 +664,7 @@ def test_cli_refuses_before_building_any_storage(
     assert built == []
     assert claims == ([str(tmp_path / "rag" / "wsa")] if held else [])
     # A refused run creates nothing: no stray workspace, no lock outside.
-    assert sorted(str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*")) == [
+    assert sorted(p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*")) == [
         "rag",
         "rag/wsa",
     ]

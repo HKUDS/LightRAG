@@ -1004,7 +1004,9 @@ def test_prompt_file_rejects_absolute_paths(tmp_path):
             working_dir=str(tmp_path / "rag-abs-path"),
             llm_model_func=AsyncMock(),
             embedding_func=None,
-            addon_params={"entity_type_prompt_file": str(tmp_path / "abs.yml")},
+            # as_posix(): a Windows path holds backslashes, which a separate check
+            # refuses before the absolute-path check this test is about.
+            addon_params={"entity_type_prompt_file": (tmp_path / "abs.yml").as_posix()},
         )
 
     assert "file name only" in str(exc_info.value)

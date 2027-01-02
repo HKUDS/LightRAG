@@ -280,7 +280,9 @@ class TestTheHappyPath:
         assert not [c for c in source.calls if c[0] in ("upsert", "delete")]
         # Both were released, and so was the lock.
         assert source.finalized == target.finalized == 1
-        al.acquire_anchor_lock_exclusive(str(tmp_path)).release()
+        al.acquire_anchor_lock_exclusive(
+            str(tmp_path), assume_exclusive=os.name == "nt"
+        ).release()
 
     async def test_the_identity_is_written_before_any_data_row(self, tmp_path):
         _anchor(tmp_path)

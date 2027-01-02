@@ -335,7 +335,7 @@ class TestSummary:
         assert summary["counts"]["failed"] == 1
         assert summary["total_docs"] == 2
         assert summary["text_chunks"] == "has data"
-        assert [p.rsplit("/", 1)[-1] for p in summary["input_files"]] == [
+        assert [os.path.basename(p) for p in summary["input_files"]] == [
             "a.txt",
             "b.pdf",
         ], "only top-level files; __parsed__ contents are preserved"

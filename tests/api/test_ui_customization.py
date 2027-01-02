@@ -11,6 +11,7 @@ hash change boundaries, orthogonality to workspace.html availability, and
 
 import json
 import logging
+import os
 import re
 import sys
 from pathlib import Path
@@ -670,7 +671,9 @@ class TestLoginConsentBundle:
         """Path containment, existence and the size limit are NOT relaxed."""
         for bad_path, match in (
             ("../../etc/passwd", "traversal"),
-            ("/etc/passwd", "absolute"),
+            # Windows reads "/etc/passwd" as drive-relative, not absolute;
+            # the containment check refuses it there.
+            ("/etc/passwd", "escapes the bundle" if os.name == "nt" else "absolute"),
             ("locales/zh/missing.md", "does not exist"),
         ):
             bundle = make_bundle(tmp_path / bad_path.replace("/", "_"))

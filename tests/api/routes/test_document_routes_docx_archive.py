@@ -504,7 +504,8 @@ async def test_pipeline_enqueue_md_defers_to_legacy_parser(tmp_path, monkeypatch
     # the worker stage (PENDING_PARSE), like every other engine.
     monkeypatch.delenv("LIGHTRAG_PARSER", raising=False)
     file_path = tmp_path / "notes.md"
-    file_path.write_text("# Notes\n\nmarkdown content", encoding="utf-8")
+    # write_bytes: write_text would write CRLF on Windows and change the size.
+    file_path.write_bytes(b"# Notes\n\nmarkdown content")
     rag = _FakeRag()
 
     success, returned_track_id = await pipeline_enqueue_file(rag, file_path, "track-md")

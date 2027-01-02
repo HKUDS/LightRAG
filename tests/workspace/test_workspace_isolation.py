@@ -867,6 +867,7 @@ async def test_lightrag_end_to_end_workspace_isolation(keep_test_artifacts):
     os.makedirs(test_dir, exist_ok=True)
     print(f"\n   Using test directory: {test_dir}")
 
+    initialized = []
     try:
         # Factory function to create different mock LLM functions for each workspace
         def create_mock_llm_func(workspace_name):
@@ -945,7 +946,9 @@ relation<|#|>Deep Learning<|#|>Neural Networks<|#|>uses, composed of<|#|>Deep Le
 
         # Initialize storages
         await rag1.initialize_storages()
+        initialized.append(rag1)
         await rag2.initialize_storages()
+        initialized.append(rag2)
 
         print("   RAG1 created: workspace=project_a")
         print("   RAG2 created: workspace=project_b")
@@ -1067,6 +1070,10 @@ relation<|#|>Deep Learning<|#|>Neural Networks<|#|>uses, composed of<|#|>Deep Le
         print("\n   ✓ Test complete - workspace isolation verified at E2E level")
 
     finally:
+        # Release the storages' lock files first: Windows cannot delete a
+        # file that is still open.
+        for rag in initialized:
+            await rag.finalize_storages()
         # Cleanup test directory (unless keep_test_artifacts is set)
         if os.path.exists(test_dir) and not keep_test_artifacts:
             shutil.rmtree(test_dir)
