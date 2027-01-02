@@ -223,3 +223,4 @@ API 上传时显式传 `parse_engine="myengine"` 则直接固定该引擎(存入
 | 引擎 | 安装 | 格式 | 说明 |
 |---|---|---|---|
 | `opendockit` | `pip install "opendockit[lightrag]"`([文档](https://github.com/hyeonsang010716/OpenDocKit/blob/main/docs/integrations.md#lightrag)) | `hwp`、`hwpx`、`doc`、`ppt`、`xls`、`pdf`、`docx`、`pptx`、`xlsx`、`odt`、`ods`、`odp`、`rtf`、`epub`、`html`、`eml`、`csv` | 基于规则的本地转换,输出 Markdown:不使用模型,不调用外部服务,也没有 OCR,因此扫描件会被标记为 FAILED。纯文本引擎(路径 A),共用 `native` 并发池。针对内置本地引擎无法读取的格式的规则:`LIGHTRAG_PARSER="hwp:opendockit,hwpx:opendockit,doc:opendockit,ppt:opendockit,xls:opendockit,odt:opendockit,epub:opendockit"` |
+| `docchunker` | `pip install docchunker`([文档](https://github.com/vladGriguta/DocChunker#readme)) | `docx`、`docm`、`dotx`、`dotm`、`pdf` | 本地、基于规则:不需要模型和外部服务,也不做 OCR,因此扫描件会被标记为 FAILED。长表格被切分时,每一块都会重复列名,适合发票和对账单。属于 `native` 池中的纯文本引擎(路径 A),并附带保留其切分结果的分块器:`LIGHTRAG_PARSER="pdf:docchunker"` 与 `CUSTOM_CHUNKER=docchunker` |
