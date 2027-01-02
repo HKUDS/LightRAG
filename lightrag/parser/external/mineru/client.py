@@ -649,7 +649,12 @@ class MinerURawClient:
         return self._parser_options.signature()
 
 
-def _find_content_list(payload: Any, content_field: str) -> list[dict] | None:
+def _find_content_list(
+    payload: Any,
+    content_field: str,
+    *,
+    allow_empty: bool = True,
+) -> list[dict] | None:
     """Heuristic content_list extractor.
 
     Tries (in order):
@@ -657,30 +662,48 @@ def _find_content_list(payload: Any, content_field: str) -> list[dict] | None:
     1. The provided dotted path if it lands on a list of dicts.
     2. Direct ``content_list`` / ``content`` / ``items`` / ``result`` keys.
     3. Recursive descent.
+
+    An empty list is accepted only at the top level or under ``content_field``
+    / the preferred content keys, and never shadows a non-empty list found in
+    a later stage or sibling key.
     """
     if isinstance(payload, list):
-        if payload and all(isinstance(x, dict) for x in payload):
+        if not payload and not allow_empty:
+            return None
+        # An empty list is a valid content list (MinerU returns one for a
+        # blank document), so all() must stay vacuously true here.
+        if all(isinstance(x, dict) for x in payload):
             return payload
         return None
     if not isinstance(payload, dict):
         return None
 
+    empty_fallback: list[dict] | None = None
+
     via_field = _get_by_path(payload, content_field)
-    candidate = _find_content_list(via_field, content_field)
-    if candidate is not None:
+    candidate = _find_content_list(via_field, content_field, allow_empty=True)
+    if candidate:
         return candidate
+    if candidate is not None and empty_fallback is None:
+        empty_fallback = candidate
 
     for key in ("content_list", "content", "items", "result"):
         value = payload.get(key)
-        candidate = _find_content_list(value, content_field)
-        if candidate is not None:
+        candidate = _find_content_list(value, content_field, allow_empty=True)
+        if candidate:
             return candidate
+        if candidate is not None and empty_fallback is None:
+            empty_fallback = candidate
 
     for value in payload.values():
-        candidate = _find_content_list(value, content_field)
-        if candidate is not None:
+        # Do not accept an arbitrary key's empty list (e.g. {"warnings": []});
+        # nested dicts can still surface [] via content_field or preferred keys.
+        candidate = _find_content_list(value, content_field, allow_empty=False)
+        if candidate:
             return candidate
-    return None
+        if candidate is not None and empty_fallback is None:
+            empty_fallback = candidate
+    return empty_fallback
 
 
 def _bool_form(value: bool) -> str:

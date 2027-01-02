@@ -226,6 +226,15 @@ def _flat_mineru_zip() -> bytes:
     return buf.getvalue()
 
 
+def _empty_content_list_zip() -> bytes:
+    """Nested layout whose content list has zero extracted items."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("demo/auto/demo_content_list.json", "[]")
+        zf.writestr("demo/auto/demo.md", "# Empty\n")
+    return buf.getvalue()
+
+
 def _multi_doc_mineru_zip() -> bytes:
     """Zip carrying two parse subtrees; only the entry matching the source
     stem should be picked as the canonical content_list."""
@@ -965,6 +974,40 @@ async def test_client_multi_doc_zip_picks_source_stem(
     assert (raw / "other" / "auto" / "other_content_list.json").is_file()
 
 
+class _LocalEmptyContentListDispatcher(_LocalDispatcher):
+    def get(self, url: str, **_: Any) -> _FakeResponse:
+        if url == "http://127.0.0.1:8000/tasks/L-1/result":
+            return _FakeResponse(
+                content=_empty_content_list_zip(),
+                headers={"Content-Type": "application/zip"},
+            )
+        return super().get(url)
+
+
+@pytest.mark.offline
+async def test_client_local_empty_content_list_from_nested_bundle(
+    tmp_path: Path,
+    fake_httpx: type,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A blank PDF yields a nested ``demo_content_list.json`` of ``[]``."""
+    monkeypatch.setenv("MINERU_API_MODE", "local")
+    monkeypatch.setenv("MINERU_LOCAL_ENDPOINT", "http://127.0.0.1:8000")
+    monkeypatch.setenv("MINERU_POLL_INTERVAL_SECONDS", "0")
+
+    src = tmp_path / "demo.pdf"
+    src.write_bytes(b"PDF" * 50)
+    raw = tmp_path / "demo.mineru_raw"
+    raw.mkdir()
+
+    _CURRENT.dispatcher = _LocalEmptyContentListDispatcher()
+    await MinerURawClient().download_into(raw, src)
+
+    assert (raw / "content_list.json").is_file()
+    assert json.loads((raw / "content_list.json").read_text()) == []
+    assert is_bundle_valid(raw, src) is True
+
+
 # ---------------------------------------------------------------------------
 # Official mode: multiple non-terminal poll rounds before "done"
 # ---------------------------------------------------------------------------
@@ -1252,3 +1295,52 @@ def test_select_content_list_candidate_skips_unreadable_candidate(
     readable.write_text(json.dumps([{"type": "text", "text": "readable"}]))
 
     assert _select_content_list_candidate(raw, tmp_path / "demo.pdf") == readable
+
+
+@pytest.mark.offline
+def test_find_content_list_accepts_empty_list() -> None:
+    """An empty list is accepted for top-level/content keys without shadowing non-empty lists or matching error dicts."""
+    from lightrag.parser.external.mineru.client import _find_content_list
+
+    assert _find_content_list([], "content") == []
+    assert _find_content_list({"content_list": []}, "content") == []
+    assert _find_content_list({"data": {"content_list": []}}, "content") == []
+    # Non-content dicts with unrelated empty lists must not be treated as content lists.
+    assert _find_content_list({"status": "error", "warnings": []}, "content") is None
+    assert (
+        _find_content_list({"status": "error", "meta": {"warnings": []}}, "content")
+        is None
+    )
+    # Empty lists in earlier stages or sibling keys must not shadow a later non-empty list.
+    assert _find_content_list(
+        {"warnings": [], "blocks": [{"type": "text", "text": "hello"}]}, "content"
+    ) == [{"type": "text", "text": "hello"}]
+    assert _find_content_list(
+        {"content_list": [], "items": [{"type": "text", "text": "hello"}]}, "content"
+    ) == [{"type": "text", "text": "hello"}]
+    assert _find_content_list(
+        {"content": {"warnings": []}, "result": [{"type": "text", "text": "hello"}]},
+        "content",
+    ) == [{"type": "text", "text": "hello"}]
+    assert _find_content_list(
+        {"content": [], "result": [{"type": "text", "text": "hello"}]}, "content"
+    ) == [{"type": "text", "text": "hello"}]
+
+
+@pytest.mark.offline
+def test_select_content_list_candidate_skips_error_dict_with_empty_list(
+    tmp_path: Path,
+) -> None:
+    """An error JSON containing an unrelated empty list must not beat a valid nested file."""
+    from lightrag.parser.external.mineru.client import _select_content_list_candidate
+
+    raw = tmp_path / "demo.mineru_raw"
+    (raw / "nested").mkdir(parents=True)
+    # Exact-stem file is an error payload with an unrelated empty list.
+    (raw / "demo_content_list.json").write_text(
+        json.dumps({"status": "error", "warnings": []})
+    )
+    valid = raw / "nested" / "other_content_list.json"
+    valid.write_text(json.dumps([{"type": "text", "text": "ok"}]))
+
+    assert _select_content_list_candidate(raw, tmp_path / "demo.pdf") == valid
