@@ -598,7 +598,7 @@ class MinerUIRBuilder:
 
         captions = item.get("table_caption")
         caption = str(item.get("caption") or "")
-        if not caption and isinstance(captions, list):
+        if not caption:
             caption = _join_captions(captions)
 
         # The header representation follows the table's format so merged-cell
@@ -652,7 +652,7 @@ class MinerUIRBuilder:
             or item.get("captions")
         )
         caption = str(item.get("caption") or "")
-        if not caption and isinstance(captions, list):
+        if not caption:
             caption = _join_captions(captions)
 
         fmt = Path(img_path).suffix.lower().lstrip(".") if img_path else ""
@@ -744,12 +744,13 @@ def _as_str_list(value: Any) -> list[str]:
     return [s] if s else []
 
 
-def _join_captions(captions: list) -> str:
+def _join_captions(captions: Any) -> str:
     """Join every non-blank caption entry with `` / ``.
 
     MinerU emits one list entry per caption block (not per wrapped line),
     so each entry is a whole caption; keep all of them, as the Docling
-    builder does.
+    builder does. A single-caption emitter may use a plain string instead
+    of a one-element list, so normalize both shapes via ``_as_str_list``.
     """
     return " / ".join(_as_str_list(captions))
 
