@@ -1189,10 +1189,23 @@ async def test_forced_shutdown_forces_a_call_stuck_in_cleanup(global_limit):
 
 
 @pytest.mark.parametrize("global_limit", [False, True])
-async def test_execution_timeout_fails_the_call_and_frees_the_worker(global_limit):
-    """max_execution_timeout alone: the caller gets a TimeoutError naming the
-    worker timeout, the call counts as failed, and the worker is reusable."""
+@pytest.mark.parametrize("timeout_layer", ["worker", "health_check"])
+async def test_execution_timeout_fails_the_call_and_frees_the_worker(
+    monkeypatch, global_limit, timeout_layer
+):
+    """Both worker-level (max_execution_timeout) and health-check-level
+    (max_task_duration) timeouts fail the caller with TimeoutError, cancel the
+    in-flight coroutine, count as failed, and leave the worker and global slot
+    reusable."""
     _init({GROUP: 1} if global_limit else None)
+    if timeout_layer == "health_check":
+        real_sleep = asyncio.sleep
+
+        async def fast_health_check_sleep(delay, *args, **kwargs):
+            return await real_sleep(0.05 if delay == 5 else delay, *args, **kwargs)
+
+        monkeypatch.setattr(asyncio, "sleep", fast_health_check_sleep)
+
     stopped = asyncio.Event()
 
     async def func(value):
@@ -1205,14 +1218,20 @@ async def test_execution_timeout_fails_the_call_and_frees_the_worker(global_limi
 
     wrapped = lr_utils.priority_limit_async_func_call(
         1,
-        max_execution_timeout=0.2,
+        max_execution_timeout=0.2 if timeout_layer == "worker" else None,
+        max_task_duration=0.1 if timeout_layer == "health_check" else None,
         queue_name="execution timeout",
         concurrency_group=GROUP if global_limit else None,
     )(func)
+    expected_match = (
+        "Worker execution timeout"
+        if timeout_layer == "worker"
+        else "Task forcefully terminated due to execution timeout"
+    )
     try:
-        with pytest.raises(TimeoutError, match="Worker execution timeout"):
+        with pytest.raises(TimeoutError, match=expected_match):
             await asyncio.wait_for(wrapped("blocked"), timeout=5.0)
-        assert stopped.is_set()
+        await asyncio.wait_for(stopped.wait(), timeout=2.0)
         assert await asyncio.wait_for(wrapped("next"), timeout=2.0) == "next"
         stats = await _wait_drained(wrapped)
         assert stats["failed_total"] == 1
