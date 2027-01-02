@@ -7689,6 +7689,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         doc_id: str,
         chunk_ids: list[str],
         *,
+        status_doc: DocProcessingStatus | None = None,
         pipeline_status: dict,
         pipeline_status_lock: Any,
     ) -> None:
@@ -7698,6 +7699,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         mode: candidates are discovered from the per-doc ``full_entities`` /
         ``full_relations`` recovery rows and those rows are deleted at the
         end. See the primitive for the detailed contract.
+
+        ``status_doc`` is an optional in-memory pipeline snapshot. When passed,
+        each durable purge journal phase is mirrored to it so a later FAILED
+        transition cannot overwrite recovery progress with stale metadata.
 
         Used by:
             - The pipeline resume branch in ``process_document`` when a
@@ -7711,6 +7716,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         await self._purge_kg_contributions(
             doc_id,
             chunk_ids,
+            status_doc=status_doc,
             pipeline_status=pipeline_status,
             pipeline_status_lock=pipeline_status_lock,
         )
@@ -8002,6 +8008,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         operation_id: str,
         chunk_count: int,
         stamp_deleting: bool = False,
+        status_doc: DocProcessingStatus | None = None,
     ) -> None:
         """Persist (and flush) the purge journal's phase for ``doc_id``.
 
@@ -8028,18 +8035,19 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         ``updated_at`` with it. Only document deletion may pass it; see
         docs/design/PurgeRecoveryContract.md#visible-deletion-recovery.
         """
-        status_doc = await require_doc_status_record(
+        persisted_status_doc = await require_doc_status_record(
             self.doc_status, doc_id, purpose=f"journal purge phase '{phase}'"
         )
-        metadata = doc_status_field(status_doc, "metadata", {})
+        metadata = doc_status_field(persisted_status_doc, "metadata", {})
         metadata = dict(metadata) if isinstance(metadata, dict) else {}
-        metadata[KG_PURGE_METADATA_KEY] = {
+        purge_metadata = {
             "schema_version": KG_PURGE_SCHEMA_VERSION,
             "operation_id": operation_id,
             "phase": phase,
             "chunk_count": chunk_count,
             "updated_at": int(time.time()),
         }
+        metadata[KG_PURGE_METADATA_KEY] = purge_metadata
         # missing_ok=False: the row vanishing between the read above and this
         # write is the same unjournaled-purge hazard, not a tolerable race.
         fields: dict[str, Any] = {"metadata": metadata}
@@ -8047,6 +8055,13 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             fields["status"] = DocStatus.DELETING
             fields["updated_at"] = datetime.now(timezone.utc).isoformat()
         await self.doc_status.update_doc_status_fields(doc_id, fields)
+        # Pipeline failure transitions use the in-memory status object. Keep
+        # its write-ahead journal aligned with the durable row so a failure in
+        # a later purge phase cannot replace the journal with stale metadata.
+        if status_doc is not None:
+            if not isinstance(status_doc.metadata, dict):
+                status_doc.metadata = {}
+            status_doc.metadata[KG_PURGE_METADATA_KEY] = dict(purge_metadata)
         await self._flush_storages([self.doc_status])
 
     async def _clear_kg_purge_journal(
@@ -8098,6 +8113,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         doc_id: str,
         chunk_ids: list[str],
         *,
+        status_doc: DocProcessingStatus | None = None,
         candidate_entities: list[str] | None = None,
         candidate_relations: list[tuple[str, str]] | None = None,
         patch_only: bool = False,
@@ -8177,6 +8193,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         and skips the proof: its caller's own operation journal already names
         the complete candidate superset, and an empty ``chunk_ids`` returns
         immediately without touching storage.
+
+        When ``status_doc`` is provided by a pipeline caller, journal phase
+        writes are also mirrored into that in-memory snapshot. A failure
+        transition can then persist the same recovery point as the durable row.
         """
         # Anchor-driven whole-document purge: the only mode that both needs a
         # recovery proof (it discovers candidates FROM the anchors) and deletes
@@ -8199,6 +8219,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     operation_id=proof.operation_id,
                     chunk_count=len(chunk_ids),
                     stamp_deleting=True,
+                    status_doc=status_doc,
                 )
             if proof.phase_at_least(KG_PURGE_PHASE_COMPLETED):
                 logger.info(
@@ -8250,6 +8271,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     operation_id=proof.operation_id,
                     chunk_count=len(chunk_ids),
                     stamp_deleting=stamp_deleting,
+                    status_doc=status_doc,
                 )
         elif not chunk_ids:
             return KGRebuildReport()
@@ -8283,6 +8305,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     operation_id=proof.operation_id,
                     chunk_count=len(chunk_ids),
                     stamp_deleting=stamp_deleting,
+                    status_doc=status_doc,
                 )
         else:
             logger.info(
@@ -8337,6 +8360,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 KG_PURGE_PHASE_ANCHORS_PENDING,
                 operation_id=proof.operation_id,
                 chunk_count=len(chunk_ids),
+                status_doc=status_doc,
             )
 
         # ---- 8. Delete per-doc full_entities / full_relations index rows ----
@@ -8369,6 +8393,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 KG_PURGE_PHASE_COMPLETED,
                 operation_id=proof.operation_id,
                 chunk_count=len(chunk_ids),
+                status_doc=status_doc,
             )
 
         return rebuild_report
