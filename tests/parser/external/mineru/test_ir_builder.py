@@ -233,6 +233,50 @@ def test_adapter_table_and_drawing_and_equation(tmp_path: Path) -> None:
 
 
 @pytest.mark.offline
+def test_adapter_scalar_image_and_table_captions_kept(tmp_path: Path) -> None:
+    """A caption emitted as a plain string reaches the sidecar IR (blocks.jsonl / tables.json)."""
+    raw = _write_bundle(
+        tmp_path,
+        [
+            {
+                "type": "image",
+                "img_path": "images/a.jpg",
+                "image_caption": "Figure 1: overview",
+            },
+            {
+                "type": "table",
+                "table_body": "<table><tr><td>x</td></tr></table>",
+                "table_caption": "Table 1: results",
+            },
+        ],
+    )
+    ir = MinerUIRBuilder().normalize_from_workdir(raw, document_name="doc.pdf")
+    assert ir.blocks[0].drawings[0].caption == "Figure 1: overview"
+    assert ir.blocks[0].tables[0].caption == "Table 1: results"
+
+    builder = MinerUIRBuilder()
+    drawing, _ = builder._build_ir_drawing(
+        {
+            "type": "chart",
+            "img_path": "images/c.jpg",
+            "chart_caption": "Chart A",
+        },
+        raw,
+        {},
+    )
+    assert drawing.caption == "Chart A"
+    table = builder._build_ir_table(
+        {
+            "type": "table",
+            "table_body": "<table><tr><td>x</td></tr></table>",
+            "table_caption": "Table 2: direct",
+        }
+    )
+    assert table is not None
+    assert table.caption == "Table 2: direct"
+
+
+@pytest.mark.offline
 def test_adapter_page_idx_aggregated_and_deduped_when_no_bbox(
     tmp_path: Path,
 ) -> None:
@@ -1138,11 +1182,20 @@ def test_adapter_drawing_asset_source_only_when_file_exists(
 
 
 @pytest.mark.offline
-def test_adapter_chart_item_becomes_drawing(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "chart_caption",
+    [["Abbildung 3-58"], "Abbildung 3-58"],
+    ids=["list", "scalar"],
+)
+def test_adapter_chart_item_becomes_drawing(
+    tmp_path: Path, chart_caption: list[str] | str
+) -> None:
     """MinerU emits ``chart`` items (diagrams, plots, oscillograms) with
     ``img_path`` + ``chart_caption`` / ``chart_footnote`` and an often empty
     ``content``. They must become drawings like ``image`` items — otherwise
     the text fallback silently drops picture, caption and footnote.
+    ``chart_caption`` is a list in some MinerU versions and a plain string in
+    others; both shapes carry the same caption.
     """
     raw = _write_bundle(
         tmp_path,
@@ -1151,7 +1204,7 @@ def test_adapter_chart_item_becomes_drawing(tmp_path: Path) -> None:
                 "type": "chart",
                 "img_path": "images/chart_001.jpg",
                 "content": "",
-                "chart_caption": ["Abbildung 3-58"],
+                "chart_caption": chart_caption,
                 "chart_footnote": [],
                 "bbox": [57, 621, 318, 762],
                 "page_idx": 125,
