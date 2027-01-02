@@ -812,6 +812,25 @@ def gate_candidates(
     )
 
 
+def _compute_baseline_density(records: Sequence[Any], indices: Sequence[int]) -> float:
+    """Baseline outline density over statistical (non-empty) paragraphs.
+
+    Uses the same ``_record_weight(rec) > 0`` denominator as
+    :func:`gate_candidates` so ``baseline_density`` and ``GateResult.density``
+    stay on the same scale when a sub-document contains blank or placeholder
+    paragraphs.
+    """
+    stat_non_empty = sum(1 for i in indices if _record_weight(records[i]) > 0)
+    if not stat_non_empty:
+        return 0.0
+    baseline_headings = sum(
+        1
+        for i in indices
+        if records[i].outline_level is not None and _record_weight(records[i]) > 0
+    )
+    return baseline_headings / stat_non_empty
+
+
 def _avg_inter_heading_body_chars(
     records: Sequence[Any], indices: Sequence[int], result: GateResult
 ) -> float | None:
@@ -3809,10 +3828,7 @@ def run_smart_heading(
         for i in sub_indices:
             sub_fs_by_index[i] = fs.size_pt
 
-        baseline_headings = sum(
-            1 for i in sub_indices if records[i].outline_level is not None
-        )
-        baseline_density = baseline_headings / len(sub_indices)
+        baseline_density = _compute_baseline_density(records, sub_indices)
 
         if _estimate_record_tokens(records, sub_indices) < subdoc_min_tokens:
             sub_audit["fallback"] = "cb4_short_subdoc"

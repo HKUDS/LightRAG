@@ -1400,6 +1400,39 @@ def test_cb1_trips_on_blank_inflated_denominator(monkeypatch) -> None:
     assert result.cb1_reestimated or result.cb1_graduated_stages
 
 
+def test_baseline_density_excludes_blanks_matching_gate_scale(monkeypatch) -> None:
+    """``_compute_baseline_density`` uses the same non-empty denominator as
+    ``gate_candidates`` so a richly-outlined sub-document interleaved with
+    blank/placeholder paragraphs does not falsely trip CB1."""
+    from lightrag.parser.docx.smart_heading.heading_flow import (
+        _compute_baseline_density,
+    )
+    from lightrag.parser.docx.smart_heading.style_key import FsBase
+
+    monkeypatch.setenv("DOCX_SMART_DENSITY_MAX", "0.5")
+    monkeypatch.setenv("DOCX_SMART_DENSITY_BASELINE_MARGIN", "0.1")
+    monkeypatch.setenv("DOCX_SMART_MIN_INTER_HEADING_CHARS", "0")
+    records = _blank_density_records()
+    indices = list(range(len(records)))
+    fs = FsBase(size_pt=12.0, dominant_ratio=1.0, confidence_high=True)
+
+    baseline_density = _compute_baseline_density(records, indices)
+    assert baseline_density == pytest.approx(1.0)
+
+    result = gate_with_cb1(
+        records,
+        indices,
+        fs_base=fs,
+        baseline_density=baseline_density,
+        strong_body=_stub_strong_body,
+        numbering_veto=_stub_no_veto,
+        caption_veto=_stub_no_caption,
+    )
+    assert result.non_empty == 4
+    assert not result.cb1_reestimated
+    assert not result.cb1_graduated_stages
+
+
 # ---------------------------------------------------------------------------
 # CB1 graduated demotion peels same-size candidates one evidence tier
 # at a time instead of the blanket re-estimation wiping every same-size heading.
