@@ -662,6 +662,7 @@ class TestUvicornRootPathSemantics:
             "app-level root_path only — see TestUvicornRootPathSemantics docstring."
         )
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="uvicorn_worker imports fcntl")
     def test_gunicorn_worker_does_not_inject_root_path(self):
         """Symmetric guard for the multi-worker launcher.
 

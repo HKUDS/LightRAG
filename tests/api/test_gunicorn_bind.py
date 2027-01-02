@@ -5,6 +5,14 @@ from __future__ import annotations
 import sys
 
 import pytest
+
+if sys.platform == "win32":  # pragma: no cover - import-time guard
+    pytest.skip(
+        "gunicorn.util imports fcntl, so this module cannot even be collected "
+        "on Windows, where lightrag-gunicorn does not run",
+        allow_module_level=True,
+    )
+
 from gunicorn.util import parse_address
 
 from lightrag.api.run_with_gunicorn import _gunicorn_bind
