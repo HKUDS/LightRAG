@@ -2049,12 +2049,13 @@ def priority_limit_async_func_call(
             # kwarg which needs 3.11+).
             exec_task = ctx.run(asyncio.ensure_future, func(*args, **kwargs))
 
-            # A running call has three cancellation sources: the caller
-            # abandoning it, the execution timeout, and the worker being
-            # cancelled by a forced shutdown. All three go through
-            # cancel_once, so the call is cancelled once: a second cancel
-            # would land in the cleanup the first one started (an async
-            # finally / __aexit__ closing the provider client) and abort it.
+            # A running call has four cancellation sources: the caller
+            # abandoning it, the execution timeout, the health check
+            # timing it out as stuck, and the worker being cancelled by
+            # a forced shutdown. All four go through cancel_once, so the
+            # call is cancelled once: a second cancel would land in the
+            # cleanup the first one started (an async finally / __aexit__
+            # closing the provider client) and abort it.
             # This is why the timeout is a timer owned here rather than
             # asyncio.wait_for, and why the await below is shielded: both
             # would otherwise cancel the call without consulting the guard.
@@ -2072,7 +2073,9 @@ def priority_limit_async_func_call(
                 return True
 
             def cancel_execution(future):
-                if future.cancelled():
+                if future.cancelled() or isinstance(
+                    future.exception(), HealthCheckTimeoutError
+                ):
                     cancel_once()
 
             def expire_execution():
