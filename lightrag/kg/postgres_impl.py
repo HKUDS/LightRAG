@@ -8754,20 +8754,20 @@ class PGGraphStorage(BaseGraphStorage):
             v = record[k]
             if isinstance(v, str) and "::" in v:
                 json_content, type_id = parse_agtype_string(v)
-                if json_content.startswith("["):
-                    # Handle vertex arrays
-                    if type_id == "vertex":
+                if type_id == "vertex":
+                    if json_content.startswith("[") and json_content.endswith("]"):
+                        # Handle vertex arrays
                         vertexes = safe_json_parse(
                             json_content, f"vertices array for {k}"
                         )
-                        if vertexes:
+                        if isinstance(vertexes, list):
                             for vertex in vertexes:
-                                vertices[vertex["id"]] = vertex.get("properties")
-                else:
-                    # Handle single vertex
-                    if type_id == "vertex":
+                                if isinstance(vertex, dict) and "id" in vertex:
+                                    vertices[vertex["id"]] = vertex.get("properties")
+                    else:
+                        # Handle single vertex
                         vertex = safe_json_parse(json_content, f"single vertex for {k}")
-                        if vertex:
+                        if isinstance(vertex, dict) and "id" in vertex:
                             vertices[vertex["id"]] = vertex.get("properties")
 
         # Second pass: process all fields
@@ -8775,26 +8775,19 @@ class PGGraphStorage(BaseGraphStorage):
             v = record[k]
             if isinstance(v, str) and "::" in v:
                 json_content, type_id = parse_agtype_string(v)
-                if json_content.startswith("["):
-                    # Handle array types
-                    if type_id in ["vertex", "edge"]:
-                        parsed_data = safe_json_parse(
-                            json_content, f"array {type_id} for field {k}"
-                        )
-                        d[k] = parsed_data if parsed_data is not None else None
-                    else:
-                        logger.warning(f"Unknown array type: {type_id}")
-                        d[k] = None
+                if type_id in ("vertex", "edge"):
+                    kind = (
+                        "array"
+                        if json_content.startswith("[") and json_content.endswith("]")
+                        else "single"
+                    )
+                    parsed_data = safe_json_parse(
+                        json_content, f"{kind} {type_id} for field {k}"
+                    )
+                    d[k] = parsed_data if parsed_data is not None else None
                 else:
-                    # Handle single objects
-                    if type_id in ["vertex", "edge"]:
-                        parsed_data = safe_json_parse(
-                            json_content, f"single {type_id} for field {k}"
-                        )
-                        d[k] = parsed_data if parsed_data is not None else None
-                    else:
-                        # May be other types of agtype data, keep as is
-                        d[k] = v
+                    # May be other types of agtype data or plain strings containing "::", keep as is
+                    d[k] = v
             else:
                 d[k] = v  # Keep as string
 
